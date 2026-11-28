@@ -238,6 +238,7 @@ impl OwnedInventory {
             ui.weak(error);
         }
         if refresh { self.refresh(ui.ctx()); }
+        #[cfg(windows)]
         if let Some(id) = next.as_ref() {
             self.refresh_web(ui.ctx(), Some(id));
         }
