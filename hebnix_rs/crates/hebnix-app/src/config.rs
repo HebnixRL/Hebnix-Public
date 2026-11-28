@@ -80,10 +80,11 @@ pub struct SettingsCfg {
     /// Theme font downloads the user said no to, so switching themes doesn't ask again.
     #[serde(default)]
     pub declined_font_downloads: Vec<String>,
-    /// Use the original themed egui navigation instead of either modern shell.
+    /// Use the original themed egui navigation instead of the modern egui shell.
     #[serde(default)]
     pub legacy_ui: bool,
-    /// Use the WebView2/Wry navigation and header instead of the egui shell.
+    /// Windows only: use the WebView2/Wry navigation and header instead of the egui shell.
+    #[cfg(windows)]
     pub wry_ui: bool,
     /// UI language code ("en", "de", ...) or "auto" to follow the system
     pub language: String,
@@ -161,6 +162,7 @@ impl Default for SettingsCfg {
             theme: "Dark".to_string(),
             declined_font_downloads: Vec::new(),
             legacy_ui: false,
+            #[cfg(windows)]
             wry_ui: true,
             language: crate::i18n::AUTO.to_string(),
             default_tab: "Home".to_string(),

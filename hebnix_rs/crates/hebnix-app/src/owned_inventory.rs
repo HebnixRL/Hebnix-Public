@@ -271,7 +271,6 @@ impl OwnedInventory {
         self.accounts.iter().find(|account| Some(&account.path) == self.selected.as_ref()).map(|account| account.account_id.as_str())
     }
 
-    #[cfg(windows)]
     pub(crate) fn refresh_web(&mut self, ctx: &egui::Context, account: Option<&str>) {
         if self.result.is_some() {
             return;

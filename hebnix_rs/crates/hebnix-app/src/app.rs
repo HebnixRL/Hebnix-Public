@@ -1749,6 +1749,29 @@ impl HebnixApp {
         });
     }
 
+    /// Modern Linux shell: egui sidebar with the existing egui pages and controls.
+    #[cfg(target_os = "linux")]
+    fn show_modern_egui_navigation(&mut self, ui: &mut egui::Ui) {
+        egui::Panel::left("linux_modern_navigation")
+            .default_size(216.0)
+            .size_range(216.0..=420.0)
+            .frame(egui::Frame::NONE.inner_margin(egui::Margin::symmetric(8, 14)))
+            .show(ui, |ui| {
+                ui.heading("Hebnix");
+                ui.add_space(8.0);
+                egui::ScrollArea::vertical().show(ui, |ui| {
+                    for tab in Tab::ALL {
+                        if ui.selectable_label(self.tab == tab, tab.label()).clicked() {
+                            self.tab = tab;
+                            if tab == Tab::Replays {
+                                self.replays_subtab = ReplaysSubTab::AutoUploadReplays;
+                            }
+                        }
+                    }
+                });
+            });
+    }
+
     fn game_mod_visible(&self, id: &str) -> bool {
         match self.tab {
             Tab::Freeplay if self.freeplay_page == FreeplayPage::BotsAndPodium => {
@@ -5542,6 +5565,22 @@ impl HebnixApp {
                                             }
                                             ui.add_space(8.0);
                                         }
+                                        #[cfg(target_os = "linux")]
+                                        {
+                                            let mut legacy = self.config.settings.legacy_ui;
+                                            ui.horizontal_wrapped(|ui| {
+                                                ui.label("Interface:");
+                                                ui.selectable_value(&mut legacy, false, "Modern egui");
+                                                ui.selectable_value(&mut legacy, true, "Legacy UI");
+                                            });
+                                            if legacy != self.config.settings.legacy_ui {
+                                                self.config.settings.legacy_ui = legacy;
+                                                self.save_config();
+                                                ctx.request_repaint();
+                                                return;
+                                            }
+                                            ui.add_space(8.0);
+                                        }
                                         let label_w = label_column_width(ui, &[t("settings-theme-label")]);
                                         ui.horizontal_wrapped(|ui| {
                                             crate::i18n::layout::settings_label(ui, label_w, t("settings-theme-label"));
@@ -8675,6 +8714,14 @@ impl eframe::App for HebnixApp {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let ctx = &ui.ctx().clone();
         crate::visibility::note_ui_frame(ctx);
+        #[cfg(target_os = "linux")]
+        let modern_egui_shell = !self.config.settings.legacy_ui && !self.panel.active;
+        #[cfg(not(target_os = "linux"))]
+        let modern_egui_shell = false;
+        #[cfg(target_os = "linux")]
+        if modern_egui_shell {
+            self.show_modern_egui_navigation(ui);
+        }
         #[cfg(windows)]
         let modern_mode = self.modern_navigation.is_some() && !self.config.settings.legacy_ui;
         #[cfg(windows)]
@@ -8814,6 +8861,10 @@ impl eframe::App for HebnixApp {
                 }
             } else if self.panel.active {
                 self.render_panel(ui);
+            } else if modern_egui_shell {
+                egui::CentralPanel::default().show(ui, |ui| {
+                    self.render_current_page(ui, false);
+                });
             } else if let Some(presentation) = theme::presentation(ctx) {
                 if modern_header {
                     theme::show_shell_content(ui, &presentation, |ui| {
