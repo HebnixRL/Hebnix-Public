@@ -1721,7 +1721,7 @@ pub fn install_api(lua: &Lua, host: Rc<HostCtx>) -> mlua::Result<()> {
         chat.set("msg", lua.create_function(move |_, text: String| {
             let shared = host.shared.borrow();
             if !shared.local_chat_enabled {
-                return Err(mlua::Error::RuntimeError("Enable Chat Test in Game Mods first.".into()));
+                return Err(mlua::Error::RuntimeError("Turn on Chat Test in Match Tools > Chat first. If it is on, close Rocket League so Hebnix can finish installing it.".into()));
             }
             let socket = shared.local_chat_socket.as_ref().ok_or_else(|| {
                 mlua::Error::RuntimeError("Rocket League StatsAPI is disconnected.".into())
@@ -1731,6 +1731,31 @@ pub fn install_api(lua: &Lua, host: Rc<HostCtx>) -> mlua::Result<()> {
         })?)?;
     }
     hebnix.set("chat", chat)?;
+    // hebnix.game.popup(title, body?) -> the social/challenge popup in the corner.
+    // hebnix.game.notice(title, body?) -> the centred notice with an OK button; it takes
+    // input until closed, and in a match it shows once the pause menu is open.
+    // Both only show to you and need Chat Test on.
+    #[cfg(not(feature = "lite"))]
+    {
+        use crate::patcher::chat_test::{Popup, send_popup};
+        let game = lua.create_table()?;
+        for (name, kind) in [("popup", Popup::Corner), ("notice", Popup::Notice)] {
+            let host = Rc::clone(&host);
+            game.set(name, lua.create_function(move |_, (title, body): (String, Option<String>)| {
+                let shared = host.shared.borrow();
+                if !shared.local_chat_enabled {
+                    return Err(mlua::Error::RuntimeError("Turn on Chat Test in Match Tools > Chat first. If it is on, close Rocket League so Hebnix can finish installing it.".into()));
+                }
+                let socket = shared.local_chat_socket.as_ref().ok_or_else(|| {
+                    mlua::Error::RuntimeError("Rocket League StatsAPI is disconnected.".into())
+                })?;
+                send_popup(socket, kind, &title, body.as_deref().unwrap_or_default())
+                    .map_err(mlua::Error::RuntimeError)?;
+                Ok(true)
+            })?)?;
+        }
+        hebnix.set("game", game)?;
+    }
     #[cfg(not(feature = "lite"))]
     install_screen_api(lua, &hebnix)?;
     {

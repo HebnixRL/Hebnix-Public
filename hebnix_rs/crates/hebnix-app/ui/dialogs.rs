@@ -332,13 +332,15 @@ impl HebnixApp {
                 &[ok()],
             ));
         }
-        if self.install_modal.open {
+        // the theme store is its own window, not this plugin prompt
+        if self.install_modal.open && !self.install_modal.themes {
             return Some(prompt(
                 "install-plugin",
                 t("plugins-install-plugin"),
                 Vec::new(),
                 &[
-                    ("primary", t("install-modal-install-from-hebnix"), true),
+                    // the label is laid out for a tall tile, so a button gets it on one line
+                    ("primary", t("install-modal-install-from-hebnix").split_whitespace().collect::<Vec<_>>().join(" "), true),
                     ("zip", t("install-modal-install-from-zip"), false),
                     close(),
                 ],

@@ -179,7 +179,7 @@ fn status(value: impl Into<String>) {
 }
 pub fn unavailable(message: &str) { status(message); }
 pub fn managed() -> bool { lifecycle::managed() }
-const MOD_IDS: &[&str] = &["forfeit", "celebration", "bots-freeplay", "chat-export", "lan-commands", "chat-paste", "instant-suite"];
+const MOD_IDS: &[&str] = &["forfeit", "celebration", "bots-freeplay", "chat-export", "lan-commands", "chat-paste", "instant-suite", "chat-test"];
 fn valid_binding(id: &str, binding: &str) -> bool {
     let Some((feature, kind)) = id.split_once('.') else { return false; };
     if !["forfeit", "celebration", "bots-freeplay"].contains(&feature) { return false; }

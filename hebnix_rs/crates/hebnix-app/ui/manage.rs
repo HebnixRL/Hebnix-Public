@@ -455,6 +455,7 @@ impl HebnixApp {
             self.chat_export.web_snapshot(ctx, &backups),
             self.lan_commands.web_snapshot(ctx, &backups, |error| self.console.write(format!("[LAN chat commands] {error}"))),
             self.chat_paste.web_snapshot(ctx, &backups, &cooked, |error| self.console.write(format!("[Chat Paste] {error}"))),
+            self.chat_test.web_snapshot(&cooked, &self.ws_stats),
             self.instant_suite.web_snapshot(&cooked, cfg),
             self.celebration.web_snapshot(ctx, &backups, &cfg.celebration_key, &cfg.celebration_pad),
             self.bots_freeplay.web_snapshot(ctx, &backups, &cfg.bots_freeplay_key, &cfg.bots_freeplay_pad),
@@ -484,6 +485,17 @@ impl HebnixApp {
                 if crate::patcher::live_cosmetics::managed() {
                     if let Err(error) = crate::patcher::live_cosmetics::sync_game_options(&cooked, &self.config.game_mods) { self.console.write(format!("[Live Game Mods] {error}")); }
                 }
+            }
+            return;
+        }
+        if id == "chat-test" {
+            match (key, &value) {
+                ("enabled", Value::Bool(enabled)) => self.chat_test.toggle(&cooked, *enabled, ctx),
+                ("chat" | "popup" | "notice", Value::Object(message)) => {
+                    let field = |name: &str| message.get(name).and_then(Value::as_str).unwrap_or_default();
+                    self.chat_test.web_send(&self.ws_stats, key, field("title"), field("text"));
+                }
+                _ => {}
             }
             return;
         }
@@ -2704,7 +2716,9 @@ impl HebnixApp {
             let busy = module["busy"].as_bool().unwrap_or(false);
             let update = |key: &str, value: Value| json!({ "type": "game_mod", "id": id, "key": key, "value": value });
             web_card(ui, |ui| {
-                if let Some(enabled) = web_toggle(ui, module["label"].as_str().unwrap_or_default(), module["enabled"].as_bool().unwrap_or(false), !busy) {
+                let can_toggle = !busy && module["canToggle"].as_bool().unwrap_or(true);
+                let toggle = web_toggle(ui, module["label"].as_str().unwrap_or_default(), module["enabled"].as_bool().unwrap_or(false), can_toggle);
+                if let Some(enabled) = toggle {
                     actions.push(update("enabled", json!(enabled)));
                 }
                 web_muted(ui, module["description"].as_str().unwrap_or_default());
@@ -2773,6 +2787,31 @@ impl HebnixApp {
                             }
                         });
                     }
+                }
+                if id == "chat-test" {
+                    let names = &module["labels"];
+                    let name = |key: &str| names[key].as_str().unwrap_or_default().to_owned();
+                    if module["installing"].as_bool().unwrap_or(false) {
+                        ui.colored_label(ui.visuals().warn_fg_color, name("installing"));
+                    }
+                    // the text boxes live in egui memory, the page snapshot has no field for them
+                    let (title_id, text_id) = (egui::Id::new("chat_test_title"), egui::Id::new("chat_test_text"));
+                    let mut title: String = ui.ctx().data_mut(|d| d.get_temp(title_id)).unwrap_or_default();
+                    let mut text: String = ui.ctx().data_mut(|d| d.get_temp(text_id)).unwrap_or_default();
+                    ui.horizontal_wrapped(|ui| {
+                        ui.add(egui::TextEdit::singleline(&mut title).hint_text(name("title")).char_limit(80).desired_width(140.0));
+                        ui.add(egui::TextEdit::singleline(&mut text).hint_text(name("placeholder")).char_limit(256).desired_width(260.0));
+                        let filled = !text.trim().is_empty();
+                        for (key, ready) in [("chat", "chat"), ("popup", "popups"), ("notice", "popups")] {
+                            let label = name(if key == "chat" { "send" } else { key });
+                            let enabled = filled && !busy && module[ready].as_bool().unwrap_or(false);
+                            if ui.add_enabled(enabled, egui::Button::new(label)).on_disabled_hover_text(name("connect")).clicked() {
+                                actions.push(update(key, json!({"title": title.trim(), "text": text.trim()})));
+                            }
+                        }
+                    });
+                    web_muted(ui, &name("noticeHint"));
+                    ui.ctx().data_mut(|d| { d.insert_temp(title_id, title); d.insert_temp(text_id, text); });
                 }
                 let status = module["status"].as_str().unwrap_or_default();
                 if busy || !status.is_empty() {

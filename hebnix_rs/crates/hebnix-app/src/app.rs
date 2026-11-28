@@ -1814,7 +1814,7 @@ impl HebnixApp {
                 if self.game_mod_visible("chat-test") {
                     crate::i18n::layout::bordered_panel(ui, |ui| {
                         ui.add_enabled_ui(!locked || self.chat_test.busy(), |ui| {
-                            self.chat_test.render(ui, &cooked_pc, &backups_dir, &self.ws_stats);
+                            self.chat_test.render(ui, &cooked_pc, &self.ws_stats);
                         });
                     });
                     ui.add_space(8.0);
@@ -7683,12 +7683,17 @@ impl HebnixApp {
 
         let title = if self.install_modal.themes { "Install Theme".to_owned() } else { t("plugins-install-plugin") };
         let window = if self.install_modal.hebnix_stage {
+            // themes can make the window fill see-through, which leaves the page behind readable through it
+            let [r, g, b, _] = ctx.global_style().visuals.panel_fill.to_srgba_unmultiplied();
+            let screen = ctx.viewport_rect().size();
             egui::Window::new(title)
                 .id(egui::Id::new("install_plugin_catalog"))
                 .open(&mut open)
                 .collapsible(false)
                 .resizable(false)
-                .fixed_size([900.0, 550.0])
+                .frame(egui::Frame::window(&ctx.global_style()).fill(egui::Color32::from_rgb(r, g, b)))
+                // two full rows of tiles plus the header and pager
+                .fixed_size([(screen.x - 80.0).clamp(560.0, 1100.0), (screen.y - 120.0).clamp(400.0, 700.0)])
                 .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
         } else {
             egui::Window::new(t("plugins-install-plugin"))
@@ -7751,7 +7756,8 @@ impl HebnixApp {
         });
 
         if !open || close_requested {
-            self.install_modal = InstallModal::default();
+            let installed_themes = std::mem::take(&mut self.install_modal.installed_themes);
+            self.install_modal = InstallModal { installed_themes, ..Default::default() };
         }
     }
 
@@ -7952,7 +7958,9 @@ impl HebnixApp {
                                             });
                                         ui.add_space(((ui.available_width() - 208.0) * 0.5).max(0.0));
                                         if themes {
-                                            let installed = self.install_modal.installed_themes.get(id).and_then(|names| names.first()).cloned();
+                                            // installed this session, or already in the themes folder under the catalog name
+                                            let installed = self.install_modal.installed_themes.get(id).and_then(|names| names.first()).cloned()
+                                                .or_else(|| self.theme_options.iter().find(|option| option.eq_ignore_ascii_case(name)).cloned());
                                             if self.install_modal.downloading_id.as_deref() == Some(id) {
                                                 ui.add_enabled(false, egui::Button::new(t("hebnix-install-installing")));
                                             } else if let Some(name) = installed {
@@ -8626,9 +8634,9 @@ impl eframe::App for HebnixApp {
         self.chat_test.tick();
         #[cfg(not(feature = "lite"))]
         {
-        self.plugin_mgr.shared.borrow_mut().local_chat_enabled =
-            !self.recovery_running() && !self.chat_test.busy()
-                && crate::patcher::chat_test::enabled(&cooked.join("Backups"));
+        let chat = !self.recovery_running() && !self.chat_test.busy()
+            && crate::patcher::chat_test::enabled() && crate::patcher::chat_test::installed(&cooked);
+        self.plugin_mgr.shared.borrow_mut().local_chat_enabled = chat;
         }
         if !self.recovery_running() && !self.maintenance_running {
             self.instant_suite.tick(&cooked, &cooked.join("Backups"), &self.config.game_mods.instant_suite_mode, &self.config.game_mods.instant_suite_map);
@@ -8963,6 +8971,9 @@ impl eframe::App for HebnixApp {
         if wry_ui {
             self.req_clock_warning_open |= hebnix_sdk::req_auth::take_clock_warning();
             self.show_global_dialog(ctx);
+            if self.install_modal.themes {
+                self.render_install_modal(ctx);
+            }
         }
         self.plugin_mgr.flush_window_positions();
         self.render_game_overlay();

@@ -150,7 +150,8 @@ pub fn start(root: &str) {
     let backups = cooked.join("Backups");
     for (id, marker) in [("forfeit", "ForfeitCommand/state.json"), ("celebration", "Celebration/state.json"),
         ("bots-freeplay", "BotsFreeplay/state.json"), ("chat-export", "ChatExport/state.json"),
-        ("lan-commands", "LanCommands/state.json"), ("chat-paste", "ChatPaste/vanilla.swf"), ("instant-suite", "InstantSuite.enabled")] {
+        ("lan-commands", "LanCommands/state.json"), ("chat-paste", "ChatPaste/vanilla.swf"), ("instant-suite", "InstantSuite.enabled"),
+        ("chat-test", "ChatTest.enabled")] {
         settings.game_mods.entry(id.into()).or_insert_with(|| backups.join(marker).is_file());
     }
     let cfg = crate::config::Config::load(&crate::config::base_dir());
@@ -186,7 +187,8 @@ pub fn start(root: &str) {
             })().unwrap_or(false);
             status(if installed { "Live features ready" } else { "Close Rocket League to prepare live features" });
             // Wait for a safe repair opportunity if hooks are absent or outdated.
-            if !installed {
+            // Chat Test's blocks go in after the live hooks, so check them too.
+            if !installed || !super::super::chat_test::present_in(&cooked) {
                 while hebnix_sdk::process::is_rocket_league_running() { std::thread::sleep(std::time::Duration::from_millis(500)); }
                 reconcile_async();
             }
@@ -228,6 +230,10 @@ pub fn reconcile_async() {
                     }
                     if let Err(error) = super::super::workshop_host::reapply_freeplay(&cooked) {
                         tracing::warn!("Freeplay restart reapply: {error}");
+                    }
+                    // Always in, switched by the chat-test live flag.
+                    if let Err(error) = super::super::chat_test::ensure(&cooked) {
+                        tracing::warn!("Chat Test blocks: {error}");
                     }
                     // Warm the host check so a right-click host doesn't wait on it.
                     let _ = super::super::workshop_host::ready(&cooked);

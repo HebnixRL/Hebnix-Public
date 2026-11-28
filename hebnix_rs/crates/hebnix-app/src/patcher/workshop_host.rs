@@ -113,7 +113,7 @@ fn workshop(upk: &UpkPackage) -> Result<Script, String> {
 }
 
 /// An omitted optional argument.
-fn native_nothing() -> Script {
+pub(super) fn native_nothing() -> Script {
     let mut s = Script::new();
     s.raw(&[0x48]);
     s
@@ -336,7 +336,13 @@ pub(crate) fn attach_freeplay_restart(upk: &mut UpkPackage) -> Result<(), String
 pub(crate) enum TailBlock {
     Freeplay(u8),
     Host,
+    /// Chat Test's chat block from before the live group. It goes back as the live group.
     ChatTest,
+    /// The ungated popup and notice blocks from 2.4.0. They don't go back:
+    /// the live group that replaces the chat block has them.
+    Popups,
+    /// Chat Test's chat, popup and notice blocks behind the live Game Mod flag.
+    LiveChatTest,
 }
 
 /// Take every block this module put at the end of ProcessSocketCommand off,
@@ -351,13 +357,19 @@ pub(crate) fn detach_tail_blocks(upk: &mut UpkPackage) -> Result<Vec<TailBlock>,
         let freeplay = freeplay_variant(upk, &script);
         let host = has(upk);
         let chat = super::chat_test_cleanup::present(&script);
-        if freeplay.is_none() && !host && !chat {
+        let popups = super::chat_test::popups_present(&script);
+        let live_chat = super::chat_test::live_present(&script);
+        if freeplay.is_none() && !host && !chat && !popups && !live_chat {
             return Ok(detached);
         }
         // Each remover only takes a block that sits right before the tail,
         // and changes nothing when it doesn't. The Chat Test block goes back
         // as the current Chat Test writes it.
-        if chat && super::chat_test_cleanup::remove_at_tail(upk)? {
+        if live_chat && super::chat_test::remove_live_at_tail(upk)? {
+            detached.push(TailBlock::LiveChatTest);
+        } else if popups && super::chat_test::remove_popups_at_tail(upk)? {
+            detached.push(TailBlock::Popups);
+        } else if chat && super::chat_test_cleanup::remove_at_tail(upk)? {
             detached.push(TailBlock::ChatTest);
         } else if host && remove(upk).is_ok() {
             detached.push(TailBlock::Host);
@@ -375,7 +387,8 @@ pub(crate) fn attach_tail_blocks(upk: &mut UpkPackage, blocks: &[TailBlock]) -> 
         match block {
             TailBlock::Host => add(upk)?,
             TailBlock::Freeplay(_) => attach_freeplay_restart(upk)?,
-            TailBlock::ChatTest => super::chat_test::attach(upk)?,
+            TailBlock::ChatTest | TailBlock::LiveChatTest => super::chat_test::attach_live(upk)?,
+            TailBlock::Popups => {}
         }
     }
     Ok(())
