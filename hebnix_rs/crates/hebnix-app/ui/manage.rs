@@ -491,7 +491,7 @@ impl HebnixApp {
         if id == "chat-test" {
             match (key, &value) {
                 ("enabled", Value::Bool(enabled)) => self.chat_test.toggle(&cooked, *enabled, ctx),
-                ("chat" | "popup" | "notice", Value::Object(message)) => {
+                ("chat" | "say-all" | "say-team" | "say-party" | "popup" | "notice", Value::Object(message)) => {
                     let field = |name: &str| message.get(name).and_then(Value::as_str).unwrap_or_default();
                     self.chat_test.web_send(&self.ws_stats, key, field("title"), field("text"));
                 }
@@ -2802,7 +2802,7 @@ impl HebnixApp {
                         ui.add(egui::TextEdit::singleline(&mut title).hint_text(name("title")).char_limit(80).desired_width(140.0));
                         ui.add(egui::TextEdit::singleline(&mut text).hint_text(name("placeholder")).char_limit(256).desired_width(260.0));
                         let filled = !text.trim().is_empty();
-                        for (key, ready) in [("chat", "chat"), ("popup", "popups"), ("notice", "popups")] {
+                        for (key, ready) in [("chat", "chat"), ("say-all", "chat"), ("say-team", "chat"), ("say-party", "chat"), ("popup", "popups"), ("notice", "popups")] {
                             let label = name(if key == "chat" { "send" } else { key });
                             let enabled = filled && !busy && module[ready].as_bool().unwrap_or(false);
                             if ui.add_enabled(enabled, egui::Button::new(label)).on_disabled_hover_text(name("connect")).clicked() {

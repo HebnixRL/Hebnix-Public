@@ -20,6 +20,23 @@ const POPUP_PREFIX: &str = "{\"Command\":\"HebnixPopup\",\"Data\":";
 const NOTICE_PREFIX: &str = "{\"Command\":\"HebnixNotice\",\"Data\":";
 const END: &[u8] = &[0x04, 0x0b, 0x4c];
 const LIVE_FLAG: &str = "mods.chat-test";
+/// Notices with 1–4 plugin buttons are HebnixNotice1..4. They open as the
+/// Info modal, whose click handler writes "id|index" to CLICK_FILE.
+const BUTTONS_PREFIX: &str = "{\"Command\":\"HebnixNotice1\",\"Data\":";
+const MAX_BUTTONS: usize = 4;
+/// Player chat commands, by channel, and the chat box function each calls.
+const SAY: [(&str, &str); 3] = [
+    ("HebnixSayAll", "SendGlobalChatMessage"),
+    ("HebnixSayTeam", "SendTeamChatMessage"),
+    ("HebnixSayParty", "SendPartyChatMessage"),
+];
+const CLICK_HANDLER: &str = "GFxModal_Info_TA.HandleButtonClicked";
+const NOTICE_ID: &str = "HbxNotice.id";
+/// The game resolves CLICK_PATH from its Documents folder, not the install.
+const CLICK_FILE: &str = "HbxNoticeClick.txt";
+const CLICK_PATH: &str = r"..\..\TAGame\HbxNoticeClick.txt";
+/// Only the first live group's chat line had this label.
+const OLD_LABEL: &[u8] = b"[HEBNIX] ";
 /// The flag's saved-value key, a string only the live group has.
 const LIVE_MARKER: &[u8] = b"HbxLive.mods.chat-test";
 
@@ -43,6 +60,8 @@ enum Format {
     NamedSender,
     PlainNotification,
     ColoredNotification,
+    /// The notification line with just the message, no "[HEBNIX] " label.
+    Bare,
 }
 
 /// The chat line: `GFxData_Chat_TA(store.GetObject(..)).OnChatMessage(..)` with the message's text.
@@ -64,18 +83,7 @@ fn chat_body(upk: &UpkPackage, format: Format) -> Result<Script, String> {
         field(upk, 0x01, "Engine.PlayerReplicationInfo.UniqueId")?,
         Some("Engine.PlayerReplicationInfo.UniqueId"),
     )?;
-    let get_chat = context(
-        upk,
-        store(upk)?,
-        call(
-            upk,
-            "ProjectX.GFxDataStore_X.GetObject",
-            &[field(upk, 0x20, CHAT)?, token(&[0x48])],
-        )?,
-        Some("ProjectX.GFxDataStore_X.GetObject.ReturnValue"),
-    )?;
-    let mut chat = field(upk, 0x2e, CHAT)?;
-    chat.append(&get_chat);
+    let chat = chat_object(upk)?;
     // A named HUD sender always gets a colon. Use the notification format
     // with the prefix included in the text to display the exact label.
     let (team, name, message) = match format {
@@ -85,7 +93,7 @@ fn chat_body(upk: &UpkPackage, format: Format) -> Result<Script, String> {
             string(""),
             native(0xf8, &[string("[HEBNIX] "), text]),
         ),
-        Format::ColoredNotification => (
+        Format::ColoredNotification | Format::Bare => (
             token(&[0x1d, 0xff, 0xff, 0xff, 0xff]),
             string(""),
             text,
@@ -222,6 +230,37 @@ fn notice_body(upk: &UpkPackage) -> Result<Script, String> {
     )
 }
 
+/// A notice with `count` plugin buttons, opened as the Info modal so its click
+/// handler (see `click_hook`) can report the button:
+/// `HbxNotice.id = Id; GetShell(..).CreateModal(class'GFxModal_Info_TA').SetTitle(..).SetBody(..).AddButton(B0)..`
+fn buttons_body(upk: &UpkPackage, count: usize) -> Result<Script, String> {
+    let mut modal = context(
+        upk,
+        call(upk, "GFxShell_TA.GetShell", &[local_player(upk)?])?,
+        call(upk, "GFxShell_TA.CreateModal", &[field(upk, 0x20, "GFxModal_Info_TA")?])?,
+        Some("GFxShell_TA.CreateModal.ReturnValue"),
+    )?;
+    for (function, key) in [("SetTitle", "Title"), ("SetBody", "Body")] {
+        modal = context(
+            upk,
+            modal,
+            call(upk, &format!("ProjectX.GFxModal_X.{function}"), &[data_string(upk, key)?])?,
+            Some(&format!("ProjectX.GFxModal_X.{function}.ReturnValue")),
+        )?;
+    }
+    for button in 0..count {
+        modal = context(
+            upk,
+            modal,
+            call(upk, "ProjectX.GFxModal_X.AddButton", &[data_string(upk, &format!("B{button}"))?, native_nothing()])?,
+            Some("ProjectX.GFxModal_X.AddButton.ReturnValue"),
+        )?;
+    }
+    let mut body = super::live_cosmetics::save_value(upk, NOTICE_ID, data_string(upk, "Id")?)?;
+    body.append(&modal);
+    Ok(body)
+}
+
 /// `if (CommandJson starts with prefix && gate) { body; return; }`, its jumps counted from the function start.
 /// Without a gate it's the layout the blocks had before Chat Test joined the live patch.
 fn message_block(upk: &UpkPackage, base: usize, prefix: &str, mut body: Script, gate: Option<Script>) -> Result<Script, String> {
@@ -245,15 +284,71 @@ fn popups_block(upk: &UpkPackage, base: usize) -> Result<Script, String> {
     Ok(out)
 }
 
-/// The chat, popup and notice blocks, each behind the live Game Mod flag, so
-/// Chat Test turns on and off in a running game.
+/// `GFxData_Chat_TA(store.GetObject(class'GFxData_Chat_TA'))`
+fn chat_object(upk: &UpkPackage) -> Result<Script, String> {
+    let get_chat = context(
+        upk,
+        store(upk)?,
+        call(
+            upk,
+            "ProjectX.GFxDataStore_X.GetObject",
+            &[field(upk, 0x20, CHAT)?, token(&[0x48])],
+        )?,
+        Some("ProjectX.GFxDataStore_X.GetObject.ReturnValue"),
+    )?;
+    let mut chat = field(upk, 0x2e, CHAT)?;
+    chat.append(&get_chat);
+    Ok(chat)
+}
+
+/// Real chat from the player, as the chat box sends it:
+/// `GFxData_Chat_TA(..).Send{Global,Team,Party}ChatMessage(Text, false)`.
+fn say_body(upk: &UpkPackage, function: &str) -> Result<Script, String> {
+    let send = call(upk, &format!("GFxData_Chat_TA.{function}"), &[data_string(upk, "Text")?, token(&[0x28])])?;
+    context(upk, chat_object(upk)?, send, None)
+}
+
+/// The chat, popup, notice, button notice and player chat blocks, each behind
+/// the live Game Mod flag, so Chat Functions turn on and off in a running game.
 fn live_group(upk: &UpkPackage, base: usize) -> Result<Script, String> {
+    gated(upk, base, live_blocks(upk, true)?)
+}
+
+/// The second live group: no player chat. Kept so it comes off.
+fn live_group_v2(upk: &UpkPackage, base: usize) -> Result<Script, String> {
+    gated(upk, base, live_blocks(upk, false)?)
+}
+
+fn live_blocks(upk: &UpkPackage, say: bool) -> Result<Vec<(String, Script)>, String> {
+    let mut blocks = vec![
+        (PREFIX.to_owned(), chat_body(upk, Format::Bare)?),
+        (POPUP_PREFIX.to_owned(), popup_body(upk)?),
+        (NOTICE_PREFIX.to_owned(), notice_body(upk)?),
+    ];
+    for count in 1..=MAX_BUTTONS {
+        blocks.push((format!("{{\"Command\":\"{NOTICE_NAME}{count}\",\"Data\":"), buttons_body(upk, count)?));
+    }
+    if say {
+        for (name, function) in SAY {
+            blocks.push((format!("{{\"Command\":\"{name}\",\"Data\":"), say_body(upk, function)?));
+        }
+    }
+    Ok(blocks)
+}
+
+/// The first live group: "[HEBNIX] " chat label, no button notices. Kept so it comes off.
+fn live_group_v1(upk: &UpkPackage, base: usize) -> Result<Script, String> {
+    gated(upk, base, vec![
+        (PREFIX.to_owned(), chat_body(upk, Format::PlainNotification)?),
+        (POPUP_PREFIX.to_owned(), popup_body(upk)?),
+        (NOTICE_PREFIX.to_owned(), notice_body(upk)?),
+    ])
+}
+
+fn gated(upk: &UpkPackage, base: usize, blocks: Vec<(String, Script)>) -> Result<Script, String> {
     let mut out = Script::new();
-    for (prefix, body) in [
-        (PREFIX, chat_body(upk, Format::PlainNotification)?),
-        (POPUP_PREFIX, popup_body(upk)?),
-        (NOTICE_PREFIX, notice_body(upk)?),
-    ] {
+    for (prefix, body) in blocks {
+        let prefix = prefix.as_str();
         let gate = super::live_cosmetics::flag(upk, LIVE_FLAG)?;
         let block = message_block(upk, base + out.mem_size(), prefix, body, Some(gate))?;
         out.append(&block);
@@ -297,7 +392,62 @@ pub(crate) fn remove_popups_at_tail(upk: &mut UpkPackage) -> Result<bool, String
 }
 
 pub(crate) fn remove_live_at_tail(upk: &mut UpkPackage) -> Result<bool, String> {
-    remove_at_tail(upk, live_group)
+    Ok(remove_at_tail(upk, live_group)? || remove_at_tail(upk, live_group_v2)? || remove_at_tail(upk, live_group_v1)?)
+}
+
+fn click_script(upk: &UpkPackage) -> Result<Script, String> {
+    let index = upk.find_object(CLICK_HANDLER).filter(|i| *i > 0).ok_or_else(|| format!("Missing {CLICK_HANDLER}"))? as usize - 1;
+    let export = &upk.exports[index];
+    Script::of_function(&upk.image[export.serial_offset..export.serial_offset + export.serial_size])
+}
+
+fn click_hook(upk: &UpkPackage, base: usize) -> Result<Script, String> {
+    super::live_cosmetics::notice_click(upk, base, NOTICE_ID, CLICK_PATH)
+}
+
+/// Where the click hook sits in the handler, right before its end, if it's there.
+fn click_hook_at(upk: &UpkPackage, script: &Script) -> Result<Option<(usize, Script)>, String> {
+    let probe = click_hook(upk, 0)?;
+    let (Some(start), Some(base)) = (
+        script.len().checked_sub(END.len() + probe.len()),
+        script.mem_size().checked_sub(END.len() + probe.mem_size()),
+    ) else {
+        return Ok(None);
+    };
+    let hook = click_hook(upk, base)?;
+    Ok((script.bytes().get(start..start + hook.len()) == Some(hook.bytes())).then_some((start, hook)))
+}
+
+fn edit_click(upk: &mut UpkPackage, on: bool) -> Result<bool, String> {
+    let mut script = click_script(upk)?;
+    if !script.bytes().ends_with(END) {
+        return Err(format!("{CLICK_HANDLER} changed layout in this Rocket League version."));
+    }
+    match (click_hook_at(upk, &script)?, on) {
+        (Some(_), true) | (None, false) => return Ok(false),
+        (Some((start, hook)), false) => {
+            script.cut(start, hook.len(), hook.refs());
+        }
+        (None, true) => {
+            let hook = click_hook(upk, script.mem_size() - END.len())?;
+            script.insert_before_tail(END.len(), &hook);
+        }
+    }
+    replace_script(upk, CLICK_HANDLER, &script)?;
+    Ok(true)
+}
+
+/// Whether the package has the current live group and click hook.
+fn current(upk: &UpkPackage) -> Result<bool, String> {
+    let (_, script) = payload(upk)?;
+    let has = |needle: &[u8]| script.bytes().windows(needle.len()).any(|part| part == needle);
+    Ok(live_present(&script) && !has(OLD_LABEL) && has(BUTTONS_PREFIX.as_bytes()) && has(SAY[0].0.as_bytes())
+        && click_hook_at(upk, &click_script(upk)?)?.is_some())
+}
+
+/// Whether nothing of Chat Test is left in the package.
+fn absent(upk: &UpkPackage) -> Result<bool, String> {
+    Ok(!any_present(&payload(upk)?.1) && click_hook_at(upk, &click_script(upk)?)?.is_none())
 }
 
 pub(crate) fn attach_live(upk: &mut UpkPackage) -> Result<(), String> {
@@ -316,12 +466,11 @@ fn any_present(script: &Script) -> bool {
 }
 
 fn edit(upk: &mut UpkPackage, on: bool) -> Result<bool, String> {
-    let (_, script) = payload(upk)?;
-    // the live group only ever goes in after the older blocks came off
-    let done = if on { live_present(&script) } else { !any_present(&script) };
+    let done = if on { current(upk)? } else { absent(upk)? };
     if done {
         return Ok(false);
     }
+    edit_click(upk, on)?;
     // every block at the end of the function comes off, then the others go
     // back and the live group goes last
     use super::workshop_host::{attach_tail_blocks, detach_tail_blocks, TailBlock};
@@ -342,7 +491,7 @@ fn install(cooked: &Path, on: bool) -> Result<(), String> {
         .map_err(|e| e.to_string())?;
     let closed = || {
         if hebnix_sdk::process::is_rocket_league_running() {
-            Err("Close Rocket League before changing Chat Test.".to_owned())
+            Err("Close Rocket League before changing Chat Functions.".to_owned())
         } else {
             Ok(())
         }
@@ -354,12 +503,12 @@ fn install(cooked: &Path, on: bool) -> Result<(), String> {
     if edit(&mut upk, on)? {
         super::backup_guard::check_install(cooked, &cooked.join("Backups"))?;
         let after = upk.repacked_fast()?;
-        let script = payload(&UpkPackage::from_bytes(after.clone())?)?.1;
-        if live_present(&script) != on || (!on && any_present(&script)) {
-            return Err("Chat Test patch validation failed.".into());
+        let check = UpkPackage::from_bytes(after.clone())?;
+        if !if on { current(&check)? } else { absent(&check)? } {
+            return Err("Chat Functions patch validation failed.".into());
         }
         closed()?;
-        super::upk_history::install_linked_from(cooked, &live, &before, &after, "Chat Test")?;
+        super::upk_history::install_linked_from(cooked, &live, &before, &after, "Chat Functions")?;
     }
     Ok(())
 }
@@ -387,10 +536,10 @@ pub(crate) fn enabled() -> bool {
     super::live_cosmetics::mod_enabled("chat-test")
 }
 
-/// Whether TAGame.upk has the live group, read straight from the file.
+/// Whether TAGame.upk has the current live group and click hook, read straight from the file.
 pub(crate) fn present_in(cooked: &Path) -> bool {
     UpkPackage::load(&super::game_path::resolve(cooked, "TAGame.upk"))
-        .is_ok_and(|upk| payload(&upk).is_ok_and(|(_, script)| live_present(&script)))
+        .is_ok_and(|upk| current(&upk).unwrap_or(false))
 }
 
 /// `present_in`, remembered per file version. Loading the package takes seconds,
@@ -431,6 +580,54 @@ pub(crate) enum Popup {
 
 /// Queue an in-game popup on the current local StatsAPI connection.
 pub(crate) fn send_popup(socket: &WsStatsClient, kind: Popup, title: &str, body: &str) -> Result<(), String> {
+    let name = match kind {
+        Popup::Corner => POPUP_NAME,
+        Popup::Notice => NOTICE_NAME,
+    };
+    send_titled(socket, name, title, body, serde_json::Map::new())
+}
+
+/// The last notice with buttons: its id and labels, to name the clicked button.
+static BUTTON_NOTICE: std::sync::Mutex<Option<(String, Vec<String>)>> = std::sync::Mutex::new(None);
+
+/// Show a notice with 1–4 buttons of `labels` instead of OK. Returns its id;
+/// a click comes back from `poll_click` with that id.
+pub(crate) fn send_button_notice(socket: &WsStatsClient, title: &str, body: &str, labels: &[String]) -> Result<String, String> {
+    static NEXT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(1);
+    if labels.is_empty() || labels.len() > MAX_BUTTONS {
+        return Err(format!("A notice takes 1–{MAX_BUTTONS} buttons."));
+    }
+    let mut data = serde_json::Map::new();
+    for (index, label) in labels.iter().enumerate() {
+        let label = label.trim();
+        if label.is_empty() || label.chars().count() > 40 || label.chars().any(char::is_control) {
+            return Err("Each button label must be a single line of 1–40 characters.".into());
+        }
+        data.insert(format!("B{index}"), label.into());
+    }
+    let id = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed).to_string();
+    data.insert("Id".into(), id.clone().into());
+    send_titled(socket, &format!("{NOTICE_NAME}{}", labels.len()), title, body, data)?;
+    *BUTTON_NOTICE.lock().unwrap_or_else(|e| e.into_inner()) = Some((id.clone(), labels.to_vec()));
+    Ok(id)
+}
+
+/// The button the game reported for the last notice with buttons, as
+/// `{id, button (1-based), label}`, once. The file is the game's only way back.
+pub(crate) fn poll_click() -> Option<serde_json::Value> {
+    // the game resolves CLICK_PATH from Documents\My Games\Rocket League\Binaries\Win64
+    // shortcut: Windows Documents only, use the configured Wine My Games folder on Linux
+    let file = hebnix_sdk::utils::paths::documents_dir()?.join("My Games/Rocket League/TAGame").join(CLICK_FILE);
+    let text = std::fs::read_to_string(&file).ok()?;
+    let _ = std::fs::remove_file(&file);
+    let (id, index) = text.trim().split_once('|')?;
+    let index: usize = index.trim().parse().ok()?;
+    let notice = BUTTON_NOTICE.lock().unwrap_or_else(|e| e.into_inner()).take();
+    let label = notice.filter(|(last, _)| last == id).and_then(|(_, labels)| labels.get(index).cloned());
+    Some(serde_json::json!({ "id": id, "button": index + 1, "label": label }))
+}
+
+fn send_titled(socket: &WsStatsClient, name: &str, title: &str, body: &str, mut data: serde_json::Map<String, serde_json::Value>) -> Result<(), String> {
     let (title, body) = (title.trim(), body.trim());
     if title.is_empty() || title.chars().count() > 80 || title.chars().any(char::is_control) {
         return Err("The title must be a single line of 1–80 characters.".into());
@@ -441,12 +638,29 @@ pub(crate) fn send_popup(socket: &WsStatsClient, kind: Popup, title: &str, body:
     if !socket.connected() {
         return Err("Rocket League StatsAPI is disconnected.".into());
     }
-    let name = match kind {
-        Popup::Corner => POPUP_NAME,
-        Popup::Notice => NOTICE_NAME,
+    data.insert("Title".into(), title.into());
+    data.insert("Body".into(), body.into());
+    let command = WsCommand::with_data(name, serde_json::Value::Object(data)).map_err(|e| e.to_string())?;
+    socket.send_command(command).map_err(|e| e.to_string())
+}
+
+/// Send `text` as a real chat message from the player, which other players see.
+/// `channel` is "all", "team" or "party". The game's own chat throttle applies.
+pub(crate) fn say(socket: &WsStatsClient, text: &str, channel: &str) -> Result<(), String> {
+    let text = text.trim();
+    if text.is_empty() || text.chars().count() > 120 || text.chars().any(char::is_control) {
+        return Err("Enter a single line of 1–120 characters.".into());
+    }
+    let name = match channel {
+        "all" => SAY[0].0,
+        "team" => SAY[1].0,
+        "party" => SAY[2].0,
+        _ => return Err("The channel must be \"all\", \"team\" or \"party\".".into()),
     };
-    let command = WsCommand::with_data(name, serde_json::json!({ "Title": title, "Body": body }))
-        .map_err(|e| e.to_string())?;
+    if !socket.connected() {
+        return Err("Rocket League StatsAPI is disconnected.".into());
+    }
+    let command = WsCommand::with_data(name, serde_json::json!({ "Text": text })).map_err(|e| e.to_string())?;
     socket.send_command(command).map_err(|e| e.to_string())
 }
 
@@ -482,7 +696,7 @@ impl State {
         if let Some(result) = self.pending.as_ref().and_then(|rx| match rx.try_recv() {
             Ok(result) => Some(result),
             Err(mpsc::TryRecvError::Disconnected) => {
-                Some(Err("Chat Test patch operation stopped.".into()))
+                Some(Err("Chat Functions patch operation stopped.".into()))
             }
             Err(mpsc::TryRecvError::Empty) => None,
         }) {
@@ -517,6 +731,9 @@ impl State {
         let title = if title.trim().is_empty() { "Hebnix" } else { title };
         let result = match kind {
             "chat" => send(socket, text),
+            "say-all" => say(socket, text, "all"),
+            "say-team" => say(socket, text, "team"),
+            "say-party" => say(socket, text, "party"),
             "popup" => send_popup(socket, Popup::Corner, title, text),
             "notice" => send_popup(socket, Popup::Notice, title, text),
             _ => return,
@@ -536,7 +753,7 @@ impl State {
             "chat": ready, "popups": ready,
             "labels": {
                 "title": t("game-mod-chat-test-title"),
-                "placeholder": t("game-mod-chat-test-placeholder"), "send": t("game-mod-chat-test-send"),
+                "placeholder": t("game-mod-chat-test-placeholder"), "send": t("game-mod-chat-test-send"), "say-all": t("game-mod-chat-test-say-all"), "say-team": t("game-mod-chat-test-say-team"), "say-party": t("game-mod-chat-test-say-party"),
                 "popup": t("game-mod-chat-test-popup"), "notice": t("game-mod-chat-test-notice"),
                 "connect": t("game-mod-chat-test-connect"), "noticeHint": t("game-mod-chat-test-notice-hint"),
                 "installing": t("game-mod-chat-test-installing"),
@@ -574,7 +791,7 @@ impl State {
                     .hint_text(t("game-mod-chat-test-placeholder"))
                     .char_limit(MAX_CHARS),
             );
-            for (label, kind) in [("game-mod-chat-test-send", "chat"), ("game-mod-chat-test-popup", "popup"), ("game-mod-chat-test-notice", "notice")] {
+            for (label, kind) in [("game-mod-chat-test-send", "chat"), ("game-mod-chat-test-say-all", "say-all"), ("game-mod-chat-test-say-team", "say-team"), ("game-mod-chat-test-say-party", "say-party"), ("game-mod-chat-test-popup", "popup"), ("game-mod-chat-test-notice", "notice")] {
                 if ui
                     .add_enabled(ready, egui::Button::new(t(label)))
                     .on_disabled_hover_text(t("game-mod-chat-test-connect"))
@@ -608,6 +825,7 @@ mod tests {
         let mut package = UpkPackage::load(Path::new(&source)).unwrap();
         edit(&mut package, false).unwrap();
         let before = payload(&package).unwrap().1;
+        let click_before = click_script(&package).unwrap().bytes().to_vec();
         let restart = super::super::workshop_host::detach_freeplay_restart(&mut package).unwrap();
         let (_, mut script) = payload(&package).unwrap();
         let legacy = block(&package, script.mem_size() - END.len(), Format::ColoredNotification).unwrap();
@@ -627,12 +845,14 @@ mod tests {
         let mut reloaded = UpkPackage::from_bytes(packed).unwrap();
         let script = payload(&reloaded).unwrap().1;
         assert!(live_present(&script));
+        assert!(current(&reloaded).unwrap());
         assert_eq!(script.bytes().windows(PREFIX.len()).filter(|part| *part == PREFIX.as_bytes()).count(), 1);
         assert!(!edit(&mut reloaded, true).unwrap());
         assert!(edit(&mut reloaded, false).unwrap());
         let restored = payload(&reloaded).unwrap().1;
         assert_eq!(restored.bytes(), before.bytes());
         assert_eq!(restored.mem_size(), before.mem_size());
+        assert_eq!(click_script(&reloaded).unwrap().bytes(), click_before);
         let command = WsCommand::with_data(NAME, serde_json::json!({"Text": "Hello"})).unwrap();
         assert!(serde_json::to_string(&command).unwrap().starts_with(PREFIX));
     }

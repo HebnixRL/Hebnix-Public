@@ -1721,7 +1721,7 @@ pub fn install_api(lua: &Lua, host: Rc<HostCtx>) -> mlua::Result<()> {
         chat.set("msg", lua.create_function(move |_, text: String| {
             let shared = host.shared.borrow();
             if !shared.local_chat_enabled {
-                return Err(mlua::Error::RuntimeError("Turn on Chat Test in Match Tools > Chat first. If it is on, close Rocket League so Hebnix can finish installing it.".into()));
+                return Err(mlua::Error::RuntimeError("Turn on Chat Functions in Match Tools > Chat first. If it is on, close Rocket League so Hebnix can finish installing them.".into()));
             }
             let socket = shared.local_chat_socket.as_ref().ok_or_else(|| {
                 mlua::Error::RuntimeError("Rocket League StatsAPI is disconnected.".into())
@@ -1730,11 +1730,29 @@ pub fn install_api(lua: &Lua, host: Rc<HostCtx>) -> mlua::Result<()> {
             Ok(true)
         })?)?;
     }
+    // hebnix.chat.say(text, channel?) -> true once queued. A real chat message from
+    // you that other players see; channel "all" (default), "team" or "party".
+    #[cfg(not(feature = "lite"))]
+    {
+        let host = Rc::clone(&host);
+        chat.set("say", lua.create_function(move |_, (text, channel): (String, Option<String>)| {
+            let shared = host.shared.borrow();
+            if !shared.local_chat_enabled {
+                return Err(mlua::Error::RuntimeError("Turn on Chat Functions in Match Tools > Chat first. If it is on, close Rocket League so Hebnix can finish installing them.".into()));
+            }
+            let socket = shared.local_chat_socket.as_ref().ok_or_else(|| {
+                mlua::Error::RuntimeError("Rocket League StatsAPI is disconnected.".into())
+            })?;
+            crate::patcher::chat_test::say(socket, &text, channel.as_deref().unwrap_or("all"))
+                .map_err(mlua::Error::RuntimeError)?;
+            Ok(true)
+        })?)?;
+    }
     hebnix.set("chat", chat)?;
     // hebnix.game.popup(title, body?) -> the social/challenge popup in the corner.
     // hebnix.game.notice(title, body?) -> the centred notice with an OK button; it takes
     // input until closed, and in a match it shows once the pause menu is open.
-    // Both only show to you and need Chat Test on.
+    // Both only show to you and need Chat Functions on.
     #[cfg(not(feature = "lite"))]
     {
         use crate::patcher::chat_test::{Popup, send_popup};
@@ -1744,7 +1762,7 @@ pub fn install_api(lua: &Lua, host: Rc<HostCtx>) -> mlua::Result<()> {
             game.set(name, lua.create_function(move |_, (title, body): (String, Option<String>)| {
                 let shared = host.shared.borrow();
                 if !shared.local_chat_enabled {
-                    return Err(mlua::Error::RuntimeError("Turn on Chat Test in Match Tools > Chat first. If it is on, close Rocket League so Hebnix can finish installing it.".into()));
+                    return Err(mlua::Error::RuntimeError("Turn on Chat Functions in Match Tools > Chat first. If it is on, close Rocket League so Hebnix can finish installing them.".into()));
                 }
                 let socket = shared.local_chat_socket.as_ref().ok_or_else(|| {
                     mlua::Error::RuntimeError("Rocket League StatsAPI is disconnected.".into())
@@ -1754,6 +1772,25 @@ pub fn install_api(lua: &Lua, host: Rc<HostCtx>) -> mlua::Result<()> {
                 Ok(true)
             })?)?;
         }
+        // hebnix.game.notice(title, body?, {"Yes", "No"}) -> id. Up to 4 buttons replace OK;
+        // the click arrives as on_game_event("NoticeButton", {data = {id, button, label}}).
+        let host = Rc::clone(&host);
+        let notice: mlua::Function = game.get("notice")?;
+        game.set("notice", lua.create_function(move |lua, (title, body, buttons): (String, Option<String>, Option<Vec<String>>)| {
+            let Some(buttons) = buttons else {
+                return Ok(LuaValue::Boolean(notice.call::<bool>((title, body))?));
+            };
+            let shared = host.shared.borrow();
+            if !shared.local_chat_enabled {
+                return Err(mlua::Error::RuntimeError("Turn on Chat Functions in Match Tools > Chat first. If it is on, close Rocket League so Hebnix can finish installing them.".into()));
+            }
+            let socket = shared.local_chat_socket.as_ref().ok_or_else(|| {
+                mlua::Error::RuntimeError("Rocket League StatsAPI is disconnected.".into())
+            })?;
+            crate::patcher::chat_test::send_button_notice(socket, &title, body.as_deref().unwrap_or_default(), &buttons)
+                .map_err(mlua::Error::RuntimeError)
+                .and_then(|id| Ok(LuaValue::String(lua.create_string(&id)?)))
+        })?)?;
         hebnix.set("game", game)?;
     }
     #[cfg(not(feature = "lite"))]

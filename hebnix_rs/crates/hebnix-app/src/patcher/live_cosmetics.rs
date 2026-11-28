@@ -227,6 +227,23 @@ pub fn set_scoreboard(game: &Path, mmr: bool, names: bool) -> Result<(), String>
     update(&game.join("TAGame/CookedPCConsole"), s)
 }
 pub(super) fn flag(package: &super::upk_package::UpkPackage, key: &str) -> Result<super::script_patch::Script, String> { runtime::flag(package, key) }
+pub(super) fn save_value(package: &super::upk_package::UpkPackage, key: &str, value: super::script_patch::Script) -> Result<super::script_patch::Script, String> { runtime::set(package, key, value) }
+/// Appended to GFxModal_Info_TA.HandleButtonClicked at `base`: while a Hebnix
+/// notice with buttons is open (`id_key` saved), write "id|index" to `path`,
+/// forget the id and close the notice.
+pub(super) fn notice_click(package: &super::upk_package::UpkPackage, base: usize, id_key: &str, path: &str) -> Result<super::script_patch::Script, String> {
+    use runtime::{call, cast, get, guard, native, raw, set, static_call, text, var, virtual_call};
+    let p = package;
+    // 0x2b: local variable, 0x53: int to string, 0xf8: string concatenation, 0xc0: string inequality
+    let index = cast(0x53, var(p, 0x2b, "GFxModal_Info_TA.HandleButtonClicked.Index")?);
+    let line = native(0xf8, &[native(0xf8, &[get(p, id_key)?, text("|")]), index]);
+    let save = static_call(p, "Core.FileSystem", call(p, "Core.FileSystem.SaveStringToFile", &[text(path), line])?, None)?;
+    let mut body = raw(&[0x0e]);
+    body.object(p.find_object("Core.FileSystem.SaveStringToFile.ReturnValue").filter(|i| *i != 0).ok_or("Missing SaveStringToFile.ReturnValue")?).append(&save);
+    body.append(&set(p, id_key, text(""))?);
+    body.append(&virtual_call(p, "Close", &[])?);
+    guard(base, native(0xc0, &[get(p, id_key)?, text("")]), body)
+}
 pub fn has_native_bridge(package: &super::upk_package::UpkPackage) -> bool {
     let Some(index) = package.find_object("UISavedValues_TA.Get").filter(|i| *i > 0) else { return false; };
     let e = &package.exports[index as usize - 1];

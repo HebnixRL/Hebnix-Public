@@ -8676,6 +8676,9 @@ impl eframe::App for HebnixApp {
         let chat = !self.recovery_running() && !self.chat_test.busy()
             && crate::patcher::chat_test::enabled() && crate::patcher::chat_test::installed(&cooked);
         self.plugin_mgr.shared.borrow_mut().local_chat_enabled = chat;
+        if let Some(click) = crate::patcher::chat_test::poll_click() {
+            self.plugin_mgr.dispatch_simple("NoticeButton", click);
+        }
         }
         if !self.recovery_running() && !self.maintenance_running {
             self.instant_suite.tick(&cooked, &cooked.join("Backups"), &self.config.game_mods.instant_suite_mode, &self.config.game_mods.instant_suite_map);

@@ -382,6 +382,30 @@ pub(crate) fn detach_tail_blocks(upk: &mut UpkPackage) -> Result<Vec<TailBlock>,
     }
 }
 
+/// Take every tail block off, let `change` edit the list, and put them back.
+/// Ok(true) when the function changed. Another feature's block after ours
+/// then can't stop us finding ours.
+fn relayout_tail(upk: &mut UpkPackage, change: impl FnOnce(&mut Vec<TailBlock>)) -> Result<bool, String> {
+    let before = payload(upk)?.1.bytes().to_vec();
+    let mut blocks = detach_tail_blocks(upk)?;
+    change(&mut blocks);
+    attach_tail_blocks(upk, &blocks)?;
+    Ok(payload(upk)?.1.bytes() != before.as_slice())
+}
+
+/// `edit_freeplay_restart` wherever the block sits among the tail blocks.
+/// An older variant comes back as the current one.
+fn edit_freeplay_anywhere(upk: &mut UpkPackage, on: bool) -> Result<bool, String> {
+    relayout_tail(upk, |blocks| {
+        let present = blocks.iter().any(|block| matches!(block, TailBlock::Freeplay(_)));
+        if !on {
+            blocks.retain(|block| !matches!(block, TailBlock::Freeplay(_)));
+        } else if !present {
+            blocks.push(TailBlock::Freeplay(4));
+        }
+    })
+}
+
 pub(crate) fn attach_tail_blocks(upk: &mut UpkPackage, blocks: &[TailBlock]) -> Result<(), String> {
     for block in blocks.iter().rev() {
         match block {
@@ -410,7 +434,7 @@ pub(crate) fn freeplay_patch_intact(cooked: &Path) -> bool {
         return false;
     };
     package.names.iter().any(|name| name == "LoadFileToString")
-        && edit_freeplay_restart(&mut package, true) == Ok(false)
+        && edit_freeplay_anywhere(&mut package, true) == Ok(false)
         && super::workshop_menu::edit_solo_freeplay(&mut package, true, false) == Ok(false)
 }
 
@@ -423,13 +447,13 @@ pub(crate) fn set_freeplay_patch(cooked: &Path, enabled: bool) -> Result<(), Str
     let before = std::fs::read(&live).map_err(|error| error.to_string())?;
     let mut upk = UpkPackage::from_bytes(before.clone())?;
     let workshop = super::workshop_menu::status(cooked)?;
-    let restart = edit_freeplay_restart(&mut upk, enabled)?;
+    let restart = edit_freeplay_anywhere(&mut upk, enabled)?;
     let solo = super::workshop_menu::edit_solo_freeplay(&mut upk, enabled, workshop)?;
     if restart || solo {
         super::workshop_menu::rename_names(&mut upk, workshop)?;
         let after = upk.repacked_fast()?;
         let mut staged = UpkPackage::from_bytes(after.clone())?;
-        if edit_freeplay_restart(&mut staged, enabled)?
+        if edit_freeplay_anywhere(&mut staged, enabled)?
             || super::workshop_menu::edit_solo_freeplay(&mut staged, enabled, workshop)?
         {
             return Err("Freeplay patch validation failed.".into());
@@ -602,18 +626,16 @@ fn install(cooked: &Path, live: &Path, upk: &UpkPackage, patched: bool) -> Resul
 pub fn enable(cooked: &Path) -> Result<(), String> {
     let live = game_path::resolve(cooked, PACKAGE);
     let mut upk = UpkPackage::load(&live)?;
-    if has(&upk) {
-        let (_, script) = payload(&upk)?;
-        if find_block(&upk, &script, false)?.is_some() {
-            return Ok(());
+    // a crashing legacy block comes off with the others and goes back as the current one
+    let changed = relayout_tail(&mut upk, |blocks| {
+        if !blocks.contains(&TailBlock::Host) {
+            blocks.push(TailBlock::Host);
         }
-        // Swap the crashing legacy block for the current one.
-        ensure_closed()?;
-        remove(&mut upk)?;
-    } else {
-        ensure_closed()?;
+    })?;
+    if !changed {
+        return Ok(());
     }
-    add(&mut upk)?;
+    ensure_closed()?;
     install(cooked, &live, &upk, true)
 }
 
@@ -625,7 +647,7 @@ pub fn restore(cooked: &Path) -> Result<(), String> {
         return Ok(());
     }
     ensure_closed()?;
-    remove(&mut upk)?;
+    relayout_tail(&mut upk, |blocks| blocks.retain(|block| *block != TailBlock::Host))?;
     install(cooked, &live, &upk, false)
 }
 
