@@ -157,6 +157,8 @@ pub struct SettingsCfg {
     pub onboarded: bool,
     /// The oneko cat chases the mouse in the egui interfaces.
     pub cat_follows_mouse: bool,
+    /// Wry was turned off for everyone once, in 2.4.1. Wry is opt-in again.
+    pub wry_reset_2_4_1: bool,
 }
 
 impl Default for SettingsCfg {
@@ -210,6 +212,7 @@ impl Default for SettingsCfg {
             overlay_refresh_fps: 30,
             console_timestamps: true,
             onboarded: true,
+            wry_reset_2_4_1: false,
             cat_follows_mouse: false,
         }
     }
@@ -554,6 +557,15 @@ impl Config {
                     if !cfg.settings.onboarded {
                         cfg.settings.wry_ui = false;
                     }
+                    // one-time: existing Wry users move to the modern egui UI and
+                    // have to switch Wry back on in Settings
+                    #[cfg(windows)]
+                    if !cfg.settings.wry_reset_2_4_1 {
+                        cfg.settings.wry_reset_2_4_1 = true;
+                        cfg.settings.wry_ui = false;
+                        cfg.settings.legacy_ui = false;
+                        let _ = cfg.save(base_dir);
+                    }
                     return cfg;
                 }
                 Err(e) => {
@@ -591,6 +603,7 @@ impl Config {
 
         let mut cfg = Config::default();
         cfg.settings.onboarded = false;
+        cfg.settings.wry_reset_2_4_1 = true;
         #[cfg(windows)]
         {
             cfg.settings.wry_ui = false;
@@ -736,6 +749,27 @@ mod rl_launch_tests {
 
 #[cfg(test)]
 mod load_tests {
+    /// Existing Wry users move to the modern UI once; the reset is not repeated.
+    #[cfg(windows)]
+    #[test]
+    fn wry_reset_runs_once() {
+        let dir = std::env::temp_dir().join(format!("hebnix-wry-reset-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("config.toml"), "[settings]
+wry_ui = true
+legacy_ui = false
+onboarded = true
+").unwrap();
+        let first = Config::load(&dir);
+        assert!(!first.settings.wry_ui && first.settings.wry_reset_2_4_1);
+        let mut again = first.clone();
+        again.settings.wry_ui = true;
+        again.save(&dir).unwrap();
+        assert!(Config::load(&dir).settings.wry_ui, "a later manual Wry choice is kept");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     use super::*;
 
     /// An unreadable config.toml is moved aside, not overwritten with defaults.
