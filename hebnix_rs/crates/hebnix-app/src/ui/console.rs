@@ -215,11 +215,15 @@ impl ConsoleState {
             });
         });
 
-        // Reserve space for the input row at the bottom.
-        let input_height = 40.0;
-        let log_height = (ui.available_height() - input_height - 14.0).max(60.0);
+        // Reserve space for the input row at the bottom: its text plus the 11px
+        // margins below, the log frame's margins, the 4px gap and the spacing
+        // between the three rows. A guess left the input hanging off the page.
+        let log_frame = egui::Frame::group(ui.style());
+        let input_height = ui.text_style_height(&egui::TextStyle::Monospace) + 22.0;
+        let chrome = log_frame.total_margin().sum().y + 4.0 + 2.0 * ui.spacing().item_spacing.y;
+        let log_height = (ui.available_height() - input_height - chrome).max(60.0);
 
-        egui::Frame::group(ui.style())
+        log_frame
             .fill(ui.visuals().extreme_bg_color)
             .show(ui, |ui| {
                 ui.set_min_height(log_height);

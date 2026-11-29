@@ -299,8 +299,10 @@ impl HebnixApp {
                     for (index, tab) in Tab::ALL.iter().enumerate() {
                         let pages = subtabs(*tab);
                         let open = expanded == Some(index) && !pages.is_empty();
-                        let duration = ui.style().animation_time.min(0.15);
-                        let openness = ui.ctx().animate_bool_with_time(egui::Id::new(("nav_open", index)), open, duration);
+                        // quick and front-loaded, close to the Wry sidebar's 150 ms fade at full height
+                        let duration = ui.style().animation_time.min(0.1);
+                        let ease = egui::emath::easing::cubic_out;
+                        let openness = ui.ctx().animate_bool_with_time_and_easing(egui::Id::new(("nav_open", index)), open, duration, ease);
                         let chevron = (!pages.is_empty()).then_some(openness);
                         if paint.button(ui, &tab.label(), index == tab_index, chevron).clicked() {
                             if open {
@@ -315,7 +317,7 @@ impl HebnixApp {
                                 let leaves = Self::modern_leaf_options(*page);
                                 let selected = index == tab_index && child == Some(at);
                                 let leaf_open = selected && !leaves.is_empty();
-                                let leaf_t = ui.ctx().animate_bool_with_time(egui::Id::new(("nav_leaf", index, at)), leaf_open, duration);
+                                let leaf_t = ui.ctx().animate_bool_with_time_and_easing(egui::Id::new(("nav_leaf", index, at)), leaf_open, duration, ease);
                                 let chevron = (!leaves.is_empty()).then_some(leaf_t);
                                 if paint.button(ui, &t(key), selected && leaves.is_empty(), chevron).clicked() {
                                     pick = Some((index, Some(at), None));

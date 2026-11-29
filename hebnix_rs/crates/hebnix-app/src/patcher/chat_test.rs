@@ -30,6 +30,10 @@ const SAY: [(&str, &str); 3] = [
     ("HebnixSayTeam", "SendTeamChatMessage"),
     ("HebnixSayParty", "SendPartyChatMessage"),
 ];
+/// The first bridge command; the live group has the bridge when it has this.
+const QUEUE: &str = "HebnixQueue";
+/// The marker of the Launch.log lines the first bridge logged its answers with.
+const EVENT_MARKER: &str = "HBXEVT\t";
 const CLICK_HANDLER: &str = "GFxModal_Info_TA.HandleButtonClicked";
 const NOTICE_ID: &str = "HbxNotice.id";
 /// The game resolves CLICK_PATH from its Documents folder, not the install.
@@ -133,6 +137,11 @@ fn starts_with(upk: &UpkPackage, prefix: &str) -> Result<Script, String> {
 
 /// `JsonObject.DecodeJson(CommandJson).GetObject("Data").GetStringValue(key)`
 fn data_string(upk: &UpkPackage, key: &str) -> Result<Script, String> {
+    data_value(upk, "GetStringValue", key)
+}
+
+/// `JsonObject.DecodeJson(CommandJson).GetObject("Data").<getter>(key)`
+fn data_value(upk: &UpkPackage, getter: &str, key: &str) -> Result<Script, String> {
     let command = field(upk, 0x46, &format!("{COMMAND}.CommandJson"))?;
     let json = class_call(
         upk,
@@ -149,8 +158,8 @@ fn data_string(upk: &UpkPackage, key: &str) -> Result<Script, String> {
     context(
         upk,
         data,
-        call(upk, "Engine.JsonObject.GetStringValue", &[string(key)])?,
-        Some("Engine.JsonObject.GetStringValue.ReturnValue"),
+        call(upk, &format!("Engine.JsonObject.{getter}"), &[string(key)])?,
+        Some(&format!("Engine.JsonObject.{getter}.ReturnValue")),
     )
 }
 
@@ -286,19 +295,258 @@ fn popups_block(upk: &UpkPackage, base: usize) -> Result<Script, String> {
 
 /// `GFxData_Chat_TA(store.GetObject(class'GFxData_Chat_TA'))`
 fn chat_object(upk: &UpkPackage) -> Result<Script, String> {
-    let get_chat = context(
+    data_object(upk, CHAT)
+}
+
+/// `<class>(store.GetObject(class'<class>'))`
+fn data_object(upk: &UpkPackage, class: &str) -> Result<Script, String> {
+    let get = context(
         upk,
         store(upk)?,
         call(
             upk,
             "ProjectX.GFxDataStore_X.GetObject",
-            &[field(upk, 0x20, CHAT)?, token(&[0x48])],
+            &[field(upk, 0x20, class)?, token(&[0x48])],
         )?,
         Some("ProjectX.GFxDataStore_X.GetObject.ReturnValue"),
     )?;
-    let mut chat = field(upk, 0x2e, CHAT)?;
-    chat.append(&get_chat);
-    Ok(chat)
+    let mut object = field(upk, 0x2e, class)?;
+    object.append(&get);
+    Ok(object)
+}
+
+/// `<class>(store.CreateObject(class'<class>'))`, as the game's own menus get
+/// Matchmaking and Party: GetObject is None until a menu has made the row.
+fn created_object(upk: &UpkPackage, class: &str) -> Result<Script, String> {
+    let get = context(
+        upk,
+        store(upk)?,
+        call(upk, CREATE_OBJECT, &[field(upk, 0x20, class)?, native_nothing(), native_nothing()])?,
+        Some("ProjectX.GFxDataStore_X.CreateObject.ReturnValue"),
+    )?;
+    let mut object = field(upk, 0x2e, class)?;
+    object.append(&get);
+    Ok(object)
+}
+
+/// `LogInternal("HBXEVT" $ Tab $ name $ Tab $ field ..)`, how the first bridge
+/// answered. Launch.log is written in bursts, so answers came minutes late.
+fn event_log(name: &str, fields: Vec<Script>) -> Script {
+    let mut line = string(&format!("{EVENT_MARKER}{name}"));
+    for value in fields {
+        line = native(0xf8, &[native(0xf8, &[line, string("\t")]), value]);
+    }
+    native(0xe7, &[line, token(&[0x48]), token(&[0x48])])
+}
+
+/// `a $ b $ ..`
+fn concat(parts: Vec<Script>) -> Script {
+    let mut parts = parts.into_iter();
+    let first = parts.next().unwrap_or_else(|| string(""));
+    parts.fold(first, |line, part| native(0xf8, &[line, part]))
+}
+
+/// `"` $ value with `\` and `"` escaped $ `"`, a JSON string. 0xc9: Repl, its
+/// optional case flag left out, as GFxData_UserSetting_TA.SetListValue calls it.
+pub(crate) fn json_string(value: Script) -> Script {
+    let repl = |text: Script, from: &str, to: &str| native(0xc9, &[text, string(from), string(to), token(&[0x48])]);
+    concat(vec![string("\""), repl(repl(value, "\\", "\\\\"), "\"", "\\\""), string("\"")])
+}
+
+/// `{"Event":"<name>","Data":{<data>}}`, a Stats API event. `data` is the
+/// object's inside, already JSON.
+pub(crate) fn stats_event(name: &str, data: Vec<Script>) -> Script {
+    let mut parts = vec![string(&format!("{{\"Event\":\"{name}\",\"Data\":{{"))];
+    parts.extend(data);
+    parts.push(string("}}"));
+    concat(parts)
+}
+
+/// `CommandJson = json; SendDataToSockets(CommandJson)` from inside the exporter:
+/// the game's own way to send a Stats API event, so plugins get it at once.
+/// SendDataToSockets takes a `const out string`, which the VM reads through the
+/// address of the last variable it read, so it must be given a variable, as the
+/// game's BroadcastEvent does. A concatenation crashed the game. Nothing reads
+/// CommandJson after the block that answers it.
+fn send_event(upk: &UpkPackage, json: Script, bridge: Bridge) -> Result<Script, String> {
+    if bridge == Bridge::BareSend {
+        return call(upk, SEND, &[json]);
+    }
+    let command = field(upk, 0x46, &format!("{COMMAND}.CommandJson"))?;
+    let mut s = Script::new();
+    s.raw(&[0x0f]).append(&command).append(&json);
+    s.append(&call(upk, SEND, &[command])?);
+    Ok(s)
+}
+
+/// The Stats API exporter, from any class:
+/// `MatchStatsExporter_TA(FindObject("Transient.MatchStatsExporter_TA_0", class'MatchStatsExporter_TA'))`.
+/// shortcut: assumes the game's only exporter is _0, as every Launch.log shows; find it another way if a build makes more
+pub(crate) fn exporter(upk: &UpkPackage) -> Result<Script, String> {
+    let find = call(upk, "Core.Object.FindObject", &[string("Transient.MatchStatsExporter_TA_0"), field(upk, 0x20, EXPORTER)?])?;
+    let mut out = field(upk, 0x2e, EXPORTER)?;
+    out.append(&find);
+    Ok(out)
+}
+
+/// `exporter.CrossbarHitEventName = json; exporter.SendDataToSockets(exporter.CrossbarHitEventName);
+/// exporter.CrossbarHitEventName = "CrossbarHit"`, for hooks outside the exporter. The send needs
+/// a variable (see `send_event`) and these hooks have no string of their own, so the JSON
+/// borrows an event name the exporter only reads when the crossbar is hit, and its default
+/// goes back straight after. Script runs on one thread, so nothing sees it in between.
+pub(crate) fn send_event_from(upk: &UpkPackage, json: Script) -> Result<Script, String> {
+    let scratch = || context(upk, exporter(upk)?, field(upk, 0x01, SCRATCH)?, Some(SCRATCH));
+    let mut s = Script::new();
+    s.raw(&[0x0f]).append(&scratch()?).append(&json);
+    s.append(&context(upk, exporter(upk)?, call(upk, SEND, &[scratch()?])?, None)?);
+    s.raw(&[0x0f]).append(&scratch()?).append(&string("CrossbarHit"));
+    Ok(s)
+}
+
+/// `cond ? yes : no`, its sizes relative, so it needs no jump target.
+fn choice(condition: Script, yes: Script, no: Script) -> Result<Script, String> {
+    let size = |s: &Script| u16::try_from(s.mem_size()).map_err(|_| "Conditional overflow".to_string());
+    let mut out = token(&[0x45]);
+    out.append(&condition).raw(&size(&yes)?.to_le_bytes()).append(&yes).raw(&size(&no)?.to_le_bytes()).append(&no);
+    Ok(out)
+}
+
+/// A property read on `target`, as `target.property`. Not for bools: the game
+/// reads those through a context form we haven't matched.
+fn read(upk: &UpkPackage, target: Script, property: &str) -> Result<Script, String> {
+    context(upk, target, field(upk, 0x01, property)?, Some(property))
+}
+
+/// `<object>.<function>(args)` on a data object, its return value discarded.
+/// With `create` the object comes from CreateObject (see `created_object`).
+fn data_call(upk: &UpkPackage, class: &str, function: &str, args: &[Script], returns: bool, create: bool) -> Result<Script, String> {
+    let path = format!("{class}.{function}");
+    let property = returns.then(|| format!("{path}.ReturnValue"));
+    let target = if create { created_object(upk, class)? } else { data_object(upk, class)? };
+    context(upk, target, call(upk, &path, args)?, property.as_deref())
+}
+
+/// Which plugin bridge a live group has, oldest first. Old ones are kept so they come off.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Bridge {
+    /// Matchmaking and Party read with GetObject, answers in Launch.log.
+    Log,
+    /// CreateObject, answers sent with SendDataToSockets(<concatenation>), which crashed the game.
+    BareSend,
+    /// CreateObject, answers sent from CommandJson.
+    Current,
+}
+
+/// The bytes only the current bridge has: `CreateObject(class'GFxData_Matchmaking_TA'`
+/// and the `CommandJson = ` its answers start with.
+fn bridge_markers(upk: &UpkPackage) -> Result<[Vec<u8>; 2], String> {
+    let mut create = field(upk, 0x1c, CREATE_OBJECT)?;
+    create.append(&field(upk, 0x20, MATCHMAKING)?);
+    let mut answer = token(&[0x0f]);
+    answer.append(&field(upk, 0x46, &format!("{COMMAND}.CommandJson"))?);
+    Ok([create.bytes().to_vec(), answer.bytes().to_vec()])
+}
+
+const EXPORTER: &str = "MatchStatsExporter_TA";
+const SEND: &str = "MatchStatsExporter_TA.SendDataToSockets";
+/// Holds the JSON for `send_event_from`; its default is "CrossbarHit".
+const SCRATCH: &str = "MatchStatsExporter_TA.CrossbarHitEventName";
+const MATCHMAKING: &str = "GFxData_Matchmaking_TA";
+const CREATE_OBJECT: &str = "ProjectX.GFxDataStore_X.CreateObject";
+const PARTY: &str = "GFxData_Party_TA";
+const SETTINGS: &str = "GFxData_Settings_TA";
+const MEMBER: &str = "GFxData_Party_TA.GFxPartyMember";
+/// The most members the party list reports.
+const PARTY_SIZE: i32 = 4;
+
+/// `Settings.GetUserSetting(name(Data.Id))`
+fn user_setting(upk: &UpkPackage) -> Result<Script, String> {
+    let id = runtime_cast(0x60, data_string(upk, "Id")?);
+    // never created from script: the Settings menu makes the row and loads it
+    data_call(upk, SETTINGS, "GetUserSetting", &[id], true, false)
+}
+
+fn runtime_cast(op: u8, value: Script) -> Script {
+    let mut out = token(&[0x38, op]);
+    out.append(&value);
+    out
+}
+
+/// The party's size and the first members' names: as a Stats API event
+/// `{"count":N,"members":["..",..]}`, or the first bridge's log line.
+fn party_list(upk: &UpkPackage, bridge: Bridge) -> Result<Script, String> {
+    let current = bridge != Bridge::Log;
+    let party = if current { created_object(upk, PARTY)? } else { data_object(upk, PARTY)? };
+    let members = read(upk, party, "GFxData_Party_TA.Members")?;
+    let mut length = token(&[0x57, 1]);
+    length.append(&members);
+    let mut fields = vec![runtime_cast(0x53, length.clone())];
+    for index in 0..PARTY_SIZE {
+        let int = || { let mut s = token(&[0x1d]); s.raw(&index.to_le_bytes()); s };
+        // Members[index]
+        let mut element = token(&[0x57, 0, 0]);
+        element.append(&int()).append(&members);
+        // Members[index].<name>, struct member reads as chat_export makes them
+        let member = |name: &str| {
+            let mut s = token(&[0x35]);
+            s.object(object(upk, &format!("{MEMBER}.{name}"))?).object(object(upk, MEMBER)?).raw(&[0, 0]).append(&element);
+            Ok::<_, String>(s)
+        };
+        // 0x97: int >
+        let present = native(0x97, &[length.clone(), int()]);
+        if current {
+            let name = json_string(member("PlayerName")?);
+            // members are a prefix of the list, so only the first one goes without a comma
+            let entry = if index == 0 { name } else { concat(vec![string(","), name]) };
+            fields.push(choice(present, entry, string(""))?);
+        } else {
+            fields.push(choice(present, member("PlayerName")?, string(""))?);
+        }
+    }
+    if !current {
+        return Ok(event_log("Party", fields));
+    }
+    let mut data = vec![string("\"count\":"), fields.remove(0), string(",\"members\":[")];
+    data.extend(fields);
+    data.push(string("]"));
+    send_event(upk, stats_event("Party", data), bridge)
+}
+
+/// Plugin commands for matchmaking, the party and settings, by name. Ones that
+/// answer send a Stats API event, or log a line in the first bridge.
+fn bridge_blocks(upk: &UpkPackage, bridge: Bridge) -> Result<Vec<(&'static str, Script)>, String> {
+    let create = bridge != Bridge::Log;
+    let eta = runtime_cast(0x55, data_call(upk, MATCHMAKING, "GetEstimatedQueueTimeSeconds", &[], true, create)?);
+    let id = data_string(upk, "Id")?;
+    let value = read(upk, user_setting(upk)?, "GFxData_UserSetting_TA.Value")?;
+    let (eta, setting) = if create {
+        (send_event(upk, stats_event("QueueEta", vec![string("\"seconds\":"), eta]), bridge)?,
+         send_event(upk, stats_event("Setting", vec![string("\"id\":"), json_string(id), string(",\"value\":"), json_string(value)]), bridge)?)
+    } else {
+        (event_log("QueueEta", vec![eta]), event_log("Setting", vec![id, value]))
+    };
+    Ok(vec![
+        (QUEUE, data_call(upk, MATCHMAKING, "StartMatchmaking", &[data_value(upk, "GetIntValue", "Id")?], true, create)?),
+        ("HebnixQueueCancel", data_call(upk, MATCHMAKING, "CancelSearch", &[], false, create)?),
+        ("HebnixQueueEta", eta),
+        ("HebnixPartyCreate", data_call(upk, PARTY, "CreateParty", &[], false, create)?),
+        ("HebnixPartyLeave", data_call(upk, PARTY, "LeaveParty", &[], false, create)?),
+        ("HebnixPartyKick", data_call(upk, PARTY, "KickPlayer", &[data_value(upk, "GetIntValue", "Index")?], false, create)?),
+        ("HebnixPartyJoin", data_call(upk, PARTY, "JoinFriend", &[data_value(upk, "GetIntValue", "Index")?], false, create)?),
+        ("HebnixPartyList", party_list(upk, bridge)?),
+        ("HebnixSettingSet", context(upk, user_setting(upk)?,
+            call(upk, "GFxData_UserSetting_TA.SetValue", &[data_string(upk, "Value")?, native_nothing()])?, None)?),
+        ("HebnixSettingGet", setting),
+    ])
+}
+
+/// Send a bridge command (see `bridge_blocks`) on the local StatsAPI connection.
+pub(crate) fn send_bridge(socket: &WsStatsClient, name: &str, data: serde_json::Value) -> Result<(), String> {
+    if !socket.connected() {
+        return Err("Rocket League StatsAPI is disconnected.".into());
+    }
+    let command = WsCommand::with_data(name, data).map_err(|e| e.to_string())?;
+    socket.send_command(command).map_err(|e| e.to_string())
 }
 
 /// Real chat from the player, as the chat box sends it:
@@ -311,15 +559,32 @@ fn say_body(upk: &UpkPackage, function: &str) -> Result<Script, String> {
 /// The chat, popup, notice, button notice and player chat blocks, each behind
 /// the live Game Mod flag, so Chat Functions turn on and off in a running game.
 fn live_group(upk: &UpkPackage, base: usize) -> Result<Script, String> {
-    gated(upk, base, live_blocks(upk, true)?)
+    gated(upk, base, live_blocks(upk, true, Some(Bridge::Current))?)
+}
+
+/// The fifth live group: the bridge whose answers crashed the game. Kept so it comes off.
+fn live_group_v5(upk: &UpkPackage, base: usize) -> Result<Script, String> {
+    gated(upk, base, live_blocks(upk, true, Some(Bridge::BareSend))?)
+}
+
+/// The fourth live group: the first bridge, which read Matchmaking and Party with
+/// GetObject and answered in Launch.log. Kept so it comes off.
+fn live_group_v4(upk: &UpkPackage, base: usize) -> Result<Script, String> {
+    gated(upk, base, live_blocks(upk, true, Some(Bridge::Log))?)
+}
+
+/// The third live group: no plugin bridge. Kept so it comes off.
+fn live_group_v3(upk: &UpkPackage, base: usize) -> Result<Script, String> {
+    gated(upk, base, live_blocks(upk, true, None)?)
 }
 
 /// The second live group: no player chat. Kept so it comes off.
 fn live_group_v2(upk: &UpkPackage, base: usize) -> Result<Script, String> {
-    gated(upk, base, live_blocks(upk, false)?)
+    gated(upk, base, live_blocks(upk, false, None)?)
 }
 
-fn live_blocks(upk: &UpkPackage, say: bool) -> Result<Vec<(String, Script)>, String> {
+/// `bridge`: none, or which bridge `bridge_blocks` builds.
+fn live_blocks(upk: &UpkPackage, say: bool, bridge: Option<Bridge>) -> Result<Vec<(String, Script)>, String> {
     let mut blocks = vec![
         (PREFIX.to_owned(), chat_body(upk, Format::Bare)?),
         (POPUP_PREFIX.to_owned(), popup_body(upk)?),
@@ -331,6 +596,11 @@ fn live_blocks(upk: &UpkPackage, say: bool) -> Result<Vec<(String, Script)>, Str
     if say {
         for (name, function) in SAY {
             blocks.push((format!("{{\"Command\":\"{name}\",\"Data\":"), say_body(upk, function)?));
+        }
+    }
+    if let Some(bridge) = bridge {
+        for (name, body) in bridge_blocks(upk, bridge)? {
+            blocks.push((format!("{{\"Command\":\"{name}\",\"Data\":"), body));
         }
     }
     Ok(blocks)
@@ -392,7 +662,8 @@ pub(crate) fn remove_popups_at_tail(upk: &mut UpkPackage) -> Result<bool, String
 }
 
 pub(crate) fn remove_live_at_tail(upk: &mut UpkPackage) -> Result<bool, String> {
-    Ok(remove_at_tail(upk, live_group)? || remove_at_tail(upk, live_group_v2)? || remove_at_tail(upk, live_group_v1)?)
+    Ok(remove_at_tail(upk, live_group)? || remove_at_tail(upk, live_group_v5)? || remove_at_tail(upk, live_group_v4)? || remove_at_tail(upk, live_group_v3)? || remove_at_tail(upk, live_group_v2)?
+        || remove_at_tail(upk, live_group_v1)?)
 }
 
 fn click_script(upk: &UpkPackage) -> Result<Script, String> {
@@ -441,7 +712,7 @@ fn edit_click(upk: &mut UpkPackage, on: bool) -> Result<bool, String> {
 fn current(upk: &UpkPackage) -> Result<bool, String> {
     let (_, script) = payload(upk)?;
     let has = |needle: &[u8]| script.bytes().windows(needle.len()).any(|part| part == needle);
-    Ok(live_present(&script) && !has(OLD_LABEL) && has(BUTTONS_PREFIX.as_bytes()) && has(SAY[0].0.as_bytes())
+    Ok(live_present(&script) && !has(OLD_LABEL) && has(BUTTONS_PREFIX.as_bytes()) && has(SAY[0].0.as_bytes()) && bridge_markers(upk)?.iter().all(|marker| has(marker))
         && click_hook_at(upk, &click_script(upk)?)?.is_some())
 }
 
@@ -491,7 +762,7 @@ fn install(cooked: &Path, on: bool) -> Result<(), String> {
         .map_err(|e| e.to_string())?;
     let closed = || {
         if hebnix_sdk::process::is_rocket_league_running() {
-            Err("Close Rocket League before changing Chat Functions.".to_owned())
+            Err("Close Rocket League before changing Chat functions and Extended plugins.".to_owned())
         } else {
             Ok(())
         }
@@ -505,10 +776,10 @@ fn install(cooked: &Path, on: bool) -> Result<(), String> {
         let after = upk.repacked_fast()?;
         let check = UpkPackage::from_bytes(after.clone())?;
         if !if on { current(&check)? } else { absent(&check)? } {
-            return Err("Chat Functions patch validation failed.".into());
+            return Err("Chat functions and Extended plugins patch validation failed.".into());
         }
         closed()?;
-        super::upk_history::install_linked_from(cooked, &live, &before, &after, "Chat Functions")?;
+        super::upk_history::install_linked_from(cooked, &live, &before, &after, "Chat functions and Extended plugins")?;
     }
     Ok(())
 }
@@ -696,7 +967,7 @@ impl State {
         if let Some(result) = self.pending.as_ref().and_then(|rx| match rx.try_recv() {
             Ok(result) => Some(result),
             Err(mpsc::TryRecvError::Disconnected) => {
-                Some(Err("Chat Functions patch operation stopped.".into()))
+                Some(Err("Chat functions and Extended plugins patch operation stopped.".into()))
             }
             Err(mpsc::TryRecvError::Empty) => None,
         }) {
@@ -855,5 +1126,52 @@ mod tests {
         assert_eq!(click_script(&reloaded).unwrap().bytes(), click_before);
         let command = WsCommand::with_data(NAME, serde_json::json!({"Text": "Hello"})).unwrap();
         assert!(serde_json::to_string(&command).unwrap().starts_with(PREFIX));
+    }
+
+    /// A package with the group from before the plugin bridge gets the bridge,
+    /// and turning it off gives back the original function.
+    #[test]
+    #[ignore = "requires HEBNIX_UPK_TEST_SOURCE pointing to TAGame.upk"]
+    fn bridge_migrates_from_v3() {
+        migrates_from(live_group_v3);
+    }
+
+    /// The same from the first bridge, whose Matchmaking and Party reads used GetObject.
+    #[test]
+    #[ignore = "requires HEBNIX_UPK_TEST_SOURCE pointing to TAGame.upk"]
+    fn bridge_migrates_from_v4() {
+        migrates_from(live_group_v4);
+    }
+
+    /// The same from the bridge that sent its answers as a bare concatenation.
+    #[test]
+    #[ignore = "requires HEBNIX_UPK_TEST_SOURCE pointing to TAGame.upk"]
+    fn bridge_migrates_from_v5() {
+        migrates_from(live_group_v5);
+    }
+
+    fn migrates_from(old: fn(&UpkPackage, usize) -> Result<Script, String>) {
+        let source = std::env::var_os("HEBNIX_UPK_TEST_SOURCE").unwrap();
+        let mut package = UpkPackage::load(Path::new(&source)).unwrap();
+        edit(&mut package, false).unwrap();
+        let before = payload(&package).unwrap().1;
+        let (_, mut script) = payload(&package).unwrap();
+        let group = old(&package, script.mem_size() - END.len()).unwrap();
+        script.insert_before_tail(END.len(), &group);
+        replace_script(&mut package, COMMAND, &script).unwrap();
+        assert!(!current(&package).unwrap());
+        assert!(edit(&mut package, true).unwrap());
+        let packed = package.repacked_fast().unwrap();
+        if let Some(out) = std::env::var_os("HEBNIX_UPK_TEST_OUT") {
+            std::fs::write(out, &packed).unwrap();
+        }
+        let mut reloaded = UpkPackage::from_bytes(packed).unwrap();
+        assert!(current(&reloaded).unwrap());
+        let queue = format!("{{\"Command\":\"{QUEUE}\",\"Data\":");
+        let script = payload(&reloaded).unwrap().1;
+        assert_eq!(script.bytes().windows(queue.len()).filter(|part| *part == queue.as_bytes()).count(), 1);
+        assert_eq!(script.bytes().windows(PREFIX.len()).filter(|part| *part == PREFIX.as_bytes()).count(), 1);
+        assert!(edit(&mut reloaded, false).unwrap());
+        assert_eq!(payload(&reloaded).unwrap().1.bytes(), before.bytes());
     }
 }

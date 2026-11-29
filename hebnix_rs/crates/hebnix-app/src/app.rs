@@ -15,6 +15,8 @@ mod modern_dialogs;
 mod wry_plugin_window;
 #[path = "ui/home.rs"]
 mod home;
+#[path = "ui/onboarding.rs"]
+mod onboarding;
 #[path = "ui/home_tracker.rs"]
 mod home_tracker;
 #[cfg(test)]
@@ -796,6 +798,7 @@ pub struct HebnixApp {
     wry_plugin_windows: std::collections::HashMap<String, wry_plugin_window::PluginWindow>,
     install_modal: InstallModal,
     restart_notice: bool,
+    neko: crate::neko::Neko,
     window_mode: Option<WindowMode>,
     statsapi_notice: Option<StatsApiNotice>,
     statsapi_apply_error: Option<String>,
@@ -1449,6 +1452,7 @@ impl HebnixApp {
             wry_plugin_windows: Default::default(),
             install_modal: InstallModal::default(),
             restart_notice: false,
+            neko: Default::default(),
             window_mode: None,
             statsapi_notice: None,
             statsapi_apply_error: None,
@@ -2712,11 +2716,31 @@ impl HebnixApp {
                 tracing::warn!(%error, "could not start Wry navigation");
                 rfd::MessageDialog::new()
                     .set_title("Hebnix")
-                    .set_description("Modern UI could not open. Hebnix will open in Legacy UI.")
+                    .set_description("Modern UI could not open. Hebnix will open in Horizontal UI.")
                     .set_level(rfd::MessageLevel::Warning)
                     .show();
             }
         }
+    }
+
+    /// Switch between Horizontal, Modern and Wry UI. Wry's web views are only built at
+    /// startup: building them mid-session left the main thread spinning with the
+    /// pages blank and the window unclosable, so switching to Wry applies on restart.
+    #[cfg(windows)]
+    pub(crate) fn switch_interface(&mut self, legacy: bool, wry: bool) {
+        if let Some(navigation) = &mut self.modern_navigation {
+            if legacy {
+                navigation.hide();
+            } else if wry && navigation.egui_shell {
+                crate::toast::report("interface-restart", "Restart Hebnix to switch to Wry UI.", None, true);
+            } else if let Err(error) = navigation.set_egui_shell(!wry) {
+                self.console.write(format!("[UI] Could not switch renderer: {error}"));
+                return;
+            }
+        }
+        self.config.settings.legacy_ui = legacy;
+        self.config.settings.wry_ui = wry;
+        self.save_config();
     }
 
     #[cfg(windows)]
@@ -3985,6 +4009,10 @@ impl HebnixApp {
                 }
                 self.plugin_mgr
                     .dispatch_simple("GameLeft", event.raw_data.clone());
+            }
+            "HebnixChat" => {
+                crate::patcher::chat_export::record(&event.raw_data);
+                self.plugin_mgr.dispatch_game_event(&event);
             }
             _ => self.plugin_mgr.dispatch_game_event(&event),
         }
@@ -5544,22 +5572,10 @@ impl HebnixApp {
                                                 ui.label("Interface:");
                                                 ui.selectable_value(&mut mode, 0, "Wry UI");
                                                 ui.selectable_value(&mut mode, 1, "Modern UI");
-                                                ui.selectable_value(&mut mode, 2, "Legacy UI");
+                                                ui.selectable_value(&mut mode, 2, "Horizontal UI");
                                             });
                                             if mode != before {
-                                                let legacy = mode == 2;
-                                                let wry = mode == 0;
-                                                if let Some(navigation) = &mut self.modern_navigation {
-                                                    if legacy {
-                                                        navigation.hide();
-                                                    } else if let Err(error) = navigation.set_egui_shell(!wry) {
-                                                        self.console.write(format!("[UI] Could not switch renderer: {error}"));
-                                                        return;
-                                                    }
-                                                }
-                                                self.config.settings.legacy_ui = legacy;
-                                                self.config.settings.wry_ui = wry;
-                                                self.save_config();
+                                                self.switch_interface(mode == 2, mode == 0);
                                                 ctx.request_repaint();
                                                 return;
                                             }
@@ -5571,7 +5587,7 @@ impl HebnixApp {
                                             ui.horizontal_wrapped(|ui| {
                                                 ui.label("Interface:");
                                                 ui.selectable_value(&mut legacy, false, "Modern egui");
-                                                ui.selectable_value(&mut legacy, true, "Legacy UI");
+                                                ui.selectable_value(&mut legacy, true, "Horizontal UI");
                                             });
                                             if legacy != self.config.settings.legacy_ui {
                                                 self.config.settings.legacy_ui = legacy;
@@ -5581,6 +5597,10 @@ impl HebnixApp {
                                             }
                                             ui.add_space(8.0);
                                         }
+                                        if ui.checkbox(&mut self.config.settings.cat_follows_mouse, "Cat follows mouse (real)").changed() {
+                                            self.save_config();
+                                        }
+                                        ui.add_space(8.0);
                                         let label_w = label_column_width(ui, &[t("settings-theme-label")]);
                                         ui.horizontal_wrapped(|ui| {
                                             crate::i18n::layout::settings_label(ui, label_w, t("settings-theme-label"));
@@ -6931,6 +6951,13 @@ impl HebnixApp {
                 ("noxygalaxy", Some("https://github.com/noxygalaxy")),
                 ("·", None),
                 ("FoxyNoxy", Some("https://github.com/F0xyN0xy")),
+            ]);
+            ui.add_space(6.0);
+            credits_row(ui, &[
+                ("Cat from", None),
+                ("Neko by Kenji Gotoh", Some("https://en.wikipedia.org/wiki/Neko_(software)")),
+                ("and", None),
+                ("oneko.js by adryd", Some("https://github.com/adryd325/oneko.js")),
             ]);
         });
     }
@@ -8735,6 +8762,14 @@ impl eframe::App for HebnixApp {
         let modern_mode = false;
         self.owned_inventory.in_header = modern_mode;
         let wry_ui = modern_mode;
+        // the Wry webviews would cover it
+        #[cfg(windows)]
+        let cat_hidden = self.modern_navigation.as_ref().is_some_and(|n| !n.egui_shell) && !self.config.settings.legacy_ui;
+        #[cfg(not(windows))]
+        let cat_hidden = false;
+        if self.config.settings.cat_follows_mouse && !self.hidden && !cat_hidden {
+            self.neko.show(ctx);
+        }
         #[cfg(target_os = "windows")]
         if self.hidden
             || (self.quitting && crate::watchdog::has_live_handoff())
@@ -8809,6 +8844,14 @@ impl eframe::App for HebnixApp {
                     ui.vertical_centered(|ui| { ui.spinner(); ui.label(t("maintenance-working")); });
                 });
             });
+            ctx.request_repaint_after(Duration::from_millis(100));
+            return;
+        }
+
+        if !self.hidden && !self.config.settings.onboarded {
+            #[cfg(windows)]
+            if let Some(navigation) = &mut self.modern_navigation { navigation.hide(); }
+            self.render_onboarding(ui);
             ctx.request_repaint_after(Duration::from_millis(100));
             return;
         }

@@ -152,6 +152,11 @@ pub struct SettingsCfg {
     pub overlay_refresh_fps: u32,
     /// prefix console lines with the local time they were written
     pub console_timestamps: bool,
+    /// The first-start layout picker was answered. A config saved before it existed
+    /// counts as answered, so only a fresh install sees it.
+    pub onboarded: bool,
+    /// The oneko cat chases the mouse in the egui interfaces.
+    pub cat_follows_mouse: bool,
 }
 
 impl Default for SettingsCfg {
@@ -204,6 +209,8 @@ impl Default for SettingsCfg {
             p2p_file_sharing: true,
             overlay_refresh_fps: 30,
             console_timestamps: true,
+            onboarded: true,
+            cat_follows_mouse: false,
         }
     }
 }
@@ -542,6 +549,11 @@ impl Config {
             match toml::from_str::<Config>(&text) {
                 Ok(mut cfg) => {
                     cfg.action_button.normalize();
+                    // the picker is egui, and the Wry webviews would cover it
+                    #[cfg(windows)]
+                    if !cfg.settings.onboarded {
+                        cfg.settings.wry_ui = false;
+                    }
                     return cfg;
                 }
                 Err(e) => {
@@ -577,7 +589,12 @@ impl Config {
             }
         }
 
-        let cfg = Config::default();
+        let mut cfg = Config::default();
+        cfg.settings.onboarded = false;
+        #[cfg(windows)]
+        {
+            cfg.settings.wry_ui = false;
+        }
         let _ = cfg.save(base_dir);
         cfg
     }
@@ -739,6 +756,19 @@ mod load_tests {
             .collect();
         assert_eq!(kept.len(), 1);
         assert_eq!(std::fs::read_to_string(kept[0].path()).unwrap(), bad);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+    /// Only a fresh install sees the layout picker; older configs skip it.
+    #[test]
+    fn layout_picker_only_on_fresh_install() {
+        let old: SettingsCfg = toml::from_str("theme = \"Dark\"
+").unwrap();
+        assert!(old.onboarded);
+        let dir = std::env::temp_dir().join(format!("hebnix-onboard-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        assert!(!Config::load(&dir).settings.onboarded);
+        assert!(!Config::load(&dir).settings.onboarded, "the saved fresh config still asks");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

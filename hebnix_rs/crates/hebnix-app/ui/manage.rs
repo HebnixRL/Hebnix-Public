@@ -720,7 +720,8 @@ impl HebnixApp {
             "import": t("settings-import-themes"), "folder": t("btn-open-folder"),
             "fonts": t("settings-open-fonts-folder"), "hotkey": t("settings-keybind-label"),
             "wry": "Use Wry UI", "wryHint": "Disable to use the current egui modern UI. Changes immediately.",
-            "legacy": "Legacy UI", "legacyHint": "Use the original themed tabs and layout. Changes immediately.",
+            "legacy": "Horizontal UI", "legacyHint": "Use tabs across the top instead of the sidebar. Changes immediately.",
+            "cat": "Cat follows mouse (real)",
             "capture": t(if self.capturing_hotkey { "settings-keybind-listening" } else { "settings-keybind-set" }),
             "language": t("settings-language-label"), "opacity": t("settings-opacity-label"),
             "toast": t("settings-toast-position-label"), "defaultTab": t("system-default-tab"),
@@ -728,7 +729,7 @@ impl HebnixApp {
         json!({
             "page": "appearance-settings", "themePage": self.appearance_subtab == super::AppearanceSubTab::Theme,
             "theme": cfg.theme, "themes": self.theme_options,
-            "wry": cfg.wry_ui, "legacy": cfg.legacy_ui,
+            "wry": cfg.wry_ui, "legacy": cfg.legacy_ui, "cat": cfg.cat_follows_mouse,
             "general": general, "panel": panel, "labels": labels,
         })
     }
@@ -739,35 +740,31 @@ impl HebnixApp {
         let text = value.as_str().unwrap_or_default();
         if key == "legacy" {
             let enabled = boolean.unwrap_or(self.config.settings.legacy_ui);
-            self.config.settings.legacy_ui = enabled;
-            if enabled {
-                #[cfg(windows)]
-                if let Some(navigation) = &mut self.modern_navigation { navigation.hide(); }
-            } else {
-                #[cfg(windows)]
-                if let Some(navigation) = &mut self.modern_navigation
-                    && let Err(error) = navigation.set_egui_shell(!self.config.settings.wry_ui)
-                {
-                    self.console.write(format!("[UI] Could not switch renderer: {error}"));
-                    return;
-                }
+            #[cfg(windows)]
+            self.switch_interface(enabled, self.config.settings.wry_ui);
+            #[cfg(not(windows))]
+            {
+                self.config.settings.legacy_ui = enabled;
+                self.save_config();
             }
-            self.save_config();
             ctx.request_repaint();
+            return;
+        }
+        if key == "cat" {
+            self.config.settings.cat_follows_mouse = boolean.unwrap_or(false);
+            self.save_config();
             return;
         }
         if key == "wry" {
             let enabled = boolean.unwrap_or(self.config.settings.wry_ui);
             #[cfg(windows)]
-            if let Some(navigation) = &mut self.modern_navigation {
-                if let Err(error) = navigation.set_egui_shell(!enabled) {
-                    self.console.write(format!("[UI] Could not switch renderer: {error}"));
-                    return;
-                }
+            self.switch_interface(false, enabled);
+            #[cfg(not(windows))]
+            {
+                self.config.settings.wry_ui = enabled;
+                self.config.settings.legacy_ui = false;
+                self.save_config();
             }
-            self.config.settings.wry_ui = enabled;
-            self.config.settings.legacy_ui = false;
-            self.save_config();
             ctx.request_repaint();
             return;
         }
@@ -3695,10 +3692,11 @@ fn web_slider(ui: &mut egui::Ui, title: &str, value: f64, range: std::ops::Range
     committed
 }
 
-fn web_path_row(ui: &mut egui::Ui, title: &str, value: &str, browse: &str, extra: Option<&str>) -> (bool, bool) {
+/// `label_w`: the label column, so every row's field starts at the same x.
+fn web_path_row(ui: &mut egui::Ui, label_w: f32, title: &str, value: &str, browse: &str, extra: Option<&str>) -> (bool, bool) {
     let (mut picked, mut extra_clicked) = (false, false);
     ui.horizontal(|ui| {
-        ui.label(title);
+        crate::i18n::layout::settings_label(ui, label_w, title);
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
             picked = ui.button(browse).clicked();
             if let Some(extra) = extra {
@@ -3717,11 +3715,13 @@ impl HebnixApp {
         let label = |key: &str| labels[key].as_str().unwrap_or_default().to_owned();
         let update = |key: &str, value: Value| json!({ "type": "files", "key": key, "value": value });
         let paths = data["paths"].as_array().cloned().unwrap_or_default();
+        let titles: Vec<String> = paths.iter().chain(data["ini"].as_array().into_iter().flatten()).map(|entry| val_str(&entry[1])).collect();
         web_card(ui, |ui| {
+            let label_w = crate::i18n::layout::label_column_width(ui, &titles, 130.0);
             web_muted(ui, &label("intro"));
             for entry in paths.iter().take(2) {
                 let key = val_str(&entry[0]);
-                if web_path_row(ui, &val_str(&entry[1]), &val_str(&entry[2]), &label("browse"), None).0 {
+                if web_path_row(ui, label_w, &val_str(&entry[1]), &val_str(&entry[2]), &label("browse"), None).0 {
                     actions.push(update(&key, Value::Null));
                 }
             }
@@ -3729,41 +3729,40 @@ impl HebnixApp {
                 let (key, title, value, suggested) = (val_str(&entry[0]), val_str(&entry[1]), val_str(&entry[2]), val_str(&entry[3]));
                 let id = egui::Id::new(("files_ini", &key));
                 let mut text: String = ui.ctx().data(|d| d.get_temp(id)).unwrap_or_else(|| value.clone());
+                // the box lines up with the path fields, its buttons right after it
                 ui.horizontal(|ui| {
-                    ui.label(&title);
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if key == "Port" && ui.button(label("refresh")).clicked() {
-                            actions.push(update("refresh", Value::Null));
+                    crate::i18n::layout::settings_label(ui, label_w, &title);
+                    let response = ui.add(egui::TextEdit::singleline(&mut text).hint_text(label("missing")).desired_width(90.0));
+                    text.retain(|c| c.is_ascii_digit());
+                    if response.lost_focus() && text != value {
+                        let port: u32 = text.parse().unwrap_or(0);
+                        if !text.is_empty() && (key == "PacketSendRate" || (1..=65535).contains(&port)) {
+                            actions.push(update(&key, json!(text)));
+                        } else {
+                            text = value.clone();
                         }
-                        if value != suggested {
-                            let name = match key.as_str() {
-                                "PacketSendRate" => label("setRate"),
-                                "Port" => label("reset"),
-                                _ => label("setWebPort"),
-                            };
-                            if ui.button(name).clicked() {
-                                actions.push(update(&key, json!(suggested)));
-                                text = suggested.clone();
-                            }
+                    }
+                    if key == "Port" && ui.button(label("refresh")).clicked() {
+                        actions.push(update("refresh", Value::Null));
+                    }
+                    if value != suggested {
+                        let name = match key.as_str() {
+                            "PacketSendRate" => label("setRate"),
+                            "Port" => label("reset"),
+                            _ => label("setWebPort"),
+                        };
+                        if ui.button(name).clicked() {
+                            actions.push(update(&key, json!(suggested)));
+                            text = suggested.clone();
                         }
-                        let response = ui.add(egui::TextEdit::singleline(&mut text).hint_text(label("missing")).desired_width(90.0));
-                        text.retain(|c| c.is_ascii_digit());
-                        if response.lost_focus() && text != value {
-                            let port: u32 = text.parse().unwrap_or(0);
-                            if !text.is_empty() && (key == "PacketSendRate" || (1..=65535).contains(&port)) {
-                                actions.push(update(&key, json!(text)));
-                            } else {
-                                text = value.clone();
-                            }
-                        }
-                    });
+                    }
                 });
                 ui.ctx().data_mut(|d| d.insert_temp(id, text));
             }
             web_muted(ui, &label("note"));
             if let Some(entry) = paths.get(2) {
                 let (key, reset) = (val_str(&entry[0]), entry[3].as_bool().unwrap_or(false));
-                let (picked, cleared) = web_path_row(ui, &val_str(&entry[1]), &val_str(&entry[2]), &label("browse"), reset.then(|| label("reset")).as_deref());
+                let (picked, cleared) = web_path_row(ui, label_w, &val_str(&entry[1]), &val_str(&entry[2]), &label("browse"), reset.then(|| label("reset")).as_deref());
                 if picked {
                     actions.push(update(&key, Value::Null));
                 }
@@ -3866,6 +3865,9 @@ impl HebnixApp {
                     actions.push(update("legacy", json!(value)));
                 }
                 ui.label(egui::RichText::new(label("legacyHint")).small().weak());
+                if let Some(value) = web_toggle(ui, &label("cat"), data["cat"].as_bool().unwrap_or(false), true) {
+                    actions.push(update("cat", json!(value)));
+                }
                 let themes: Vec<(String, String)> = data["themes"].as_array().into_iter().flatten().map(|name| (val_str(name), val_str(name))).collect();
                 web_row(ui, &label("themeLabel"), |ui| {
                     if let Some(value) = web_select(ui, "appearance_theme", &val_str(&data["theme"]), &themes, true) {
@@ -4454,11 +4456,14 @@ impl HebnixApp {
                         list.remove(index);
                     }
                 }
-                if ui.button("+").clicked() {
-                    if let Some(list) = settings["custom_colours"].as_array_mut() {
-                        list.push(json!([255, 0, 0]));
-                    }
-                }
+            }
+            // shown even while off, so the palette option can be found
+            if ui.add_enabled(on, egui::Button::new("+ Add palette colour"))
+                .on_disabled_hover_text(label("carOn"))
+                .clicked()
+                && let Some(list) = settings["custom_colours"].as_array_mut()
+            {
+                list.push(json!([255, 0, 0]));
             }
             ui.separator();
             let mut palette = settings["extended_palette"].as_bool().unwrap_or(false);
@@ -5750,7 +5755,22 @@ impl HebnixApp {
         let busy = data["busy"].as_bool().unwrap_or(false);
         let owner = data["owner"].as_str().is_some_and(|text| !text.is_empty());
         ui.label("Choose a picture to share with other Hebnix players.");
-        web_muted(ui, "Click a picture under Recent pictures to upload it as your avatar.");
+        let awaiting = data["awaiting"].as_str().filter(|id| !id.is_empty());
+        if awaiting.is_some() {
+            let accent = ui.visuals().selection.bg_fill;
+            egui::Frame::new()
+                .fill(accent.gamma_multiply(0.18))
+                .stroke(egui::Stroke::new(1.5, accent))
+                .corner_radius(8.0)
+                .inner_margin(egui::Margin::symmetric(14, 10))
+                .show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    ui.label(egui::RichText::new("Not uploaded yet").strong().size(16.0));
+                    ui.label("Click the highlighted picture under Recent pictures. Nobody sees it until you do.");
+                });
+        } else {
+            web_muted(ui, "Click a picture under Recent pictures to upload it as your avatar.");
+        }
         ui.add_space(6.0);
         let gap = 16.0;
         let column = ((ui.available_width() - gap) / 2.0).floor();
@@ -5795,7 +5815,17 @@ impl HebnixApp {
                                 let accent = ui.visuals().selection.stroke.color;
                                 let size = egui::vec2(76.0, 76.0);
                                 let (rect, response) = ui.allocate_exact_size(size, if busy || !owner { egui::Sense::hover() } else { egui::Sense::click() });
-                                ui.painter().rect_stroke(rect, 6.0, egui::Stroke::new(if active { 2.0 } else { 1.0 }, if active { accent } else { ui.visuals().widgets.noninteractive.bg_stroke.color }), egui::StrokeKind::Inside);
+                                let waiting = awaiting.is_some_and(|id| entry["id"].as_str() == Some(id));
+                                let stroke = if waiting {
+                                    ui.ctx().request_repaint_after(std::time::Duration::from_millis(33));
+                                    let pulse = (ui.input(|i| i.time) * 3.0).sin() as f32 * 0.5 + 0.5;
+                                    egui::Stroke::new(2.0 + 1.5 * pulse, ui.visuals().selection.bg_fill.gamma_multiply(0.6 + 0.4 * pulse))
+                                } else if active {
+                                    egui::Stroke::new(2.0, accent)
+                                } else {
+                                    egui::Stroke::new(1.0, ui.visuals().widgets.noninteractive.bg_stroke.color)
+                                };
+                                ui.painter().rect_stroke(rect, 6.0, stroke, egui::StrokeKind::Inside);
                                 if let Some(image) = entry["image"].as_str() {
                                     ui.put(rect.shrink(4.0), |ui: &mut egui::Ui| {
                                         web_image(ui, image, rect.shrink(4.0).size());

@@ -1721,7 +1721,7 @@ pub fn install_api(lua: &Lua, host: Rc<HostCtx>) -> mlua::Result<()> {
         chat.set("msg", lua.create_function(move |_, text: String| {
             let shared = host.shared.borrow();
             if !shared.local_chat_enabled {
-                return Err(mlua::Error::RuntimeError("Turn on Chat Functions in Match Tools > Chat first. If it is on, close Rocket League so Hebnix can finish installing them.".into()));
+                return Err(mlua::Error::RuntimeError("Turn on Chat functions and Extended plugins in Match Tools > Chat first. If it is on, close Rocket League so Hebnix can finish installing them.".into()));
             }
             let socket = shared.local_chat_socket.as_ref().ok_or_else(|| {
                 mlua::Error::RuntimeError("Rocket League StatsAPI is disconnected.".into())
@@ -1738,7 +1738,7 @@ pub fn install_api(lua: &Lua, host: Rc<HostCtx>) -> mlua::Result<()> {
         chat.set("say", lua.create_function(move |_, (text, channel): (String, Option<String>)| {
             let shared = host.shared.borrow();
             if !shared.local_chat_enabled {
-                return Err(mlua::Error::RuntimeError("Turn on Chat Functions in Match Tools > Chat first. If it is on, close Rocket League so Hebnix can finish installing them.".into()));
+                return Err(mlua::Error::RuntimeError("Turn on Chat functions and Extended plugins in Match Tools > Chat first. If it is on, close Rocket League so Hebnix can finish installing them.".into()));
             }
             let socket = shared.local_chat_socket.as_ref().ok_or_else(|| {
                 mlua::Error::RuntimeError("Rocket League StatsAPI is disconnected.".into())
@@ -1752,7 +1752,7 @@ pub fn install_api(lua: &Lua, host: Rc<HostCtx>) -> mlua::Result<()> {
     // hebnix.game.popup(title, body?) -> the social/challenge popup in the corner.
     // hebnix.game.notice(title, body?) -> the centred notice with an OK button; it takes
     // input until closed, and in a match it shows once the pause menu is open.
-    // Both only show to you and need Chat Functions on.
+    // Both only show to you and need Chat functions and Extended plugins on.
     #[cfg(not(feature = "lite"))]
     {
         use crate::patcher::chat_test::{Popup, send_popup};
@@ -1762,7 +1762,7 @@ pub fn install_api(lua: &Lua, host: Rc<HostCtx>) -> mlua::Result<()> {
             game.set(name, lua.create_function(move |_, (title, body): (String, Option<String>)| {
                 let shared = host.shared.borrow();
                 if !shared.local_chat_enabled {
-                    return Err(mlua::Error::RuntimeError("Turn on Chat Functions in Match Tools > Chat first. If it is on, close Rocket League so Hebnix can finish installing them.".into()));
+                    return Err(mlua::Error::RuntimeError("Turn on Chat functions and Extended plugins in Match Tools > Chat first. If it is on, close Rocket League so Hebnix can finish installing them.".into()));
                 }
                 let socket = shared.local_chat_socket.as_ref().ok_or_else(|| {
                     mlua::Error::RuntimeError("Rocket League StatsAPI is disconnected.".into())
@@ -1782,7 +1782,7 @@ pub fn install_api(lua: &Lua, host: Rc<HostCtx>) -> mlua::Result<()> {
             };
             let shared = host.shared.borrow();
             if !shared.local_chat_enabled {
-                return Err(mlua::Error::RuntimeError("Turn on Chat Functions in Match Tools > Chat first. If it is on, close Rocket League so Hebnix can finish installing them.".into()));
+                return Err(mlua::Error::RuntimeError("Turn on Chat functions and Extended plugins in Match Tools > Chat first. If it is on, close Rocket League so Hebnix can finish installing them.".into()));
             }
             let socket = shared.local_chat_socket.as_ref().ok_or_else(|| {
                 mlua::Error::RuntimeError("Rocket League StatsAPI is disconnected.".into())
@@ -1792,6 +1792,73 @@ pub fn install_api(lua: &Lua, host: Rc<HostCtx>) -> mlua::Result<()> {
                 .and_then(|id| Ok(LuaValue::String(lua.create_string(&id)?)))
         })?)?;
         hebnix.set("game", game)?;
+    }
+    // Matchmaking, party and settings through the game's own menus. They need
+    // Chat functions and Extended plugins on. Answers come back as on_game_event:
+    //   hebnix.queue.start(playlist_id?)  queue that playlist, or what the Play menu has picked
+    //   hebnix.queue.cancel()
+    //   hebnix.queue.eta()                -> "QueueEta" {seconds}
+    //   hebnix.party.create() / leave()   leave asks first, as the menu does
+    //   hebnix.party.list()               -> "Party" {count, members = {names}}
+    //   hebnix.party.kick(n) / join(n)    n is the member's place in that list, from 1
+    //   hebnix.settings.set(id, value)    a user setting by its id, e.g. "CameraFOV"
+    //   hebnix.settings.get(id)           -> "Setting" {id, value}
+    // Car events, only for your car: "Supersonic" {on} and "Landed".
+    #[cfg(not(feature = "lite"))]
+    {
+        let bridge = |name: &'static str, data: fn(LuaValue, LuaValue) -> mlua::Result<serde_json::Value>| {
+            let host = Rc::clone(&host);
+            lua.create_function(move |_, (a, b): (LuaValue, LuaValue)| {
+                let shared = host.shared.borrow();
+                if !shared.local_chat_enabled {
+                    return Err(mlua::Error::RuntimeError("Turn on Chat functions and Extended plugins in Match Tools > Chat first. If it is on, close Rocket League so Hebnix can finish installing them.".into()));
+                }
+                let socket = shared.local_chat_socket.as_ref().ok_or_else(|| {
+                    mlua::Error::RuntimeError("Rocket League StatsAPI is disconnected.".into())
+                })?;
+                crate::patcher::chat_test::send_bridge(socket, name, data(a, b)?).map_err(mlua::Error::RuntimeError)?;
+                Ok(true)
+            })
+        };
+        fn none(_: LuaValue, _: LuaValue) -> mlua::Result<serde_json::Value> { Ok(serde_json::json!({})) }
+        fn text(value: &LuaValue, what: &str) -> mlua::Result<String> {
+            match value {
+                LuaValue::String(s) => Ok(s.to_str()?.to_string()),
+                LuaValue::Integer(n) => Ok(n.to_string()),
+                LuaValue::Number(n) => Ok(n.to_string()),
+                LuaValue::Boolean(b) => Ok(b.to_string()),
+                _ => Err(mlua::Error::runtime(format!("{what} is required"))),
+            }
+        }
+        // a member's place, 1-based in Lua, 0-based in the game
+        fn member(n: LuaValue, _: LuaValue) -> mlua::Result<serde_json::Value> {
+            match n {
+                LuaValue::Integer(n) if (1..=4).contains(&n) => Ok(serde_json::json!({ "Index": n - 1 })),
+                _ => Err(mlua::Error::runtime("the member is a place in party.list(), 1 to 4")),
+            }
+        }
+        let queue = lua.create_table()?;
+        queue.set("start", bridge("HebnixQueue", |id, _| match id {
+            LuaValue::Nil => Ok(serde_json::json!({ "Id": -1 })),
+            LuaValue::Integer(id) if id >= 0 => Ok(serde_json::json!({ "Id": id })),
+            _ => Err(mlua::Error::runtime("queue.start takes a playlist id, or nothing for the Play menu's picks")),
+        })?)?;
+        queue.set("cancel", bridge("HebnixQueueCancel", none)?)?;
+        queue.set("eta", bridge("HebnixQueueEta", none)?)?;
+        hebnix.set("queue", queue)?;
+        let party = lua.create_table()?;
+        party.set("create", bridge("HebnixPartyCreate", none)?)?;
+        party.set("leave", bridge("HebnixPartyLeave", none)?)?;
+        party.set("list", bridge("HebnixPartyList", none)?)?;
+        party.set("kick", bridge("HebnixPartyKick", member)?)?;
+        party.set("join", bridge("HebnixPartyJoin", member)?)?;
+        hebnix.set("party", party)?;
+        let settings = lua.create_table()?;
+        settings.set("set", bridge("HebnixSettingSet", |id, value| {
+            Ok(serde_json::json!({ "Id": text(&id, "the setting id")?, "Value": text(&value, "the value")? }))
+        })?)?;
+        settings.set("get", bridge("HebnixSettingGet", |id, _| Ok(serde_json::json!({ "Id": text(&id, "the setting id")? })))?)?;
+        hebnix.set("settings", settings)?;
     }
     #[cfg(not(feature = "lite"))]
     install_screen_api(lua, &hebnix)?;

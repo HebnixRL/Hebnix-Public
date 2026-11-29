@@ -105,6 +105,7 @@ mod swapper {
     pub use crate::patcher::swapper::*;
 }
 mod fonts;
+mod neko;
 mod theme;
 mod toast;
 mod tray;

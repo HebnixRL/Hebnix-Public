@@ -12,28 +12,19 @@
 //!  4. the biggest non-boilerplate file is the map, it goes through the
 //!     same import as a hand-picked map (see local_import.rs).
 
-use crate::i18n::{t, t_args};
+use crate::i18n::t;
 use std::io::Read;
 use std::path::{Path, PathBuf};
-use std::sync::{
-    Arc, Mutex,
-    atomic::{AtomicBool, Ordering},
-};
 use std::time::Duration;
 
-use eframe::egui;
 use serde::Deserialize;
 use serde_json::Value;
 
-use super::local_import::{ImportMeta, LocalMap, import_map, write_item_vdf};
 use super::steam_cdn;
 
 const STEAM_DETAILS_URL: &str =
     "https://api.steampowered.com/ISteamRemoteStorage/GetPublishedFileDetails/v1/";
-const STEAM_ITEM_URL: &str = "https://steamcommunity.com/sharedfiles/filedetails/?id=";
 const RL_APPID: &str = "252950";
-const MAX_IMAGE_BYTES: u64 = 8 * 1024 * 1024;
-const MAX_LOG_LINES: usize = 200;
 
 /// files the rocket league SDK bundles into every workshop map -- never the
 /// map itself, however big they are
@@ -196,14 +187,6 @@ pub fn find_bundled_preview(dir: &Path) -> Option<PathBuf> {
 
 // download
 
-struct Downloaded {
-    map_file: PathBuf,
-    preview: Option<PathBuf>,
-    details: WorkshopDetails,
-    /// what the map's own WorkshopItemInfo.json says, if the download had one
-    sidecar: Option<ItemInfo>,
-}
-
 /// the title/author/description from the WorkshopItemInfo.json the SDK puts
 /// in every workshop upload
 #[derive(Debug, Default, PartialEq, Eq)]
@@ -248,8 +231,6 @@ pub(super) fn read_item_info(dir: &Path) -> Option<ItemInfo> {
         .find_map(|(path, _)| parse_item_info(&std::fs::read_to_string(path).ok()?))
 }
 
-type Log<'a> = &'a (dyn Fn(&str) + Sync);
-
 pub(super) fn fetch_details(wid: &str) -> Result<WorkshopDetails, String> {
     let response = ureq::post(STEAM_DETAILS_URL)
         .timeout(Duration::from_secs(15))
@@ -265,104 +246,20 @@ pub(super) fn fetch_details(wid: &str) -> Result<WorkshopDetails, String> {
     parse_details(&reply, wid)
 }
 
-
-fn download_preview(url: &str, dest: &Path) -> bool {
-    if !url.starts_with("https://") {
-        return false;
-    }
-    let Ok(response) = ureq::get(url).timeout(Duration::from_secs(20)).call() else {
-        return false;
-    };
-    if !response.content_type().starts_with("image/") {
-        return false;
-    }
-    let mut bytes = Vec::new();
-    response
-        .into_reader()
-        .take(MAX_IMAGE_BYTES)
-        .read_to_end(&mut bytes)
-        .is_ok()
-        && std::fs::write(dest, bytes).is_ok()
-}
-
-
-fn download_item(wid: &str, work_dir: &Path, log: Log) -> Result<Downloaded, String> {
-    log(&t("download-item-looking-up-the-workshop-item-on"));
-    let details = fetch_details(wid)?;
-    log(&format!("Found \"{}\".", details.title));
-
-    log(&t("download-item-requesting-the-download-manifest"));
-    let item = steam_cdn::fetch_manifest(wid)?;
-
-    let out_dir = work_dir.join("content");
-    log(&t("download-item-downloading-the-map"));
-    let last_step = std::sync::atomic::AtomicU64::new(u64::MAX);
-    steam_cdn::download(&item, &out_dir, &|done, total| {
-        // one line per 10%, not one per chunk
-        let step = if total == 0 { 10 } else { done * 10 / total };
-        if last_step.swap(step, Ordering::Relaxed) != step {
-            log(&format!(
-                "{}% ({} of {})",
-                step * 10,
-                format_size(done),
-                format_size(total)
-            ));
-        }
-    })?;
-
-    let map_file = find_map_file(&out_dir).ok_or("The download had no map file in it.")?;
-    let preview = find_bundled_preview(&out_dir).or_else(|| {
-        let fetched = work_dir.join("preview.jpg");
-        download_preview(&details.preview_url, &fetched).then_some(fetched)
-    });
-    let sidecar = read_item_info(&out_dir);
-    Ok(Downloaded {
-        map_file,
-        preview,
-        details,
-        sidecar,
-    })
-}
-
-pub fn format_size(bytes: u64) -> String {
-    const MB: f64 = 1024.0 * 1024.0;
-    let mb = bytes as f64 / MB;
-    if mb >= 1024.0 {
-        format!("{:.1} GB", mb / 1024.0)
-    } else if mb >= 10.0 {
-        format!("{mb:.0} MB")
-    } else {
-        format!("{mb:.1} MB")
-    }
-}
-
 // search
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SearchSort {
     Popular,
-    Trending,
-    Recent,
 }
 
 impl SearchSort {
-    const ALL: [SearchSort; 3] = [SearchSort::Popular, SearchSort::Trending, SearchSort::Recent];
-
     fn api_value(self) -> &'static str {
         match self {
             SearchSort::Popular => "popular",
-            SearchSort::Trending => "trending",
-            SearchSort::Recent => "recent",
         }
     }
 
-    fn label(self) -> String {
-        match self {
-            SearchSort::Popular => t("steam-search-sort-popular"),
-            SearchSort::Trending => t("steam-search-sort-trending"),
-            SearchSort::Recent => t("steam-search-sort-recent"),
-        }
-    }
 }
 
 /// one search result from the workshop api
@@ -429,358 +326,6 @@ pub(super) fn search(query: &str, sort: SearchSort, cursor: Option<&str>) -> Res
         path.push_str(&format!("&cursor={}", encode(cursor)));
     }
     parse_search(&steam_cdn::api_get(&path)?)
-}
-
-// ui
-
-#[derive(Default)]
-struct Shared {
-    log: Vec<String>,
-    finished: Option<Result<LocalMap, String>>,
-    /// the finished map has been handed to the catalog
-    delivered: bool,
-    results: Vec<SearchItem>,
-    total: u64,
-    next_cursor: Option<String>,
-    search_error: Option<String>,
-}
-
-pub struct SteamDownloader {
-    input: String,
-    query: String,
-    sort: SearchSort,
-    /// a search has been run, so the results area is shown
-    searched: bool,
-    busy: Arc<AtomicBool>,
-    searching: Arc<AtomicBool>,
-    shared: Arc<Mutex<Shared>>,
-}
-
-impl Default for SteamDownloader {
-    fn default() -> Self {
-        Self {
-            input: String::new(),
-            query: String::new(),
-            sort: SearchSort::Popular,
-            searched: false,
-            busy: Arc::new(AtomicBool::new(false)),
-            searching: Arc::new(AtomicBool::new(false)),
-            shared: Arc::new(Mutex::new(Shared::default())),
-        }
-    }
-}
-
-impl SteamDownloader {
-    /// runs a search; with `more`, the next page is added to the results
-    fn search(&mut self, more: bool, ctx: &egui::Context) {
-        if self.searching.swap(true, Ordering::Relaxed) {
-            return;
-        }
-        self.searched = true;
-        let cursor = if more {
-            self.shared.lock().ok().and_then(|s| s.next_cursor.clone())
-        } else {
-            None
-        };
-        if let Ok(mut shared) = self.shared.lock() {
-            shared.search_error = None;
-            if !more {
-                shared.results.clear();
-                shared.total = 0;
-                shared.next_cursor = None;
-            }
-        }
-        let (query, sort) = (self.query.clone(), self.sort);
-        let searching = self.searching.clone();
-        let shared = self.shared.clone();
-        let repaint = ctx.clone();
-        std::thread::spawn(move || {
-            let page = search(&query, sort, cursor.as_deref());
-            if let Ok(mut shared) = shared.lock() {
-                match page {
-                    Ok(page) => {
-                        for item in page.items {
-                            if !shared.results.iter().any(|r| r.wid == item.wid) {
-                                shared.results.push(item);
-                            }
-                        }
-                        shared.total = page.total;
-                        shared.next_cursor = page.next_cursor;
-                    }
-                    Err(error) => shared.search_error = Some(error),
-                }
-            }
-            searching.store(false, Ordering::Relaxed);
-            repaint.request_repaint();
-        });
-    }
-
-    fn start(&self, wid: String, cache_dir: PathBuf, runtime_dir: PathBuf, ctx: &egui::Context) {
-        if self.busy.swap(true, Ordering::Relaxed) {
-            return;
-        }
-        if let Ok(mut shared) = self.shared.lock() {
-            shared.log.clear();
-            shared.finished = None;
-            shared.delivered = false;
-        }
-        let busy = self.busy.clone();
-        let shared = self.shared.clone();
-        let repaint = ctx.clone();
-        std::thread::spawn(move || {
-            let log = {
-                let shared = shared.clone();
-                let repaint = repaint.clone();
-                move |line: &str| {
-                    if let Ok(mut shared) = shared.lock() {
-                        shared.log.push(line.to_string());
-                        if shared.log.len() > MAX_LOG_LINES {
-                            shared.log.remove(0);
-                        }
-                    }
-                    repaint.request_repaint();
-                }
-            };
-            let work_dir = std::env::temp_dir().join(format!("hebnix_workshop_{wid}"));
-            let _ = std::fs::remove_dir_all(&work_dir);
-            let result = std::fs::create_dir_all(&work_dir)
-                .map_err(|e| e.to_string())
-                .and_then(|_| download_item(&wid, &work_dir, &log))
-                .and_then(|downloaded| {
-                    log(&t("start-saving-the-map-its-details-and"));
-                    let sidecar = downloaded.sidecar.as_ref();
-                    // the author's own name from the map's info file beats
-                    // steam's bare creator id
-                    let author = sidecar
-                        .map(|s| s.author.clone())
-                        .filter(|a| !a.trim().is_empty())
-                        .unwrap_or_else(|| {
-                            if downloaded.details.creator.is_empty() {
-                                String::new()
-                            } else {
-                                format!("Steam user {}", downloaded.details.creator)
-                            }
-                        });
-                    let description = if downloaded.details.description.is_empty() {
-                        sidecar.map(|s| s.description.clone()).unwrap_or_default()
-                    } else {
-                        downloaded.details.description.clone()
-                    };
-                    let map = import_map(
-                        &cache_dir,
-                        &runtime_dir,
-                        &downloaded.map_file,
-                        &ImportMeta {
-                            name: downloaded.details.title.clone(),
-                            author,
-                            description,
-                        },
-                        downloaded.preview.as_deref(),
-                    )?;
-                    // the details also go next to the map as a workshop .vdf
-                    write_item_vdf(&cache_dir, &map, &wid)?;
-                    Ok(map)
-                });
-            let _ = std::fs::remove_dir_all(&work_dir);
-            if let Ok(mut shared) = shared.lock() {
-                shared.finished = Some(result);
-            }
-            busy.store(false, Ordering::Relaxed);
-            repaint.request_repaint();
-        });
-    }
-
-    fn render_search(&mut self, ui: &mut egui::Ui, busy: bool, start_with: &mut Option<String>) {
-        let searching = self.searching.load(Ordering::Relaxed);
-        let mut run_search = false;
-        ui.horizontal_wrapped(|ui| {
-            let edit = ui.add(
-                egui::TextEdit::singleline(&mut self.query)
-                    .hint_text(t("steam-search-hint"))
-                    .desired_width(260.0)
-                    .char_limit(100),
-            );
-            if edit.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
-                run_search = true;
-            }
-            egui::ComboBox::from_id_salt("steam_search_sort")
-                .selected_text(self.sort.label())
-                .show_ui(ui, |ui| {
-                    for sort in SearchSort::ALL {
-                        if ui.selectable_value(&mut self.sort, sort, sort.label()).changed() {
-                            run_search = true;
-                        }
-                    }
-                });
-            if ui
-                .add_enabled(!searching, egui::Button::new(t("steam-search-button")))
-                .clicked()
-            {
-                run_search = true;
-            }
-            if searching {
-                ui.spinner();
-            }
-        });
-        if run_search {
-            self.search(false, ui.ctx());
-        }
-        if !self.searched {
-            return;
-        }
-
-        let mut load_more = false;
-        if let Ok(shared) = self.shared.lock() {
-            if let Some(error) = &shared.search_error {
-                ui.colored_label(egui::Color32::LIGHT_RED, error);
-            }
-            if shared.results.is_empty() && !searching && shared.search_error.is_none() {
-                ui.small(t("steam-search-no-results"));
-            }
-            if !shared.results.is_empty() {
-                ui.small(t_args(
-                    "steam-search-shown-of-total",
-                    &[
-                        ("shown", shared.results.len().to_string().into()),
-                        ("total", shared.total.max(shared.results.len() as u64).to_string().into()),
-                    ],
-                ));
-                egui::ScrollArea::vertical()
-                    .id_salt("steam_search_results")
-                    .max_height(300.0)
-                    .show(ui, |ui| crate::panel::followed(ui, |ui| {
-                        for item in &shared.results {
-                            ui.horizontal(|ui| {
-                                if ui
-                                    .add_enabled(!busy, egui::Button::new(t("render-download")))
-                                    .clicked()
-                                {
-                                    *start_with = Some(item.wid.clone());
-                                }
-                                ui.strong(&item.title);
-                                if item.file_size > 0 {
-                                    ui.small(format_size(item.file_size));
-                                }
-                                if item.subscriptions > 0 {
-                                    ui.small(t_args(
-                                        "steam-search-subscribers",
-                                        &[("count", item.subscriptions.to_string().into())],
-                                    ));
-                                }
-                                ui.hyperlink_to(
-                                    t("steam-search-steam-page"),
-                                    format!("{STEAM_ITEM_URL}{}", item.wid),
-                                );
-                            });
-                        }
-                        if shared.next_cursor.is_some()
-                            && ui
-                                .add_enabled(!searching, egui::Button::new(t("steam-search-more")))
-                                .clicked()
-                        {
-                            load_more = true;
-                        }
-                        crate::panel::follow_focus(ui);
-                    }));
-            }
-        }
-        if load_more {
-            self.search(true, ui.ctx());
-        }
-    }
-
-    /// draws the download section. returns the map once it has been
-    /// downloaded and imported.
-    pub fn render(
-        &mut self,
-        ui: &mut egui::Ui,
-        cache_dir: &Path,
-        runtime_dir: &Path,
-    ) -> Option<LocalMap> {
-        let busy = self.busy.load(Ordering::Relaxed);
-
-        ui.heading(t("render-download-from-the-steam-workshop"));
-        ui.separator();
-        ui.label(t("steam-download-intro"));
-        ui.add_space(6.0);
-
-        let mut start_with = None;
-        self.render_search(ui, busy, &mut start_with);
-        ui.add_space(6.0);
-
-        ui.horizontal(|ui| {
-            ui.label(t("render-workshop-link-or-id"));
-            ui.add(
-                egui::TextEdit::singleline(&mut self.input)
-                    .hint_text(t("render-https-steamcommunity-com-sharedfiles-fil"))
-                    .desired_width(360.0),
-            );
-        });
-        let wid = parse_workshop_id(&self.input);
-        ui.horizontal(|ui| {
-            if ui
-                .add_enabled(wid.is_some() && !busy, egui::Button::new(t("render-download-map")))
-                .clicked()
-            {
-                start_with = wid.clone();
-            }
-            if busy {
-                ui.spinner();
-            } else if wid.is_none() && !self.input.trim().is_empty() {
-                ui.small(t("render-that-doesn-t-look-like-a"));
-            }
-        });
-
-        let mut imported = None;
-        if let Ok(shared) = self.shared.lock() {
-            match &shared.finished {
-                Some(Ok(map)) => {
-                    ui.colored_label(
-                        egui::Color32::LIGHT_GREEN,
-                        t_args(
-                            "render-imported-map-find-it-under-browse",
-                            &[("map", map.name.to_string().into())],
-                        ),
-                    );
-                }
-                Some(Err(error)) => {
-                    ui.colored_label(egui::Color32::LIGHT_RED, error);
-                }
-                None => {}
-            }
-            if !shared.log.is_empty() {
-                egui::ScrollArea::vertical()
-                    .id_salt("steam_download_log")
-                    .max_height(140.0)
-                    .stick_to_bottom(true)
-                    .show(ui, |ui| crate::panel::followed(ui, |ui| {
-                        for line in &shared.log {
-                            ui.small(line);
-                        }
-                    }));
-            }
-        }
-        // hand a finished map over exactly once
-        if !busy {
-            if let Ok(mut shared) = self.shared.lock() {
-                if !shared.delivered {
-                    if let Some(Ok(map)) = &shared.finished {
-                        imported = Some(map.clone());
-                        shared.delivered = true;
-                    }
-                }
-            }
-        }
-        if let Some(wid) = start_with {
-            self.start(
-                wid,
-                cache_dir.to_path_buf(),
-                runtime_dir.to_path_buf(),
-                ui.ctx(),
-            );
-        }
-        imported
-    }
 }
 
 #[cfg(test)]
@@ -937,31 +482,5 @@ mod tests {
         assert!(parse_search(&json!({})).is_err());
         let last = parse_search(&json!({"items": [], "next_cursor": ""})).unwrap();
         assert_eq!(last.next_cursor, None);
-    }
-
-    #[test]
-    fn sizes_read_naturally() {
-        assert_eq!(format_size(59_224_775), "56 MB");
-        assert_eq!(format_size(3 * 1024 * 1024 / 2), "1.5 MB");
-        assert_eq!(format_size(5 * 1024 * 1024 * 1024 / 2), "2.5 GB");
-    }
-
-    /// the whole search + download path against a real workshop api and
-    /// steam's CDN. run with
-    /// `HEBNIX_WORKSHOP_API_URL=http://127.0.0.1:8798 HEBNIX_TEST_WID=1759763738
-    /// cargo test -p hebnix-app --bin hebnix -- --ignored downloads_a_map_end_to_end`
-    #[test]
-    #[ignore = "needs a workshop api and network access"]
-    fn downloads_a_map_end_to_end() {
-        let wid = std::env::var("HEBNIX_TEST_WID").expect("set HEBNIX_TEST_WID");
-        let page = search("speed jump", SearchSort::Popular, None).unwrap();
-        assert!(!page.items.is_empty());
-        let dir = temp_dir("end_to_end");
-        let log = |line: &str| eprintln!("{line}");
-        let downloaded = download_item(&wid, &dir, &log).unwrap();
-        let size = std::fs::metadata(&downloaded.map_file).unwrap().len();
-        eprintln!("map {} ({size} bytes)", downloaded.map_file.display());
-        assert!(size > 0);
-        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -222,12 +222,18 @@ impl PluginManager {
 
             let disc = discover_plugins(&self.plugin_dir)
                 .into_iter()
-                .find(|d| d.slug == slug && d.error.is_none());
-            let Some(disc) = disc else {
-                self.log(format!("[Console] Cannot find plugin file for '{slug}'"));
-                self.plugins[idx].enabled = false;
-                config.plugins.insert(slug.to_string(), false);
-                return false;
+                .find(|d| d.slug == slug);
+            let disc = match disc {
+                Some(disc) if disc.error.is_none() => disc,
+                other => {
+                    // e.g. the Extended Plugin API in Lite: say why, not just that it failed
+                    let error = other.and_then(|d| d.error);
+                    self.log(format!("[Console] Cannot enable '{slug}': {}", error.as_deref().unwrap_or("plugin file not found")));
+                    self.plugins[idx].enabled = false;
+                    self.plugins[idx].load_error = error;
+                    config.plugins.insert(slug.to_string(), false);
+                    return false;
+                }
             };
 
             self.plugins[idx].manifest = disc.manifest.clone();

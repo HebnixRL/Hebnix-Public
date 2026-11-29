@@ -22,7 +22,6 @@ use crate::multiplayer_lan::{
     PeerOffer, SlotMap, TailcatSidecarHandle, TransferProgress, ensure_sidecar_rule,
     fetch_map_file, is_local_map_id, redact, valid_map_id,
 };
-mod archive;
 mod banner_image;
 #[cfg(windows)]
 mod web;
@@ -40,12 +39,10 @@ mod local_import;
 mod steam_catalog;
 mod steam_cdn;
 mod steam_download;
-use archive::ArchiveBrowser;
 use background_changer::BackgroundChangerState;
 use hosted::{HOSTING_SLOT, HostedMap};
 use ingame_menu::InGameMenuState;
 use menu_map::MenuMapState;
-use steam_download::SteamDownloader;
 pub use steam_catalog::SteamPage;
 
 /// common Workshop multiplayer problems (VPNs/proxies, firewalls) and fixes
@@ -1023,8 +1020,6 @@ pub struct WorkshopState {
     join_mismatch_dismissed: Option<hebnix_sdk::log::JoinMismatch>,
     import_wizard: ImportWizard,
     #[allow(dead_code)]
-    steam_downloader: SteamDownloader,
-    archive_browser: ArchiveBrowser,
     multiplayer: MultiplayerState,
     /// workshop results paging: the cursor for the next page, the search it
     /// belongs to and the ids of the results so far, in Steam's order
@@ -1121,8 +1116,6 @@ impl WorkshopState {
             fetch_queue: Vec::new(),
             join_mismatch_dismissed: None,
             import_wizard: ImportWizard::default(),
-            steam_downloader: SteamDownloader::default(),
-            archive_browser: ArchiveBrowser::default(),
             multiplayer,
             steam_cursor: None,
             steam_total: 0,
@@ -1645,22 +1638,6 @@ impl WorkshopState {
                             self.add_local_map(map);
                         }
                     });
-                    ui.add_space(8.0);
-                    crate::i18n::layout::bordered_panel(ui, |ui| {
-                        if let Some(map) = self.steam_downloader.render(
-                            ui, &self.manager.cache_dir, &self.manager.runtime_dir,
-                        ) {
-                            self.add_local_map(map);
-                        }
-                    });
-                    ui.add_space(8.0);
-                    crate::i18n::layout::bordered_panel(ui, |ui| {
-                        if let Some(map) = self.archive_browser.render(
-                            ui, &self.manager.cache_dir, &self.manager.runtime_dir,
-                        ) {
-                            self.add_local_map(map);
-                        }
-                    });
                 });
             return;
         }
@@ -1754,7 +1731,6 @@ impl WorkshopState {
             ui.menu_button("?", |ui| {
                 ui.set_max_width(280.0);
                 ui.label(t("render-can-t-find-the-map-you"));
-                ui.label(t("workshop-help-archive"));
             })
             .response
             .on_hover_text(t("render-can-t-find-a-map"));

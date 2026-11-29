@@ -156,7 +156,7 @@ pub fn watch_ticks() {
                 .and_then(|l| fs::metadata(l).ok())
                 .map_or(0, |m| m.len());
             loop {
-                std::thread::sleep(Duration::from_secs(2));
+                std::thread::sleep(Duration::from_millis(250));
                 let Some(log) = &log else { continue };
                 let Ok(len) = fs::metadata(log).map(|m| m.len()) else {
                     continue;

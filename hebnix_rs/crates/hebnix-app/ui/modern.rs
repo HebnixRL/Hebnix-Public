@@ -197,6 +197,8 @@ pub(crate) enum AboutLink {
     Rlyvision,
     Noxygalaxy,
     Foxynoxy,
+    Neko,
+    Oneko,
 }
 
 impl AboutLink {
@@ -209,6 +211,8 @@ impl AboutLink {
             Self::Rlyvision => "https://github.com/rlyvision",
             Self::Noxygalaxy => "https://github.com/noxygalaxy",
             Self::Foxynoxy => "https://github.com/F0xyN0xy",
+            Self::Neko => "https://en.wikipedia.org/wiki/Neko_(software)",
+            Self::Oneko => "https://github.com/adryd325/oneko.js",
         }
     }
 }

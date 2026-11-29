@@ -8,6 +8,9 @@
 //! before each of those functions returns, which the game writes to Launch.log
 //! as a `ScriptLog:` line. `watch` follows the log and appends each message to
 //! chat.jsonl in Hebnix's folder, one JSON object per line, for plugins to read.
+//! With live cosmetics, the Game Mods hook (`live_body`) sends each message as a
+//! Stats API event instead, `{"Event":"HebnixChat","Data":{"player":..,"message":..}}`,
+//! since Launch.log is written in bursts and its lines can come minutes late.
 //! The functions are relocated, so Hebnix keeps their original payloads in
 //! Backups/ChatExport and puts them back to restore. Colours rebuilds TAGame.upk
 //! from a pristine copy and calls `reapply`.
@@ -134,12 +137,37 @@ pub fn apply(upk: &mut UpkPackage) -> Result<(), String> {
     }
     Ok(())
 }
-pub(super) fn live_bodies(upk: &UpkPackage) -> Result<Vec<(&'static str, Script)>, String> {
+/// The log call of each target, as `apply` adds it.
+fn log_bodies(upk: &UpkPackage) -> Result<Vec<(&'static str, Script)>, String> {
     TARGETS.iter().map(|target| Ok((target.function, statement(target.read,
         object(upk, target.message)?, object(upk, MESSAGE_STRUCT)?, object(upk, PLAYER_NAME)?, object(upk, MESSAGE)?)))) .collect()
 }
+
+/// The functions the live hook goes in.
+pub(super) const LIVE_TARGETS: [&str; 2] = [TARGETS[0].function, TARGETS[1].function];
+
+/// The live hook of `function` at `base`: `if (exporter != None) exporter.SendDataToSockets(
+/// {"Event":"HebnixChat","Data":{"player":<name>,"message":<text>}})`. With the Stats API
+/// off there is no exporter, and Hebnix wouldn't hear it anyway.
+pub(super) fn live_body(upk: &UpkPackage, function: &str, base: usize) -> Result<Script, String> {
+    use super::chat_test::{exporter, json_string, send_event_from, stats_event};
+    let target = TARGETS.iter().find(|t| t.function == function).ok_or("Unknown chat function")?;
+    let read = |field: &str| -> Result<Script, String> {
+        let mut s = Script::new();
+        member(&mut s, object(upk, field)?, object(upk, MESSAGE_STRUCT)?, target.read, object(upk, target.message)?);
+        Ok(s)
+    };
+    let text = |value: &str| { let mut s = Script::new(); self::text(&mut s, value); s };
+    let json = stats_event("HebnixChat", vec![text("\"player\":"), json_string(read(PLAYER_NAME)?), text(",\"message\":"), json_string(read(MESSAGE)?)]);
+    let send = send_event_from(upk, json)?;
+    let present = super::workshop_host::native(0xce, &[exporter(upk)?, Script::from_parts(vec![0x2a], 0)]);
+    let mut out = super::workshop_host::jump(base + 3 + present.mem_size() + send.mem_size(), &present)?;
+    out.append(&send);
+    Ok(out)
+}
+
 pub(super) fn normalize_for_live(upk: &mut UpkPackage) -> Result<(), String> {
-    for (path, statement) in live_bodies(upk)? {
+    for (path, statement) in log_bodies(upk)? {
         let index = upk.find_object(path).ok_or("Chat function missing")? as usize - 1;
         let mut script = Script::of_function(&payload(upk, index))?;
         let suffix = [statement.bytes(), &END].concat();
@@ -408,12 +436,28 @@ fn json_lines(chunk: &str, time: u64) -> Vec<String> {
         .filter_map(|line| line.split_once("] ScriptLog: ").map(|(_, rest)| rest))
         .filter_map(|rest| rest.strip_prefix(MARKER))
         .filter_map(|rest| rest.split_once('\t'))
-        .map(|(player, message)| match quick_chat(message.trim()) {
-            // `quick` keeps the id, `message` is what a player would read
-            Some(text) => serde_json::json!({ "time": time, "player": player, "message": text, "quick": message.trim() }),
-            None => serde_json::json!({ "time": time, "player": player, "message": message }),
-        }.to_string())
+        .map(|(player, message)| entry(time, player, message))
         .collect()
+}
+
+/// One chat.jsonl line.
+fn entry(time: u64, player: &str, message: &str) -> String {
+    match quick_chat(message.trim()) {
+        // `quick` keeps the id, `message` is what a player would read
+        Some(text) => serde_json::json!({ "time": time, "player": player, "message": text, "quick": message.trim() }),
+        None => serde_json::json!({ "time": time, "player": player, "message": message }),
+    }.to_string()
+}
+
+/// Append a HebnixChat Stats API event (see `live_body`) to `output_path`.
+pub fn record(data: &serde_json::Value) {
+    let field = |key: &str| data.get(key).and_then(|v| v.as_str()).unwrap_or_default();
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs());
+    let path = output_path();
+    let _ = std::fs::create_dir_all(path.parent().unwrap_or(Path::new(".")));
+    if let Ok(mut out) = std::fs::OpenOptions::new().create(true).append(true).open(path) {
+        let _ = writeln!(out, "{}", entry(now, field("player"), field("message")));
+    }
 }
 
 /// Follow Launch.log and append the chat to `output_path`. Safe to call more

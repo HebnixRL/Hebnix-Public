@@ -152,7 +152,9 @@ pub fn start(root: &str) {
         ("bots-freeplay", "BotsFreeplay/state.json"), ("chat-export", "ChatExport/state.json"),
         ("lan-commands", "LanCommands/state.json"), ("chat-paste", "ChatPaste/vanilla.swf"), ("instant-suite", "InstantSuite.enabled"),
         ("chat-test", "ChatTest.enabled")] {
-        settings.game_mods.entry(id.into()).or_insert_with(|| backups.join(marker).is_file());
+        // plugins lean on these two, so they start on
+        let default_on = matches!(id, "chat-export" | "chat-test");
+        settings.game_mods.entry(id.into()).or_insert_with(|| default_on || backups.join(marker).is_file());
     }
     let cfg = crate::config::Config::load(&crate::config::base_dir());
     super::apply_game_options(&mut settings, &cfg.game_mods);
@@ -474,6 +476,11 @@ fn reconcile(cooked: &Path, install: bool, owner: u32) -> Result<(), String> {
         }).collect::<Result<Vec<_>, String>>()?;
         generated.extend(scoreboard);
         generated.extend(mods);
+        // a hook this build no longer makes goes back to the game's own code
+        for f in r.functions.iter_mut().filter(|f| f.after != f.before && !generated.iter().any(|(path, ..)| *path == f.path)) {
+            let before = f.before.clone();
+            f.older.push(std::mem::replace(&mut f.after, before));
+        }
         for (path, before, after) in generated {
             if let Some(f) = r.functions.iter_mut().find(|f| f.path == path) {
                 if f.after != after { f.older.push(std::mem::replace(&mut f.after, after)); }

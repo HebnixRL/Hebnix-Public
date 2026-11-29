@@ -502,6 +502,7 @@ impl State {
             "current": active.as_ref().and_then(|id| self.web_images.get(id)), "rows": rows,
             "update": self.enabled && self.needs_update, "retry": self.enabled && !self.needs_update && !busy && self.runtime.is_none(),
             "status": self.status, "error": self.error,
+            "awaiting": self.awaiting_upload().filter(|_| !busy),
         })
     }
 
@@ -711,13 +712,13 @@ impl State {
                             egui::pos2(rect.left() + 4.0, rect.bottom() - 26.0),
                             egui::pos2(rect.right() - 4.0, rect.bottom() - 4.0),
                         );
-                        let label = if active.as_ref() == Some(id) {
-                            Some(("IN USE", egui::Color32::from_black_alpha(190)))
-                        } else if !busy && self.owner.is_some() && (is_waiting || response.hovered()) {
-                            Some(("CLICK TO UPLOAD", ui.visuals().selection.bg_fill))
+                        let response = if !busy && self.owner.is_some() && active.as_ref() != Some(id) {
+                            response.on_hover_text("Upload picture")
                         } else {
-                            None
+                            response
                         };
+                        // the notice above says to click it, so the picture stays uncovered
+                        let label = (active.as_ref() == Some(id)).then(|| ("IN USE", egui::Color32::from_black_alpha(190)));
                         if let Some((text, fill)) = label {
                             ui.painter().rect_filled(bar, 4.0, fill);
                             ui.painter().text(

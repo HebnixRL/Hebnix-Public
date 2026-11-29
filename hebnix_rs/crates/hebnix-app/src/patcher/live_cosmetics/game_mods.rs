@@ -5,7 +5,35 @@ use crate::patcher::{actions, bots_freeplay, celebration, chat_export, dispatche
 use std::path::Path;
 type R<T> = Result<T, String>;
 pub const TARGETS: &[&str] = &["PlayerController_TA.NetClientInputRate", "PlayerInput_TA.GetDefaultActions",
-    "HUDBase_TA.AddChatMessage", "GFxData_TextModerationManager_TA.HandleMessageReceived", "TextChatActor_TA.ServerSendMessageToPlayers"];
+    "HUDBase_TA.AddChatMessage", "GFxData_TextModerationManager_TA.HandleMessageReceived", "TextChatActor_TA.ServerSendMessageToPlayers",
+    "Car_TA.OnSuperSonicChanged", "Car_TA.OnGroundChanged"];
+/// Car events for plugins, sent as Stats API events before each function returns:
+/// the event, a bool property of the car that must be true first, and one to report as "on".
+/// No HitWorld: the game never calls ApplyHitWallAdjustmentForces for a car hitting
+/// a wall, and nothing else in script sees it.
+const CAR_EVENTS: [(&str, &str, Option<&str>, Option<&str>); 2] = [
+    ("Car_TA.OnSuperSonicChanged", "Supersonic", None, Some("Vehicle_TA.bSupersonic")),
+    ("Car_TA.OnGroundChanged", "Landed", Some("Vehicle_TA.bOnGround"), None),
+];
+/// `[if (<only>)] if (Controller != None) if (Controller.IsLocalPlayerController()) if (Chat Functions on)
+/// if (exporter != None) exporter.SendDataToSockets(..)`: every car runs these, so only yours
+/// reports, remote cars have no Controller, and with the Stats API off there is no exporter.
+fn car_event(p: &UpkPackage, base: usize, name: &str, only: Option<&str>, report: Option<&str>) -> R<Script> {
+    use crate::patcher::chat_test::{exporter, send_event_from, stats_event};
+    let self_bool = |path: &str| -> R<Script> { let mut s = raw(&[0x2d]); s.append(&var(p, 0x01, path)?); Ok(s) };
+    let data = report.map(|path| Ok::<_, String>(vec![text("\"on\":"), choice(self_bool(path)?, text("true"), text("false"))?]))
+        .transpose()?.unwrap_or_default();
+    let mut body = send_event_from(p, stats_event(name, data))?;
+    let controller = var(p, 0x01, "Engine.Pawn.Controller")?;
+    let local = context(p, controller.clone(), virtual_call(p, "IsLocalPlayerController", &[])?, Some("Engine.Controller.IsLocalPlayerController.ReturnValue"))?;
+    // cheapest first: physics runs these for every car, and the flag read is a long chain
+    let mut conditions = only.map(self_bool).transpose()?.into_iter().collect::<Vec<_>>();
+    conditions.extend([native(0xce, &[controller, raw(&[0x2a])]), local, flag(p, "mods.chat-test")?, native(0xce, &[exporter(p)?, raw(&[0x2a])])]);
+    // innermost first; each guard starts where the conditions before it end
+    let starts: Vec<usize> = conditions.iter().scan(base, |at, c| { let start = *at; *at += 3 + c.mem_size(); Some(start) }).collect();
+    for (condition, start) in conditions.into_iter().zip(starts).rev() { body = guard(start, condition, body)?; }
+    Ok(body)
+}
 fn bytes(p: &UpkPackage, path: &str) -> R<(usize, Vec<u8>)> {
     let index = p.find_object(path).filter(|i| *i > 0).ok_or_else(|| format!("Missing {path}"))? as usize - 1;
     let e = &p.exports[index]; Ok((index, p.image[e.serial_offset..e.serial_offset + e.serial_size].to_vec()))
@@ -84,11 +112,12 @@ pub fn prepare(p: &mut UpkPackage, backups: &Path) -> R<Vec<(String, Vec<u8>, Ve
     }
     script.raw(&[0x04, 0x0b, 0x4c]);
     compiled.push((TARGETS[0].into(), before.clone(), function_payload(&before, &script)?));
-    for (path, statement) in chat_export::live_bodies(p)? {
+    for path in chat_export::LIVE_TARGETS {
         let (_, before) = bytes(p, path)?;
         let mut script = Script::of_function(&before)?;
         if !script.bytes().ends_with(&[0x04, 0x0b, 0x4c]) { return Err("Unexpected chat function ending".into()); }
-        let body = guard(script.mem_size() - 3, flag(p, "mods.chat-export")?, statement)?;
+        let (base, enabled) = (script.mem_size() - 3, flag(p, "mods.chat-export")?);
+        let body = guard(base, enabled.clone(), chat_export::live_body(p, path, base + 3 + enabled.mem_size())?)?;
         script.insert_before_tail(3, &body);
         compiled.push((path.into(), before.clone(), function_payload(&before, &script)?));
     }
@@ -99,5 +128,38 @@ pub fn prepare(p: &mut UpkPackage, backups: &Path) -> R<Vec<(String, Vec<u8>, Ve
     let body = lan_commands::live_body(p, base + 3 + enabled.mem_size())?;
     script.insert_before_tail(3, &guard(base, enabled, body)?);
     compiled.push((path.into(), before.clone(), function_payload(&before, &script)?));
+    for (path, name, only, report) in CAR_EVENTS {
+        let (_, before) = bytes(p, path)?;
+        let mut script = Script::of_function(&before)?;
+        if !script.bytes().ends_with(&[0x04, 0x0b, 0x4c]) { return Err(format!("Unexpected {path} ending")); }
+        let body = car_event(p, script.mem_size() - 3, name, only, report)?;
+        script.insert_before_tail(3, &body);
+        compiled.push((path.into(), before.clone(), function_payload(&before, &script)?));
+    }
     Ok(compiled)
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The car hooks build on the real package and decompile; set HEBNIX_UPK_TEST_OUT to keep the copy.
+    #[test]
+    #[ignore = "requires HEBNIX_UPK_TEST_SOURCE pointing to TAGame.upk"]
+    fn car_events_on_real_package() {
+        let source = std::env::var_os("HEBNIX_UPK_TEST_SOURCE").unwrap();
+        let mut p = UpkPackage::load(Path::new(&source)).unwrap();
+        let backups = std::env::temp_dir().join("hebnix_game_mods_test");
+        let compiled = prepare(&mut p, &backups).unwrap();
+        for path in CAR_EVENTS.iter().map(|(path, ..)| *path).chain(chat_export::LIVE_TARGETS) {
+            let (_, _, after) = compiled.iter().find(|(name, _, _)| name == path).unwrap();
+            let (index, _) = bytes(&p, path).unwrap();
+            p.replace_export_payload(index, after).unwrap();
+            assert!(after.windows(9).any(|w| w == b"{\"Event\":"), "{path}");
+        }
+        let packed = p.repacked_fast().unwrap();
+        UpkPackage::from_bytes(packed.clone()).unwrap();
+        if let Some(out) = std::env::var_os("HEBNIX_UPK_TEST_OUT") {
+            std::fs::write(out, packed).unwrap();
+        }
+    }
 }
