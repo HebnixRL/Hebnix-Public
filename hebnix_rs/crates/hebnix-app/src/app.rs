@@ -3320,7 +3320,12 @@ impl HebnixApp {
                             // marker with Steam's active patch state (and vice versa).
                             self.reload_game_patcher_state(&root);
                         }
+                        let folder_was_unknown = !std::path::Path::new(&self.config.settings.rl_path).join("TAGame/CookedPCConsole").is_dir();
                         self.auto_resolve_paths(&root);
+                        // live patching starts below once the game closes
+                        if folder_was_unknown && rl_open {
+                            crate::patcher::live_cosmetics::unavailable("Found Rocket League. Close it to install live features.");
+                        }
                         if rl_open && (!self.last_rl_open || platform_changed) {
                             self.workshop.manager.reload_install_state(&root);
                         }
@@ -7251,6 +7256,33 @@ impl HebnixApp {
             self.plugin_delete_prompt = None;
         }
     }
+    fn render_patch_error_prompt(&mut self, ctx: &egui::Context) {
+        let Some(error) = self.console.patch_error.clone() else {
+            return;
+        };
+        let (mut guide, mut close) = (false, false);
+        egui::Window::new("Hebnix")
+            .id(egui::Id::new("patch-error-prompt"))
+            .collapsible(false)
+            .resizable(false)
+            .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
+            .show(ctx, |ui| {
+                ui.set_max_width(420.0);
+                ui.label(&error.text);
+                ui.add_space(8.0);
+                ui.horizontal(|ui| {
+                    guide = error.fixable && ui.button("How to fix / Troubleshooting guide").clicked();
+                    close = ui.button(t("btn-ok")).clicked();
+                });
+            });
+        if guide {
+            home::open_troubleshooting();
+        }
+        if guide || close {
+            self.console.patch_error = None;
+        }
+    }
+
     fn render_item_action_prompt(&mut self, ctx: &egui::Context) {
         if !self.item_action_prompt_open {
             return;
@@ -8993,6 +9025,7 @@ impl eframe::App for HebnixApp {
                 self.render_item_clear_prompt(ctx);
                 self.render_admin_prompt(ctx);
                 self.render_item_action_prompt(ctx);
+                self.render_patch_error_prompt(ctx);
                 self.render_plugin_delete_prompt(ctx);
                 self.render_spoofer_certificate_prompt(ctx);
                 self.render_statsapi_notice(ctx);

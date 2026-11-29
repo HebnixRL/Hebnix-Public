@@ -1,6 +1,6 @@
 use crate::{
     i18n::{format, layout::bordered_panel, t, t_args},
-    profile_pictures::{accounts, download_profile_avatar},
+    profile_pictures::{accounts, download_profile_avatar, uploaded_avatar_url},
     ui::browser,
 };
 use crossbeam_channel::{Receiver, TryRecvError, bounded};
@@ -416,7 +416,12 @@ impl Tracker {
                     .and_then(|mut profile| match profile.error.take() {
                         Some(error) => Err(error),
                         None => {
-                            let avatar = profile_avatar(profile.avatar_url.as_deref());
+                            let avatar = match profile_avatar(profile.avatar_url.as_deref()) {
+                                // Epic profiles have no avatar; the player's own upload is elsewhere
+                                Ok(None) if account.platform == "epic" => uploaded_avatar_url(&account.id)
+                                    .and_then(|url| profile_avatar(url.as_deref())),
+                                other => other,
+                            };
                             Ok((profile, avatar))
                         }
                     });

@@ -98,7 +98,7 @@ impl HomeState {
     }
 }
 
-const TROUBLESHOOTING_URL: &str = "https://github.com/HebnixRL/Hebnix-Public/blob/main/docs/troubleshooting.md";
+pub(super) const TROUBLESHOOTING_URL: &str = "https://github.com/HebnixRL/Hebnix-Public/blob/main/docs/troubleshooting.md";
 
 /// Up up down down left right left right B A shows the troubleshooting button
 /// without an error, for testing it.
@@ -122,13 +122,24 @@ fn konami(ctx: &egui::Context) -> bool {
     unlocked
 }
 
+pub(super) fn open_troubleshooting() {
+    if let Err(error) = open::that(TROUBLESHOOTING_URL) {
+        tracing::warn!(%error, "could not open the troubleshooting guide");
+    }
+}
+
+/// Until Rocket League runs once, Hebnix may not know where it is installed.
+fn game_folder_unknown(rl_path: &str) -> bool {
+    !std::path::Path::new(rl_path).join("TAGame/CookedPCConsole").is_dir()
+}
+
+const OPEN_RL_NOTICE: &str = "Please open Rocket League while Hebnix is running";
+
 fn troubleshooting_button(ui: &mut egui::Ui) {
     let button = egui::Button::new(egui::RichText::new("How to fix / Troubleshooting guide").color(egui::Color32::WHITE))
         .fill(egui::Color32::from_rgb(170, 50, 50));
     if ui.add(button).on_hover_text(TROUBLESHOOTING_URL).clicked() {
-        if let Err(error) = open::that(TROUBLESHOOTING_URL) {
-            tracing::warn!(%error, "could not open the troubleshooting guide");
-        }
+        open_troubleshooting();
     }
 }
 
@@ -515,7 +526,10 @@ impl HebnixApp {
             });
         });
         let test = konami(ui.ctx());
-        if test || live["colour"] == "danger" {
+        if game_folder_unknown(&self.config.settings.rl_path) {
+            ui.add_space(8.0);
+            ui.label(egui::RichText::new(OPEN_RL_NOTICE).size(15.0).strong().color(egui::Color32::LIGHT_RED));
+        } else if test || live["label"] == "Error" {
             ui.add_space(8.0);
             troubleshooting_button(ui);
         }
@@ -616,7 +630,10 @@ impl HebnixApp {
                 });
                 ui.add_space(8.0);
                 let test = konami(ui.ctx());
-                if test || crate::patcher::live_cosmetics::status_snapshot()["colour"] == "danger" {
+                if game_folder_unknown(&self.config.settings.rl_path) {
+                    ui.colored_label(egui::Color32::LIGHT_RED, egui::RichText::new(OPEN_RL_NOTICE).strong());
+                    ui.add_space(8.0);
+                } else if test || crate::patcher::live_cosmetics::status_snapshot()["label"] == "Error" {
                     troubleshooting_button(ui);
                     ui.add_space(8.0);
                 }

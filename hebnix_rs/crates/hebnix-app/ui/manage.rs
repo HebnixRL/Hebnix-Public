@@ -6276,14 +6276,15 @@ impl HebnixApp {
                     });
                     if let Some(preview_rows) = plan["preview"]["rows"].as_array() {
                         ui.label(egui::RichText::new(val_str(&plan["preview"]["name"])).strong());
-                        egui::Grid::new("import_plan").striped(true).show(ui, |ui| {
+                        // long "Also changes" lists wrap instead of widening the modal off screen
+                        egui::Grid::new("import_plan").striped(true).max_col_width(ui.available_width() * 0.4).show(ui, |ui| {
                             for heading in labels["plan"].as_array().into_iter().flatten() {
                                 ui.label(egui::RichText::new(val_str(heading)).strong());
                             }
                             ui.end_row();
                             for cells in preview_rows {
                                 for cell in cells.as_array().into_iter().flatten() {
-                                    ui.label(val_str(cell));
+                                    ui.add(egui::Label::new(val_str(cell)).wrap());
                                 }
                                 ui.end_row();
                             }

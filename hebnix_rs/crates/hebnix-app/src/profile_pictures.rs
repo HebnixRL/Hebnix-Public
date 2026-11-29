@@ -2,7 +2,7 @@
 pub(crate) mod accounts;
 mod gallery;
 mod service;
-pub(crate) use service::download_profile_avatar;
+pub(crate) use service::{download_profile_avatar, uploaded_avatar_url};
 use eframe::egui;
 use serde::{Deserialize, Serialize};
 use std::{

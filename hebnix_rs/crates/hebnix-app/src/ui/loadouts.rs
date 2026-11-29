@@ -1089,7 +1089,7 @@ fn colour_picker(ui: &mut egui::Ui, label: &str, selected: &mut u8, colours: &[[
 
 fn show_plan(ui: &mut egui::Ui, plan: &Plan, names: &[String]) {
     ui.strong(&plan.name);
-    egui::Grid::new("bakkes-plan").striped(true).show(ui, |ui| {
+    egui::Grid::new("bakkes-plan").striped(true).max_col_width(ui.available_width() * 0.4).show(ui, |ui| {
         for heading in [
             "loadouts-bakkes-col-slot",
             "loadouts-bakkes-col-others",
@@ -1110,7 +1110,7 @@ fn show_plan(ui: &mut egui::Ui, plan: &Plan, names: &[String]) {
                     ui.label(&row.you);
                 }
             }
-            ui.label(row.affects.join(", "));
+            ui.add(egui::Label::new(row.affects.join(", ")).wrap());
             ui.end_row();
         }
     });

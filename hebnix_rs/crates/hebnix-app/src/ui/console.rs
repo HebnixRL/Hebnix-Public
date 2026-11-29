@@ -40,6 +40,36 @@ pub struct ConsoleState {
     last_input: String,
     stick_to_bottom: bool,
     utc_offset: time::UtcOffset,
+    /// The last patch failure written here, shown as a popup until dismissed.
+    pub patch_error: Option<PatchError>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct PatchError {
+    pub text: String,
+    /// false when no reinstall fixes it, so the troubleshooting guide is no help
+    pub fixable: bool,
+}
+
+const PATCH_TAGS: [&str; 24] = [
+    "Swapper", "Patcher", "Decals", "Cars", "Boost", "Ball", "Colours", "Items", "Recovery",
+    "Speed", "Titles", "Recolour", "Map Swap", "Live Game Mods", "Live Cosmetics", "Game Mods",
+    "Fonts", "Profile Pictures", "Chat Paste", "LAN chat commands", "Workshop Menu", "Presets",
+    "Anthems", "Goal Explosion",
+];
+
+/// A patch failure from a console line, by its tag and wording.
+/// shortcut: matches log text, so a reworded error line stops showing the popup; move
+/// to a typed error message if that gets in the way.
+pub fn patch_error(line: &str) -> Option<PatchError> {
+    let (tag, rest) = line.strip_prefix('[')?.split_once("] ")?;
+    if !PATCH_TAGS.contains(&tag) || !(rest.contains("Error") || rest.contains("failed")) {
+        return None;
+    }
+    if rest.contains("no editable local colour parameters") || rest.contains("Recolouring shared paint assets is not supported") {
+        return Some(PatchError { text: "Failed - Colors are not supported for this item".into(), fixable: false });
+    }
+    Some(PatchError { text: format!("Failed - {rest}"), fixable: true })
 }
 
 const BASE_COMMANDS: [&str; 11] = [
@@ -103,6 +133,7 @@ impl Default for ConsoleState {
             last_input: String::new(),
             stick_to_bottom: true,
             utc_offset,
+            patch_error: None,
         }
     }
 }
@@ -113,6 +144,9 @@ impl ConsoleState {
         for line in message.into().lines() {
             // Mirror every console line into hebnix.log for post-mortems.
             tracing::info!(target: "console", "{line}");
+            if let Some(error) = patch_error(line) {
+                self.patch_error = Some(error);
+            }
             self.lines.push(ConsoleLine {
                 time: time.clone(),
                 text: line.to_string(),
@@ -389,5 +423,21 @@ impl ConsoleState {
         }
 
         submitted
+    }
+}
+
+#[cfg(test)]
+mod patch_error_tests {
+    use super::patch_error;
+
+    #[test]
+    fn spots_patch_failures() {
+        let colour = patch_error("[Swapper] Error: This item has no editable local colour parameters. Its colours may be fixed in textures or controlled by the game. No change was installed.").unwrap();
+        assert_eq!(colour.text, "Failed - Colors are not supported for this item");
+        assert!(!colour.fixable);
+        let broken = patch_error("[Decals] Apply failed: Backups are stale").unwrap();
+        assert!(broken.fixable && broken.text.ends_with("Apply failed: Backups are stale"));
+        assert_eq!(patch_error("[Console] Error: Unable to locate plugin 'x'."), None);
+        assert_eq!(patch_error("[Swapper] Alpha Boost -> Purple"), None);
     }
 }

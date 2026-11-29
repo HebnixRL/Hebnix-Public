@@ -252,6 +252,14 @@ impl HebnixApp {
                 ],
             ));
         }
+        if let Some(error) = &self.console.patch_error {
+            let mut buttons = Vec::new();
+            if error.fixable {
+                buttons.push(("primary", "How to fix / Troubleshooting guide".to_string(), true));
+            }
+            buttons.push(ok());
+            return Some(prompt("patch-error", "Hebnix".into(), vec![error.text.clone()], &buttons));
+        }
         let items = self.spoofer_mgr.item_status();
         if items.clearing && !self.item_clear_prompt_dismissed {
             let mut model = prompt("clear-items", "Clear Items".into(), vec![
@@ -478,6 +486,11 @@ impl HebnixApp {
                 }
             }
             ("close-game", "dismiss") => self.item_action_prompt_open = false,
+            ("patch-error", "primary") => {
+                self.console.patch_error = None;
+                super::home::open_troubleshooting();
+            }
+            ("patch-error", "dismiss") => self.console.patch_error = None,
             ("clear-items", "primary") => self.check_item_clear(),
             ("clear-items", "dismiss") => {
                 if self.spoofer_mgr.item_status().can_cancel {

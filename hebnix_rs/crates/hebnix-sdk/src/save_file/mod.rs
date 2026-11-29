@@ -99,6 +99,14 @@ pub struct SaveAccount {
     pub path: PathBuf,
 }
 
+/// A launch log's `-epicusername` value, or None when it is empty. Some
+/// launchers pass it as `\"\"`, which would otherwise become the name and stop
+/// older logs with the real name from being read.
+fn log_name(raw: &str) -> Option<String> {
+    let name = raw.trim().trim_matches(|c| c == '"' || c == '\\').trim();
+    (!name.is_empty()).then(|| name.to_string())
+}
+
 fn account_display_names(save_dir: &Path) -> std::collections::HashMap<String, String> {
     let mut names = std::collections::HashMap::new();
     let Some(tagame) = save_dir.parent().and_then(Path::parent) else {
@@ -143,8 +151,7 @@ fn account_display_names(save_dir: &Path) -> std::collections::HashMap<String, S
             if let Some(name) = name_re
                 .captures(line)
                 .and_then(|capture| capture.get(1).or_else(|| capture.get(2)))
-                .map(|value| value.as_str().trim().to_string())
-                .filter(|value| !value.is_empty())
+                .and_then(|value| log_name(value.as_str()))
             {
                 names.insert(id, name);
             }
@@ -229,6 +236,14 @@ fn newest_save_data_path(docs: &Path) -> Option<PathBuf> {
 
 #[cfg(test)]
 mod path_tests {
+    #[test]
+    fn empty_quoted_log_names_are_skipped() {
+        assert_eq!(super::log_name(r#"\"\""#), None);
+        assert_eq!(super::log_name(r#""""#), None);
+        assert_eq!(super::log_name("vaelixz."), Some("vaelixz.".into()));
+        assert_eq!(super::log_name(r#"\"Some Name\""#), Some("Some Name".into()));
+    }
+
     use super::*;
 
     #[test]

@@ -329,6 +329,15 @@ fn download_avatar(client: &Client, avatar: &str, size: u32) -> Result<Vec<u8>, 
     normalize_size(&limited(image, MAX_IMAGE)?, size)
 }
 
+/// The picture an Epic player uploaded to the shared avatar server. Tracker
+/// profiles don't list these, so they only show up through this lookup.
+pub(crate) fn uploaded_avatar_url(account: &str) -> Result<Option<String>, String> {
+    if !valid_epic(account) {
+        return Ok(None);
+    }
+    lookup_uploaded_avatar(&avatar_client()?, UPLOAD_LOOKUP, account)
+}
+
 pub(crate) fn download_profile_avatar(avatar: &str) -> Result<Vec<u8>, String> {
     download_avatar(&avatar_client()?, avatar, 128)
 }
