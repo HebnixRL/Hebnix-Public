@@ -316,6 +316,90 @@ pub fn output_path() -> PathBuf {
     crate::config::base_dir().join("chat").join("chat.jsonl")
 }
 
+/// What a quick chat id like `Group1Message3` says, in English. The game logs
+/// the id, and the text lives in its localization.
+fn quick_chat(id: &str) -> Option<&'static str> {
+    Some(match id {
+        "Group1Message1" => "I got it!",
+        "Group1Message2" => "Need boost!",
+        "Group1Message3" => "Take the shot!",
+        "Group1Message4" => "Defending...",
+        "Group1Message5" => "Go for it!",
+        "Group1Message6" => "Centering!",
+        "Group1Message7" => "All yours.",
+        "Group1Message8" => "In position.",
+        "Group1Message9" => "Incoming!",
+        "Group1Message10" => "Faking.",
+        "Group1Message11" => "Bumping!",
+        "Group1Message12" => "On your left.",
+        "Group1Message13" => "On your right.",
+        "Group1Message14" => "Passing!",
+        "Group1Message15" => "Rotating up!",
+        "Group1Message16" => "Rotating back!",
+        "Group1Message17" => "You have time!",
+        "Group1Message18" => "One more!",
+        "Group1Message19" => "Back post!",
+        "Group1Message20" => "Leaving.",
+        "Group1Message21" => "Oops, wrong quick chat!",
+        "Group1Message22" => "Rotating!",
+        "Group2Message1" => "Nice shot!",
+        "Group2Message2" => "Great pass!",
+        "Group2Message3" => "Thanks!",
+        "Group2Message4" => "What a save!",
+        "Group2Message5" => "Nice one!",
+        "Group2Message6" => "What a play!",
+        "Group2Message7" => "Great clear!",
+        "Group2Message8" => "Nice block!",
+        "Group2Message9" => "Nice bump!",
+        "Group2Message10" => "Nice demo!",
+        "Group2Message11" => "We got this.",
+        "Group3Message1" => "OMG!",
+        "Group3Message2" => "Noooo!",
+        "Group3Message3" => "Wow!",
+        "Group3Message4" => "Close one!",
+        "Group3Message5" => "No way!",
+        "Group3Message6" => "Holy cow!",
+        "Group3Message7" => "Whew.",
+        "Group3Message8" => "Siiiick!",
+        "Group3Message9" => "Calculated.",
+        "Group3Message10" => "Brutal!",
+        "Group3Message11" => "Okay.",
+        "Group3Message12" => "Yes!",
+        "Group3Message13" => "Unlucky!",
+        "Group3Message14" => "This isn't Rocket League!",
+        "Group3Message15" => "Oof.",
+        "Group3Message16" => "...",
+        "Group3Message17" => "Be careful!",
+        "Group3Message18" => "Let's lock in.",
+        "Group4Message1" => "$#@%!",
+        "Group4Message2" => "No problem.",
+        "Group4Message3" => "Whoops...",
+        "Group4Message4" => "Sorry!",
+        "Group4Message5" => "My bad...",
+        "Group4Message6" => "Oops!",
+        "Group4Message7" => "My fault.",
+        "Group4Message8" => "All good!",
+        "Group5Message1" => "gg",
+        "Group5Message2" => "Well played.",
+        "Group5Message3" => "That was fun!",
+        "Group5Message4" => "Rematch!",
+        "Group5Message5" => "One. More. Game.",
+        "Group5Message6" => "What a game!",
+        "Group5Message7" => "Nice moves.",
+        "Group5Message8" => "Everybody dance!",
+        "Group5Message9" => "Party up?",
+        "Group6Message1" => "Good luck!",
+        "Group6Message2" => "Have fun!",
+        "Group6Message3" => "Get ready.",
+        "Group6Message4" => "This is Rocket League!",
+        "Group6Message5" => "Let's do this!",
+        "Group6Message6" => "Here. We. Go.",
+        "Group6Message7" => "Nice cars!",
+        "Group6Message8" => "I'll do my best.",
+        _ => return None,
+    })
+}
+
 /// The chat in a Launch.log chunk as JSON lines. Names and messages come from
 /// other players, so only lines the game itself logged as ScriptLog count.
 fn json_lines(chunk: &str, time: u64) -> Vec<String> {
@@ -324,7 +408,11 @@ fn json_lines(chunk: &str, time: u64) -> Vec<String> {
         .filter_map(|line| line.split_once("] ScriptLog: ").map(|(_, rest)| rest))
         .filter_map(|rest| rest.strip_prefix(MARKER))
         .filter_map(|rest| rest.split_once('\t'))
-        .map(|(player, message)| serde_json::json!({ "time": time, "player": player, "message": message }).to_string())
+        .map(|(player, message)| match quick_chat(message.trim()) {
+            // `quick` keeps the id, `message` is what a player would read
+            Some(text) => serde_json::json!({ "time": time, "player": player, "message": text, "quick": message.trim() }),
+            None => serde_json::json!({ "time": time, "player": player, "message": message }),
+        }.to_string())
         .collect()
 }
 
@@ -509,6 +597,15 @@ mod tests {
 
     /// Enable then restore on a temp copy of the real package, which must be
     /// the vanilla TAGame.upk, and check the function comes back byte for byte.
+    #[test]
+    fn quick_chats_become_text() {
+        let lines = json_lines("[1.0] ScriptLog: HBXCHAT	Anna	Group1Message3
+[1.1] ScriptLog: HBXCHAT	Bob	Group9Message9
+", 7);
+        assert_eq!(lines[0], r#"{"time":7,"player":"Anna","message":"Take the shot!","quick":"Group1Message3"}"#);
+        assert!(lines[1].contains("Group9Message9") && !lines[1].contains("quick"));
+    }
+
     #[test]
     #[ignore]
     fn enable_restore() {
