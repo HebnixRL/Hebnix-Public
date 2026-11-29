@@ -1483,6 +1483,7 @@ impl UpkPackage {
     }
 
     fn repacked_with_compression(&self, compression: u32) -> Result<Vec<u8>, String> {
+        super::job_progress::working("packing the game package");
         if self.chunks.is_empty() && (self.raw_dirty || self.header_dirty) {
             let mut output = self.image.clone();
             if self.header_dirty && self.key != [0; 32] {

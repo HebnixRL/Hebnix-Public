@@ -195,6 +195,31 @@ pub fn start(root: &str) {
         });
     } else { reconcile_async(); }
 }
+static LAST_PROGRESS: std::sync::Mutex<Option<(f32, String)>> = std::sync::Mutex::new(None);
+
+/// One card with a bar for the whole install; the fraction is how far along the
+/// steps are, not a time estimate.
+fn progress(fraction: f32, text: &str) {
+    let text = format!("Live features: {text}");
+    crate::toast::report("live-cosmetics", &text, Some(fraction), false);
+    if let Ok(mut last) = LAST_PROGRESS.lock() { *last = Some((fraction, text)); }
+}
+fn progress_done() {
+    if let Ok(mut last) = LAST_PROGRESS.lock() { *last = None; }
+    crate::toast::report("live-cosmetics", "", None, true);
+}
+/// Packing the package takes longer than a card lives without news, so repeat
+/// the last step until the install finishes.
+fn progress_heartbeat() {
+    std::thread::spawn(|| {
+        while BUSY.load(Ordering::Acquire) {
+            std::thread::sleep(std::time::Duration::from_secs(5));
+            let last = LAST_PROGRESS.lock().ok().and_then(|l| l.clone());
+            if let Some((fraction, text)) = last { crate::toast::report("live-cosmetics", &text, Some(fraction), false); }
+        }
+    });
+}
+
 pub fn reinstall_async() {
     FORCE.store(true, Ordering::Release);
     reconcile_async();
@@ -206,8 +231,11 @@ pub fn reconcile_async() {
     }
     let Some(cooked) = COOKED.get().and_then(|p| p.lock().ok().map(|p| p.clone())) else { return; };
     if BUSY.swap(true, Ordering::AcqRel) { return; }
+    progress_heartbeat();
     std::thread::spawn(move || {
+        super::super::job_progress::mute_this_thread();
         status("Preparing live features…");
+        progress(0.02, "preparing");
         let began = std::time::Instant::now();
         let mut attempt = 0;
         loop {
@@ -216,6 +244,7 @@ pub fn reconcile_async() {
             match outcome {
                 Ok(()) => {
                     FORCE.store(false, Ordering::Release);
+                    progress(0.95, "Workshop and chat features");
                     // Like the Game Mods, an enabled Workshop menu comes back after a verify.
                     if let Err(error) = super::super::workshop_menu::reapply_if_missing(&cooked) {
                         tracing::warn!("Workshop menu reapply: {error}");
@@ -238,6 +267,7 @@ pub fn reconcile_async() {
                     // Warm the host check so a right-click host doesn't wait on it.
                     let _ = super::super::workshop_host::ready(&cooked);
                     status("Live features ready");
+                    progress_done();
                     crate::toast::console(format!("[Live Cosmetics] Finished in {:.1}s", began.elapsed().as_secs_f32()));
                     break;
                 }
@@ -265,6 +295,7 @@ pub fn reconcile_async() {
                 }
             }
         }
+        progress_done();
         BUSY.store(false, Ordering::Release);
     });
 }
@@ -333,6 +364,8 @@ fn reconcile(cooked: &Path, install: bool, owner: u32) -> Result<(), String> {
             }
         }
     } else if !install { return Ok(()); }
+    // Past every fast path: from here the package really is rewritten.
+    progress(0.10, "reading game files");
     let mut package = UpkPackage::from_bytes(raw)?;
     // Verifying or reinstalling the game leaves none of our edits behind. The old
     // journal then describes a package that no longer exists, so install afresh.
@@ -346,6 +379,7 @@ fn reconcile(cooked: &Path, install: bool, owner: u32) -> Result<(), String> {
         .chain(["GFxData_PRI_TA.UpdatePlayerName", "GFxData_PRI_TA.UpdatePRIData", "GFxData_PRI_TA.SetPlayerTitle"])
         .map(|path| Ok((path.to_owned(), payload(&package, path)?.1.to_vec())))
         .collect::<Result<_, String>>()?;
+    progress(0.20, "preparing hooks");
     if saved.is_none() {
         // Never bake another program's live-control payload into our rollback.
         for path in runtime::TARGETS {
@@ -372,6 +406,7 @@ fn reconcile(cooked: &Path, install: bool, owner: u32) -> Result<(), String> {
         let attachments = prepare_movies(cooked, &[])?;
         saved = Some(Receipt { version: 1, cooked: cooked.to_path_buf(), functions, names, imports, attachments, runtime_revision: runtime::REVISION, before_hash: String::new(), after_hash: String::new() });
     }
+    progress(0.40, "applying hooks");
     let mut r = saved.unwrap();
     let mut changed = release && runtime::release_reserved_names(&mut package, &mut r.names)?;
     if upgrade {
@@ -444,9 +479,11 @@ fn reconcile(cooked: &Path, install: bool, owner: u32) -> Result<(), String> {
         changed = true;
     }
     if !changed { return reconcile_movies(&mut r, install, owner); }
+    progress(0.55, "packing the game package");
     let bytes = package.repacked_fast()?;
     let staged = directory().join("staged.upk");
     super::super::upk_history::replace(&staged, &bytes)?;
+    progress(0.70, "verifying");
     let check = UpkPackage::load(&staged)?;
     for f in &r.functions {
         if payload(&check, &f.path)?.1 != if install { &f.after[..] } else { &f.before[..] } { return Err("Staged live cosmetic verification failed".into()); }
@@ -456,6 +493,7 @@ fn reconcile(cooked: &Path, install: bool, owner: u32) -> Result<(), String> {
         let (index, _) = payload(&package, &f.path)?;
         package.replace_export_payload(index, if install { &f.before } else { &f.after })?;
     }
+    progress(0.80, "saving a restore copy");
     let opposite = package.repacked_fast()?;
     let (disabled, enabled) = if install { (&opposite, &bytes) } else { (&bytes, &opposite) };
     r.before_hash = hash(disabled);
@@ -464,6 +502,7 @@ fn reconcile(cooked: &Path, install: bool, owner: u32) -> Result<(), String> {
     super::super::upk_history::replace(&directory().join("enabled.upk"), enabled)?;
     save(&r)?; // Durable ownership before the only write to the live package.
     allowed(owner)?;
+    progress(0.90, "writing the game package");
     super::super::upk_history::replace(&live, &bytes)?;
     let _ = fs::remove_file(staged);
     reconcile_movies(&mut r, install, owner)

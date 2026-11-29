@@ -83,6 +83,7 @@ pub(crate) fn patch_source_selector(ui: &mut eframe::egui::Ui, source: &mut Patc
     })
     .inner
 }
+pub mod job_progress;
 pub mod upk_history;
 
 #[cfg(test)]

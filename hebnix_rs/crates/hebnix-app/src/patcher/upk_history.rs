@@ -77,6 +77,7 @@ pub(super) fn replace(path: &Path, bytes: &[u8]) -> Result<(), String> {
     // only game-sized packages are worth a console line; settings files stay quiet
     let large = bytes.len() > 1 << 20;
     let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+    if large { super::job_progress::finishing("writing the game package"); }
     if large { crate::toast::console(format!("[Patcher] Writing {name} ({:.1} MB)…", bytes.len() as f64 / 1048576.0)); }
     let result = fs::write(&temporary, bytes).and_then(|()| fs::rename(&temporary, path));
     let _ = fs::remove_file(temporary);
