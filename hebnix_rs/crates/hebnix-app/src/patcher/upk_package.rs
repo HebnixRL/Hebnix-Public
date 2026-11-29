@@ -96,6 +96,16 @@ pub struct UpkPackage {
     // Only pointer-free title movies opt into this; bulk-data relocations keep
     // their existing append/rebase behavior.
     title_capacities: HashMap<usize, (usize, usize)>,
+    /// `find_object`'s index: objects by the last part of their path. Only a
+    /// hint, since names and exports are public: a hit is checked against the
+    /// real path, and a miss scans every object.
+    lookup: std::sync::Mutex<Option<Lookup>>,
+}
+
+struct Lookup {
+    /// names, exports and imports counts when it was built
+    shape: (usize, usize, usize),
+    by_last_part: HashMap<String, Vec<i32>>,
 }
 
 struct Cursor<'a> {
@@ -699,6 +709,7 @@ impl UpkPackage {
             header_dirty: false,
             raw_dirty: false,
             title_capacities: HashMap::new(),
+            lookup: Default::default(),
         })
     }
 
@@ -766,19 +777,76 @@ impl UpkPackage {
     }
 
     pub fn find_object(&self, path: &str) -> Option<i32> {
-        // Building every object's path is what made a lookup slow (a patch makes
-        // hundreds). An object's own name, stripped, always starts its last path
-        // part, so only objects passing that cheap test get their path built.
-        let last = path.rsplit('.').next().unwrap_or(path).as_bytes();
-        let could_be = |name: FName| {
-            let base = self.names.get(name.name_index).map_or("<invalid>", String::as_str);
-            let own = strip(base.rsplit('.').next().unwrap_or(base)).as_bytes();
-            last.len() >= own.len() && last[..own.len()].eq_ignore_ascii_case(own)
+        let last = path.rsplit('.').next().unwrap_or(path).to_ascii_lowercase();
+        let shape = (self.names.len(), self.exports.len(), self.imports.len());
+        let hinted = {
+            let mut lookup = self.lookup.lock().unwrap_or_else(|e| e.into_inner());
+            if lookup.as_ref().is_none_or(|l| l.shape != shape) {
+                let mut by_last_part: HashMap<String, Vec<i32>> = HashMap::new();
+                let all = (1..=self.exports.len() as i32).chain((1..=self.imports.len() as i32).map(|i| -i));
+                for index in all {
+                    let name = if index > 0 { self.exports[(index - 1) as usize].object_name } else { self.imports[(-index - 1) as usize].object_name };
+                    let full = self.name_of(name);
+                    let part = strip(full.rsplit('.').next().unwrap_or(&full)).to_ascii_lowercase();
+                    by_last_part.entry(part).or_default().push(index);
+                }
+                *lookup = Some(Lookup { shape, by_last_part });
+            }
+            lookup.as_ref().and_then(|l| l.by_last_part.get(&last).cloned()).unwrap_or_default()
         };
+        if let Some(found) = hinted.into_iter().find(|index| self.path_is(*index, path)) {
+            return Some(found);
+        }
+        // renamed since the index was built, or not in the package
         (1..=self.exports.len() as i32)
-            .filter(|index| could_be(self.exports[(*index - 1) as usize].object_name))
-            .chain((1..=self.imports.len() as i32).filter(|i| could_be(self.imports[(*i - 1) as usize].object_name)).map(|i| -i))
-            .find(|index| self.asset_path(*index).eq_ignore_ascii_case(path))
+            .chain((1..=self.imports.len() as i32).map(|i| -i))
+            .find(|index| self.path_is(*index, path))
+    }
+
+    /// `asset_path(index).eq_ignore_ascii_case(path)`, without building the path:
+    /// the path's parts are compared to the object and its outers from the end.
+    /// A name with a dot in it takes the slow way.
+    fn path_is(&self, index: i32, path: &str) -> bool {
+        let mut parts = path.as_bytes().rsplit(|b| *b == b'.');
+        let mut current = index;
+        for _ in 0..64 {
+            if current == 0 {
+                return parts.next().is_none();
+            }
+            let entry = if current > 0 {
+                self.exports.get((current - 1) as usize).map(|e| (e.object_name, e.outer_index))
+            } else {
+                self.imports.get((-current - 1) as usize).map(|e| (e.object_name, e.outer_index))
+            };
+            let Some((name, outer)) = entry else { break };
+            let Some(part) = parts.next() else { return false };
+            match self.part_is(name, part) {
+                Some(true) => current = outer,
+                Some(false) => return false,
+                None => break,
+            }
+        }
+        self.asset_path(index).eq_ignore_ascii_case(path)
+    }
+
+    /// Whether `name` is the path part `part` the way `asset_path` writes it.
+    /// None for a name holding a dot, which `asset_path` would split.
+    fn part_is(&self, name: FName, part: &[u8]) -> Option<bool> {
+        let base = self.names.get(name.name_index).map_or("<invalid>", String::as_str);
+        if base.contains('.') {
+            return None;
+        }
+        let base = base.as_bytes();
+        Some(match name.instance {
+            0 => strip(std::str::from_utf8(base).unwrap_or_default()).as_bytes().eq_ignore_ascii_case(part),
+            // name_of writes "_-2" here, and strip takes it off again
+            -1 => base.eq_ignore_ascii_case(part),
+            instance => {
+                part.len() > base.len()
+                    && part[..base.len()].eq_ignore_ascii_case(base)
+                    && part[base.len()..] == *format!("_{}", instance - 1).as_bytes()
+            }
+        })
     }
 
     pub fn reference_class(&self, index: i32) -> Result<(String, String), String> {
