@@ -160,6 +160,10 @@ fn runtime_report() -> serde_json::Value {
         parse_runtime_report(&fs::read_to_string(path).ok()?.replace('\r', ""))
     })().unwrap_or(serde_json::Value::Null)
 }
+/// The live install's bar for the dashboard.
+pub fn progress_bar() -> Option<(f32, String)> {
+    lifecycle::progress_now()
+}
 pub fn status_snapshot() -> serde_json::Value {
     let detail = STATUS.lock().map(|s| s.clone()).unwrap_or_default();
     let installed = detail == "Live features ready";

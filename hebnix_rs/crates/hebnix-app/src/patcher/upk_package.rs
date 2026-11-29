@@ -766,8 +766,18 @@ impl UpkPackage {
     }
 
     pub fn find_object(&self, path: &str) -> Option<i32> {
+        // Building every object's path is what made a lookup slow (a patch makes
+        // hundreds). An object's own name, stripped, always starts its last path
+        // part, so only objects passing that cheap test get their path built.
+        let last = path.rsplit('.').next().unwrap_or(path).as_bytes();
+        let could_be = |name: FName| {
+            let base = self.names.get(name.name_index).map_or("<invalid>", String::as_str);
+            let own = strip(base.rsplit('.').next().unwrap_or(base)).as_bytes();
+            last.len() >= own.len() && last[..own.len()].eq_ignore_ascii_case(own)
+        };
         (1..=self.exports.len() as i32)
-            .chain((1..=self.imports.len() as i32).map(|i| -i))
+            .filter(|index| could_be(self.exports[(*index - 1) as usize].object_name))
+            .chain((1..=self.imports.len() as i32).filter(|i| could_be(self.imports[(*i - 1) as usize].object_name)).map(|i| -i))
             .find(|index| self.asset_path(*index).eq_ignore_ascii_case(path))
     }
 

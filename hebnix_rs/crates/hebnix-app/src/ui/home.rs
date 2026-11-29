@@ -466,7 +466,18 @@ impl HebnixApp {
                 ui.add_space(28.0);
                 ui.separator();
                 ui.add_space(28.0);
-                stat(ui, "Live Cosmetics", live["label"].as_str().unwrap_or("Installing"), live_colour, live["detail"].as_str().unwrap_or_default());
+                // the bar sits under the cosmetics value, so it reads as belonging to it
+                ui.vertical(|ui| {
+                    ui.label(egui::RichText::new("Live Cosmetics").size(12.5).color(visuals.weak_text_color()));
+                    ui.add_space(1.0);
+                    ui.label(egui::RichText::new(live["label"].as_str().unwrap_or("Installing")).size(18.0).strong().color(live_colour))
+                        .on_hover_text(live["detail"].as_str().unwrap_or_default());
+                    if let Some((fraction, text)) = crate::patcher::live_cosmetics::progress_bar() {
+                        ui.add_space(3.0);
+                        ui.add(egui::ProgressBar::new(fraction).desired_width(170.0).desired_height(6.0).corner_radius(3));
+                        ui.label(egui::RichText::new(text.trim_start_matches("Live features: ")).size(11.0).color(visuals.weak_text_color()));
+                    }
+                });
             });
         });
         ui.add_space(12.0);
@@ -559,6 +570,10 @@ impl HebnixApp {
                         ui.colored_label(colour, live["label"].as_str().unwrap_or("Installing"))
                             .on_hover_text(live["detail"].as_str().unwrap_or_default());
                     });
+                    if let Some((fraction, text)) = crate::patcher::live_cosmetics::progress_bar() {
+                        ui.add(egui::ProgressBar::new(fraction).desired_width(110.0).desired_height(6.0).corner_radius(3))
+                            .on_hover_text(text);
+                    }
                 });
                 ui.add_space(8.0);
                 let running = self.last_rl_open;

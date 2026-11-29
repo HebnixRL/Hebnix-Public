@@ -204,6 +204,10 @@ fn progress(fraction: f32, text: &str) {
     crate::toast::report("live-cosmetics", &text, Some(fraction), false);
     if let Ok(mut last) = LAST_PROGRESS.lock() { *last = Some((fraction, text)); }
 }
+/// The live install's bar for the dashboard: how far along, and the step.
+pub(super) fn progress_now() -> Option<(f32, String)> {
+    LAST_PROGRESS.lock().ok().and_then(|l| l.clone())
+}
 fn progress_done() {
     if let Ok(mut last) = LAST_PROGRESS.lock() { *last = None; }
     crate::toast::report("live-cosmetics", "", None, true);
@@ -244,28 +248,43 @@ pub fn reconcile_async() {
             match outcome {
                 Ok(()) => {
                     FORCE.store(false, Ordering::Release);
-                    progress(0.95, "Workshop and chat features");
+                    let mut step_began = std::time::Instant::now();
+                    // names a slow step in the console, so a long install says where it waited
+                    let mut took = |name: &str| {
+                        let seconds = step_began.elapsed().as_secs_f32();
+                        if seconds > 0.5 { crate::toast::console(format!("[Live Cosmetics] {name} took {seconds:.1}s")); }
+                        step_began = std::time::Instant::now();
+                    };
+                    progress(0.90, "Workshop menu");
                     // Like the Game Mods, an enabled Workshop menu comes back after a verify.
                     if let Err(error) = super::super::workshop_menu::reapply_if_missing(&cooked) {
                         tracing::warn!("Workshop menu reapply: {error}");
                         status(format!("Error: Workshop menu: {error}"));
                         break;
                     }
+                    took("Workshop menu");
+                    progress(0.93, "Workshop host command");
                     // Lets a right-click host start the match once its LAN slot copy is made.
                     if super::super::workshop_menu::status(&cooked).unwrap_or(false) {
                         if let Err(error) = super::super::workshop_host::enable(&cooked) {
                             tracing::warn!("Workshop LAN host command: {error}");
                         }
                     }
+                    took("Workshop host command");
+                    progress(0.96, "Freeplay restart");
                     if let Err(error) = super::super::workshop_host::reapply_freeplay(&cooked) {
                         tracing::warn!("Freeplay restart reapply: {error}");
                     }
+                    took("Freeplay restart");
+                    progress(0.98, "chat features");
                     // Always in, switched by the chat-test live flag.
                     if let Err(error) = super::super::chat_test::ensure(&cooked) {
                         tracing::warn!("Chat Test blocks: {error}");
                     }
+                    took("Chat features");
                     // Warm the host check so a right-click host doesn't wait on it.
                     let _ = super::super::workshop_host::ready(&cooked);
+                    took("Host check");
                     status("Live features ready");
                     progress_done();
                     crate::toast::console(format!("[Live Cosmetics] Finished in {:.1}s", began.elapsed().as_secs_f32()));

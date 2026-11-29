@@ -9,6 +9,7 @@ use std::time::Duration;
 const KEY: &str = "patching";
 
 struct Job {
+    label: String,
     fraction: f32,
     generation: u64,
 }
@@ -17,6 +18,11 @@ static JOB: Mutex<Option<Job>> = Mutex::new(None);
 
 thread_local! {
     static MUTED: Cell<bool> = const { Cell::new(false) };
+}
+
+/// The running patch for the dashboard: how far along, and the step.
+pub fn current() -> Option<(f32, String)> {
+    JOB.lock().ok().and_then(|s| s.as_ref().map(|j| (j.fraction, j.label.clone())))
 }
 
 /// Keep this thread off the shared card. Live cosmetics has its own.
@@ -40,9 +46,10 @@ fn step(label: &str, quiet: Duration) {
     }
     let (fraction, generation) = {
         let Ok(mut slot) = JOB.lock() else { return };
-        let job = slot.get_or_insert(Job { fraction: 0.05, generation: 0 });
+        let job = slot.get_or_insert(Job { label: String::new(), fraction: 0.05, generation: 0 });
         job.fraction += (0.92 - job.fraction) * 0.4;
         job.generation += 1;
+        job.label = format!("Patching: {label}");
         (job.fraction, job.generation)
     };
     crate::toast::report(KEY, &format!("Patching: {label}"), Some(fraction), false);
