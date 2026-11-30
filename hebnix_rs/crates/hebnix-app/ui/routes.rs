@@ -402,6 +402,8 @@ impl HebnixApp {
                     egui::Popup::menu(&settings)
                         .open_memory(settings.clicked().then_some(egui::SetOpenCommand::Toggle))
                         .align(egui::RectAlign::BOTTOM_END)
+                        // CloseOnClick would shut it on the click that opens the Account list
+                        .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
                         .width(360.0)
                         .show(|ui| bootstrap_scope(ui, |ui| {
                             ui.set_min_width(336.0);
@@ -409,6 +411,14 @@ impl HebnixApp {
                             ui.separator();
                             if let Some(account) = self.owned_inventory.show_account_picker(ui) {
                                 self.home_tracker.web_select_save_account(&account, ui.ctx());
+                            }
+                            if let Some(name) = self.owned_inventory.selected_account_id()
+                                .and_then(|id| self.home_tracker.account_name(id))
+                            {
+                                ui.horizontal(|ui| {
+                                    ui.label("Name:");
+                                    ui.strong(name);
+                                });
                             }
                             let mut owned = self.config.settings.owned_items_only;
                             if ui.checkbox(&mut owned, "Show only owned items").changed() {

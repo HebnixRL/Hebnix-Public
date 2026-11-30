@@ -104,6 +104,10 @@ impl HebnixApp {
         {
             pressed = Some("dismiss".to_owned());
         }
+        // a plugin zip picked from this dialog arrives on a later frame
+        if pressed.is_none() && id == "install-plugin" && crate::file_pick::ready("ui/dialogs:531") {
+            pressed = Some("zip".to_owned());
+        }
         if let Some(key) = pressed {
             self.handle_global_dialog(&id, &key, ctx);
         }
@@ -528,7 +532,7 @@ impl HebnixApp {
             ("install-plugin", "zip") => {
                 let picker =
                     rfd::FileDialog::new().add_filter(t("install-modal-plugin-archives"), &["zip"]);
-                if let Some(file) = crate::winutil::parent_file_dialog(picker).pick_file() {
+                if let Some(file) = crate::file_pick::file("ui/dialogs:531", picker) {
                     match super::install_zip(&file, &self.plugin_dir) {
                         Ok(()) => {
                             self.plugin_mgr.refresh(&mut self.config, true);

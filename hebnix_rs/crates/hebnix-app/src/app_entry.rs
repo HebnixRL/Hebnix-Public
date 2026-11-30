@@ -126,6 +126,7 @@ mod webview;
 #[path = "webview_linux.rs"]
 mod webview;
 mod winutil;
+mod file_pick;
 #[cfg(target_os = "windows")]
 mod window_state;
 #[cfg(target_os = "linux")]

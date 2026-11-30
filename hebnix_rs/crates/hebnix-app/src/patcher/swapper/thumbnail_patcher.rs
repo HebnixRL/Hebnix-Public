@@ -274,7 +274,7 @@ impl SwapperState {
             "cancel" => self.thumbnail_editor.selection = None,
             "choose" if self.thumbnail_editor.selection.is_some() => {
                 let dialog = rfd::FileDialog::new().add_filter(t("thumbnail-patcher-images"), &["png", "jpg", "jpeg", "webp", "bmp", "gif", "ico"]);
-                if let Some(path) = crate::winutil::parent_file_dialog(dialog).pick_file() {
+                if let Some(path) = crate::file_pick::file("patcher/swapper/thumbnail_patcher:277", dialog) {
                     match patches::import_image(&path) {
                         Ok(png) => {
                             self.thumbnail_editor.replacement = Some(png.into());
@@ -535,13 +535,13 @@ impl SwapperState {
                 });
             }
             ui.vertical(|ui| {
-                if ui.button(t("thumbnail-patcher-choose-image")).clicked() {
-                    if let Some(path) = rfd::FileDialog::new()
+                if ui.button(t("thumbnail-patcher-choose-image")).clicked() || crate::file_pick::ready("patcher/swapper/thumbnail_patcher:544") {
+                    if let Some(path) = crate::file_pick::file("patcher/swapper/thumbnail_patcher:544", rfd::FileDialog::new()
                         .add_filter(
                             t("thumbnail-patcher-images"),
                             &["png", "jpg", "jpeg", "webp", "bmp", "gif", "ico"],
                         )
-                        .pick_file()
+                        )
                     {
                         match patches::import_image(&path) {
                             Ok(png) => {

@@ -464,6 +464,8 @@ impl HebnixApp {
             self.instant_suite.web_snapshot(&cooked, cfg),
             self.celebration.web_snapshot(ctx, &backups, &cfg.celebration_key, &cfg.celebration_pad),
             self.bots_freeplay.web_snapshot(ctx, &backups, &cfg.bots_freeplay_key, &cfg.bots_freeplay_pad),
+            self.menu_access.web_snapshot(ctx, &backups),
+            self.font_glyphs.web_snapshot(ctx, &backups),
         ];
         let rows: Vec<_> = mods.into_iter()
             .filter(|row| row["id"].as_str().is_some_and(|id| self.game_mod_visible(id)))
@@ -508,6 +510,8 @@ impl HebnixApp {
             match id {
                 "chat-export" => { self.chat_export.set_enabled(&cooked, &backups, enabled); return; }
                 "lan-commands" => { self.lan_commands.set_enabled(&cooked, &backups, enabled); return; }
+                "menu-access" => { self.menu_access.set_enabled(&cooked, &backups, enabled); return; }
+                "font-glyphs" => { self.font_glyphs.set_enabled(&cooked, &backups, enabled); return; }
                 "chat-paste" => {
                     let rules = self.title_rules();
                     self.chat_paste.set_enabled(&cooked, &backups, enabled, rules);
@@ -642,7 +646,7 @@ impl HebnixApp {
         match key {
             "game" => {
                 let dialog = rfd::FileDialog::new().set_directory(&self.config.settings.rl_path);
-                if let Some(path) = winutil::parent_file_dialog(dialog).pick_folder() {
+                if let Some(path) = crate::file_pick::folder("ui/manage:649", dialog) {
                     let folder = path.to_string_lossy().into_owned();
                     self.config.settings.rl_path.clone_from(&folder);
                     self.remember_patcher_state(&folder);
@@ -658,7 +662,7 @@ impl HebnixApp {
                 let dialog = rfd::FileDialog::new()
                     .set_directory(directory)
                     .add_filter(t("filter-ini-files"), &["ini"]);
-                if let Some(path) = winutil::parent_file_dialog(dialog).pick_file() {
+                if let Some(path) = crate::file_pick::file("ui/manage:665", dialog) {
                     self.config.settings.statsapi_path = path.to_string_lossy().into_owned();
                     self.save_config();
                     self.refresh_stats_api_viewer();
@@ -669,7 +673,7 @@ impl HebnixApp {
                 if let Ok(path) = self.configured_replay_folder() {
                     dialog = dialog.set_directory(path);
                 }
-                if let Some(path) = winutil::parent_file_dialog(dialog).pick_folder() {
+                if let Some(path) = crate::file_pick::folder("ui/manage:676", dialog) {
                     self.config.replay_upload.save_directory = path.to_string_lossy().into_owned();
                     self.save_config();
                 }
@@ -801,7 +805,7 @@ impl HebnixApp {
                     let dialog = rfd::FileDialog::new()
                         .set_title(t("settings-import-themes"))
                         .add_filter("Theme", &["toml", "zip"]);
-                    let Some(path) = winutil::parent_file_dialog(dialog).pick_file() else {
+                    let Some(path) = crate::file_pick::file("ui/manage:808", dialog) else {
                         return;
                     };
                     if let Err(error) =
@@ -1055,7 +1059,7 @@ impl HebnixApp {
             }
             PresetAction::ImportFile => {
                 let dialog = rfd::FileDialog::new().add_filter(t("presets-json"), &["json"]);
-                let Some(path) = winutil::parent_file_dialog(dialog).pick_file() else {
+                let Some(path) = crate::file_pick::file("ui/manage:1062", dialog) else {
                     return;
                 };
                 std::fs::read(path)
@@ -1847,7 +1851,7 @@ impl HebnixApp {
                 "zip" => {
                     let dialog = rfd::FileDialog::new()
                         .add_filter(t("install-modal-plugin-archives"), &["zip"]);
-                    if let Some(file) = winutil::parent_file_dialog(dialog).pick_file() {
+                    if let Some(file) = crate::file_pick::file("ui/manage:1854", dialog) {
                         match install_zip(&file, &self.plugin_dir) {
                             Ok(()) => {
                                 self.plugin_mgr.refresh(&mut self.config, true);
@@ -2147,9 +2151,19 @@ impl HebnixApp {
     }
 
     fn send_manage(&mut self, message: Value, ctx: &egui::Context) {
+        // a file picker opened by this action sends it again once it has a path
+        let replay = message.clone();
         match serde_json::from_value::<ManageAction>(message) {
-            Ok(action) => self.handle_modern_manager(action, ctx),
+            Ok(action) => crate::file_pick::replaying(&replay, || self.handle_modern_manager(action, ctx)),
             Err(error) => tracing::debug!(%error, "egui page produced an unknown action"),
+        }
+    }
+
+    /// Sends again the page actions whose file picker has closed with a path.
+    pub(super) fn replay_file_picks(&mut self, ctx: &egui::Context) {
+        crate::file_pick::set_context(ctx);
+        for message in crate::file_pick::take_replays() {
+            self.send_manage(message, ctx);
         }
     }
 

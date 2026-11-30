@@ -132,7 +132,7 @@ fn colour_button(ui: &mut egui::Ui, table: &mut toml::Table, path: &[&str], fall
 /// Copies a picked .ttf/.otf into the fonts folder and returns the name themes use for it.
 fn import_font(fonts_dir: &std::path::Path) -> Result<Option<String>, String> {
     let dialog = rfd::FileDialog::new().set_title("Import font").add_filter("Fonts", &["ttf", "otf"]);
-    let Some(path) = winutil::parent_file_dialog(dialog).pick_file() else {
+    let Some(path) = crate::file_pick::file("ui/theme_editor:135", dialog) else {
         return Ok(None);
     };
     let (Some(name), Some(file)) = (path.file_stem().and_then(|stem| stem.to_str()), path.file_name()) else {
@@ -209,7 +209,7 @@ impl HebnixApp {
                         }
                     });
                 ui.add(egui::TextEdit::singleline(&mut editor.font_filter).hint_text("Filter fonts").desired_width(120.0));
-                if ui.button("Import font…").clicked() {
+                if ui.button("Import font…").clicked() || crate::file_pick::ready("ui/theme_editor:135") {
                     match import_font(&self.fonts_dir) {
                         Ok(Some(name)) => chosen = name,
                         Ok(None) => {}

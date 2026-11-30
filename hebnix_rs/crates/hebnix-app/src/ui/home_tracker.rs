@@ -594,6 +594,16 @@ impl Tracker {
         }
     }
 
+    /// The player name the tracker shows for save account `id`, if it knows one.
+    pub(crate) fn account_name(&self, id: &str) -> Option<String> {
+        let account = self.profiles.keys().filter_map(|key| accounts::Account::from_key(key))
+            .chain(self.launched.clone()).chain(self.saved_accounts.iter().cloned())
+            .find(|account| account.id.eq_ignore_ascii_case(id))?;
+        let name = self.profiles.get(&account.key).map(|profile| profile.name.as_str())
+            .filter(|name| !name.is_empty()).unwrap_or(&account.name);
+        (name != "Current account" && !name.starts_with("Account (")).then(|| name.to_owned())
+    }
+
     pub(super) fn web_select_save_account(&mut self, id: &str, ctx: &egui::Context) {
         let account = self.profiles.keys().filter_map(|key| accounts::Account::from_key(key))
             .chain(self.launched.clone()).chain(self.saved_accounts.iter().cloned())

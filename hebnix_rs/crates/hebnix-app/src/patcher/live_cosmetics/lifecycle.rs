@@ -175,6 +175,39 @@ fn save(r: &Receipt) -> Result<(), String> {
     super::super::upk_history::replace(&receipt_path(), &serde_json::to_vec(r).map_err(|e| e.to_string())?)
 }
 
+/// Whether the live hooks from the saved receipt are in the game files now.
+/// Reads only, so it is safe while Rocket League is running.
+fn installed_now(cooked: &Path) -> Result<bool, String> {
+    let Some(r) = receipt()? else { return Err("no receipt".into()); };
+    if r.cooked != cooked { return Err(format!("receipt is for {}", r.cooked.display())); }
+    if r.runtime_revision != runtime::REVISION { return Err(format!("runtime revision {} != {}", r.runtime_revision, runtime::REVISION)); }
+    let bytes = fs::read(cooked.join("TAGame.upk")).map_err(|e| e.to_string())?;
+    if hash(&bytes) != r.after_hash {
+        // Other Hebnix features may alter the same package. Verify
+        // our owned functions rather than declaring those absent.
+        let package = UpkPackage::from_bytes(bytes)?;
+        for function in &r.functions {
+            if payload(&package, &function.path)?.1 != function.after { return Err(format!("function {} differs", function.path)); }
+        }
+        for (index, _, installed) in &r.names {
+            if package.names.get(*index) != Some(installed) { return Err(format!("name {index} differs")); }
+        }
+    }
+    for attachment in &r.attachments {
+        let path = super::super::game_path::resolve(cooked, &attachment.file);
+        let bytes = fs::read(path).map_err(|e| e.to_string())?;
+        if hash(&bytes) != attachment.after_hash {
+            // Titles and Rank display sit on top of the live movies. Compare the
+            // movie underneath them, as reconcile_movies does.
+            let package = UpkPackage::from_bytes(bytes)?;
+            let (slot, current) = payload(&package, &attachment.path)?;
+            let layers = title_patcher::ui_layers(cooked, &attachment.file, &package, slot)?;
+            let bottom = layers.last().map_or(current, |layer| &layer.original[..]);
+            if hash(bottom) != attachment.after { return Err(format!("attachment {} differs", attachment.path)); }
+        }
+    }
+    Ok(true)
+}
 pub fn start(root: &str) {
     let cooked = Path::new(root).join("TAGame/CookedPCConsole");
     if !cooked.is_dir() {
@@ -206,31 +239,10 @@ pub fn start(root: &str) {
     if hebnix_sdk::process::is_rocket_league_running() {
         status("Checking installed live features…");
         std::thread::spawn(move || {
-            let installed = (|| -> Result<bool, String> {
-                let Some(r) = receipt()? else { return Ok(false); };
-                if r.cooked != cooked || r.runtime_revision != runtime::REVISION { return Ok(false); }
-                let bytes = fs::read(cooked.join("TAGame.upk")).map_err(|e| e.to_string())?;
-                if hash(&bytes) != r.after_hash {
-                    // Other Hebnix features may alter the same package. Verify
-                    // our owned functions rather than declaring those absent.
-                    let package = UpkPackage::from_bytes(bytes)?;
-                    for function in &r.functions {
-                        if payload(&package, &function.path)?.1 != function.after { return Ok(false); }
-                    }
-                    for (index, _, installed) in &r.names {
-                        if package.names.get(*index) != Some(installed) { return Ok(false); }
-                    }
-                }
-                for attachment in &r.attachments {
-                    let path = super::super::game_path::resolve(&cooked, &attachment.file);
-                    let bytes = fs::read(path).map_err(|e| e.to_string())?;
-                    if hash(&bytes) != attachment.after_hash {
-                        let package = UpkPackage::from_bytes(bytes)?;
-                        if payload(&package, &attachment.path)?.1 != read_blob(&attachment.after)? { return Ok(false); }
-                    }
-                }
-                Ok(true)
-            })().unwrap_or(false);
+            let installed = installed_now(&cooked).unwrap_or_else(|why| {
+                tracing::info!("live features not verified while Rocket League runs: {why}");
+                false
+            });
             status(if installed { "Live features ready" } else { "Close Rocket League to prepare live features" });
             // Wait for a safe repair opportunity if hooks are absent or outdated.
             // Chat Test's blocks go in after the live hooks, so check them too.

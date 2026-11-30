@@ -282,7 +282,7 @@ impl CarPatcherState {
             }
             "import" => {
                 let dialog = rfd::FileDialog::new().add_filter(t("ball-zip-archives"), &["zip"]);
-                if let Some(path) = crate::winutil::parent_file_dialog(dialog).pick_file() {
+                if let Some(path) = crate::file_pick::file("patcher/car_patcher:285", dialog) {
                     self.web_import(&path, false, config, tx);
                 }
                 Ok(())
@@ -767,9 +767,9 @@ impl CarPatcherState {
                     let _ = tx.send(AppMsg::Log(format!("[Cars] Restore failed: {error}")));
                 }
             }
-            if ui.button(t("ball-import-zip")).clicked() {
+            if ui.button(t("ball-import-zip")).clicked() || crate::file_pick::ready("patcher/car_patcher:772") {
                 let dialog = rfd::FileDialog::new().add_filter(t("ball-zip-archives"), &["zip"]);
-                if let Some(file) = crate::winutil::parent_file_dialog(dialog).pick_file() {
+                if let Some(file) = crate::file_pick::file("patcher/car_patcher:772", dialog) {
                     if let Err(error) = self.import_zip(&file, tx) {
                         let _ = tx.send(AppMsg::Log(format!("[Cars] Import failed: {error}")));
                     }

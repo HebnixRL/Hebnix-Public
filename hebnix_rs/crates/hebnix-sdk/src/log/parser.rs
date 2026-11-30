@@ -316,13 +316,14 @@ fn parse_session(text: &str) -> LogSessionInfo {
     // Epic's launcher command line is local and remains unaffected by Hebnix's
     // account-spoofer proxy. Prefer it over an externally supplied display name.
     if session.epic_id.is_some() {
-        if let Some(c) = find_last(re_epic_username(), &text) {
-            session.username = Some(
-                c.get(1)
-                    .or_else(|| c.get(2))
-                    .map(|m| m.as_str().to_string())
-                    .unwrap_or_default(),
-            );
+        // Launchers that don't know the name pass `-epicusername=\"\"` (logged with
+        // more backslashes); that is no name, so keep the one from the log instead.
+        if let Some(name) = find_last(re_epic_username(), &text)
+            .and_then(|c| c.get(1).or_else(|| c.get(2)))
+            .map(|m| m.as_str().trim_matches(|c| c == '"' || c == '\\').trim())
+            .filter(|name| !name.is_empty())
+        {
+            session.username = Some(name.to_string());
         }
     }
     if let Some(c) = re_platform().captures(&text) {
@@ -745,5 +746,15 @@ mod local_session_tests {
             session.primary_id.as_deref(),
             Some("Epic|aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa|0")
         );
+    }
+    #[test]
+    fn an_empty_quoted_epic_name_is_no_name() {
+        let id = "-epicuserid=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+        for empty in [r#"\"\""#, r#"\\\"\\\""#, r#""""#] {
+            let session = parse_session(&format!("{id} -epicusername={empty} -nomovie"));
+            assert_eq!(session.username, None, "{empty}");
+            let session = parse_session(&format!("{id} -epicusername={empty}\nDevOnline: Logged in as 'Log Name'"));
+            assert_eq!(session.username.as_deref(), Some("Log Name"), "{empty}");
+        }
     }
 }

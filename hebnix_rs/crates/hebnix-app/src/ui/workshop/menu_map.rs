@@ -848,7 +848,7 @@ impl MenuMapState {
             if ui
                 .add_enabled(!self.busy, egui::Button::new(t("menu-map-plugin-import")))
                 .on_hover_text(t("menu-map-plugin-import-hint"))
-                .clicked()
+                .clicked() || crate::file_pick::ready("ui/workshop/menu_map:menucam")
             {
                 self.import_menucam();
             }
@@ -859,12 +859,12 @@ impl MenuMapState {
     /// game's prefixes first, then asks for the file.
     fn import_menucam(&mut self) {
         let path = find_menucam_export().or_else(|| {
-            crate::winutil::parent_file_dialog(
+            crate::file_pick::file(
+                "ui/workshop/menu_map:menucam",
                 rfd::FileDialog::new()
                     .set_title(t("menu-map-import-pick"))
                     .add_filter("MenuCam export", &["json"]),
             )
-            .pick_file()
         });
         let Some(path) = path else { return };
         let export = match menu_map::read_menucam_export(&path) {

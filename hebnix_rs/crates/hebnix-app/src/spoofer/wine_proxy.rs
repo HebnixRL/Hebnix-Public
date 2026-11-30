@@ -41,13 +41,35 @@ pub fn proxy_server(host: &str, port: u16) -> String {
 
 pub fn read_backup(prefix: &Path) -> Result<Backup, String> {
     let text = read(prefix)?;
-    Ok(Backup {
-        prefix: prefix.to_path_buf(),
-        values: VALUES
-            .iter()
-            .map(|(key, name)| get_value(&text, key, name))
-            .collect(),
-    })
+    let values: Vec<_> = VALUES
+        .iter()
+        .map(|(key, name)| get_value(&text, key, name))
+        .collect();
+    // Hebnix's own proxy is never the original: an earlier run set it and its
+    // backup was lost, so the setting to go back to is "no proxy"
+    let values = if is_hebnix_setting(&values) { proxy_off() } else { values };
+    Ok(Backup { prefix: prefix.to_path_buf(), values })
+}
+
+fn proxy_off() -> Vec<Option<String>> {
+    vec![Some("dword:00000000".to_string()), None, None, None]
+}
+
+/// whether saved values are Hebnix's proxy rather than the user's own
+fn is_hebnix_setting(values: &[Option<String>]) -> bool {
+    values.get(1).and_then(Option::as_deref).is_some_and(|value| hebnix_port(value, super::PROXY_HOST).is_some())
+}
+
+/// the port of `"http=host:port;https=host:port"`, the setting Hebnix writes
+fn hebnix_port(value: &str, host: &str) -> Option<u16> {
+    let server = value.strip_prefix('"')?.strip_suffix('"')?;
+    let port: u16 = server
+        .strip_prefix(&format!("http={host}:"))?
+        .split_once(';')?
+        .0
+        .parse()
+        .ok()?;
+    (server == proxy_server(host, port)).then_some(port)
 }
 
 /// points the prefix's proxy at `server`, bypassing it for local addresses
@@ -65,6 +87,10 @@ pub fn restore(backup: &Backup) -> Result<(), String> {
     if backup.values.len() != VALUES.len() {
         return Err("Malformed Wine proxy backup".into());
     }
+    if is_hebnix_setting(&backup.values) {
+        // older builds could save Hebnix's own proxy as the original
+        return write_values(&backup.prefix, &proxy_off());
+    }
     write_values(&backup.prefix, &backup.values)
 }
 
@@ -81,14 +107,7 @@ pub fn is_applied(prefix: &Path, server: &str) -> bool {
 pub fn applied_port(prefix: &Path, host: &str) -> Option<u16> {
     let text = read(prefix).ok()?;
     let value = get_value(&text, INTERNET_SETTINGS, "ProxyServer")?;
-    let server = value.strip_prefix('"')?.strip_suffix('"')?;
-    let port: u16 = server
-        .strip_prefix(&format!("http={host}:"))?
-        .split_once(';')?
-        .0
-        .parse()
-        .ok()?;
-    (server == proxy_server(host, port)).then_some(port)
+    hebnix_port(&value, host)
 }
 
 fn read(prefix: &Path) -> Result<String, String> {
@@ -256,6 +275,24 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(dir.join("user.reg"), USER_REG).unwrap();
         dir
+    }
+
+    #[test]
+    fn hebnix_proxy_is_never_saved_or_restored_as_the_original() {
+        let dir = prefix("own-proxy");
+        let original = read_backup(&dir).unwrap();
+        apply(&dir, &proxy_server(super::super::PROXY_HOST, 6969)).unwrap();
+        // a lost backup: the prefix already has Hebnix's proxy
+        assert_eq!(read_backup(&dir).unwrap().values, proxy_off());
+        // a bad backup from an older build holding Hebnix's proxy restores to no proxy
+        let bad = Backup { prefix: dir.clone(), values: {
+            let text = read(&dir).unwrap();
+            VALUES.iter().map(|(key, name)| get_value(&text, key, name)).collect()
+        } };
+        restore(&bad).unwrap();
+        assert_eq!(applied_port(&dir, super::super::PROXY_HOST), None);
+        assert_eq!(read_backup(&dir).unwrap(), original);
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]

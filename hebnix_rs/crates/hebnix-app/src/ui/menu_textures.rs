@@ -231,7 +231,7 @@ impl HebnixApp {
                 {
                     dialog = dialog.set_directory(dir);
                 }
-                if let Some(path) = crate::winutil::parent_file_dialog(dialog).pick_file() {
+                if let Some(path) = crate::file_pick::file("ui/menu_textures:234", dialog) {
                     match read_pack(&path) {
                         Ok(pack) => state.pack = pack,
                         Err(error) => state.status = Some(Err(error)),
@@ -240,7 +240,7 @@ impl HebnixApp {
             }
             "image" => {
                 let dialog = rfd::FileDialog::new().add_filter("Images", &["png", "jpg", "jpeg", "webp", "bmp", "gif"]);
-                if let Some(path) = crate::winutil::parent_file_dialog(dialog).pick_file() {
+                if let Some(path) = crate::file_pick::file("ui/menu_textures:243", dialog) {
                     match fs::read(&path) {
                         Ok(bytes) => {
                             let name = path.file_stem().unwrap_or_default().to_string_lossy().into_owned();
@@ -370,10 +370,10 @@ impl HebnixApp {
                     // Replacement source.
                     ui.horizontal_wrapped(|ui| {
                         ui.strong("Replacement:");
-                        if ui.button("Image file…").clicked()
-                            && let Some(path) = rfd::FileDialog::new()
+                        if (ui.button("Image file…").clicked() || crate::file_pick::ready("ui/menu_textures:376"))
+                            && let Some(path) = crate::file_pick::file("ui/menu_textures:376", rfd::FileDialog::new()
                                 .add_filter("Images", &["png", "jpg", "jpeg", "webp", "bmp", "gif"])
-                                .pick_file()
+                                )
                         {
                             match fs::read(&path) {
                                 Ok(bytes) => {
@@ -383,7 +383,7 @@ impl HebnixApp {
                                 Err(error) => state.status = Some(Err(error.to_string())),
                             }
                         }
-                        if ui.button("Minecraft resource pack…").clicked() {
+                        if ui.button("Minecraft resource pack…").clicked() || crate::file_pick::ready("ui/menu_textures:394") {
                             let mut dialog = rfd::FileDialog::new().add_filter("Resource pack", &["zip"]);
                             if let Some(dir) = std::env::var_os("APPDATA")
                                 .map(|d| PathBuf::from(d).join("PrismLauncher").join("instances"))
@@ -391,7 +391,7 @@ impl HebnixApp {
                             {
                                 dialog = dialog.set_directory(dir);
                             }
-                            if let Some(path) = dialog.pick_file() {
+                            if let Some(path) = crate::file_pick::file("ui/menu_textures:394", dialog) {
                                 match read_pack(&path) {
                                     Ok(pack) => state.pack = pack,
                                     Err(error) => state.status = Some(Err(error)),

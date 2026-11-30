@@ -147,8 +147,7 @@ impl State {
         self.job.is_some()
     }
 
-    pub fn render(&mut self, ui: &mut eframe::egui::Ui, cooked: &Path, backups: &Path) {
-        use crate::i18n::t;
+    fn poll(&mut self, ctx: &eframe::egui::Context) {
         if let Some(job) = &self.job {
             match job.try_recv() {
                 Ok(result) => {
@@ -156,9 +155,42 @@ impl State {
                     self.job = None;
                 }
                 Err(std::sync::mpsc::TryRecvError::Disconnected) => self.job = None,
-                Err(std::sync::mpsc::TryRecvError::Empty) => ui.ctx().request_repaint(),
+                Err(std::sync::mpsc::TryRecvError::Empty) => ctx.request_repaint(),
             }
         }
+    }
+
+    pub(crate) fn set_enabled(&mut self, cooked: &Path, backups: &Path, want: bool) {
+        use crate::i18n::t;
+        if self.busy() {
+            return;
+        }
+        let (cooked, backups) = (cooked.to_path_buf(), backups.to_path_buf());
+        let (tx, rx) = std::sync::mpsc::channel();
+        self.job = Some(rx);
+        self.status.clear();
+        std::thread::spawn(move || {
+            let result = if want {
+                enable(&cooked, &backups).map(|_| t("game-mod-menu-access-on"))
+            } else {
+                restore(&cooked, &backups).map(|_| t("game-mod-menu-access-off"))
+            };
+            let _ = tx.send(result);
+        });
+    }
+
+    pub(crate) fn web_snapshot(&mut self, ctx: &eframe::egui::Context, backups: &Path) -> serde_json::Value {
+        use crate::i18n::t;
+        self.poll(ctx);
+        serde_json::json!({
+            "id": "menu-access", "enabled": enabled(backups), "busy": self.busy(), "status": self.status,
+            "label": t("game-mod-menu-access"), "description": t("game-mod-menu-access-description"),
+        })
+    }
+
+    pub fn render(&mut self, ui: &mut eframe::egui::Ui, cooked: &Path, backups: &Path) {
+        use crate::i18n::t;
+        self.poll(ui.ctx());
         let on = enabled(backups);
         let mut want = on;
         ui.add_enabled_ui(!self.busy(), |ui| {
@@ -167,18 +199,7 @@ impl State {
             ui.label(t("game-mod-menu-access-description"));
         });
         if want != on {
-            let (cooked, backups) = (cooked.to_path_buf(), backups.to_path_buf());
-            let (tx, rx) = std::sync::mpsc::channel();
-            self.job = Some(rx);
-            self.status.clear();
-            std::thread::spawn(move || {
-                let result = if want {
-                    enable(&cooked, &backups).map(|_| t("game-mod-menu-access-on"))
-                } else {
-                    restore(&cooked, &backups).map(|_| t("game-mod-menu-access-off"))
-                };
-                let _ = tx.send(result);
-            });
+            self.set_enabled(cooked, backups, want);
         }
         if self.busy() {
             ui.spinner();

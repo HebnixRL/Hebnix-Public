@@ -3737,7 +3737,7 @@ impl DecalPatcherState {
             }
             "import" => {
                 let dialog = rfd::FileDialog::new().add_filter(t("ball-zip-archives"), &["zip"]);
-                if let Some(path) = crate::winutil::parent_file_dialog(dialog).pick_file() { self.web_import(&path, tx, config); }
+                if let Some(path) = crate::file_pick::file("patcher/decal_patcher:3740", dialog) { self.web_import(&path, tx, config); }
                 Ok(())
             }
             "restore" if id.is_empty() && !self.active_decals.is_empty() && self.validate_key_file().is_ok() => {
@@ -3965,10 +3965,10 @@ impl DecalPatcherState {
             }
             if ui
                 .add_enabled(!busy, egui::Button::new(t("ball-import-zip")))
-                .clicked()
+                .clicked() || crate::file_pick::ready("patcher/decal_patcher:3971")
             {
                 let dialog = rfd::FileDialog::new().add_filter(t("ball-zip-archives"), &["zip"]);
-                if let Some(file) = crate::winutil::parent_file_dialog(dialog).pick_file() {
+                if let Some(file) = crate::file_pick::file("patcher/decal_patcher:3971", dialog) {
                     match self.import_zip(&file, tx) {
                         Ok(()) => {
                             self.source = PatchSource::Custom;
@@ -4538,11 +4538,11 @@ impl DecalPatcherState {
 
                 if ui
                     .add_enabled(!is_processing, egui::Button::new(t("ball-import-zip")))
-                    .clicked()
+                    .clicked() || crate::file_pick::ready("patcher/decal_patcher:4545")
                 {
                     let dialog =
                         rfd::FileDialog::new().add_filter(t("ball-zip-archives"), &["zip"]);
-                    if let Some(file) = crate::winutil::parent_file_dialog(dialog).pick_file() {
+                    if let Some(file) = crate::file_pick::file("patcher/decal_patcher:4545", dialog) {
                         if let Err(e) = self.import_zip(&file, tx) {
                             let _ = tx.send(AppMsg::Log(format!("[Decals] Import failed: {}", e)));
                         }

@@ -359,7 +359,7 @@ impl State {
 
     pub(crate) fn web_choose(&mut self, cooked: &Path) {
         let dialog = rfd::FileDialog::new().set_directory(cooked).add_filter("UPK", &["upk"]);
-        if let Some(path) = crate::winutil::parent_file_dialog(dialog).pick_file() {
+        if let Some(path) = crate::file_pick::file("patcher/speed_patch:362", dialog) {
             self.package = Some(path);
             self.status = None;
         }
@@ -428,11 +428,11 @@ impl State {
         ui.weak(t("speed-patch-oneoff-hint"));
         ui.add_space(4.0);
         ui.horizontal(|ui| {
-            if ui.button(t("speed-patch-choose")).clicked() {
-                if let Some(file) = rfd::FileDialog::new()
+            if ui.button(t("speed-patch-choose")).clicked() || crate::file_pick::ready("patcher/speed_patch:435") {
+                if let Some(file) = crate::file_pick::file("patcher/speed_patch:435", rfd::FileDialog::new()
                     .set_directory(cooked_pc)
                     .add_filter("UPK", &["upk"])
-                    .pick_file()
+                    )
                 {
                     self.package = Some(file);
                     self.status = None;

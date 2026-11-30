@@ -2333,10 +2333,10 @@ impl HebnixApp {
                 if ui.button(t("btn-refresh")).clicked() {
                     self.presets.refresh();
                 }
-                if ui.button(t("presets-import-json")).clicked() {
-                    if let Some(file) = rfd::FileDialog::new()
+                if ui.button(t("presets-import-json")).clicked() || crate::file_pick::ready("app:2339") {
+                    if let Some(file) = crate::file_pick::file("app:2339", rfd::FileDialog::new()
                         .add_filter(t("presets-json"), &["json"])
-                        .pick_file()
+                        )
                     {
                         if let Ok(bytes) = std::fs::read(file) {
                             if let Ok(preset) = serde_json::from_slice::<crate::presets::Preset>(&bytes)
@@ -5079,9 +5079,9 @@ impl HebnixApp {
             if ui.button(t("action-open-plugins-folder")).clicked() {
                 let _ = open::that(&self.plugin_dir);
             }
-            if ui.button(t("install-modal-install-from-zip")).clicked() {
+            if ui.button(t("install-modal-install-from-zip")).clicked() || crate::file_pick::ready("app:5084") {
                 let dialog = rfd::FileDialog::new().add_filter(t("install-modal-plugin-archives"), &["zip"]);
-                if let Some(file) = winutil::parent_file_dialog(dialog).pick_file() {
+                if let Some(file) = crate::file_pick::file("app:5084", dialog) {
                     match install_zip(&file, &self.plugin_dir) {
                         Ok(()) => { self.plugin_mgr.refresh(&mut self.config, true); self.save_config(); }
                         Err(error) => self.console.write(format!("[Plugins] ZIP installation failed: {error}")),
@@ -5611,11 +5611,11 @@ impl HebnixApp {
                                                     self.open_theme_store();
                                                 }
                                             });
-                                            if local {
+                                            if local || crate::file_pick::ready("app:5618") {
                                                 let dialog = rfd::FileDialog::new()
                                                     .set_title(t("settings-import-themes"))
                                                     .add_filter("Theme", &["toml", "zip"]);
-                                                if let Some(path) = winutil::parent_file_dialog(dialog).pick_file() {
+                                                if let Some(path) = crate::file_pick::file("app:5618", dialog) {
                                                     match crate::deep_link::import_theme_file(&path, &self.themes_dir, &self.fonts_dir) {
                                                         Ok(()) => {
                                                             self.theme_options = theme::list_themes(&self.themes_dir);
@@ -5912,10 +5912,10 @@ impl HebnixApp {
                                             )
                                             .desired_width(480.0),
                                         );
-                                        if ui.button(t("btn-browse")).clicked() {
-                                            if let Some(dir) = rfd::FileDialog::new()
+                                        if ui.button(t("btn-browse")).clicked() || crate::file_pick::ready("app:5918") {
+                                            if let Some(dir) = crate::file_pick::folder("app:5918", rfd::FileDialog::new()
                                                 .set_directory(&self.config.settings.rl_path)
-                                                .pick_folder()
+                                                )
                                             {
                                                 self.config.settings.rl_path =
                                                     dir.to_string_lossy().to_string();
@@ -5946,12 +5946,12 @@ impl HebnixApp {
                                                 false,
                                                 egui::TextEdit::singleline(&mut display).desired_width(480.0),
                                             );
-                                            if ui.button(t("btn-browse")).clicked() {
+                                            if ui.button(t("btn-browse")).clicked() || crate::file_pick::ready("app:5954") {
                                                 let mut dialog = rfd::FileDialog::new();
                                                 if let Some(path) = &rl_docs {
                                                     dialog = dialog.set_directory(path);
                                                 }
-                                                if let Some(dir) = dialog.pick_folder() {
+                                                if let Some(dir) = crate::file_pick::folder("app:5954", dialog) {
                                                     self.config.settings.rl_documents_path =
                                                         dir.to_string_lossy().to_string();
                                                     apply_rl_documents_path(&self.config.settings);
@@ -5996,17 +5996,17 @@ impl HebnixApp {
                                             )
                                             .desired_width(480.0),
                                         );
-                                        if ui.button(t("btn-browse")).clicked() {
+                                        if ui.button(t("btn-browse")).clicked() || crate::file_pick::ready("app:6009") {
                                             let start_dir = std::path::Path::new(
                                                 &self.config.settings.statsapi_path,
                                             )
                                             .parent()
                                             .map(|p| p.to_path_buf())
                                             .unwrap_or_default();
-                                            if let Some(file) = rfd::FileDialog::new()
+                                            if let Some(file) = crate::file_pick::file("app:6009", rfd::FileDialog::new()
                                                 .set_directory(start_dir)
                                                 .add_filter(t("filter-ini-files"), &["ini"])
-                                                .pick_file()
+                                                )
                                             {
                                                 self.config.settings.statsapi_path =
                                                     file.to_string_lossy().to_string();
@@ -6150,12 +6150,12 @@ impl HebnixApp {
                                             .map(|path| path.display().to_string())
                                             .unwrap_or_else(|error| error.clone());
                                         ui.add_enabled(false, egui::TextEdit::singleline(&mut display).desired_width(480.0));
-                                        if ui.button(t("btn-browse")).clicked() {
+                                        if ui.button(t("btn-browse")).clicked() || crate::file_pick::ready("app:6158") {
                                             let mut dialog = rfd::FileDialog::new();
                                             if let Ok(path) = &replay_folder {
                                                 dialog = dialog.set_directory(path);
                                             }
-                                            if let Some(folder) = dialog.pick_folder() {
+                                            if let Some(folder) = crate::file_pick::folder("app:6158", dialog) {
                                                 self.config.replay_upload.save_directory = folder.to_string_lossy().into_owned();
                                                 self.save_config();
                                             }
@@ -7783,11 +7783,11 @@ impl HebnixApp {
                             [160.0, 120.0],
                             egui::Button::new(t("install-modal-install-from-zip")),
                         )
-                        .clicked()
+                        .clicked() || crate::file_pick::ready("app:7790")
                     {
                         let dialog = rfd::FileDialog::new()
                             .add_filter(t("install-modal-plugin-archives"), &["zip"]);
-                        if let Some(file) = winutil::parent_file_dialog(dialog).pick_file() {
+                        if let Some(file) = crate::file_pick::file("app:7790", dialog) {
                             match install_zip(&file, &self.plugin_dir) {
                                 Ok(()) => {
                                     self.console.write(format!(
@@ -8644,6 +8644,7 @@ impl eframe::App for HebnixApp {
         // a slow background task must not prevent the selected hotkey or tray
         // from delivering an already-queued visibility request.
         self.handle_messages(ctx);
+        self.replay_file_picks(ctx);
         if self.live_setup_pending && !self.admin_prompt_open && !self.colour_admin_prompt_open
             && !self.spoofer_certificate_prompt_open && crate::watchdog::is_ready() {
             // App construction/evaluate_proxies may open the startup admin

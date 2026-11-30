@@ -235,7 +235,17 @@ fn read_marker(marker: &Path) -> Result<Vec<wine_proxy::Backup>, String> {
     let bytes = std::fs::read(marker).map_err(|e| e.to_string())?;
     serde_json::from_slice::<Vec<wine_proxy::Backup>>(&bytes)
         .or_else(|_| serde_json::from_slice::<wine_proxy::Backup>(&bytes).map(|one| vec![one]))
-        .map_err(|e| e.to_string())
+        .or_else(|error| {
+            // Older builds wrote it in place, so a shorter write could leave the
+            // tail of a longer one behind. Keep the complete list in front.
+            let first = serde_json::Deserializer::from_slice(&bytes)
+                .into_iter::<Vec<wine_proxy::Backup>>()
+                .next()
+                .and_then(Result::ok)
+                .ok_or_else(|| error.to_string())?;
+            tracing::warn!("Wine proxy backup had trailing data; kept the {} complete entries", first.len());
+            Ok(first)
+        })
 }
 
 fn write_marker(marker: &Path, backups: &[wine_proxy::Backup]) -> Result<(), String> {
@@ -246,7 +256,11 @@ fn write_marker(marker: &Path, backups: &[wine_proxy::Backup]) -> Result<(), Str
         };
     }
     let bytes = serde_json::to_vec(backups).map_err(|e| e.to_string())?;
-    std::fs::write(marker, bytes)
+    // write beside it and rename, so a reader or a second writer never sees a
+    // half-written or mixed file
+    let temp = marker.with_extension(format!("json.{}.tmp", std::process::id()));
+    std::fs::write(&temp, bytes).map_err(|e| e.to_string())?;
+    std::fs::rename(&temp, marker)
         .map_err(|error| format!("Could not save the Wine proxy settings: {error}"))
 }
 
@@ -522,10 +536,15 @@ impl SpooferManager {
             .http_proxy
             .lock()
             .map_err(|_| "HTTP proxy lock poisoned")? = Some(proxy);
-        let _ = self.tx.send(AppMsg::Log(format!(
-            "[Spoofer] HTTP proxy started on {PROXY_HOST}:{port}. WebSocket proxy is unavailable.",
-            port = self.listener_port().unwrap_or_default()
-        )));
+        // a failing step after this restarts the listener on every retry, so
+        // say it once per port rather than every second
+        static ANNOUNCED: std::sync::atomic::AtomicU16 = std::sync::atomic::AtomicU16::new(0);
+        let port = self.listener_port().unwrap_or_default();
+        if ANNOUNCED.swap(port, Ordering::AcqRel) != port {
+            let _ = self.tx.send(AppMsg::Log(format!(
+                "[Spoofer] HTTP proxy started on {PROXY_HOST}:{port}. WebSocket proxy is unavailable."
+            )));
+        }
         Ok(())
     }
 
@@ -856,6 +875,25 @@ mod prefix_proxy_tests {
         }
         assert!(!marker_path(&base).exists());
         for dir in [base, steam, epic] {
+            let _ = std::fs::remove_dir_all(dir);
+        }
+    }
+
+    #[test]
+    fn a_backup_with_a_leftover_tail_keeps_its_complete_list() {
+        let base = temp("tail");
+        std::fs::create_dir_all(ca::dir(&base)).unwrap();
+        let steam = prefix("tail-steam");
+        let backups = vec![wine_proxy::read_backup(&steam).unwrap()];
+        let marker = marker_path(&base);
+        write_marker(&marker, &backups).unwrap();
+        let mut bytes = std::fs::read(&marker).unwrap();
+        bytes.extend_from_slice(br#"x/Prefixes/default","values":["dword:00000001"]}]"#);
+        std::fs::write(&marker, bytes).unwrap();
+        assert_eq!(read_marker(&marker).unwrap(), backups);
+        write_marker(&marker, &backups).unwrap();
+        assert_eq!(serde_json::from_slice::<Vec<wine_proxy::Backup>>(&std::fs::read(&marker).unwrap()).unwrap(), backups);
+        for dir in [base, steam] {
             let _ = std::fs::remove_dir_all(dir);
         }
     }

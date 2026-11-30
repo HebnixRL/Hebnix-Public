@@ -787,7 +787,7 @@ impl AnthemPatcherState {
         match key {
             "import" => {
                 let dialog = rfd::FileDialog::new().add_filter("Audio", &["wav", "mp3", "ogg", "flac"]);
-                if let Some(path) = crate::winutil::parent_file_dialog(dialog).pick_file() {
+                if let Some(path) = crate::file_pick::file("patcher/anthem_patcher:790", dialog) {
                     let name = path.file_name().unwrap_or_default().to_string_lossy().into_owned();
                     self.job(ctx, "Decoding imported audio…", move || Audio::decode(&path).map(|audio| JobResult::Import(audio, name, true)));
                 }
@@ -1110,10 +1110,10 @@ impl AnthemPatcherState {
             });
         });
         ui.horizontal(|ui| {
-            if ui.button("Import Audio").clicked() {
+            if ui.button("Import Audio").clicked() || crate::file_pick::ready("patcher/anthem_patcher:1116") {
                 let dialog =
                     rfd::FileDialog::new().add_filter("Audio", &["wav", "mp3", "ogg", "flac"]);
-                if let Some(path) = crate::winutil::parent_file_dialog(dialog).pick_file() {
+                if let Some(path) = crate::file_pick::file("patcher/anthem_patcher:1116", dialog) {
                     let name = path
                         .file_name()
                         .unwrap_or_default()

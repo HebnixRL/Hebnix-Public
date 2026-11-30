@@ -855,10 +855,10 @@ impl PatcherState {
                     self.processing_target.is_none(),
                     egui::Button::new(t("ball-import-zip")),
                 )
-                .clicked()
+                .clicked() || crate::file_pick::ready("patcher/ball:861")
             {
                 let dialog = rfd::FileDialog::new().add_filter(t("ball-zip-archives"), &["zip"]);
-                if let Some(file) = crate::winutil::parent_file_dialog(dialog).pick_file() {
+                if let Some(file) = crate::file_pick::file("patcher/ball:861", dialog) {
                     if self.import_zip(&file, tx) {
                         self.source = PatchSource::Custom;
                         config.patcher.ball_source = self.source;
@@ -1129,7 +1129,7 @@ impl PatcherState {
             }
             "import" if !busy => {
                 let dialog = rfd::FileDialog::new().add_filter(t("ball-zip-archives"), &["zip"]);
-                if let Some(path) = crate::winutil::parent_file_dialog(dialog).pick_file() { self.web_import(&path, config, tx); }
+                if let Some(path) = crate::file_pick::file("patcher/ball:1132", dialog) { self.web_import(&path, config, tx); }
             }
             "apply" if self.source == PatchSource::Custom && !busy => {
                 if let Some(item) = self.balls.iter().find(|item| id.as_deref() == Some(item.name.as_str())).cloned() {
