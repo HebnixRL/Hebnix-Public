@@ -677,7 +677,6 @@ impl History {
         }
     }
 
-    #[cfg(windows)]
     pub(crate) fn web_snapshot(&mut self, cooked: &Path, swapper: &super::swapper::SwapperState) -> serde_json::Value {
         use serde_json::json;
         self.update(cooked);
@@ -726,7 +725,6 @@ impl History {
         })
     }
 
-    #[cfg(windows)]
     pub(crate) fn web_action(&mut self, cooked: &Path, key: &str, index: Option<usize>, value: serde_json::Value, ctx: &egui::Context) {
         if self.job.is_some() {
             return;

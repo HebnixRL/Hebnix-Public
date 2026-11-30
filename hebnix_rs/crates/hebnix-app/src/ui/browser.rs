@@ -405,7 +405,6 @@ mod layout_tests {
     }
 }
 
-#[cfg(windows)]
 pub(crate) fn image_url(bytes: &[u8]) -> Option<String> {
     use base64::Engine;
     let mime = match image::guess_format(bytes).ok()? {

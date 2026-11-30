@@ -953,7 +953,6 @@ impl PluginManager {
         lua_api::with_ui_scope(ui, || f.call::<()>(ui_tbl).map_err(|e| e.to_string()))
     }
 
-    #[cfg(windows)]
     pub(crate) fn web_settings(
         &self, slug: &str, ctx: &egui::Context, action: Option<(String, serde_json::Value)>,
         expanded: std::collections::HashSet<String>,
@@ -967,7 +966,6 @@ impl PluginManager {
         })
     }
 
-    #[cfg(windows)]
     pub(crate) fn web_window(
         &self, slug: &str, ctx: &egui::Context, action: Option<(String, serde_json::Value)>,
         expanded: std::collections::HashSet<String>,

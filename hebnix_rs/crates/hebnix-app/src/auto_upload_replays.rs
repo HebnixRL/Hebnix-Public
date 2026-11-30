@@ -389,12 +389,10 @@ impl AutoUploadReplays {
         // Windows rename cannot replace an existing file; MoveFileExW can.
         replace_file(&temporary, &self.base_dir.join(HISTORY_FILE))
     }
-    #[cfg(windows)]
     pub(crate) fn web_status(&self) -> (&str, bool) {
         (&self.status, !self.pending.is_empty())
     }
 
-    #[cfg(windows)]
     pub(crate) fn recent_history(&self) -> impl Iterator<Item = &UploadHistoryEntry> {
         self.history.iter().take(20)
     }

@@ -43,7 +43,6 @@ enum Action {
     Reapply,
 }
 
-#[cfg(windows)]
 #[derive(serde::Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub(crate) enum WebMapAction {
@@ -92,13 +91,11 @@ pub struct MenuMapState {
 }
 
 impl MenuMapState {
-    #[cfg(windows)]
     fn web_ready(&self, rl_path: &str) -> bool {
         !self.busy && self.scan.is_none() && !self.refresh_needed && !self.state_error
             && self.last_path.as_deref() == Some(rl_path)
     }
 
-    #[cfg(windows)]
     pub(super) fn web_snapshot(&mut self, rl_path: &str, custom: &[CustomMap], ctx: &egui::Context) -> serde_json::Value {
         use serde_json::json;
         self.ensure_loaded(rl_path, ctx);
@@ -167,7 +164,6 @@ impl MenuMapState {
         })
     }
 
-    #[cfg(windows)]
     pub(super) fn web_action(&mut self, action: WebMapAction, rl_path: &str, custom: &[CustomMap], tx: &Sender<AppMsg>, ctx: &egui::Context) {
         let ready = self.web_ready(rl_path);
         let editable = ready && self.active.is_none();

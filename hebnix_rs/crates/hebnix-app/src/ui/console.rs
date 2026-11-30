@@ -198,7 +198,6 @@ impl ConsoleState {
         self.suggestions.truncate(5);
     }
 
-    #[cfg(windows)]
     pub(crate) fn edit_web_input(&mut self, value: String, plugin_names: Option<&[String]>) {
         self.input = value;
         self.last_input = self.input.clone();

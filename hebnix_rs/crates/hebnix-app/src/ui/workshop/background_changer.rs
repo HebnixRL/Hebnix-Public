@@ -8,9 +8,7 @@ use serde::Deserialize;
 
 use crate::messages::AppMsg;
 use crate::patcher::background_merger::SCENERY_DONORS;
-#[cfg(windows)]
 mod web;
-#[cfg(windows)]
 pub(crate) use web::ArenaAction;
 
 const ARENAS: &[(&str, &str)] = &[
@@ -112,7 +110,6 @@ pub struct BackgroundChangerState {
     busy: bool,
     apply_all_prompt: bool,
     status: String,
-    #[cfg(windows)]
     web: web::Previews,
 }
 
@@ -130,7 +127,6 @@ impl Default for BackgroundChangerState {
             busy: false,
             apply_all_prompt: false,
             status: t("default-choose-the-arena-you-want-to").to_string(),
-            #[cfg(windows)]
             web: web::Previews::default(),
         }
     }

@@ -325,7 +325,6 @@ impl HebnixApp {
                 "This theme uses the font \"{font}\", which isn't installed.\n\nDownload it from {places}?\n\nHebnix only keeps a .ttf or .otf font file from the download, in its fonts folder."
             ))
             .set_buttons(rfd::MessageButtons::YesNo);
-        #[cfg(target_os = "windows")]
         let dialog = winutil::parent_message_dialog(dialog);
         if dialog.show() != rfd::MessageDialogResult::Yes {
             if !self.config.settings.declined_font_downloads.contains(&key) {

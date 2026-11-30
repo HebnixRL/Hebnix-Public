@@ -225,7 +225,6 @@ impl State {
         });
     }
 
-    #[cfg(windows)]
     pub(crate) fn web_snapshot(&mut self, ctx: &eframe::egui::Context, backups: &Path, key: &str, pad: &str) -> serde_json::Value {
         use crate::i18n::t;
         self.poll(ctx);

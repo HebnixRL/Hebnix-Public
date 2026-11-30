@@ -566,7 +566,6 @@ impl State {
         }
     }
 
-    #[cfg(windows)]
     pub(crate) fn web_snapshot(&self, preferences: &ScoreboardCfg) -> serde_json::Value {
         serde_json::json!({
             "page": "player-scoreboard",
@@ -590,7 +589,6 @@ impl State {
         })
     }
 
-    #[cfg(windows)]
     pub(crate) fn web_change(
         &mut self, preferences: &mut ScoreboardCfg, key: &str, value: &serde_json::Value, ctx: &egui::Context,
     ) -> bool {

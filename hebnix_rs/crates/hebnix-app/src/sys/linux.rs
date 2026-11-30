@@ -84,6 +84,10 @@ pub fn parent_file_dialog(dialog: rfd::FileDialog) -> rfd::FileDialog {
     dialog
 }
 
+pub fn parent_message_dialog(dialog: rfd::MessageDialog) -> rfd::MessageDialog {
+    dialog
+}
+
 /// X11 / Sway / i3 only (`_NET_WM_STATE_ABOVE`, floating); elsewhere the
 /// compositor decides stacking and this stays a no-op
 pub fn set_main_window_topmost(topmost: bool) {

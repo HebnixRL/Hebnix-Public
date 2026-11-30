@@ -190,7 +190,6 @@ fn archive_already_imported(cars_dir: &Path, files: &[PathBuf]) -> bool {
 }
 
 impl CarPatcherState {
-    #[cfg(windows)]
     pub(crate) fn web_snapshot(
         &mut self,
         ctx: &egui::Context,
@@ -236,7 +235,6 @@ impl CarPatcherState {
         })
     }
 
-    #[cfg(windows)]
     fn web_import(&mut self, path: &Path, catalog: bool, config: &mut Config, tx: &Sender<AppMsg>) {
         match self.import_zip(path, tx) {
             Ok(_) if catalog => {
@@ -251,7 +249,6 @@ impl CarPatcherState {
         }
     }
 
-    #[cfg(windows)]
     pub(crate) fn web_action(
         &mut self,
         key: &str,
@@ -904,7 +901,6 @@ impl CarPatcherState {
         self.active_car(target, name).map(|car| self.patch_image(car))
     }
 
-    #[cfg(windows)]
     pub(crate) fn active_preview_bytes(&self, target: &str, name: &str) -> Option<&[u8]> {
         let car = self.active_car(target, name)?;
         Some(car.thumbnail.as_deref().unwrap_or(self.fallback_image.as_ref()))

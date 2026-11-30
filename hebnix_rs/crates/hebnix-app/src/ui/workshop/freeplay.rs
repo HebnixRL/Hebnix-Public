@@ -241,7 +241,6 @@ impl State {
         }
     }
 
-    #[cfg(windows)]
     pub(crate) fn web_snapshot(&mut self, rl_path: &str, ctx: &egui::Context) -> serde_json::Value {
         use serde_json::json;
         let interval = Duration::from_millis(500);
@@ -269,7 +268,6 @@ impl State {
         })
     }
 
-    #[cfg(windows)]
     pub(crate) fn web_toggle(&mut self, rl_path: &str, enabled: bool, ctx: &egui::Context) {
         let cooked = Path::new(rl_path).join("TAGame/CookedPCConsole");
         if cooked.is_dir() && !hebnix_sdk::process::is_rocket_league_running() && !self.patch_busy() {
@@ -277,7 +275,6 @@ impl State {
         }
     }
 
-    #[cfg(windows)]
     pub(crate) fn web_pick(&mut self, rl_path: &str, pick: Option<(usize, usize)>) {
         if !self.enabled {
             return;
@@ -369,7 +366,6 @@ impl State {
     }
 }
 
-#[cfg(windows)]
 fn freeplay_group(label: &str) -> Option<&str> {
     match label {
         "Game Mode" => Some("mode"),

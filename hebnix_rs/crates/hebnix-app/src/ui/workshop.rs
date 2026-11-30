@@ -23,11 +23,8 @@ use crate::multiplayer_lan::{
     fetch_map_file, is_local_map_id, redact, valid_map_id,
 };
 mod banner_image;
-#[cfg(windows)]
 mod web;
-#[cfg(windows)]
 pub(crate) use web::{AddMapsAction, BrowseMapsAction, MultiplayerAction};
-#[cfg(windows)]
 pub(crate) use menu_map::WebMapAction;
 pub(crate) mod background_changer;
 mod hosted;
@@ -991,7 +988,6 @@ pub struct WorkshopState {
     pub view_downloaded: bool,
     pub target: String,
     pub images: HashMap<String, ImageState>,
-    #[cfg(windows)]
     web_banners: HashMap<String, Option<String>>,
     pub busy: HashSet<String>,
     /// the catalogue changed, so the in-game downloader's list needs rewriting
@@ -1095,7 +1091,6 @@ impl WorkshopState {
             view_downloaded: false,
             target: WORKSHOP_TARGET.to_string(),
             images: HashMap::new(),
-            #[cfg(windows)]
             web_banners: HashMap::new(),
             busy: HashSet::new(),
             downloads_stale: false,
@@ -2504,13 +2499,11 @@ impl WorkshopState {
         Some((failed, offer, map))
     }
 
-    #[cfg(windows)]
     pub(crate) fn web_join_offer(&self, rl_path: &str) -> Option<(String, String, bool)> {
         let (_, peer, map) = self.join_offer(rl_path)?;
         Some((peer.label().to_string(), map.name, self.multiplayer.map_install_busy.load(Ordering::Relaxed)))
     }
 
-    #[cfg(windows)]
     pub(crate) fn web_resolve_join_offer(&mut self, download: bool, rl_path: &str, ctx: &egui::Context) {
         if download && self.multiplayer.map_install_busy.load(Ordering::Relaxed) { return; }
         let Some((failed, peer, map)) = self.join_offer(rl_path) else { return };
@@ -2525,12 +2518,10 @@ impl WorkshopState {
         }
     }
 
-    #[cfg(windows)]
     pub(crate) fn web_pending_peer(&self) -> Option<&str> {
         self.multiplayer.pending_peer_install.as_ref().map(|(map, _, _)| map.name.as_str())
     }
 
-    #[cfg(windows)]
     pub(crate) fn web_resolve_peer(&mut self, accept: bool, rl_path: &str, ctx: &egui::Context) {
         if let Some((map, peer, from_peer)) = self.multiplayer.pending_peer_install.take()
             && accept

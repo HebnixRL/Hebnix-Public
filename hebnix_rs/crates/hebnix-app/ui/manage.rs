@@ -79,6 +79,11 @@ impl HebnixApp {
             Tab::About => self.maintenance.tab,
             Tab::Plugins => true,
             Tab::Spoofer => true,
+            // these pages carry Linux-only options (overlay font, RL Documents, tray, overlay rendering)
+            Tab::Settings if cfg!(not(windows)) && matches!(
+                self.hebnix_settings_tab,
+                HebnixSettingsTab::Interface | HebnixSettingsTab::Directories | HebnixSettingsTab::System
+            ) => false,
             Tab::Settings => !self.on_active_garage_page(),
             Tab::Freeplay => true,
             Tab::GameMods | Tab::LiveEditor => true,
@@ -729,9 +734,20 @@ impl HebnixApp {
         json!({
             "page": "appearance-settings", "themePage": self.appearance_subtab == super::AppearanceSubTab::Theme,
             "theme": cfg.theme, "themes": self.theme_options,
-            "wry": cfg.wry_ui, "legacy": cfg.legacy_ui, "cat": cfg.cat_follows_mouse,
+            "wry": Self::wry_setting(cfg), "legacy": cfg.legacy_ui, "cat": cfg.cat_follows_mouse,
             "general": general, "panel": panel, "labels": labels,
         })
+    }
+
+    /// Linux has no Wry UI, so its appearance page leaves the toggle out.
+    #[cfg(windows)]
+    fn wry_setting(cfg: &crate::config::SettingsCfg) -> Option<bool> {
+        Some(cfg.wry_ui)
+    }
+
+    #[cfg(not(windows))]
+    fn wry_setting(_cfg: &crate::config::SettingsCfg) -> Option<bool> {
+        None
     }
 
     fn web_appearance_action(&mut self, key: &str, value: Value, ctx: &egui::Context) {
@@ -755,16 +771,10 @@ impl HebnixApp {
             self.save_config();
             return;
         }
+        #[cfg(windows)]
         if key == "wry" {
             let enabled = boolean.unwrap_or(self.config.settings.wry_ui);
-            #[cfg(windows)]
             self.switch_interface(false, enabled);
-            #[cfg(not(windows))]
-            {
-                self.config.settings.wry_ui = enabled;
-                self.config.settings.legacy_ui = false;
-                self.save_config();
-            }
             ctx.request_repaint();
             return;
         }
@@ -1983,14 +1993,14 @@ impl HebnixApp {
         if let Some((id, rank, division, mmr)) = draft.as_mut() {
             let ctx = ui.ctx().clone();
             let screen = ctx.viewport_rect();
-            egui::Area::new(egui::Id::new("rank_scrim")).order(egui::Order::Foreground).fixed_pos(screen.min).show(&ctx, |ui| {
-                let (rect, response) = ui.allocate_exact_size(screen.size(), egui::Sense::click());
-                ui.painter().rect_filled(rect, 0.0, egui::Color32::from_black_alpha(150));
-                close |= response.clicked();
-            });
             let title = super::RANK_SPOOF_PLAYLISTS.iter().find(|row| row.0 == *id).map_or("", |row| row.1);
-            egui::Area::new(egui::Id::new("rank_picker")).order(egui::Order::Tooltip).anchor(egui::Align2::CENTER_CENTER, egui::Vec2::ZERO).show(&ctx, |ui| {
-                egui::Frame::popup(ui.style()).inner_margin(egui::Margin::same(18)).show(ui, |ui| {
+            // a Modal, not a Tooltip-order area: the Division list opens on its own layer
+            // and has to land above the picker, not behind it
+            let picker = egui::Modal::new(egui::Id::new("rank_picker"))
+                .backdrop_color(egui::Color32::from_black_alpha(150))
+                .frame(egui::Frame::popup(&ctx.global_style()).inner_margin(egui::Margin::same(18)))
+                .show(&ctx, |ui| {
+                {
                     ui.set_width(760.0f32.min(screen.width() - 40.0));
                     ui.horizontal(|ui| {
                         ui.label(egui::RichText::new(title).size(18.0).strong());
@@ -2051,9 +2061,10 @@ impl HebnixApp {
                         }
                         if ui.add(egui::Button::new("Cancel").min_size(egui::vec2(90.0, 28.0))).clicked() { close = true; }
                     });
-                });
+                }
             });
-            if ctx.input(|input| input.key_pressed(egui::Key::Escape)) { close = true; }
+            // a backdrop click or Escape, like the scrim before
+            close |= picker.should_close();
         }
         if let Some((id, rank, division, mmr)) = apply {
             let state = self.spoofer_ranks.entry(id).or_default();
@@ -3857,10 +3868,12 @@ impl HebnixApp {
         web_card(ui, |ui| {
             if data["themePage"].as_bool().unwrap_or(false) {
                 let legacy = data["legacy"].as_bool().unwrap_or(false);
-                if let Some(value) = web_toggle(ui, &label("wry"), data["wry"].as_bool().unwrap_or(true) && !legacy, true) {
-                    actions.push(update("wry", json!(value)));
+                if let Some(wry) = data["wry"].as_bool() {
+                    if let Some(value) = web_toggle(ui, &label("wry"), wry && !legacy, true) {
+                        actions.push(update("wry", json!(value)));
+                    }
+                    ui.label(egui::RichText::new(label("wryHint")).small().weak());
                 }
-                ui.label(egui::RichText::new(label("wryHint")).small().weak());
                 if let Some(value) = web_toggle(ui, &label("legacy"), legacy, true) {
                     actions.push(update("legacy", json!(value)));
                 }

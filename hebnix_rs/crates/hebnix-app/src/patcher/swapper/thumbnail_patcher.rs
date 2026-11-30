@@ -166,7 +166,6 @@ impl SwapperState {
         }
     }
 
-    #[cfg(windows)]
     fn web_thumbnail_candidates(&self, cooked: &Path, category: SwapCategory, owned_ids: &HashSet<i64>) -> Vec<(Selection, bool)> {
         let mut seen = HashSet::new();
         self.catalogs.get(&category).into_iter().flat_map(|items| items.iter()).filter_map(|item| {
@@ -178,7 +177,6 @@ impl SwapperState {
         }).collect()
     }
 
-    #[cfg(windows)]
     pub(crate) fn web_item_thumbnails(&mut self, cooked: &Path, owned_ids: &HashSet<i64>, visible: &[String], ctx: &egui::Context) -> serde_json::Value {
         use serde_json::json;
         self.update_thumbnail_editor(cooked, &cooked.join("Backups"));
@@ -247,7 +245,6 @@ impl SwapperState {
         })
     }
 
-    #[cfg(windows)]
     pub(crate) fn web_item_thumbnail_action(&mut self, key: &str, value: serde_json::Value, cooked: &Path, closed: bool, owned_ids: &HashSet<i64>, ctx: &egui::Context) {
         if self.thumbnail_editor.busy() { return; }
         let backups = cooked.join("Backups");

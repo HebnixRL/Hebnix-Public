@@ -16,9 +16,7 @@ use hebnix_sdk::save_file::{self, SaveAccount, bakkes_code, loadout_code};
 use hebnix_sdk::utils::constants::{SAVE_PATH_EPIC, SAVE_PATH_STEAM};
 use serde_json::{Value, json};
 
-#[cfg(windows)]
 pub(crate) mod web;
-#[cfg(windows)]
 mod creator;
 
 #[derive(Default, Clone, Copy, PartialEq, Eq)]
@@ -73,7 +71,6 @@ fn show_palette_cell(palettes: &mut Palettes, team: usize, primary: bool, index:
 
 #[derive(Default)]
 pub struct LoadoutsPanel {
-    #[cfg(windows)]
     summary_job: Option<Receiver<SaveSummary>>,
     accounts: Vec<SaveAccount>,
     save: Option<PathBuf>,
@@ -93,15 +90,11 @@ pub struct LoadoutsPanel {
     target: usize,
     name: String,
     plan: Option<(PlanKey, Result<Plan, String>)>,
-    #[cfg(windows)]
     web_previews: Vec<usize>,
-    #[cfg(windows)]
     creator: Option<creator::Creator>,
-    #[cfg(windows)]
     creator_attempt: u64,
 }
 
-#[cfg(windows)]
 struct SaveSummary {
     save: Option<PathBuf>,
     accounts: Vec<SaveAccount>,

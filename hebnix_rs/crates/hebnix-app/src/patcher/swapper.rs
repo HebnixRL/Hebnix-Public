@@ -16,9 +16,7 @@ mod browser;
 mod engine_ownership;
 mod item_name;
 mod thumbnail_patcher;
-#[cfg(windows)]
 mod web;
-#[cfg(windows)]
 pub(crate) use web::{WebSwap, web_category};
 #[cfg(test)]
 mod browser_tests;

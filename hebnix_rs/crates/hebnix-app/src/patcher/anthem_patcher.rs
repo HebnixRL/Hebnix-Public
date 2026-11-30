@@ -696,7 +696,6 @@ impl AnthemPatcherState {
         });
     }
 
-    #[cfg(windows)]
     fn web_thumbnail(&mut self, cooked: &Path, anthem: &Anthem, ctx: &egui::Context) -> Option<String> {
         let path = cooked.join(&anthem.thumbnail);
         let key = path.to_string_lossy().into_owned();
@@ -707,7 +706,6 @@ impl AnthemPatcherState {
         self.thumbnails.get(&key).and_then(|bytes| bytes.as_deref()).and_then(crate::ui::browser::image_url)
     }
 
-    #[cfg(windows)]
     pub(crate) fn web_snapshot(&mut self, cooked: &Path, tx: &Sender<AppMsg>, config: &mut Config, owned_ids: &HashSet<i64>, visible: &[String], ctx: &egui::Context) -> Value {
         use serde_json::json;
         self.update(cooked, tx, config, ctx);
@@ -748,7 +746,6 @@ impl AnthemPatcherState {
             "error": self.error, "status": self.status, "active": !self.active_anthems.is_empty()})
     }
 
-    #[cfg(windows)]
     pub(crate) fn web_action(&mut self, key: &str, id: Option<String>, value: Value, cooked: &Path, ctx: &egui::Context) {
         if self.receiver.is_some() {
             return;
@@ -786,7 +783,6 @@ impl AnthemPatcherState {
         }
     }
 
-    #[cfg(windows)]
     fn web_edit(&mut self, editor: &mut Editor, key: &str, value: &Value, cooked: &Path, ctx: &egui::Context) {
         match key {
             "import" => {

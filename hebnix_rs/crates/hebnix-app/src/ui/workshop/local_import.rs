@@ -588,7 +588,6 @@ pub struct ImportWizard {
 }
 
 impl ImportWizard {
-    #[cfg(windows)]
     pub(super) fn web_snapshot(&self) -> serde_json::Value {
         use serde_json::json;
         let labels = json!({
@@ -610,7 +609,6 @@ impl ImportWizard {
         })
     }
 
-    #[cfg(windows)]
     pub(super) fn web_action(&mut self, key: &str, fields: Option<[String; 3]>, cache: &Path, runtime: &Path) -> Option<LocalMap> {
         if self.step == Step::Details && let Some([name, author, description]) = fields {
             self.meta.name = name;

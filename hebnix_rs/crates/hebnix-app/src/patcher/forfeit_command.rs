@@ -304,7 +304,6 @@ pub fn set_binding(action: &str, legacy: &[&str], key: Option<&str>, pad: Option
 /// The picker waiting for a button press (its id) and, once pressed, the button.
 static CAPTURE: std::sync::Mutex<Option<(String, Option<Option<String>>)>> = std::sync::Mutex::new(None);
 
-#[cfg(windows)]
 pub(crate) fn web_capture_start(id: &str, ctx: &eframe::egui::Context) {
     let mut capture = CAPTURE.lock().unwrap_or_else(|error| error.into_inner());
     if capture.is_some() { return; }
@@ -321,7 +320,6 @@ pub(crate) fn web_capture_start(id: &str, ctx: &eframe::egui::Context) {
     });
 }
 
-#[cfg(windows)]
 pub(crate) fn web_capture_poll() -> (Option<String>, Option<(String, String)>) {
     let mut capture = CAPTURE.lock().unwrap_or_else(|error| error.into_inner());
     match capture.as_ref() {
@@ -440,7 +438,6 @@ impl State {
         });
     }
 
-    #[cfg(windows)]
     pub(crate) fn web_snapshot(&mut self, ctx: &eframe::egui::Context, backups: &Path, key: &str, pad: &str) -> serde_json::Value {
         use crate::i18n::t;
         self.poll(ctx);

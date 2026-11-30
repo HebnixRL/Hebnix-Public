@@ -374,7 +374,6 @@ impl SwapperState {
         }
     }
 
-    #[cfg(windows)]
     pub(crate) fn web_item_names(&mut self, cooked: &Path, owned_ids: &HashSet<i64>, visible: &[String], ctx: &egui::Context) -> serde_json::Value {
         use serde_json::json;
         self.update_item_names(cooked, &cooked.join("Backups"), ctx);
@@ -441,7 +440,6 @@ impl SwapperState {
         })
     }
 
-    #[cfg(windows)]
     pub(crate) fn web_item_name_action(&mut self, key: &str, value: serde_json::Value, cooked: &Path, closed: bool, ctx: &egui::Context) {
         let editor = &mut self.name_editor;
         if editor.busy() { return; }

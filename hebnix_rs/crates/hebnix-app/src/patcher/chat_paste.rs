@@ -298,7 +298,6 @@ impl State {
         on
     }
 
-    #[cfg(windows)]
     pub(crate) fn web_snapshot(&mut self, ctx: &eframe::egui::Context, backups: &Path, cooked: &Path, report: impl FnMut(&str)) -> serde_json::Value {
         use crate::i18n::t;
         self.poll(ctx, report);

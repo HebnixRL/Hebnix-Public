@@ -3645,7 +3645,6 @@ impl DecalPatcherState {
     }
 
     /// One row per patched target, independent of the library's filter and page.
-    #[cfg(windows)]
     pub(crate) fn web_snapshot(&mut self, config: &mut Config, tx: &Sender<AppMsg>, owned: &HashSet<i64>, visible: &[String], ctx: &egui::Context) -> Value {
         use serde_json::json;
         self.handle_op_result(tx, config);
@@ -3702,7 +3701,6 @@ impl DecalPatcherState {
         })
     }
 
-    #[cfg(windows)]
     fn web_import(&mut self, path: &Path, tx: &Sender<AppMsg>, config: &mut Config) {
         match self.import_zip(path, tx) {
             Ok(()) => {
@@ -3714,7 +3712,6 @@ impl DecalPatcherState {
         }
     }
 
-    #[cfg(windows)]
     pub(crate) fn web_action(&mut self, key: &str, id: Option<String>, value: Value, cooked: &Path, owned: &HashSet<i64>, tx: &Sender<AppMsg>, config: &mut Config, ctx: &egui::Context) {
         if self.processing_target.is_some() { return; }
         let backups = cooked.join("Backups");

@@ -403,7 +403,6 @@ fn live_match(ui: &mut egui::Ui, home: &HomeState, connected: bool, running: boo
 }
 
 impl HebnixApp {
-    #[cfg(windows)]
     pub(super) fn live_match_web_data(&self) -> serde_json::Value {
         use serde_json::json;
         let running = self.last_rl_open;
@@ -647,7 +646,6 @@ impl HebnixApp {
                 }
             }
             HomeTab::LiveMatch => live_match(ui, &self.home, connected, self.last_rl_open),
-            #[cfg(windows)]
             HomeTab::Tracker if modern_navigation => self.home_tracker.show_modern(ui),
             HomeTab::Tracker => self.home_tracker.show(ui),
         }

@@ -22,7 +22,6 @@ enum Job {
     Done(Result<String, String>),
 }
 
-#[cfg(windows)]
 #[derive(serde::Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub(crate) enum WebMenuAction {
@@ -555,7 +554,6 @@ fn change_downloader(cooked: &Path, enabled: bool) -> Result<String, String> {
 }
 
 impl InGameMenuState {
-    #[cfg(windows)]
     pub(super) fn web_snapshot(&mut self, cooked: &Path, lan_only: bool, ctx: &egui::Context) -> serde_json::Value {
         use serde_json::json;
         self.tick(cooked, ctx);
@@ -580,7 +578,6 @@ impl InGameMenuState {
         })
     }
 
-    #[cfg(windows)]
     pub(super) fn web_action(&mut self, action: WebMenuAction, cooked: &Path, lan_only: bool, tx: &Sender<AppMsg>, ctx: &egui::Context) {
         if !self.lan.loaded { self.lan.load(cooked); }
         match action {
@@ -629,7 +626,6 @@ impl InGameMenuState {
         }
     }
 
-    #[cfg(windows)]
     fn sync_web_lan(&mut self, cooked: &Path) {
         match self.lan.sync(cooked) {
             Err(error) => self.status = error,

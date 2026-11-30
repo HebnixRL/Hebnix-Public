@@ -11,7 +11,6 @@ pub struct State {
 }
 
 impl State {
-    #[cfg(windows)]
     pub(crate) fn web_snapshot(&self) -> serde_json::Value {
         serde_json::json!({
             "confirming": self.confirm, "error": self.error, "label": t("delete-backups"),
@@ -19,7 +18,6 @@ impl State {
         })
     }
 
-    #[cfg(windows)]
     pub(crate) fn web_action(&mut self, action: &str, cooked: &Path) {
         match action {
             "open" => { self.confirm = true; self.error = None; }

@@ -110,7 +110,6 @@ impl HebnixApp {
         self.game_update.pending && !self.game_update.paused
     }
 
-    #[cfg(windows)]
     pub(super) fn web_recovery_status(&self) -> Vec<String> {
         let mut lines = vec![t(if self.game_update.waiting_for_catalogs {
             "game-update-loading-catalogs"

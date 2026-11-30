@@ -115,6 +115,16 @@ pub(crate) fn file_digest(path: &Path) -> Result<String, String> {
 fn cooked(game: &Path) -> std::path::PathBuf {
     game.join("TAGame/CookedPCConsole")
 }
+/// The receipt keeps the package path it was saved with. A Rocket League folder
+/// shared between Windows and Linux shows up as `D:\...` on one and `/mnt/...` on
+/// the other, so the same build counts as the same package when the file matches.
+fn same_package(saved: &str, source: &Path) -> bool {
+    if Path::new(saved) == source {
+        return true;
+    }
+    let file = |path: &str| path.rsplit(['/', '\\']).next().unwrap_or_default().to_ascii_lowercase();
+    file(saved) == file(&source.to_string_lossy())
+}
 fn receipt_path(game: &Path) -> std::path::PathBuf {
     cooked(game).join("Backups/ProfilePictures/receipt.json")
 }
@@ -544,7 +554,7 @@ fn set_enabled_checked(
     if let Some(saved) = &receipt {
         if !(1..=PATCH_VERSION).contains(&saved.version)
             || saved.build != build
-            || Path::new(&saved.source) != source
+            || !same_package(&saved.source, &source)
         {
             return Err("Rocket League changed since this profile picture patch was saved. Its old backup will not be restored.".into());
         }

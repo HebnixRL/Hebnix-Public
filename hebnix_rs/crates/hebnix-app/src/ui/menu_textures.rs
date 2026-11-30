@@ -159,7 +159,6 @@ impl MenuTextureState {
 }
 
 impl HebnixApp {
-    #[cfg(windows)]
     pub(super) fn web_menu_textures(&mut self, ctx: &egui::Context) -> serde_json::Value {
         use serde_json::json;
         let cooked = self.swapper_cooked_path();
@@ -200,7 +199,6 @@ impl HebnixApp {
         })
     }
 
-    #[cfg(windows)]
     pub(super) fn web_menu_texture_action(&mut self, key: &str, value: serde_json::Value, ctx: &egui::Context) {
         let cooked = self.swapper_cooked_path();
         let backups = cooked.join("Backups");

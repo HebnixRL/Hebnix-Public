@@ -53,7 +53,6 @@ mod item_cleanup;
 mod messages;
 #[cfg(target_os = "windows")]
 mod monitor;
-#[cfg(target_os = "windows")]
 #[path = "../ui/modern.rs"]
 mod modern_ui;
 #[cfg(target_os = "linux")]
@@ -316,7 +315,11 @@ fn main() -> eframe::Result {
     let result = eframe::run_native(
         "Hebnix",
         options,
-        Box::new(|cc| Ok(Box::new(HebnixApp::new(cc)))),
+        Box::new(|cc| {
+            let mut app = HebnixApp::new(cc);
+            app.enable_modern_ui(cc);
+            Ok(Box::new(app))
+        }),
     );
     watchdog::finish_live_handoff();
     result

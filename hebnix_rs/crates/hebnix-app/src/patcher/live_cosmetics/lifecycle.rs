@@ -40,17 +40,65 @@ fn directory() -> PathBuf {
     if let Some(root) = TEST_ROOT.with(|r| r.borrow().clone()) { return root.join("state"); }
     crate::config::base_dir().join("state/live-cosmetics")
 }
-fn receipt_path() -> PathBuf { directory().join("transaction.json") }
+/// The recovery journal sits beside the game like the other patches' backups, so a
+/// Rocket League folder shared by Windows and Linux has one journal for both.
+/// runtime.ini stays in `directory()`: the game writes it and the hooks hold its path.
+fn journal() -> PathBuf {
+    #[cfg(test)]
+    if TEST_ROOT.with(|r| r.borrow().is_some()) { return directory(); }
+    let Some(cooked) = game_cooked() else { return directory() };
+    let journal = cooked.join("Backups").join("LiveCosmetics");
+    if let Err(error) = migrate_journal(&cooked, &journal) {
+        tracing::warn!("could not move the live cosmetic journal next to the game: {error}");
+        return directory();
+    }
+    journal
+}
+fn game_cooked() -> Option<PathBuf> {
+    COOKED.get().and_then(|p| p.lock().ok().map(|p| p.clone())).or_else(|| {
+        // the cleanup watchdog is its own process, where start() never ran
+        let cfg = crate::config::Config::load(&crate::config::base_dir());
+        let cooked = Path::new(&cfg.settings.rl_path).join("TAGame/CookedPCConsole");
+        cooked.is_dir().then_some(cooked)
+    })
+}
+/// Older builds kept the journal in Hebnix's own folder. Move it next to the game
+/// once, if it belongs to this installation.
+fn migrate_journal(cooked: &Path, journal: &Path) -> Result<(), String> {
+    fs::create_dir_all(journal).map_err(|e| e.to_string())?;
+    let old = directory();
+    let old_receipt = old.join("transaction.json");
+    if journal.join("transaction.json").exists() || !old_receipt.is_file() { return Ok(()); }
+    let saved: Receipt = serde_json::from_slice(&fs::read(&old_receipt).map_err(|e| e.to_string())?)
+        .map_err(|e| format!("Live cosmetic recovery journal could not be read: {e}"))?;
+    if saved.cooked != cooked { return Ok(()); }
+    let moved: Vec<PathBuf> = fs::read_dir(&old).map_err(|e| e.to_string())?
+        .filter_map(|entry| entry.ok().map(|entry| entry.path()))
+        .filter(|path| path.is_file() && path.file_name().is_some_and(|name| {
+            let name = name.to_string_lossy();
+            name != "transaction.json" && (name.starts_with("payload-") || name.ends_with(".upk"))
+        }))
+        .collect();
+    for path in &moved {
+        let Some(name) = path.file_name() else { continue };
+        fs::copy(path, journal.join(name)).map_err(|e| e.to_string())?;
+    }
+    // the receipt goes last, so an interrupted move is retried from the old folder
+    fs::copy(&old_receipt, journal.join("transaction.json")).map_err(|e| e.to_string())?;
+    for path in moved.iter().chain([&old_receipt]) { let _ = fs::remove_file(path); }
+    Ok(())
+}
+fn receipt_path() -> PathBuf { journal().join("transaction.json") }
 fn hash(bytes: &[u8]) -> String { format!("{:x}", Sha256::digest(bytes)) }
 fn blob(bytes: &[u8]) -> Result<String, String> {
     let digest = hash(bytes);
-    let path = directory().join(format!("payload-{digest}.bin"));
+    let path = journal().join(format!("payload-{digest}.bin"));
     if !path.is_file() { super::super::upk_history::replace(&path, bytes)?; }
     Ok(digest)
 }
 fn read_blob(digest: &str) -> Result<Vec<u8>, String> {
     if digest.len() != 64 || !digest.bytes().all(|b| b.is_ascii_hexdigit()) { return Err("Invalid live movie journal reference".into()); }
-    let bytes = fs::read(directory().join(format!("payload-{digest}.bin"))).map_err(|e| e.to_string())?;
+    let bytes = fs::read(journal().join(format!("payload-{digest}.bin"))).map_err(|e| e.to_string())?;
     if hash(&bytes) != digest { return Err("Live movie recovery payload failed verification".into()); }
     Ok(bytes)
 }
@@ -329,7 +377,7 @@ pub fn cleanup_after_exit(owner: u32) {
         if crate::watchdog::replacement_is_running(owner) { return; }
         let result = (|| {
             let Some(r) = receipt()? else { return Ok(()); };
-            reconcile(&r.cooked, false, owner)
+            reconcile(&game_cooked().unwrap_or(r.cooked), false, owner)
         })();
         match result {
             Ok(()) => return,
@@ -363,10 +411,18 @@ fn reconcile(cooked: &Path, install: bool, owner: u32) -> Result<(), String> {
     let raw = fs::read(&live).map_err(|e| e.to_string())?;
     let current_hash = hash(&raw);
     let mut saved = receipt()?;
-    if saved.as_ref().is_some_and(|r| r.version != 1 || r.cooked != cooked) {
+    if saved.as_ref().is_some_and(|r| r.version != 1) {
         return Err("Live cosmetic recovery belongs to another game installation. Restore it before changing installations".into());
     }
-    let mut upgrade = install && saved.as_ref().is_some_and(|r| r.runtime_revision != runtime::REVISION || FORCE.load(Ordering::Acquire));
+    // The journal lives in this installation's Backups, so a different path means the
+    // other OS wrote it (D:\... on Windows, /mnt/... on Linux). Its hooks hold that
+    // OS's file paths, so they are rebuilt for this one.
+    let other_os = saved.as_mut().is_some_and(|r| {
+        let moved = r.cooked != cooked;
+        r.cooked = cooked.to_path_buf();
+        moved
+    });
+    let mut upgrade = install && saved.as_ref().is_some_and(|r| other_os || r.runtime_revision != runtime::REVISION || FORCE.load(Ordering::Acquire));
     // Older receipts could take another patch's reserved name as a size donor.
     let mut release = install && saved.as_ref().is_some_and(|r| r.names.iter()
         .any(|(_, before, after)| runtime::RESERVED_NAMES.contains(&before.as_str()) && after.starts_with("HbxLiveUnused")));
@@ -375,7 +431,7 @@ fn reconcile(cooked: &Path, install: bool, owner: u32) -> Result<(), String> {
         let (expected, variant) = if install { (&r.before_hash, "enabled.upk") } else { (&r.after_hash, "disabled.upk") };
         // The fast path is valid only for this exact package, including other patches.
         if &current_hash == expected {
-            if let Ok(bytes) = fs::read(directory().join(variant)) {
+            if let Ok(bytes) = fs::read(journal().join(variant)) {
                 let wanted = if install { &r.after_hash } else { &r.before_hash };
                 if &hash(&bytes) == wanted {
                     allowed(owner)?;
@@ -507,7 +563,7 @@ fn reconcile(cooked: &Path, install: bool, owner: u32) -> Result<(), String> {
     if !changed { return reconcile_movies(&mut r, install, owner); }
     progress(0.55, "packing the game package");
     let bytes = package.repacked_fast()?;
-    let staged = directory().join("staged.upk");
+    let staged = journal().join("staged.upk");
     super::super::upk_history::replace(&staged, &bytes)?;
     progress(0.70, "verifying");
     let check = UpkPackage::load(&staged)?;
@@ -524,8 +580,8 @@ fn reconcile(cooked: &Path, install: bool, owner: u32) -> Result<(), String> {
     let (disabled, enabled) = if install { (&opposite, &bytes) } else { (&bytes, &opposite) };
     r.before_hash = hash(disabled);
     r.after_hash = hash(enabled);
-    super::super::upk_history::replace(&directory().join("disabled.upk"), disabled)?;
-    super::super::upk_history::replace(&directory().join("enabled.upk"), enabled)?;
+    super::super::upk_history::replace(&journal().join("disabled.upk"), disabled)?;
+    super::super::upk_history::replace(&journal().join("enabled.upk"), enabled)?;
     save(&r)?; // Durable ownership before the only write to the live package.
     allowed(owner)?;
     progress(0.90, "writing the game package");
@@ -545,7 +601,7 @@ fn reconcile_movies(r: &mut Receipt, install: bool, owner: u32) -> Result<(), St
         let wanted_hash = if install { &a.after_hash } else { &a.before_hash };
         if &digest == wanted_hash { continue; }
         let other_hash = if install { &a.before_hash } else { &a.after_hash };
-        let cache = |on| directory().join(format!("{}-{}.upk", a.file, if on { "enabled" } else { "disabled" }));
+        let cache = |on| journal().join(format!("{}-{}.upk", a.file, if on { "enabled" } else { "disabled" }));
         if &digest == other_hash {
             if let Ok(bytes) = fs::read(cache(install)) {
                 if &hash(&bytes) == wanted_hash {

@@ -1,5 +1,9 @@
+// Linux builds only use the egui shell: the shared types below plus a Navigation without web views.
+#![cfg_attr(not(windows), allow(dead_code))]
+
 use eframe::egui;
 use std::borrow::Cow;
+#[cfg(windows)]
 use wry::{
     Rect, WebView, WebViewBuilder, WebViewBuilderExtWindows, WebViewExtWindows,
     dpi::{PhysicalPosition, PhysicalSize},
@@ -518,13 +522,16 @@ impl ContentPage {
     }
 }
 
+#[cfg(windows)]
 struct ContentView {
     page: ContentPage,
     surface: WebSurface,
 }
 
+#[cfg(windows)]
 type TabSelection = (usize, Option<usize>, Option<usize>);
 
+#[cfg(windows)]
 struct WebSurface {
     webview: WebView,
     ready: bool,
@@ -538,6 +545,7 @@ struct WebSurface {
     painted: u64,
 }
 
+#[cfg(windows)]
 pub(crate) struct Navigation {
     // None when egui draws the sidebar and header
     webview: Option<WebView>,
@@ -568,8 +576,10 @@ pub(crate) struct Navigation {
 }
 
 /// the main window's HWND, kept so views can be built after startup
+#[cfg(windows)]
 struct ParentWindow(std::num::NonZeroIsize);
 
+#[cfg(windows)]
 impl raw_window_handle::HasWindowHandle for ParentWindow {
     fn window_handle(&self) -> Result<raw_window_handle::WindowHandle<'_>, raw_window_handle::HandleError> {
         let handle = raw_window_handle::Win32WindowHandle::new(self.0);
@@ -577,6 +587,7 @@ impl raw_window_handle::HasWindowHandle for ParentWindow {
     }
 }
 
+#[cfg(windows)]
 impl Navigation {
     pub(crate) fn new(cc: &eframe::CreationContext<'_>, tabs: &[TabLabels], egui_shell: bool) -> wry::Result<Self> {
         SEE_THROUGH_PAGES.store(egui_shell, std::sync::atomic::Ordering::Relaxed);
@@ -1295,6 +1306,7 @@ impl Navigation {
     }
 }
 
+#[cfg(windows)]
 fn clip_header_window(
     hwnd: windows::Win32::Foundation::HWND,
     region: Option<(i32, i32, i32, i32, i32)>,
@@ -1335,6 +1347,7 @@ fn clip_header_window(
     Ok(())
 }
 
+#[cfg(windows)]
 impl WebSurface {
     fn apply_theme(&mut self, theme: &str) -> wry::Result<()> {
         if self.theme.as_deref() != Some(theme) {
@@ -1404,5 +1417,49 @@ impl WebSurface {
                 tracing::warn!(%error, "could not hide the Modern UI content view");
             }
         }
+    }
+}
+
+/// Linux has no Wry UI: the modern shell is always the egui sidebar and header, so this
+/// only keeps the state routes.rs and manage.rs share with the Windows navigation.
+#[cfg(not(windows))]
+pub(crate) struct Navigation {
+    pub(crate) egui_shell: bool,
+    pub(crate) header_panel: Option<HeaderPanel>,
+    pub(crate) action_inset: u16,
+    pub(crate) action_width: u16,
+}
+
+#[cfg(not(windows))]
+impl Navigation {
+    pub(crate) fn new() -> Self {
+        SEE_THROUGH_PAGES.store(true, std::sync::atomic::Ordering::Relaxed);
+        Self { egui_shell: true, header_panel: None, action_inset: 0, action_width: default_action_width() }
+    }
+
+    pub(crate) fn keep_content(&mut self, _page: Option<ContentPage>) {}
+    pub(crate) fn take_actions(&mut self) -> Vec<Action> { Vec::new() }
+    pub(crate) fn set_theme(&mut self, _name: &str, _ctx: &egui::Context) {}
+    pub(crate) fn set_workspace(&mut self, _rect: Option<egui::Rect>) {}
+    pub(crate) fn panel_input(&self, _events: &[crate::panel::PadEvent]) {}
+    pub(crate) fn hide(&mut self) { self.header_panel = None; }
+    pub(crate) fn hide_shell(&mut self) { self.header_panel = None; }
+    pub(crate) fn hide_header(&mut self) { self.header_panel = None; }
+
+    pub(crate) fn show(&mut self, _ctx: &egui::Context, _selected: (usize, Option<usize>, Option<usize>)) -> Result<(), std::convert::Infallible> {
+        Ok(())
+    }
+
+    pub(crate) fn show_dialog(&mut self, _ctx: &egui::Context, _data: Option<&serde_json::Value>) -> Result<(), std::convert::Infallible> {
+        Ok(())
+    }
+
+    /// Never reached in the egui shell, which draws every page itself.
+    pub(crate) fn show_content(&mut self, _ui: &egui::Ui, _page: ContentPage, _data: &impl serde::Serialize) -> Result<bool, std::convert::Infallible> {
+        Ok(false)
+    }
+
+    pub(crate) fn show_header(&mut self, _ui: &egui::Ui, _data: &impl serde::Serialize, _action_count: usize) -> Result<Option<f32>, std::convert::Infallible> {
+        Ok(None)
     }
 }

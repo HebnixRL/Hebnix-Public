@@ -1,13 +1,10 @@
 // crates/hebnix-app/src/app.rs
 mod game_update;
 
-#[cfg(target_os = "windows")]
 #[path = "../ui/routes.rs"]
 mod modern_routes;
-#[cfg(windows)]
 #[path = "../ui/manage.rs"]
 mod modern_manage;
-#[cfg(windows)]
 #[path = "../ui/dialogs.rs"]
 mod modern_dialogs;
 #[cfg(windows)]
@@ -708,14 +705,10 @@ struct InstallModal {
 }
 
 pub struct HebnixApp {
-    #[cfg(target_os = "windows")]
     modern_navigation: Option<crate::modern_ui::Navigation>,
-    #[cfg(windows)]
     plugin_web_preview_ids: Vec<String>,
-    #[cfg(windows)]
     swapper_web_status: Option<Result<String, String>>,
     swapper_web_infinium: bool,
-    #[cfg(windows)]
     swapper_preview_ids: Vec<String>,
     base_dir: PathBuf,
     pending_installs: crate::deep_link::PendingInstalls,
@@ -792,7 +785,6 @@ pub struct HebnixApp {
     current_api_port: u16,
 
     selected_settings_plugin: Option<String>,
-    #[cfg(windows)]
     web_plugin_settings: modern_manage::PluginSettingsState,
     #[cfg(windows)]
     wry_plugin_windows: std::collections::HashMap<String, wry_plugin_window::PluginWindow>,
@@ -1372,14 +1364,10 @@ impl HebnixApp {
         );
 
         let mut app = Self {
-            #[cfg(target_os = "windows")]
             modern_navigation: None,
-            #[cfg(windows)]
             plugin_web_preview_ids: Vec::new(),
-            #[cfg(windows)]
             swapper_web_status: None,
             swapper_web_infinium: false,
-            #[cfg(windows)]
             swapper_preview_ids: Vec::new(),
             base_dir: base_dir.clone(),
             pending_installs: crate::deep_link::PendingInstalls::start(&base_dir, &cc.egui_ctx),
@@ -1446,7 +1434,6 @@ impl HebnixApp {
             web_port_edit: String::new(),
             current_api_port: 49123,
             selected_settings_plugin: None,
-            #[cfg(windows)]
             web_plugin_settings: Default::default(),
             #[cfg(windows)]
             wry_plugin_windows: Default::default(),
@@ -1553,7 +1540,7 @@ impl HebnixApp {
             colours: crate::patcher::colours::ColoursState::new(),
             colour_admin_prompt_open: false,
             admin_prompt_open: false,
-            live_setup_pending: cfg!(windows),
+            live_setup_pending: true,
             item_action_prompt_open: false,
             plugin_delete_prompt: None,
             presets: crate::presets::PresetStore::new(&base_dir.clone()),
@@ -1751,29 +1738,6 @@ impl HebnixApp {
                 ui.selectable_value(current, page, t(label));
             }
         });
-    }
-
-    /// Modern Linux shell: egui sidebar with the existing egui pages and controls.
-    #[cfg(target_os = "linux")]
-    fn show_modern_egui_navigation(&mut self, ui: &mut egui::Ui) {
-        egui::Panel::left("linux_modern_navigation")
-            .default_size(216.0)
-            .size_range(216.0..=420.0)
-            .frame(egui::Frame::NONE.inner_margin(egui::Margin::symmetric(8, 14)))
-            .show(ui, |ui| {
-                ui.heading("Hebnix");
-                ui.add_space(8.0);
-                egui::ScrollArea::vertical().show(ui, |ui| {
-                    for tab in Tab::ALL {
-                        if ui.selectable_label(self.tab == tab, tab.label()).clicked() {
-                            self.tab = tab;
-                            if tab == Tab::Replays {
-                                self.replays_subtab = ReplaysSubTab::AutoUploadReplays;
-                            }
-                        }
-                    }
-                });
-            });
     }
 
     fn game_mod_visible(&self, id: &str) -> bool {
@@ -2700,6 +2664,14 @@ impl HebnixApp {
         }
     }
 
+    /// Linux has no web views to build: its modern UI is always the egui shell.
+    #[cfg(not(windows))]
+    pub(crate) fn enable_modern_ui(&mut self, _cc: &eframe::CreationContext<'_>) {
+        self.modern_navigation = Some(crate::modern_ui::Navigation::new());
+        let (tab, _) = self.modern_tab_selection();
+        self.select_modern_tab(tab, if self.tab == Tab::Home { Some(0) } else { None });
+    }
+
     #[cfg(target_os = "windows")]
     pub(crate) fn enable_modern_ui(&mut self, cc: &eframe::CreationContext<'_>) {
         let labels = Self::modern_tab_labels();
@@ -2743,7 +2715,6 @@ impl HebnixApp {
         self.save_config();
     }
 
-    #[cfg(windows)]
     fn poll_modern_navigation(&mut self, ctx: &egui::Context) {
         use crate::modern_ui::Action;
 
@@ -2802,7 +2773,6 @@ impl HebnixApp {
         }
     }
 
-    #[cfg(target_os = "windows")]
     fn show_modern_navigation(&mut self, ui: &mut egui::Ui) -> bool {
         self.poll_modern_navigation(ui.ctx());
         let (tab_index, child) = self.modern_tab_selection();
@@ -4640,7 +4610,6 @@ impl HebnixApp {
 
     fn render_console_tab(&mut self, ui: &mut egui::Ui, _modern_navigation: bool) {
         self.render_game_update_controls(ui);
-        #[cfg(windows)]
         if _modern_navigation && self.render_modern_console(ui) {
             return;
         }
@@ -4677,7 +4646,6 @@ impl HebnixApp {
     }
 
     fn render_spoofer_tab(&mut self, ui: &mut egui::Ui, modern_navigation: bool) {
-        #[cfg(windows)]
         if modern_navigation && self.render_modern_manager(ui) {
             return;
         }
@@ -4900,7 +4868,6 @@ impl HebnixApp {
     }
 
     fn render_rank_display(&mut self, ui: &mut egui::Ui) {
-        #[cfg(windows)]
         if self.egui_shell() {
             crate::theme::page_heading(ui, t("spoofer-rank-spoofing"));
             self.render_rank_tiles(ui);
@@ -5062,7 +5029,6 @@ impl HebnixApp {
     }
 
     fn render_plugins_tab(&mut self, ui: &mut egui::Ui, modern_navigation: bool) {
-        #[cfg(windows)]
         if modern_navigation && self.render_modern_manager(ui) {
             return;
         }
@@ -5487,7 +5453,6 @@ impl HebnixApp {
     }
 
     fn render_settings_tab(&mut self, ui: &mut egui::Ui, modern_navigation: bool) {
-        #[cfg(windows)]
         if modern_navigation && self.render_modern_manager(ui) {
             return;
         }
@@ -5496,7 +5461,6 @@ impl HebnixApp {
 
     fn render_hebnix_settings(&mut self, ui: &mut egui::Ui, modern_navigation: bool) {
         if self.hebnix_settings_tab == HebnixSettingsTab::Active {
-            #[cfg(windows)]
             if modern_navigation {
                 if self.active_settings_page == ActiveSettingsPage::Garage && self.egui_shell() {
                     let cooked = PathBuf::from(&self.config.settings.rl_path).join("TAGame").join("CookedPCConsole");
@@ -5591,7 +5555,7 @@ impl HebnixApp {
                                             let mut legacy = self.config.settings.legacy_ui;
                                             ui.horizontal_wrapped(|ui| {
                                                 ui.label("Interface:");
-                                                ui.selectable_value(&mut legacy, false, "Modern egui");
+                                                ui.selectable_value(&mut legacy, false, "Modern UI");
                                                 ui.selectable_value(&mut legacy, true, "Horizontal UI");
                                             });
                                             if legacy != self.config.settings.legacy_ui {
@@ -5663,7 +5627,6 @@ impl HebnixApp {
                                                                 .set_title(t("settings-import-themes"))
                                                                 .set_level(rfd::MessageLevel::Error)
                                                                 .set_description(error);
-                                                            #[cfg(target_os = "windows")]
                                                             let dialog = winutil::parent_message_dialog(dialog);
                                                             dialog.show();
                                                         }
@@ -6841,7 +6804,6 @@ impl HebnixApp {
         )
     }
 
-    #[cfg(target_os = "windows")]
     fn render_modern_about(&mut self, ui: &egui::Ui) -> bool {
         if self.maintenance.tab {
             return false;
@@ -6913,7 +6875,6 @@ impl HebnixApp {
     }
 
     fn render_about_tab(&mut self, ui: &mut egui::Ui, _modern_navigation: bool) {
-        #[cfg(target_os = "windows")]
         if _modern_navigation && !self.egui_shell() {
             if self.maintenance.tab {
                 self.render_modern_manager(ui);
@@ -7657,7 +7618,6 @@ impl HebnixApp {
         if !self.rl_launch_setup_open {
             return;
         }
-        #[cfg(windows)]
         if self.modern_navigation.is_some() && self.tab == Tab::Settings && self.hebnix_settings_tab == HebnixSettingsTab::Directories {
             return;
         }
@@ -8660,7 +8620,6 @@ impl eframe::App for HebnixApp {
             return;
         }
         let events = self.panel.pad.drain();
-        #[cfg(windows)]
         if !self.config.settings.legacy_ui && let Some(navigation) = &self.modern_navigation {
             for event in &events {
                 match event {
@@ -8683,7 +8642,6 @@ impl eframe::App for HebnixApp {
         // a slow background task must not prevent the selected hotkey or tray
         // from delivering an already-queued visibility request.
         self.handle_messages(ctx);
-        #[cfg(windows)]
         if self.live_setup_pending && !self.admin_prompt_open && !self.colour_admin_prompt_open
             && !self.spoofer_certificate_prompt_open && crate::watchdog::is_ready() {
             // App construction/evaluate_proxies may open the startup admin
@@ -8693,7 +8651,6 @@ impl eframe::App for HebnixApp {
         }
         self.owned_inventory.poll(ctx);
         self.owned_inventory.follow_game_account(ctx,self.last_rl_open);
-        #[cfg(windows)]
         if self.owned_inventory.in_header && let Some(id) = self.owned_inventory.selected_account_id() {
             self.profile_pictures.select_save_account(id);
         }
@@ -8776,29 +8733,18 @@ impl eframe::App for HebnixApp {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let ctx = &ui.ctx().clone();
         crate::visibility::note_ui_frame(ctx);
-        #[cfg(target_os = "linux")]
-        let modern_egui_shell = !self.config.settings.legacy_ui && !self.panel.active;
-        #[cfg(not(target_os = "linux"))]
-        let modern_egui_shell = false;
-        #[cfg(target_os = "linux")]
-        if modern_egui_shell {
-            self.show_modern_egui_navigation(ui);
-        }
-        #[cfg(windows)]
         let modern_mode = self.modern_navigation.is_some() && !self.config.settings.legacy_ui;
-        #[cfg(windows)]
         if let Some(navigation) = &mut self.modern_navigation {
             navigation.set_theme(&self.config.settings.theme, ctx);
         }
-        #[cfg(not(windows))]
-        let modern_mode = false;
         self.owned_inventory.in_header = modern_mode;
-        let wry_ui = modern_mode;
-        // the Wry webviews would cover it
+        // Linux only has the egui shell and keeps its own egui prompts and dialogs
         #[cfg(windows)]
-        let cat_hidden = self.modern_navigation.as_ref().is_some_and(|n| !n.egui_shell) && !self.config.settings.legacy_ui;
+        let wry_ui = modern_mode;
         #[cfg(not(windows))]
-        let cat_hidden = false;
+        let wry_ui = false;
+        // the Wry webviews would cover it
+        let cat_hidden = self.modern_navigation.as_ref().is_some_and(|n| !n.egui_shell) && !self.config.settings.legacy_ui;
         if self.config.settings.cat_follows_mouse && !self.hidden && !cat_hidden {
             self.neko.show(ctx);
         }
@@ -8881,7 +8827,6 @@ impl eframe::App for HebnixApp {
         }
 
         if !self.hidden && !self.config.settings.onboarded {
-            #[cfg(windows)]
             if let Some(navigation) = &mut self.modern_navigation { navigation.hide(); }
             self.render_onboarding(ui);
             ctx.request_repaint_after(Duration::from_millis(100));
@@ -8911,25 +8856,19 @@ impl eframe::App for HebnixApp {
         if !self.hidden {
             #[cfg(target_os = "linux")]
             egui::Panel::top("linux_titlebar").show(ui, |ui| self.render_titlebar(ui));
-            #[cfg(target_os = "windows")]
             let modern_navigation = !self.config.settings.legacy_ui
                 && !self.panel.active && self.show_modern_navigation(ui);
-            #[cfg(not(target_os = "windows"))]
-            let modern_navigation = false;
             #[cfg(windows)]
             theme::set_workspace_title(ctx, None);
-            #[cfg(windows)]
             let modern_header = modern_navigation && self.render_modern_header(ui);
-            #[cfg(not(windows))]
-            let modern_header = false;
-            #[cfg(windows)]
             if let Some(navigation) = &mut self.modern_navigation {
                 navigation.set_workspace(modern_header.then(|| ui.available_rect_before_wrap()));
             }
             #[cfg(windows)]
             let rendered_wry = modern_mode;
+            // the controller panel keeps its own egui pages on Linux
             #[cfg(not(windows))]
-            let rendered_wry = false;
+            let rendered_wry = modern_navigation;
             if rendered_wry {
                 #[cfg(windows)]
                 if self.panel.active {
@@ -8937,12 +8876,10 @@ impl eframe::App for HebnixApp {
                 } else {
                     self.render_wry_page(ui);
                 }
+                #[cfg(not(windows))]
+                self.render_wry_page(ui);
             } else if self.panel.active {
                 self.render_panel(ui);
-            } else if modern_egui_shell {
-                egui::CentralPanel::default().show(ui, |ui| {
-                    self.render_current_page(ui, false);
-                });
             } else if let Some(presentation) = theme::presentation(ctx) {
                 if modern_header {
                     theme::show_shell_content(ui, &presentation, |ui| {
@@ -9125,11 +9062,9 @@ impl eframe::App for HebnixApp {
 
 impl HebnixApp {
     fn render_items_tab(&mut self, ui: &mut egui::Ui, modern_navigation: bool) {
-        #[cfg(windows)]
         if modern_navigation && self.render_modern_manager(ui) {
             return;
         }
-        #[cfg(windows)]
         if modern_navigation && !self.egui_shell() && matches!(self.items_subtab, ItemsSubTab::Swapper | ItemsSubTab::Active) && self.render_modern_swapper(ui) {
             return;
         }
@@ -9228,7 +9163,6 @@ impl HebnixApp {
     }
 
     fn render_upk_studio(&mut self, ui: &mut egui::Ui, modern_navigation: bool) {
-        #[cfg(windows)]
         if modern_navigation && !self.egui_shell() {
             self.render_modern_manager(ui);
             return;
@@ -9858,7 +9792,6 @@ impl HebnixApp {
         modern_navigation: bool,
         render: fn(&mut Self, &mut egui::Ui, bool),
     ) {
-        #[cfg(windows)]
         if modern_navigation {
             crate::modern_ui::styled_controls(ui, |ui| render(self, ui, modern_navigation));
             return;
@@ -9879,7 +9812,6 @@ impl HebnixApp {
         }
         match self.tab {
             Tab::Home => {
-                #[cfg(windows)]
                 if modern_navigation && self.render_modern_home(ui) {
                     return;
                 }
@@ -9887,15 +9819,12 @@ impl HebnixApp {
             }
             Tab::Console => self.render_console_tab(ui, modern_navigation),
             Tab::Workshop => {
-                #[cfg(windows)]
                 if modern_navigation && self.render_modern_manager(ui) {
                     return;
                 }
-                #[cfg(windows)]
                 if modern_navigation && let Some(full) = self.arena_page() && self.render_modern_arena(ui, full) {
                     return;
                 }
-                #[cfg(windows)]
                 if modern_navigation && self.on_browse_maps_page() && self.render_modern_browse_maps(ui) {
                     return;
                 }
@@ -9915,7 +9844,6 @@ impl HebnixApp {
                         _ => unreachable!(),
                     }
                 }
-                #[cfg(windows)]
                 if modern_navigation && self.render_modern_manager(ui) {
                     return;
                 }
@@ -9955,7 +9883,6 @@ impl HebnixApp {
                 }
                 match self.replays_subtab {
                     ReplaysSubTab::ReplayTimeline => {
-                        #[cfg(windows)]
                         if modern_navigation && self.render_modern_manager(ui) {
                             return;
                         }
@@ -9967,7 +9894,6 @@ impl HebnixApp {
                         self.replay_timeline.show(ui, folder, &self.ws_stats);
                     }
                     ReplaysSubTab::AutoUploadReplays => {
-                        #[cfg(target_os = "windows")]
                         if modern_navigation && self.render_modern_replay_upload(ui) {
                             return;
                         }

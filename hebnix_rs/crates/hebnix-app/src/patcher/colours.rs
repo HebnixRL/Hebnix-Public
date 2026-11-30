@@ -170,7 +170,6 @@ pub struct ColoursState {
 }
 
 impl ColoursState {
-    #[cfg(windows)]
     pub(crate) fn web_snapshot(&mut self, ball: bool, backups: &Path) -> serde_json::Value {
         use serde_json::json;
         self.poll();
@@ -238,7 +237,6 @@ impl ColoursState {
         self.settings.car_colours = true;
     }
 
-    #[cfg(windows)]
     pub(crate) fn web_colour_settings(&mut self, mut settings: ColourSettings) {
         settings.applied = self.settings.applied;
         settings.applied_car_colours = self.settings.applied_car_colours.clone();
@@ -246,7 +244,6 @@ impl ColoursState {
         self.settings = settings;
     }
 
-    #[cfg(windows)]
     pub(crate) fn web_ball_action(&mut self, key: &str, value: &serde_json::Value) -> Option<ColourAction> {
         if self.busy { return None; }
         let index = value.as_u64().and_then(|index| usize::try_from(index).ok()).filter(|index| *index < super::ball_visual::BALLS.len());

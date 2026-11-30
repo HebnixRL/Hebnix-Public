@@ -73,7 +73,6 @@ struct Profile {
     playlists: BTreeMap<i64, Playlist>,
     #[serde(skip)]
     avatar: Option<egui::TextureHandle>,
-    #[cfg(windows)]
     #[serde(skip)]
     web_avatar: Option<String>,
 }
@@ -369,7 +368,6 @@ impl Tracker {
                         }
                         match (self.profiles.get_mut(&key), avatar) {
                             (Some(profile), Ok(avatar)) => {
-                                #[cfg(windows)]
                                 {
                                     profile.web_avatar = avatar.as_ref().and_then(web_avatar);
                                 }
@@ -502,7 +500,6 @@ impl Tracker {
         }
     }
 
-    #[cfg(windows)]
     pub(super) fn web_snapshot(&self) -> serde_json::Value {
         use serde_json::json;
         let account = self.account.as_ref();
@@ -564,7 +561,6 @@ impl Tracker {
         })
     }
 
-    #[cfg(windows)]
     pub(super) fn web_account_picker(&self) -> serde_json::Value {
         use serde_json::json;
         let mut choices = BTreeMap::new();
@@ -588,7 +584,6 @@ impl Tracker {
         })
     }
 
-    #[cfg(windows)]
     pub(super) fn web_select_account(&mut self, key: &str, ctx: &egui::Context) {
         let account = self.profiles.keys().filter_map(|key| accounts::Account::from_key(key))
             .chain(self.launched.clone()).chain(self.saved_accounts.iter().cloned())
@@ -599,7 +594,6 @@ impl Tracker {
         }
     }
 
-    #[cfg(windows)]
     pub(super) fn web_select_save_account(&mut self, id: &str, ctx: &egui::Context) {
         let account = self.profiles.keys().filter_map(|key| accounts::Account::from_key(key))
             .chain(self.launched.clone()).chain(self.saved_accounts.iter().cloned())
@@ -610,7 +604,6 @@ impl Tracker {
         }
     }
 
-    #[cfg(windows)]
     pub(super) fn web_select(&mut self, id: i64) {
         if self.account.as_ref().and_then(|account| self.profiles.get(&account.key))
             .is_some_and(|profile| profile.playlists.get(&id).is_some_and(|playlist| playlist.seen == profile.checked))
@@ -620,7 +613,6 @@ impl Tracker {
     }
 
     /// Tracker laid out like the web page: summary strip, detail header, mode list beside the chart.
-    #[cfg(windows)]
     pub(super) fn show_modern(&mut self, ui: &mut egui::Ui) {
         let account = self.account.as_ref();
         let profile = account.and_then(|account| self.profiles.get(&account.key));
@@ -1064,13 +1056,11 @@ fn profile_avatar(url: Option<&str>) -> Result<Option<egui::ColorImage>, String>
     )))
 }
 
-#[cfg(windows)]
 fn web_playlist_name(name: &str) -> &str {
     let name = name.strip_suffix(" (Ranked)").unwrap_or(name);
     if name == "Tournament Match" { "Tournament" } else { name }
 }
 
-#[cfg(windows)]
 fn web_avatar(image: &egui::ColorImage) -> Option<String> {
     use image::ImageEncoder;
     let mut png = Vec::new();
@@ -1081,13 +1071,11 @@ fn web_avatar(image: &egui::ColorImage) -> Option<String> {
     Some(web_png(&png))
 }
 
-#[cfg(windows)]
 fn web_png(bytes: &[u8]) -> String {
     use base64::Engine;
     format!("data:image/png;base64,{}", base64::engine::general_purpose::STANDARD.encode(bytes))
 }
 
-#[cfg(windows)]
 fn web_rank(rank: &PlaylistRank) -> Option<&'static str> {
     static BADGES: std::sync::OnceLock<[Option<String>; 23]> = std::sync::OnceLock::new();
     if rank.playlist_id == CASUAL_PLAYLIST_ID {

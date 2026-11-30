@@ -84,7 +84,6 @@ pub(crate) struct State {
     prune_pending: bool,
     last_account_check: Option<Instant>,
     textures: HashMap<String, egui::TextureHandle>,
-    #[cfg(windows)]
     web_images: HashMap<String, String>,
 }
 impl State {
@@ -156,7 +155,6 @@ impl State {
             prune_pending: false,
             last_account_check: None,
             textures: HashMap::new(),
-            #[cfg(windows)]
             web_images: HashMap::new(),
         };
         if !state.settings.history.is_empty() || !state.settings.active.is_empty() {
@@ -475,7 +473,6 @@ impl State {
             .cloned()
     }
 
-    #[cfg(windows)]
     pub(crate) fn web_snapshot(&mut self, game: &Path) -> serde_json::Value {
         use base64::Engine;
         use serde_json::json;
@@ -506,7 +503,6 @@ impl State {
         })
     }
 
-    #[cfg(windows)]
     pub(crate) fn web_action(&mut self, game: &Path, key: &str, value: &serde_json::Value, ctx: &egui::Context) {
         if self.busy() {
             crate::toast::console("[Profile Pictures] Busy with the previous step, try again in a moment");
@@ -543,7 +539,6 @@ impl State {
     }
 
     /// Follows the save account picked in the header's quick settings.
-    #[cfg(windows)]
     pub(crate) fn select_save_account(&mut self, id: &str) {
         let Some(key) = self.save_accounts.iter().find(|account| account.id.eq_ignore_ascii_case(id)).map(|account| account.key.clone()) else {
             return;

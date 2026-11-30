@@ -4133,7 +4133,6 @@ fn build_save_summary(
     Ok(t)
 }
 
-#[cfg(windows)]
 #[path = "lua_api/web_settings.rs"]
 pub(crate) mod web_settings;
 
@@ -4143,7 +4142,6 @@ fn build_ui_table(lua: &Lua, host: Rc<HostCtx>) -> mlua::Result<Table> {
     ui.set(
         "label",
         lua.create_function(|_, text: String| {
-            #[cfg(windows)]
             if web_settings::active() {
                 web_settings::widget("label", &text, serde_json::json!({"label": text}), false);
                 return Ok(());
@@ -4158,7 +4156,6 @@ fn build_ui_table(lua: &Lua, host: Rc<HostCtx>) -> mlua::Result<Table> {
     ui.set(
         "heading",
         lua.create_function(|_, text: String| {
-            #[cfg(windows)]
             if web_settings::active() {
                 web_settings::widget("heading", &text, serde_json::json!({"label": text}), false);
                 return Ok(());
@@ -4173,7 +4170,6 @@ fn build_ui_table(lua: &Lua, host: Rc<HostCtx>) -> mlua::Result<Table> {
     ui.set(
         "colored_label",
         lua.create_function(|_, (hex, text): (String, String)| {
-            #[cfg(windows)]
             if web_settings::active() {
                 web_settings::widget("colored_label", &text, serde_json::json!({"label": text, "color": hex}), false);
                 return Ok(());
@@ -4189,7 +4185,6 @@ fn build_ui_table(lua: &Lua, host: Rc<HostCtx>) -> mlua::Result<Table> {
     ui.set(
         "copy_to_clipboard",
         lua.create_function(|_, text: String| {
-            #[cfg(windows)]
             if web_settings::copy(&text) { return Ok(()); }
             with_current_ui(|ui| ui.ctx().copy_text(text));
             Ok(())
@@ -4211,7 +4206,6 @@ fn build_ui_table(lua: &Lua, host: Rc<HostCtx>) -> mlua::Result<Table> {
                         .unwrap_or(egui::Color32::WHITE);
                     let alpha = color.a();
                     let mut rgb = [color.r(), color.g(), color.b()];
-                    #[cfg(windows)]
                     if let Some(action) = web_settings::widget("color", &key, serde_json::json!({ "label": label, "value": format!("#{:02x}{:02x}{:02x}", rgb[0], rgb[1], rgb[2]) }), true) {
                         if let Some(hex) = action.as_ref().and_then(serde_json::Value::as_str).and_then(parse_hex_color) {
                             value = if had_alpha {
@@ -4252,7 +4246,6 @@ fn build_ui_table(lua: &Lua, host: Rc<HostCtx>) -> mlua::Result<Table> {
     ui.set(
         "separator",
         lua.create_function(|_, ()| {
-            #[cfg(windows)]
             if web_settings::widget("separator", "", serde_json::json!({}), false).is_some() {
                 return Ok(());
             }
@@ -4266,7 +4259,6 @@ fn build_ui_table(lua: &Lua, host: Rc<HostCtx>) -> mlua::Result<Table> {
     ui.set(
         "space",
         lua.create_function(|_, px: Option<f32>| {
-            #[cfg(windows)]
             if web_settings::widget("space", "", serde_json::json!({ "size": px.unwrap_or(8.0) }), false).is_some() {
                 return Ok(());
             }
@@ -4278,7 +4270,6 @@ fn build_ui_table(lua: &Lua, host: Rc<HostCtx>) -> mlua::Result<Table> {
     ui.set(
         "button",
         lua.create_function(|_, text: String| {
-            #[cfg(windows)]
             if let Some(action) = web_settings::widget("button", &text, serde_json::json!({ "label": text }), true) {
                 return Ok(action.is_some());
             }
@@ -4293,7 +4284,6 @@ fn build_ui_table(lua: &Lua, host: Rc<HostCtx>) -> mlua::Result<Table> {
             lua.create_function(
                 move |_, (key, label, min, max, default): (String, String, f32, f32, Option<f32>)| {
                     let mut value = host.store.borrow().get_number(&key, default.unwrap_or(min) as f64) as f32;
-                    #[cfg(windows)]
                     if let Some(action) = web_settings::widget("slider", &key, serde_json::json!({ "label": label, "value": value, "min": min, "max": max }), true) {
                         if let Some(number) = action.as_ref().and_then(serde_json::Value::as_f64).map(|number| number as f32).filter(|number| number.is_finite() && min <= max) {
                             value = number.clamp(min, max);
@@ -4339,7 +4329,6 @@ fn build_ui_table(lua: &Lua, host: Rc<HostCtx>) -> mlua::Result<Table> {
                     current_val = opts[0].clone();
                     changed = true;
                 }
-                #[cfg(windows)]
                 if let Some(action) = web_settings::widget("select", &key, serde_json::json!({ "label": label, "value": current_val, "options": opts }), true) {
                     if let Some(choice) = action.as_ref().and_then(serde_json::Value::as_str).filter(|choice| opts.iter().any(|option| option == *choice)) {
                         current_val = choice.to_owned();
@@ -4383,7 +4372,6 @@ fn build_ui_table(lua: &Lua, host: Rc<HostCtx>) -> mlua::Result<Table> {
             lua.create_function(
                 move |_, (key, label, default): (String, String, Option<bool>)| {
                     let mut value = host.store.borrow().get_bool(&key, default.unwrap_or(false));
-                    #[cfg(windows)]
                     if let Some(action) = web_settings::widget("checkbox", &key, serde_json::json!({ "label": label, "value": value }), true) {
                         if let Some(on) = action.as_ref().and_then(serde_json::Value::as_bool) {
                             value = on;
@@ -4494,7 +4482,6 @@ fn build_ui_table(lua: &Lua, host: Rc<HostCtx>) -> mlua::Result<Table> {
         ui.set(
             "readonly_textbox",
             lua.create_function(move |_, (text, height): (String, Option<f32>)| {
-                #[cfg(windows)]
                 if web_settings::widget("readonly", "", serde_json::json!({ "label": text, "height": height.unwrap_or(260.0).max(48.0) }), false).is_some() {
                     return Ok(());
                 }
@@ -4533,7 +4520,6 @@ fn build_ui_table(lua: &Lua, host: Rc<HostCtx>) -> mlua::Result<Table> {
                         None => return Ok(false),
                     }
                 };
-                #[cfg(windows)]
                 if web_settings::active() { return Ok(web_settings::image(&path, bytes.as_ref(), &opts)); }
                 let w = opt_num(&opts, "width");
                 let h = opt_num(&opts, "height");
@@ -4593,7 +4579,6 @@ fn build_ui_table(lua: &Lua, host: Rc<HostCtx>) -> mlua::Result<Table> {
                 return Ok(false);
             };
 
-            #[cfg(windows)]
             if web_settings::active() { return Ok(web_settings::image(&cache_key, bytes.as_ref(), &opts)); }
             let w = opt_num(&opts, "width");
             let h = opt_num(&opts, "height");
@@ -4640,7 +4625,6 @@ fn build_ui_table(lua: &Lua, host: Rc<HostCtx>) -> mlua::Result<Table> {
         "horizontal",
         lua.create_function(|lua, f: mlua::Function| {
             let ui_tbl: Table = ui_table(lua)?;
-            #[cfg(windows)]
             if web_settings::container("horizontal", "", serde_json::json!({}), || f.call::<()>(ui_tbl.clone()))? {
                 return Ok(());
             }
@@ -4662,7 +4646,6 @@ fn build_ui_table(lua: &Lua, host: Rc<HostCtx>) -> mlua::Result<Table> {
         "collapsing",
         lua.create_function(|lua, (label, f): (String, mlua::Function)| {
             let ui_tbl: Table = ui_table(lua)?;
-            #[cfg(windows)]
             if web_settings::container("collapsing", &label, serde_json::json!({"label": label}), || f.call::<()>(ui_tbl.clone()))? {
                 return Ok(());
             }
@@ -4689,7 +4672,6 @@ fn build_ui_table(lua: &Lua, host: Rc<HostCtx>) -> mlua::Result<Table> {
         lua.create_function(
             |lua, (left, right, right_width): (mlua::Function, mlua::Function, Option<f32>)| {
                 let ui_tbl: Table = ui_table(lua)?;
-                #[cfg(windows)]
                 if web_settings::container("columns", "", serde_json::json!({"width": right_width.unwrap_or(280.0)}), || {
                     web_settings::container("column", "left", serde_json::json!({}), || left.call::<()>(ui_tbl.clone()))?;
                     web_settings::container("column", "right", serde_json::json!({}), || right.call::<()>(ui_tbl.clone()))?;
@@ -4735,7 +4717,6 @@ fn build_ui_table(lua: &Lua, host: Rc<HostCtx>) -> mlua::Result<Table> {
         "scroll_area",
         lua.create_function(|lua, (max_height, f): (f32, mlua::Function)| {
             let ui_tbl: Table = ui_table(lua)?;
-            #[cfg(windows)]
             if web_settings::container("scroll", "", serde_json::json!({"height": max_height.max(20.0)}), || f.call::<()>(ui_tbl.clone()))? {
                 return Ok(());
             }
@@ -4759,7 +4740,6 @@ fn build_ui_table(lua: &Lua, host: Rc<HostCtx>) -> mlua::Result<Table> {
     Ok(ui)
 }
 
-#[cfg(windows)]
 fn web_text_input(host: &HostCtx, key: &str, placeholder: Option<&str>, buf: &str, password: bool) -> Option<String> {
     let kind = if password { "password" } else { "text" };
     let action = web_settings::widget(kind, key, serde_json::json!({

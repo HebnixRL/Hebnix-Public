@@ -258,7 +258,6 @@ fn column(ui: &mut egui::Ui, width: f32, height: f32, content: impl FnOnce(&mut 
 }
 
 impl HebnixApp {
-    #[cfg(windows)]
     pub(super) fn web_titles_data(&mut self, ctx: &egui::Context) -> Value {
         use serde_json::json;
         if !self.title_editor.page_open {
@@ -307,7 +306,6 @@ impl HebnixApp {
         })
     }
 
-    #[cfg(windows)]
     pub(super) fn web_titles_action(&mut self, action: crate::modern_ui::TitlesAction, ctx: &egui::Context) {
         use crate::modern_ui::TitlesAction;
         let ready = !self.last_rl_open && !self.first_status && !self.title_patcher.busy();

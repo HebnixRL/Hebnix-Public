@@ -1072,7 +1072,6 @@ impl PatcherState {
     }
 }
 
-#[cfg(windows)]
 impl PatcherState {
     fn web_import(&mut self, path: &Path, config: &mut Config, tx: &Sender<AppMsg>) {
         if self.import_zip(path, tx) {

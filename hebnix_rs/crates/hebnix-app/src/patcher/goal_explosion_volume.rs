@@ -260,7 +260,6 @@ impl State {
         });
     }
 
-    #[cfg(windows)]
     pub(crate) fn web_snapshot(&mut self, ctx: &eframe::egui::Context, backups: &Path) -> serde_json::Value {
         use crate::i18n::{t, t_args};
         self.poll(ctx, backups);
@@ -278,7 +277,6 @@ impl State {
         })
     }
 
-    #[cfg(windows)]
     pub(crate) fn web_run(&mut self, cooked: &Path, value: f32, restore: bool) {
         if value.is_finite() && !self.busy() {
             self.gain = value.clamp(MIN_DB, MAX_DB);

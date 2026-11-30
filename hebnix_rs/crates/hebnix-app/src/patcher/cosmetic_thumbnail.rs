@@ -300,7 +300,6 @@ pub fn extract_png(path: &Path, category: &str) -> Result<Vec<u8>, String> {
     preview_png(pixels)
 }
 
-#[cfg(windows)]
 pub(crate) fn extract_arena_preview(path: &Path) -> Result<Vec<u8>, String> {
     let package = UpkPackage::load(path)?;
     let (_, pixels) = readable_texture(&package, path, "arena")?;

@@ -36,7 +36,6 @@ pub(crate) struct PatchCatalog {
     rx: Receiver<Event>,
 }
 impl PatchCatalog {
-    #[cfg(windows)]
     pub(crate) fn web_snapshot(&mut self, ctx: &egui::Context, logs: &Sender<AppMsg>, visible: &[String]) -> (Value, Option<PathBuf>) {
         use serde_json::json;
         if !self.fetched { self.refresh(ctx); }
@@ -63,7 +62,6 @@ impl PatchCatalog {
         (json!({ "rows": rows, "loading": self.fetching, "status": self.status }), result)
     }
 
-    #[cfg(windows)]
     pub(crate) fn web_download(&mut self, id: String, ctx: &egui::Context) -> Option<PathBuf> {
         if id == "0" || self.busy.contains(&id) || !self.items.iter().any(|item| self::id(item) == id) { return None; }
         if self.downloaded(&id) { Some(self.zip(&id)) } else { self.start_download(id, ctx); None }

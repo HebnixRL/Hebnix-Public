@@ -193,7 +193,6 @@ impl OwnedInventory {
         }
     }
 
-    #[cfg(windows)]
     pub(crate) fn web_snapshot(&self) -> serde_json::Value {
         let accounts: Vec<_> = self.accounts.iter().map(|account| {
             serde_json::json!({

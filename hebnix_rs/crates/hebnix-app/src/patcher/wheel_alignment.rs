@@ -572,7 +572,6 @@ pub struct WheelAlignmentState {
 impl WheelAlignmentState {
     pub(crate) fn busy(&self) -> bool { self.receiver.is_some() }
 
-    #[cfg(windows)]
     pub(crate) fn web_snapshot(&mut self, cooked: &Path, ctx: &egui::Context) -> serde_json::Value {
         use serde_json::json;
         self.poll(cooked, ctx);
@@ -609,12 +608,10 @@ impl WheelAlignmentState {
         })
     }
 
-    #[cfg(windows)]
     pub(crate) fn web_select(&mut self, index: usize) {
         if !self.busy() && index < self.cars.len() { self.selected = index; }
     }
 
-    #[cfg(windows)]
     pub(crate) fn web_run(&mut self, cooked: &Path, settings: Option<Settings>, remove: Option<String>, ctx: &egui::Context) {
         if let Some(file) = remove {
             if self.edited.iter().any(|(current, _)| current == &file) {

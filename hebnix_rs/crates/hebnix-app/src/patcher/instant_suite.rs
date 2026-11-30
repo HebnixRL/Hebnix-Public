@@ -410,7 +410,6 @@ pub struct State {
 }
 
 impl State {
-    #[cfg(windows)]
     pub(crate) fn web_snapshot(&mut self, cooked: &Path, cfg: &crate::config::GameModsCfg) -> serde_json::Value {
         use crate::i18n::t;
         use serde_json::json;
@@ -437,7 +436,6 @@ impl State {
         })
     }
 
-    #[cfg(windows)]
     pub(crate) fn web_toggle(&mut self, cooked: &Path, want: bool) {
         if super::live_cosmetics::managed() {
             match super::live_cosmetics::set_mod(cooked, "instant-suite", want, None) {
@@ -453,7 +451,6 @@ impl State {
         self.spawn(move || if want { enable(&cooked, &backups).map(|()| true) } else { restore(&cooked, &backups).map(|()| false) });
     }
 
-    #[cfg(windows)]
     pub(crate) fn web_option(&mut self, key: &str, value: &serde_json::Value, cfg: &mut crate::config::GameModsCfg) -> bool {
         match key {
             "private" => cfg.instant_suite_private = value.as_bool().unwrap_or(cfg.instant_suite_private),

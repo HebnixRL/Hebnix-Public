@@ -87,7 +87,6 @@ impl State {
         }
     }
 
-    #[cfg(windows)]
     pub(crate) fn toggle_state(&self) -> (bool, &str) {
         (self.enabled, &self.status)
     }

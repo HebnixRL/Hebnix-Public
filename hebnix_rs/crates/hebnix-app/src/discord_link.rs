@@ -28,7 +28,6 @@ pub struct DiscordLinkState {
 }
 
 impl DiscordLinkState {
-    #[cfg(windows)]
     pub(crate) fn web_snapshot(&mut self) -> Value {
         self.poll();
         serde_json::json!({
@@ -40,7 +39,6 @@ impl DiscordLinkState {
         })
     }
 
-    #[cfg(windows)]
     pub(crate) fn web_link(&mut self, code: String, ctx: &egui::Context) {
         if !self.linking {
             self.code = code.chars().take(64).collect();
