@@ -10,6 +10,13 @@ on:
       - ".github/workflows/build.yml"
   workflow_dispatch:
 
+# Baked in at build time (see hebnix-sdk/build.rs and hebnix-app/build.rs), as in
+# release.yml. Without them a build sends no request token and Workshop multiplayer
+# can't find other players. Pull requests from forks get empty values.
+env:
+  HEBNIX_REQ_KEY: ${{ secrets.HEBNIX_REQ_KEY }}
+  HEBNIX_DIRECTORY_KEY: ${{ secrets.HEBNIX_DIRECTORY_KEY }}
+
 jobs:
   build:
     runs-on: windows-latest
