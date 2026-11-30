@@ -4065,9 +4065,9 @@ impl HebnixApp {
 
         if !self.currently_connected {
             self.status_text = if rl_open {
-                "⌛ Rocket League starting...".to_string()
+                format!("⌛ {}", t("status-rocket-league-starting"))
             } else {
-                "⌛ Waiting for Rocket League...".to_string()
+                format!("⌛ {}", t("status-waiting-for-rocket-league"))
             };
             self.status_color = Color32::from_rgb(0xDC, 0xE4, 0xEE);
         }
