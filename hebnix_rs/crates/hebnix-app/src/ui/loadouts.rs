@@ -347,7 +347,9 @@ impl LoadoutsPanel {
         }
         let last = self.names.len() - 1;
         self.base = self.base.min(last);
-        self.target = self.target.min(last);
+        // the import replaces the base preset itself
+        self.mode = SaveMode::Replace;
+        self.target = self.base;
         ui.add_space(4.0);
         ui.horizontal(|ui| {
             ui.label(t("loadouts-bakkes-base"));
@@ -360,30 +362,7 @@ impl LoadoutsPanel {
                 });
         });
         ui.weak(t("loadouts-bakkes-base-hint"));
-        ui.horizontal(|ui| {
-            // ui.radio_value(&mut self.mode, SaveMode::New, t("loadouts-bakkes-mode-new"));
-            ui.radio_value(&mut self.mode, SaveMode::Replace, t("loadouts-bakkes-mode-replace"));
-        });
-        match self.mode {
-            SaveMode::New => {
-                ui.horizontal(|ui| {
-                    ui.label(t("loadouts-bakkes-name"));
-                    ui.text_edit_singleline(&mut self.name);
-                });
-            }
-            SaveMode::Replace => {
-                ui.horizontal(|ui| {
-                    ui.label(t("loadouts-bakkes-target"));
-                    egui::ComboBox::from_id_salt("bakkes-target")
-                        .selected_text(&self.names[self.target])
-                        .show_ui(ui, |ui| {
-                            for (i, name) in self.names.iter().enumerate() {
-                                ui.selectable_value(&mut self.target, i, name);
-                            }
-                        });
-                });
-            }
-        }
+        ui.weak(REPLACES_BASE);
         let key = (self.base, self.mode, self.target, self.name.clone());
         if self.plan.as_ref().is_none_or(|(built, _)| *built != key) {
             let plan = build_plan(save, &code, swapper, &self.names, key.clone());
@@ -1110,6 +1089,9 @@ fn show_plan(ui: &mut egui::Ui, plan: &Plan, names: &[String]) {
     ui.weak(t_args("loadouts-bakkes-plan-note", &[("base", names[plan.base].as_str().into())]));
 }
 
+/// Shown under the base preset picker: there is no separate preset to replace.
+pub(crate) const REPLACES_BASE: &str = "The import replaces this preset and keeps its place in your garage.";
+
 /// Saves the garage copy of the base, then the swap preset with the same name.
 /// Both names and the preset cap are checked before the save is touched.
 fn save_plan(save: &Path, cooked_pc: &Path, plan: &Plan, presets: &mut PresetStore) -> Result<String, String> {
@@ -1145,6 +1127,11 @@ fn save_plan(save: &Path, cooked_pc: &Path, plan: &Plan, presets: &mut PresetSto
     // The copy is appended, so the replaced preset keeps its position until it is removed.
     if let Some(position) = plan.replace {
         apply_loadout_edit(save, &Edit::Delete { position })?;
+        // then the copy moves back into the replaced preset's place
+        let order = loadout_order(save)?;
+        if let Some(last) = order.len().checked_sub(1).filter(|last| *last != position) {
+            apply_loadout_edit(save, &Edit::Move { from: last, to: position, expected: order })?;
+        }
     }
     let has_cars = plan.cars != CarColours::default();
     let mut preset = existing.unwrap_or_default();

@@ -3,7 +3,7 @@ use crossbeam_channel::{Receiver, TryRecvError, unbounded};
 use eframe::egui;
 use std::path::{Path, PathBuf};
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, serde::Serialize, serde::Deserialize)]
 pub struct RankPick {
     pub playlist: u8,
     pub tier: u8,
@@ -14,7 +14,7 @@ pub struct RankPick {
 
 fn apply(base: &Path, cooked: &Path, picks: &[RankPick]) -> Result<String, String> {
     if picks.is_empty() {
-        return run(base, cooked, true, None, None);
+        return run(base, cooked, true, None, None, None);
     }
     if picks
         .iter()
@@ -28,6 +28,7 @@ fn apply(base: &Path, cooked: &Path, picks: &[RankPick]) -> Result<String, Strin
         true,
         Some(&|raw| movie::rewrite(raw, &|data| abc::patch_ranks(data, picks))),
         None,
+        Some(picks),
     )
 }
 

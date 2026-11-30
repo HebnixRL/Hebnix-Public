@@ -6,9 +6,9 @@ pub fn prepare(cooked: &Path, file: &str, baseline: Option<&[u8]>) -> R<(String,
     let (_, export) = FILES.iter().find(|(name, _)| *name == file).ok_or("Unknown live movie package")?;
     let mut package = UpkPackage::load(&game_path::resolve(cooked, file))?;
     let index = package.find_object(export).filter(|i| *i > 0).ok_or("Missing live movie export")? as usize - 1;
-    // The journal records the HUD without Titles; recovery puts them back on top.
-    if file == title_patcher::BOOST_HUD {
-        if let Some(titles) = title_patcher::hud_titles(cooked, &package, index)? { package.replace_export_payload(index, &titles.original)?; }
+    // The journal records the movie without Titles or Rank display; recovery puts them back on top.
+    if let Some(bottom) = title_patcher::ui_layers(cooked, file, &package, index)?.last() {
+        package.replace_export_payload(index, &bottom.original)?;
     }
     if let Some(baseline) = baseline { package.replace_export_payload(index, baseline)?; }
     let entry = &package.exports[index];

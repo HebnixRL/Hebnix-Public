@@ -40,14 +40,14 @@ fn directory() -> PathBuf {
     if let Some(root) = TEST_ROOT.with(|r| r.borrow().clone()) { return root.join("state"); }
     crate::config::base_dir().join("state/live-cosmetics")
 }
-/// The recovery journal sits beside the game like the other patches' backups, so a
-/// Rocket League folder shared by Windows and Linux has one journal for both.
-/// runtime.ini stays in `directory()`: the game writes it and the hooks hold its path.
+/// The recovery journal sits beside the game (see `shared_state`), so a Rocket League
+/// folder shared by Windows and Linux has one journal for both. runtime.ini stays in
+/// `directory()`: the game writes it and the hooks hold its path.
 fn journal() -> PathBuf {
     #[cfg(test)]
     if TEST_ROOT.with(|r| r.borrow().is_some()) { return directory(); }
     let Some(cooked) = game_cooked() else { return directory() };
-    let journal = cooked.join("Backups").join("LiveCosmetics");
+    let journal = super::super::shared_state::folder(&cooked, "live-cosmetics");
     if let Err(error) = migrate_journal(&cooked, &journal) {
         tracing::warn!("could not move the live cosmetic journal next to the game: {error}");
         return directory();
@@ -62,30 +62,26 @@ fn game_cooked() -> Option<PathBuf> {
         cooked.is_dir().then_some(cooked)
     })
 }
-/// Older builds kept the journal in Hebnix's own folder. Move it next to the game
-/// once, if it belongs to this installation.
+/// Older builds kept the journal in Hebnix's own folder, and 2.4.1-2 kept it in
+/// Backups, which a game update deletes. Move it here once.
 fn migrate_journal(cooked: &Path, journal: &Path) -> Result<(), String> {
+    use super::super::shared_state::adopt;
     fs::create_dir_all(journal).map_err(|e| e.to_string())?;
+    let marker = "transaction.json";
+    adopt(&cooked.join("Backups").join("LiveCosmetics"), journal, marker, |_| true)?;
     let old = directory();
-    let old_receipt = old.join("transaction.json");
-    if journal.join("transaction.json").exists() || !old_receipt.is_file() { return Ok(()); }
-    let saved: Receipt = serde_json::from_slice(&fs::read(&old_receipt).map_err(|e| e.to_string())?)
-        .map_err(|e| format!("Live cosmetic recovery journal could not be read: {e}"))?;
-    if saved.cooked != cooked { return Ok(()); }
-    let moved: Vec<PathBuf> = fs::read_dir(&old).map_err(|e| e.to_string())?
-        .filter_map(|entry| entry.ok().map(|entry| entry.path()))
-        .filter(|path| path.is_file() && path.file_name().is_some_and(|name| {
-            let name = name.to_string_lossy();
-            name != "transaction.json" && (name.starts_with("payload-") || name.ends_with(".upk"))
-        }))
-        .collect();
-    for path in &moved {
-        let Some(name) = path.file_name() else { continue };
-        fs::copy(path, journal.join(name)).map_err(|e| e.to_string())?;
+    if let Ok(bytes) = fs::read(old.join(marker)) {
+        let saved: Receipt = serde_json::from_slice(&bytes)
+            .map_err(|e| format!("Live cosmetic recovery journal could not be read: {e}"))?;
+        // the old folder is per OS, so its journal may be for another installation
+        if saved.cooked == cooked {
+            adopt(&old, journal, marker, |path| path.parent() == Some(Path::new(""))
+                && path.file_name().is_some_and(|name| {
+                    let name = name.to_string_lossy();
+                    name.starts_with("payload-") || name.ends_with(".upk")
+                }))?;
+        }
     }
-    // the receipt goes last, so an interrupted move is retried from the old folder
-    fs::copy(&old_receipt, journal.join("transaction.json")).map_err(|e| e.to_string())?;
-    for path in moved.iter().chain([&old_receipt]) { let _ = fs::remove_file(path); }
     Ok(())
 }
 fn receipt_path() -> PathBuf { journal().join("transaction.json") }
@@ -611,12 +607,13 @@ fn reconcile_movies(r: &mut Receipt, install: bool, owner: u32) -> Result<(), St
                 }
             }
         }
-        // Titles sit on top of the HUD. Edit the movie underneath them and put them back.
-        // reconcile() already holds UI_PATCH_LOCK; locking it again here deadlocked.
+        // Titles and Rank display sit on top of both live movies. Edit the movie underneath
+        // them and put them back. reconcile() already holds UI_PATCH_LOCK; locking it
+        // again here deadlocked.
         let mut p = UpkPackage::from_bytes(raw.clone())?;
         let slot = payload(&p, &a.path)?.0;
-        let titles = if a.file == title_patcher::BOOST_HUD { title_patcher::hud_titles(&r.cooked, &p, slot)? } else { None };
-        if let Some(titles) = &titles { p.replace_export_payload(slot, &titles.original)?; }
+        let layers = title_patcher::ui_layers(&r.cooked, &a.file, &p, slot)?;
+        if let Some(bottom) = layers.last() { p.replace_export_payload(slot, &bottom.original)?; }
         let (slot, current) = payload(&p, &a.path)?;
         let current_hash = hash(current);
         let wanted = if install { &a.after } else { &a.before };
@@ -640,20 +637,14 @@ fn reconcile_movies(r: &mut Receipt, install: bool, owner: u32) -> Result<(), St
         let wanted = if install { &a.after } else { &a.before };
         let desired = read_blob(wanted)?;
         p.replace_export_payload(slot, &desired)?;
-        let staged = match &titles {
-            Some(titles) => {
-                let titled = title_patcher::retitle_hud(&p, slot, &titles.rules)?;
-                p.replace_export_payload(slot, &titled)?;
-                titled
-            }
-            None => desired.clone(),
-        };
+        let pairs = title_patcher::reapply_layers(&mut p, &a.file, slot, &layers)?;
+        let staged = pairs.first().map_or_else(|| desired.clone(), |(_, patched)| patched.clone());
         let bytes = p.repacked_fast()?;
         let check = UpkPackage::from_bytes(bytes.clone())?;
         if payload(&check, &a.path)?.1 != staged { return Err("Live movie staging verification failed".into()); }
         drop(check);
-        if titles.is_some() {
-            // Cached whole-package variants would skip Titles' restore record.
+        if !layers.is_empty() {
+            // Cached whole-package variants would skip the layers' restore records.
             r.attachments[index].before_hash.clear();
             r.attachments[index].after_hash.clear();
         } else {
@@ -669,7 +660,7 @@ fn reconcile_movies(r: &mut Receipt, install: bool, owner: u32) -> Result<(), St
         allowed(owner)?;
         if fs::read(&live).map_err(|e| e.to_string())? != raw { return Err("A live movie package changed during staging".into()); }
         super::super::upk_history::replace(&live, &bytes)?;
-        if titles.is_some() { title_patcher::sync_hud_titles(&r.cooked, slot, &desired, &staged)?; }
+        if !layers.is_empty() { title_patcher::sync_layers(&r.cooked, &a.file, slot, &layers, &pairs)?; }
     }
     Ok(())
 }

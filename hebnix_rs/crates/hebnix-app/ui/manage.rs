@@ -2158,6 +2158,7 @@ impl HebnixApp {
         let mut actions: Vec<Value> = Vec::new();
         let page = data["page"].as_str().unwrap_or_default();
         let mut handled = true;
+        let mut open_palettes = false;
         egui::ScrollArea::vertical().id_salt(("manage_page", page)).auto_shrink([false, false]).show(ui, |ui| {
             match page {
                 "player-name" => Self::egui_player_name(ui, data, &mut actions),
@@ -2185,7 +2186,20 @@ impl HebnixApp {
                 "speed-patch" => Self::egui_speed_patch(ui, data, &mut actions),
                 "wheel-alignment" => Self::egui_wheel_alignment(ui, data, &mut actions),
                 "game-colours" => Self::egui_game_colours(ui, data, &mut actions),
-                "live-colours" | "live-wheels" | "live-goal-explosion" => Self::egui_live_editor(ui, data, &mut actions),
+                "live-colours" | "live-wheels" | "live-goal-explosion" => {
+                    if page == "live-colours" {
+                        // the car palette itself is a Visual Patch, a few clicks away from here
+                        // one row: a bare right_to_left layout takes the page's whole height
+                        ui.horizontal(|ui| {
+                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                open_palettes = ui.button("Edit colour palettes")
+                                    .on_hover_text("Cosmetics > Visual Patches > Game Colours")
+                                    .clicked();
+                            });
+                        });
+                    }
+                    Self::egui_live_editor(ui, data, &mut actions);
+                }
                 "studio-active" => Self::egui_studio_active(ui, data, &mut actions),
                 "maintenance" => Self::egui_maintenance(ui, data, &mut actions),
                 "menu-textures" => Self::egui_menu_textures(ui, data, &mut actions),
@@ -2208,7 +2222,22 @@ impl HebnixApp {
         for action in actions {
             self.send_manage(action, &ctx);
         }
+        if open_palettes {
+            self.open_game_colours();
+        }
         handled
+    }
+
+    /// Cosmetics > Visual Patches > Game Colours, picked the way the sidebar picks it.
+    fn open_game_colours(&mut self) {
+        use super::modern_routes::{Subtab, subtabs};
+        let tab = Tab::ALL.iter().position(|tab| *tab == Tab::Patcher);
+        let child = subtabs(Tab::Patcher).iter().position(|(page, _)| *page == Subtab::Studio(super::StudioSection::Appearance));
+        let leaf = STUDIO_APPEARANCE.iter().position(|(mode, _)| *mode == super::ItemsMode::GameColours);
+        if let (Some(tab), Some(child), Some(leaf)) = (tab, child, leaf) {
+            self.select_modern_tab(tab, Some(child));
+            self.select_modern_leaf(child, leaf);
+        }
     }
 
     fn egui_player_name(ui: &mut egui::Ui, data: &Value, actions: &mut Vec<Value>) {
@@ -2301,7 +2330,10 @@ impl HebnixApp {
             }) {
                 let friend_id = friend["id"].clone();
                 let mut enabled = friend["enabled"].as_bool().unwrap_or(false);
-                let mut alias = friend["alias"].as_str().unwrap_or_default().to_owned();
+                // a draft kept while typing: rebuilding it from the saved alias each frame dropped every keystroke
+                let draft_id = egui::Id::new(("friend_alias", friend_id.to_string()));
+                let mut alias: String = ui.ctx().data(|d| d.get_temp(draft_id))
+                    .unwrap_or_else(|| friend["alias"].as_str().unwrap_or_default().to_owned());
                 let mut original = friend["name"].as_str().unwrap_or_default().to_owned();
                 ui.horizontal(|ui| {
                     if ui.checkbox(&mut enabled, "").changed() {
@@ -2309,8 +2341,14 @@ impl HebnixApp {
                     }
                     ui.add(egui::TextEdit::singleline(&mut original).desired_width(160.0).interactive(false).margin(egui::vec2(8.0, 5.0)));
                     let edit = ui.add(egui::TextEdit::singleline(&mut alias).hint_text(data["placeholder"].as_str().unwrap_or_default()).desired_width(f32::INFINITY).margin(egui::vec2(8.0, 5.0)));
-                    if edit.lost_focus() && edit.changed() {
-                        actions.push(json!({ "type": "friend_name", "id": friend_id, "name": alias }));
+                    if edit.changed() {
+                        ui.ctx().data_mut(|d| d.insert_temp(draft_id, alias.clone()));
+                    }
+                    // saved on Enter or clicking away, like the player name
+                    if edit.lost_focus() {
+                        if ui.ctx().data_mut(|d| d.remove_temp::<String>(draft_id)).is_some() {
+                            actions.push(json!({ "type": "friend_name", "id": friend_id, "name": alias }));
+                        }
                     }
                 });
             }
@@ -2900,19 +2938,17 @@ impl HebnixApp {
     }
 }
 
-/// Dimmed backdrop plus a centred popup card; `add` fills the card.
+/// Dimmed backdrop plus a centred popup card; `add` fills the card. An egui Modal, so
+/// dropdowns in the card open above it (a Tooltip-order area drew them underneath).
 fn web_modal(ctx: &egui::Context, id: &str, width: f32, add: impl FnOnce(&mut egui::Ui)) {
     let screen = ctx.viewport_rect();
-    egui::Area::new(egui::Id::new((id, "scrim"))).order(egui::Order::Foreground).fixed_pos(screen.min).show(ctx, |ui| {
-        let (rect, _) = ui.allocate_exact_size(screen.size(), egui::Sense::click_and_drag());
-        ui.painter().rect_filled(rect, 0.0, egui::Color32::from_black_alpha(150));
-    });
-    egui::Area::new(egui::Id::new((id, "card"))).order(egui::Order::Tooltip).anchor(egui::Align2::CENTER_CENTER, egui::Vec2::ZERO).show(ctx, |ui| {
-        egui::Frame::popup(ui.style()).inner_margin(egui::Margin::same(18)).show(ui, |ui| {
+    egui::Modal::new(egui::Id::new((id, "card")))
+        .backdrop_color(egui::Color32::from_black_alpha(150))
+        .frame(egui::Frame::popup(&ctx.global_style()).inner_margin(egui::Margin::same(18)))
+        .show(ctx, |ui| {
             ui.set_width(width.min(screen.width() - 40.0));
             add(ui);
         });
-    });
 }
 
 impl HebnixApp {
@@ -4485,6 +4521,11 @@ impl HebnixApp {
             }
             web_muted(ui, &label("paletteHint"));
             web_muted(ui, "Rocket League must be closed to apply palette colours.");
+            // edits here are only a draft until applied; reopening Hebnix drops them
+            let saved = &data["settings"];
+            if ["custom_colours", "car_colours", "extended_palette"].iter().any(|key| settings[*key] != saved[*key]) {
+                ui.colored_label(ui.visuals().warn_fg_color, "Not applied yet: click Apply palette colours to keep these changes.");
+            }
             if web_primary(ui, "Apply palette colours", !busy) {
                 actions.push(json!({ "type": "game_colours", "settings": settings, "restore": false }));
             }
@@ -6269,24 +6310,7 @@ impl HebnixApp {
                         }
                     });
                     web_muted(ui, &label("baseHint"));
-                    let replace = plan["replace"].as_bool().unwrap_or(false);
-                    if ui.add(egui::Button::new(label("replace")).fill(if replace { ui.visuals().selection.stroke.color.gamma_multiply(0.6) } else { egui::Color32::TRANSPARENT })).clicked() {
-                        actions.push(update(json!({ "replace": true })));
-                    }
-                    ui.horizontal(|ui| {
-                        if replace {
-                            ui.label(label("target"));
-                            if let Some(value) = web_select(ui, "import_target", &val_str(&plan["target"]), &options, true).and_then(|value| value.parse::<u64>().ok()) {
-                                actions.push(update(json!({ "target": value })));
-                            }
-                        } else {
-                            ui.label(label("name"));
-                            let mut name = val_str(&plan["name"]);
-                            if ui.text_edit_singleline(&mut name).lost_focus() {
-                                actions.push(update(json!({ "name": name })));
-                            }
-                        }
-                    });
+                    web_muted(ui, crate::ui::loadouts::REPLACES_BASE);
                     if let Some(preview_rows) = plan["preview"]["rows"].as_array() {
                         ui.label(egui::RichText::new(val_str(&plan["preview"]["name"])).strong());
                         // long "Also changes" lists wrap instead of widening the modal off screen

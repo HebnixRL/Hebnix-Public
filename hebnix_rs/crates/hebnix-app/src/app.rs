@@ -7618,6 +7618,8 @@ impl HebnixApp {
         if !self.rl_launch_setup_open {
             return;
         }
+        // Windows' Files & Folders page draws this inline; Linux keeps the egui page and this window
+        #[cfg(windows)]
         if self.modern_navigation.is_some() && self.tab == Tab::Settings && self.hebnix_settings_tab == HebnixSettingsTab::Directories {
             return;
         }
