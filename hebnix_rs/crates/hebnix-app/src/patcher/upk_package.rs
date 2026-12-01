@@ -82,6 +82,8 @@ pub struct UpkPackage {
     raw: Vec<u8>,
     header: Header,
     key: [u8; 32],
+    /// Catalog line of `key` (0 is the built-in default). None for a plain, unencrypted header.
+    key_id: Option<usize>,
     encrypted_header_size: usize,
     decrypted_header: Vec<u8>,
     chunks: Vec<Chunk>,
@@ -397,6 +399,15 @@ fn read_header(raw: &[u8]) -> Result<Header, String> {
     })
 }
 
+fn check_key_id(written: Option<usize>, original: Option<usize>) -> Result<(), String> {
+    if written == original {
+        return Ok(());
+    }
+    Err(format!(
+        "The package header is encrypted with UPK key {written:?} but the original file uses {original:?}. The game cannot read it, so it was not installed."
+    ))
+}
+
 fn encrypted_header_size(h: &Header) -> Result<usize, String> {
     if h.package_flags & 0x0800 != 0 {
         return h
@@ -567,23 +578,32 @@ impl UpkPackage {
     }
 
     pub(crate) fn from_bytes(raw: Vec<u8>) -> Result<Self, String> {
+        Self::from_bytes_with_key(raw, None)
+    }
+
+    /// Like `from_bytes`, but with `Some(id)` only that catalog key may decrypt the header,
+    /// as the game does. A plain header has no key, so it fails any `Some`.
+    pub(crate) fn from_bytes_with_key(raw: Vec<u8>, only: Option<usize>) -> Result<Self, String> {
         let header = read_header(&raw)?;
         let encrypted_header_size = encrypted_header_size(&header)?;
         let encrypted = raw
             .get(header.name_offset..header.name_offset + encrypted_header_size)
             .ok_or("File too small for encrypted header")?;
         let mut selected = None;
-        if header.licensee_version < 33 {
+        if header.licensee_version < 33 && only.is_none() {
             let dec = raw[header.name_offset..header.total_header_size].to_vec();
             if validate_names(&dec, header.name_count) {
                 let chunks = parse_chunks(&dec, &header, &raw).unwrap_or_default();
-                selected = Some(([0u8; 32], dec, chunks));
+                selected = Some(([0u8; 32], None, dec, chunks));
             }
         }
         // Older cooked packages can also have AES-encrypted headers.
         // Plain custom packages are accepted above; fall back to keys if needed.
         if selected.is_none() {
-            for (_, key) in crate::upk_keys::embedded()? {
+            for (id, key) in crate::upk_keys::embedded()? {
+                if only.is_some_and(|only| only != id) {
+                    continue;
+                }
                 let Ok(dec) = crypt_header(encrypted, &key, false, &header) else {
                     continue;
                 };
@@ -591,12 +611,12 @@ impl UpkPackage {
                     continue;
                 }
                 if let Ok(chunks) = parse_chunks(&dec, &header, &raw) {
-                    selected = Some((key, dec, chunks));
+                    selected = Some((key, Some(id), dec, chunks));
                     break;
                 }
             }
         }
-        let (key, decrypted_header, mut chunks) =
+        let (key, key_id, decrypted_header, mut chunks) =
             selected.ok_or("No embedded key can decrypt this UPK")?;
         let mut decompressed = Vec::with_capacity(chunks.len());
         let mut logical_size = raw.len();
@@ -698,6 +718,7 @@ impl UpkPackage {
             raw,
             header,
             key,
+            key_id,
             encrypted_header_size,
             decrypted_header,
             chunks,
@@ -711,6 +732,42 @@ impl UpkPackage {
             title_capacities: HashMap::new(),
             lookup: Default::default(),
         })
+    }
+
+    pub fn key_id(&self) -> Option<usize> {
+        self.key_id
+    }
+
+    /// Re-encrypts the header with catalog key `id`. Only header-only encryption can change
+    /// key; with encrypted chunks (flag 0x0800) every chunk would need re-encrypting too.
+    pub(crate) fn set_key_id(&mut self, id: usize) -> Result<(), String> {
+        if self.key_id == Some(id) {
+            return Ok(());
+        }
+        if self.key_id.is_none() || self.header.package_flags & 0x0800 != 0 {
+            return Err(format!(
+                "This package cannot be re-keyed from {:?} to key {id}.",
+                self.key_id
+            ));
+        }
+        let (_, key) = crate::upk_keys::embedded()?
+            .into_iter()
+            .find(|(line, _)| *line == id)
+            .ok_or_else(|| format!("UPK key {id} is not in the key catalog."))?;
+        self.key = key;
+        self.key_id = Some(id);
+        self.header_dirty = true;
+        Ok(())
+    }
+
+    /// Checks `raw` the way the game reads it: the header must open with the key the
+    /// original file used, not whichever catalog key happens to fit.
+    pub(crate) fn require_key_id(raw: Vec<u8>, expected: Option<usize>) -> Result<(), String> {
+        let package = match expected {
+            Some(_) => Self::from_bytes_with_key(raw, expected)?,
+            None => Self::from_bytes(raw)?,
+        };
+        check_key_id(package.key_id, expected)
     }
 
     pub fn read_int(&self, offset: usize) -> Result<i32, String> {
@@ -1734,5 +1791,42 @@ mod title_chunk_tests {
             upk::decomp_chunk_at(&encoded, usize::MAX),
             Err(upk::UpkError::OutOfBounds)
         ));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn written_key_must_match_the_original() {
+        assert!(check_key_id(Some(0), Some(0)).is_ok());
+        assert!(check_key_id(None, None).is_ok());
+        let wrong = check_key_id(Some(743), Some(0)).unwrap_err();
+        assert!(wrong.contains("743") && wrong.contains("not installed"), "{wrong}");
+        assert!(check_key_id(Some(0), None).is_err());
+        assert!(check_key_id(None, Some(0)).is_err());
+    }
+
+    /// HBNX_KEYED: any package whose key id is not 0, HBNX_COOKED: a game folder with UF_Day_P.
+    #[test]
+    #[ignore = "reads a Rocket League install"]
+    fn rekeying_a_foreign_key_package_to_the_hosts_key() {
+        let get = |name: &str| std::env::var(name).unwrap_or_else(|_| panic!("set {name}"));
+        let donor = std::fs::read(get("HBNX_KEYED")).unwrap();
+        let host = Path::new(&get("HBNX_COOKED")).join("UF_Day_P.upk");
+        let host_id = UpkPackage::load(&host).unwrap().key_id();
+        assert_eq!(host_id, Some(0));
+        let mut package = UpkPackage::from_bytes(donor.clone()).unwrap();
+        assert_ne!(package.key_id(), host_id, "pick a donor with another key");
+        // The old swap installed these bytes untouched: our any-key loader accepts them, the game cannot.
+        assert!(UpkPackage::from_bytes(donor.clone()).is_ok());
+        assert!(UpkPackage::require_key_id(donor, host_id).is_err());
+        package.set_key_id(0).unwrap();
+        let fixed = package.repacked().unwrap();
+        UpkPackage::require_key_id(fixed.clone(), host_id).unwrap();
+        let reloaded = UpkPackage::from_bytes(fixed).unwrap();
+        assert_eq!(reloaded.exports.len(), package.exports.len());
+        assert_eq!(reloaded.names, package.names);
     }
 }

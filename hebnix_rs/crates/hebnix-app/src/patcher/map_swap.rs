@@ -112,6 +112,13 @@ fn build(
     }
     let mut host_package = UpkPackage::load(&package(host))?;
     let donor_package = UpkPackage::load(donor_source)?;
+    // The caller's backup is the original; a live host an older build re-keyed is written back with the original's key.
+    let original = PathBuf::from(format!("{}{BACKUP_SUFFIX}", package(host).display()));
+    if matches!(target, Target::Install) && original.is_file() {
+        if let Some(id) = UpkPackage::load(&original)?.key_id() {
+            host_package.set_key_id(id)?;
+        }
+    }
     // The donor copy takes over a scenery layer, so the arena keeps its own audio layer.
     // Maps with no scenery layer fall back to the slot the Background Changer uses.
     let layers = host_package.find_all_stream_name_indices();
@@ -135,6 +142,7 @@ fn build(
     apply_patches(&mut copy, patches)?;
     copy.save(&copy_path)?;
     staged.files.push(copy_path);
+    let mut keys = vec![copy.key_id()];
 
     for index in layers.into_iter().filter(|i| *i != slot) {
         let name = host_package.names[index].clone();
@@ -160,6 +168,7 @@ fn build(
         let path = destination(&name);
         layer.save(&path)?;
         staged.files.push(path);
+        keys.push(layer.key_id());
         patched_layers.push(name);
     }
 
@@ -171,9 +180,14 @@ fn build(
     let path = destination(host);
     host_package.save(&path)?;
     staged.files.push(path);
+    keys.push(host_package.key_id());
 
-    for file in &staged.files {
-        UpkPackage::load(file).map_err(|e| format!("{} does not load again: {e}", file.display()))?;
+    // The game opens each file with the key the original used; the loader's any-key retry would hide a mismatch.
+    for (file, key) in staged.files.iter().zip(keys) {
+        std::fs::read(file)
+            .map_err(|e| format!("{} could not be read back: {e}", file.display()))
+            .and_then(|raw| UpkPackage::require_key_id(raw, key))
+            .map_err(|e| format!("{}: {e}", file.display()))?;
     }
     Ok((staged, patched_layers))
 }

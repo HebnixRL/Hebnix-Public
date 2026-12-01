@@ -345,7 +345,17 @@ fn apply_prepared(
         }
         PreparedDonor::FullMap { source, .. } => (|| {
             let bytes = std::fs::read(source.as_path()).map_err(|error| format!("Could not read the source map: {error}"))?;
-            UpkPackage::from_bytes(bytes.clone()).map_err(|error| format!("Source arena package is invalid: {error}"))?;
+            let mut keyed = UpkPackage::from_bytes(bytes).map_err(|error| format!("Source arena package is invalid: {error}"))?;
+            // The game picks the key by file, so the donor's bytes must open with the host's key, not the donor's.
+            let host_key = UpkPackage::load(&host_path)?.key_id();
+            let bytes = match host_key {
+                Some(id) => {
+                    keyed.set_key_id(id)?;
+                    keyed.repacked_fast()?
+                }
+                None => return Err("The host arena has no encrypted header to match.".into()),
+            };
+            UpkPackage::require_key_id(bytes.clone(), host_key)?;
             ensure_game_closed("swapping a map")?;
             // Keep the donor package intact so the game loads its gameplay actors and streaming layers.
             super::upk_history::install_linked(cooked, &host_path, &bytes, "Swap complete arena")?;
