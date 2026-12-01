@@ -103,23 +103,7 @@ pub(super) const TROUBLESHOOTING_URL: &str = "https://github.com/HebnixRL/Hebnix
 /// Up up down down left right left right B A shows the troubleshooting button
 /// without an error, for testing it.
 fn konami(ctx: &egui::Context) -> bool {
-    use egui::Key::*;
-    const CODE: [egui::Key; 10] = [ArrowUp, ArrowUp, ArrowDown, ArrowDown, ArrowLeft, ArrowRight, ArrowLeft, ArrowRight, B, A];
-    let id = egui::Id::new("home_konami");
-    let (mut step, mut unlocked) = ctx.data_mut(|d| d.get_temp::<(usize, bool)>(id).unwrap_or_default());
-    let keys: Vec<egui::Key> = ctx.input(|i| i.events.iter().filter_map(|event| match event {
-        egui::Event::Key { key, pressed: true, repeat: false, .. } => Some(*key),
-        _ => None,
-    }).collect());
-    for key in keys {
-        step = if key == CODE[step] { step + 1 } else if key == ArrowUp { step.min(2).max(1) } else { 0 };
-        if step == CODE.len() {
-            unlocked = true;
-            step = 0;
-        }
-    }
-    ctx.data_mut(|d| d.insert_temp(id, (step, unlocked)));
-    unlocked
+    crate::update::konami(ctx, "home_konami")
 }
 
 pub(super) fn open_troubleshooting() {

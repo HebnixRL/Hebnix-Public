@@ -735,3 +735,25 @@ mod tests {
         );
     }
 }
+
+/// Up up down down left right left right B A. Stays true once entered.
+pub fn konami(ctx: &eframe::egui::Context, name: &str) -> bool {
+    use eframe::egui;
+    use egui::Key::*;
+    const CODE: [egui::Key; 10] = [ArrowUp, ArrowUp, ArrowDown, ArrowDown, ArrowLeft, ArrowRight, ArrowLeft, ArrowRight, B, A];
+    let id = egui::Id::new(name);
+    let (mut step, mut unlocked) = ctx.data_mut(|d| d.get_temp::<(usize, bool)>(id).unwrap_or_default());
+    let keys: Vec<egui::Key> = ctx.input(|i| i.events.iter().filter_map(|event| match event {
+        egui::Event::Key { key, pressed: true, repeat: false, .. } => Some(*key),
+        _ => None,
+    }).collect());
+    for key in keys {
+        step = if key == CODE[step] { step + 1 } else if key == ArrowUp { step.min(2).max(1) } else { 0 };
+        if step == CODE.len() {
+            unlocked = true;
+            step = 0;
+        }
+    }
+    ctx.data_mut(|d| d.insert_temp(id, (step, unlocked)));
+    unlocked
+}

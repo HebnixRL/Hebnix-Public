@@ -7469,6 +7469,11 @@ impl HebnixApp {
         let Some(info) = self.update_info.clone() else {
             return;
         };
+        // Konami code skips the update lock, like skip_update_lock in portable.txt.
+        if crate::update::konami(ctx, "skip_update_lock_konami") {
+            self.update_info = None;
+            return;
+        }
 
         egui::Window::new(t("update-required-title"))
             .id(egui::Id::new("update_required_window"))
