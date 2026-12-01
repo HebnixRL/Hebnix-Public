@@ -2008,6 +2008,7 @@ fn prepare_specific_decal_carrier(
                 super::upk_history::install_linked(game_dir, &target_live, &bytes, "Custom decal carrier")
             });
         let _ = fs::remove_file(&staged);
+        let _ = fs::remove_dir(&staged_dir);
         result.map_err(|error| {
             format!("Failed to prepare {target_upk} from carrier {donor_upk}: {error}")
         })?;
@@ -3315,7 +3316,12 @@ impl DecalPatcherState {
             };
             if result.is_err() {
                 if let Ok(bytes) = snapshot {
-                    if let Err(error) = fs::write(crate::patcher::game_path::resolve(&cooked_clone, &selected_skin_upk), bytes) {
+                    let live = crate::patcher::game_path::resolve(&cooked_clone, &selected_skin_upk);
+                    // A carrier may already be recorded; roll back through the
+                    // history so the next apply does not see an outside edit.
+                    if let Err(error) = super::upk_history::install_linked(&cooked_clone, &live, &bytes, "Custom decal rollback")
+                        .or_else(|_| fs::write(&live, &bytes).map_err(|error| error.to_string()))
+                    {
                         let _ = local_tx.send(DecalOp::Error(format!(
                             "Could not roll back {selected_skin_upk}: {error}"
                         )));
