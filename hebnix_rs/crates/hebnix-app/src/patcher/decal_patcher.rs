@@ -744,6 +744,16 @@ fn match_texture_export<'a>(
         // mask, painted with the car's colours. Full-colour (esports) decals
         // have no such slot, and name matching hits detail or blend masks.
         if field_key == "skin" {
+            // Esports decals such as G2 also bind their own art to Diffuse,
+            // which would show under the mask. Their base paint is Body_*_D.
+            if textures.iter().any(|texture| {
+                let name = texture.export_name.to_ascii_lowercase();
+                texture.parameters.iter().any(|parameter| parameter == "diffuse")
+                    && !name.contains("body_")
+                    && !name.starts_with("chassis_")
+            }) {
+                return None;
+            }
             return textures.iter().find(|texture| {
                 texture.parameters.iter().any(|parameter| parameter == "skin")
                     && !texture.export_name.to_ascii_lowercase().contains("blankskin")
@@ -5310,6 +5320,12 @@ mod decal_matching_tests {
             texture("Skin_Grain_Flames_RGB"),
         ];
         assert!(match_texture_export(4284, &field, &complexity, None, true).is_none());
+        // G2's mask sits over its own Diffuse art.
+        let g2 = vec![
+            bound("Skin_Octane_G2_Diffuse", "diffuse"),
+            bound("Skin_Octane_G2_RGB", "skin"),
+        ];
+        assert!(match_texture_export(23, &field, &g2, None, true).is_none());
     }
 
     #[test]
