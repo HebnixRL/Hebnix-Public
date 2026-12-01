@@ -432,6 +432,30 @@ impl Abc {
         })
     }
 }
+/// Every method body in the ABC, as raw bytes.
+pub(super) fn body_bytes(abc: &[u8]) -> Result<Vec<Vec<u8>>> {
+    Ok(Abc::parse(abc)?.bodies.iter().map(|body| abc[body.span.clone()].to_vec()).collect())
+}
+/// Bodies of `after` that differ from the body at the same position in `before`.
+/// None when the two have a different number of bodies.
+pub(super) fn changed_bodies(before: &[u8], after: &[u8]) -> Result<Option<Vec<Vec<u8>>>> {
+    let (old, new) = (Abc::parse(before)?, Abc::parse(after)?);
+    if old.bodies.len() != new.bodies.len() {
+        return Ok(None);
+    }
+    Ok(Some(
+        old.bodies
+            .iter()
+            .zip(&new.bodies)
+            .filter(|(old, new)| before[old.span.clone()] != after[new.span.clone()])
+            .map(|(_, new)| after[new.span.clone()].to_vec())
+            .collect(),
+    ))
+}
+/// True when the ABC carries Titles' bookkeeping string, so a Titles edit is installed.
+pub(super) fn has_title_marker(abc: &[u8]) -> Result<bool> {
+    Ok(Abc::parse(abc)?.strings.values.iter().any(|value| value == MARKER))
+}
 /// Title edits append constants and change their own getters. Rank edits
 /// change different getters and use existing names and inline constants.
 pub(super) fn revert(live: &[u8], before: &[u8], after: &[u8]) -> Result<Option<Vec<u8>>> {
@@ -1792,6 +1816,22 @@ mod tests {
         assert!(!abc.strings.values.iter().any(|value| value == MARKER));
         let conflict = movie(&["changed", MARKER, "title", "HUD edit"]);
         assert!(revert(&conflict, &before, &after).is_err());
+    }
+
+    #[test]
+    fn title_marker_tells_patched_abc_from_stock() {
+        let movie = |strings: &[&str]| {
+            let mut abc = vec![16, 0, 46, 0, 0, 0, 0];
+            put(&mut abc, strings.len() + 1);
+            for value in strings {
+                put(&mut abc, value.len());
+                abc.extend(value.as_bytes());
+            }
+            abc.extend([0; 8]);
+            abc
+        };
+        assert!(!has_title_marker(&movie(&["original"])).unwrap());
+        assert!(has_title_marker(&movie(&["original", MARKER, "title"])).unwrap());
     }
 
     #[test]

@@ -112,6 +112,31 @@ fn rank_patch_round_trips_game_movies() {
         );
     }
 
+    // A live movie is told apart from a stock one by the method bodies the rank patch rewrote.
+    for file in files {
+        let (stock, edited) = (
+            super::UpkPackage::load(&source.join(file)).unwrap(),
+            super::UpkPackage::load(&cooked.join(file)).unwrap(),
+        );
+        let mut movies = Vec::new();
+        for index in 0..stock.exports.len() {
+            if super::data(&stock, index).unwrap() == super::data(&edited, index).unwrap() {
+                continue;
+            }
+            let (mut before, mut after) = (Vec::new(), Vec::new());
+            super::rewrite_export(&stock, index, |_, raw| { before = raw.to_vec(); Ok(None) }).unwrap();
+            super::rewrite_export(&edited, index, |_, raw| { after = raw.to_vec(); Ok(None) }).unwrap();
+            if !before.is_empty() {
+                movies.push((before, after));
+            }
+        }
+        assert!(!movies.is_empty(), "{file}");
+        for (before, after) in movies {
+            assert!(super::movie::has_rank_patch(&after, &before, &after).unwrap(), "{file}");
+            assert!(!super::movie::has_rank_patch(&before, &before, &after).unwrap(), "{file}");
+        }
+    }
+
     apply(&temp, &cooked, &[RankPick { mmr: 1900, ..pick }]).unwrap();
     for (file, patched) in files.into_iter().zip(&first) {
         assert_ne!(

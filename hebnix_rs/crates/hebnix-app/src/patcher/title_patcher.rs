@@ -712,6 +712,44 @@ fn capture_legacy_patch(package: &UpkPackage, root: &Path, entry: &Entry) -> Res
     Err("The existing UI patch no longer matches its restore record.".into())
 }
 
+/// A game update or verify can leave a movie that matches neither side of the record.
+/// With none of the record's own edits left in it there is nothing to undo, and
+/// reverting against the old record would only fail on the new block layout. Any edit
+/// left, or any doubt, means not stale.
+fn stale_record(live: &UpkPackage, root: &Path, ranks: bool, entries: &[&Entry]) -> Result<bool, String> {
+    for entry in entries {
+        let live_hash = hash(data(live, entry.export)?);
+        if live_hash == entry.original || live_hash == entry.patched {
+            return Ok(false);
+        }
+        // Rank edits leave no marker; they are found by the method bodies they rewrote.
+        let snapshots = if ranks {
+            match (read_snapshot(root, &entry.original)?, read_snapshot(root, &entry.patched)?) {
+                (Some(original), Some(patched)) => Some((original, patched)),
+                _ => return Ok(false),
+            }
+        } else {
+            None
+        };
+        let mut checked = false;
+        let mut patched = false;
+        rewrite_export(live, entry.export, |start, raw| {
+            checked = true;
+            patched = match &snapshots {
+                Some((original, edited)) => {
+                    movie::has_rank_patch(raw, movie_bytes(original, start)?, movie_bytes(edited, start)?)?
+                }
+                None => movie::has_title_patch(raw)?,
+            };
+            Ok(None)
+        })?;
+        if !checked || patched {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
 fn baseline(
     mut live: UpkPackage,
     root: &Path,
@@ -946,8 +984,14 @@ fn run(
             let file_stage = stage.join(&file);
             let backup = root.join(format!("{file}.original"));
             let package = UpkPackage::load(&live)?;
-            let (package, restored) = if let Some(old) = groups.get(&file) {
-                baseline(package, &root, &backup, old)
+            let mut known = groups.contains_key(&file);
+            if known && stale_record(&package, &root, ranks, &groups[&file]).map_err(|error| format!("{file}: {error}"))? {
+                let (tag, edit) = if ranks { ("Rank display", "rank edit") } else { ("Titles", "title edit") };
+                crate::toast::console(format!("[{tag}] {file} changed since its restore record was made and has no {edit}. Dropping the old record."));
+                known = false;
+            }
+            let (package, restored) = if known {
+                baseline(package, &root, &backup, &groups[&file])
                     .map_err(|error| format!("{file}: {error}"))?
             } else {
                 (package, false)
@@ -973,7 +1017,7 @@ fn run(
                 if patched.entries.is_empty() && !restored {
                     continue;
                 }
-                if !groups.contains_key(&file) {
+                if !known {
                     fs::copy(&live, &backup).map_err(|e| e.to_string())?;
                 }
                 entries.extend(patched.entries.into_iter().map(|mut entry| {
