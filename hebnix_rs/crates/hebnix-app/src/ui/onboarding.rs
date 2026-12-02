@@ -258,7 +258,11 @@ impl HebnixApp {
             return;
         }
         // preselect the layout in use, so finishing the replay does not switch it
-        let current = if self.config.settings.legacy_ui { 2u8 } else if cfg!(windows) && self.config.settings.wry_ui { 0 } else { 1 };
+        #[cfg(windows)]
+        let wry = self.config.settings.wry_ui;
+        #[cfg(not(windows))]
+        let wry = false;
+        let current = if self.config.settings.legacy_ui { 2u8 } else if wry { 0 } else { 1 };
         ctx.data_mut(|d| {
             d.insert_temp(egui::Id::new("onboarding_horizontal"), current);
             d.insert_temp(egui::Id::new(STAGE), 0u8);
