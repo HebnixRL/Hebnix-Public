@@ -347,10 +347,13 @@ fn apply_prepared(
             let bytes = std::fs::read(source.as_path()).map_err(|error| format!("Could not read the source map: {error}"))?;
             let mut keyed = UpkPackage::from_bytes(bytes).map_err(|error| format!("Source arena package is invalid: {error}"))?;
             // The game picks the key by file, so the donor's bytes must open with the host's key, not the donor's.
-            let host_key = UpkPackage::load(&host_path)?.key_id();
+            let host_package = UpkPackage::load(&host_path)?;
+            let host_key = host_package.key_id();
             let bytes = match host_key {
                 Some(id) => {
                     keyed.set_key_id(id)?;
+                    // The server compares the header GUID with the host map's, so keep the original.
+                    keyed.set_guid(host_package.guid()?)?;
                     keyed.repacked_fast()?
                 }
                 None => return Err("The host arena has no encrypted header to match.".into()),

@@ -760,6 +760,40 @@ impl UpkPackage {
         Ok(())
     }
 
+    /// Offset of the 16-byte package GUID in the plaintext summary, after the folder-name string
+    /// and the flag, count and offset fields. Servers compare it with the client's copy.
+    fn guid_offset(raw: &[u8]) -> Result<usize, String> {
+        let len = read_i32(raw, 12)?;
+        let bytes = if len < 0 { len.unsigned_abs() as usize * 2 } else { len as usize };
+        Ok(12 + 4 + bytes + 4 + 24 + 4 + 16)
+    }
+
+    pub fn guid(&self) -> Result<[u8; 16], String> {
+        let at = Self::guid_offset(&self.raw)?;
+        self.raw
+            .get(at..at + 16)
+            .map(|b| b.try_into().unwrap())
+            .ok_or_else(|| "UPK GUID is out of bounds".to_string())
+    }
+
+    /// Overwrites the package GUID, so a stand-in package passes the server's version check
+    /// as the file it replaces.
+    pub fn set_guid(&mut self, guid: [u8; 16]) -> Result<(), String> {
+        let at = Self::guid_offset(&self.raw)?;
+        self.raw
+            .get_mut(at..at + 16)
+            .ok_or("UPK GUID is out of bounds")?
+            .copy_from_slice(&guid);
+        if self.chunks.is_empty() {
+            self.image
+                .get_mut(at..at + 16)
+                .ok_or("UPK GUID is out of bounds")?
+                .copy_from_slice(&guid);
+            self.raw_dirty = true;
+        }
+        Ok(())
+    }
+
     /// Checks `raw` the way the game reads it: the header must open with the key the
     /// original file used, not whichever catalog key happens to fit.
     pub(crate) fn require_key_id(raw: Vec<u8>, expected: Option<usize>) -> Result<(), String> {
