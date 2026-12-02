@@ -328,6 +328,7 @@ fn main() -> eframe::Result {
 
 #[cfg(target_os = "windows")]
 fn main() -> eframe::Result {
+    if patcher::workshop_menu::handle_uninstall_worker() { return Ok(()); }
     if let Some(parent_pid) = watchdog::parent_pid() {
         watchdog::run(parent_pid);
         return Ok(());

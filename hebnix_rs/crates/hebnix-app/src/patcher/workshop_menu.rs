@@ -1244,7 +1244,47 @@ pub fn apply(
             + &lan.err().map(|e| format!(" (peer maps not enabled: {e})")).unwrap_or_default()    ))
 }
 
+/// Keep native heap faults during package work outside the running UI process.
+pub fn restore_from_dashboard(cooked: &Path, backups: &Path) -> Result<String, String> {
+    #[cfg(not(target_os = "windows"))]
+    { restore(cooked, backups) }
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::process::CommandExt;
+        let reply = std::env::temp_dir().join(format!("hebnix-workshop-result-{:032x}.json", rand::random::<u128>()));
+        super::job_progress::working("Uninstalling Workshop Maps");
+        let status = std::process::Command::new(std::env::current_exe().map_err(|e| e.to_string())?)
+            .arg("--workshop-uninstall-worker").arg(cooked).arg(backups).arg(&reply)
+            .creation_flags(0x08000000)
+            .status().map_err(|e| format!("Could not start Workshop uninstall worker: {e}"))?;
+        let response = fs::read(&reply);
+        let _ = fs::remove_file(&reply);
+        if !status.success() {
+            return Err(format!("Workshop uninstall worker stopped ({status}). Hebnix is still running; check the Console before retrying."));
+        }
+        serde_json::from_slice::<Result<String, String>>(&response.map_err(|e| format!("Workshop uninstall returned no result: {e}"))?)
+            .map_err(|e| format!("Invalid Workshop uninstall result: {e}"))?
+    }
+}
+
+#[cfg(target_os = "windows")]
+pub(crate) fn handle_uninstall_worker() -> bool {
+    let mut args = std::env::args_os().skip(1);
+    if args.next().as_deref() != Some(std::ffi::OsStr::new("--workshop-uninstall-worker")) { return false; }
+    let (Some(cooked), Some(backups), Some(reply)) = (args.next(), args.next(), args.next()) else { return true; };
+    // Do not initialize windows, overlays, startup reconciliation or automatic cleanup.
+    super::job_progress::mute_this_thread();
+    let outcome = std::panic::catch_unwind(|| restore(Path::new(&cooked), Path::new(&backups)))
+        .unwrap_or_else(|_| Err("Workshop uninstall worker panicked while removing the patch.".into()));
+    if let Ok(bytes) = serde_json::to_vec(&outcome) { let _ = fs::write(reply, bytes); }
+    true
+}
+
 pub fn restore(cooked: &Path, backups: &Path) -> Result<String, String> {
+    restore_with_list(cooked, backups, || write_list(cooked, &[]))
+}
+
+fn restore_with_list(cooked: &Path, backups: &Path, clear_list: impl FnOnce() -> Result<(), String>) -> Result<String, String> {
     if hebnix_sdk::process::is_rocket_league_running() {
         return Err("Close Rocket League before restoring the Workshop menu.".into());
     }
@@ -1254,7 +1294,7 @@ pub fn restore(cooked: &Path, backups: &Path) -> Result<String, String> {
     set_all(cooked, false)?;
     super::workshop_host::restore(cooked)?;
     super::workshop_menu_ui::restore(cooked, backups)?;
-    write_list(cooked, &[])?;
+    clear_list()?;
     let _ = fs::remove_file(list_path(cooked));
     let _ = fs::remove_file(host_path(cooked));
     remove_if_present(&host_path(cooked).with_file_name(HEAT_HOST))?;
@@ -1347,6 +1387,31 @@ pub(super) fn recover_after_update(cooked: &Path, archive: &Path) -> Result<(), 
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    #[ignore]
+    fn dashboard_workshop_uninstall_on_copy() {
+        let source = std::path::PathBuf::from(std::env::var("HEBNIX_INSTALLED_COOKED").unwrap());
+        let root = std::env::temp_dir().join(format!("hebnix-uninstall-{:032x}", rand::random::<u128>()));
+        let cooked = root.join("TAGame/CookedPCConsole");
+        let backups = cooked.join("Backups");
+        fs::create_dir_all(&backups).unwrap();
+        fs::create_dir_all(root.join("Binaries/Win64")).unwrap();
+        let exe = source.parent().unwrap().parent().unwrap().join("Binaries/Win64/RocketLeague.exe");
+        fs::copy(exe, root.join("Binaries/Win64/RocketLeague.exe")).unwrap();
+        for name in ["TAGame.upk", "Engine.upk", "GFX_WorkshopMenu_SF.upk", "GFX_ServerBrowserMenu_SF.upk", "Coalesced_INT.bin"] {
+            if source.join(name).is_file() { fs::copy(source.join(name), cooked.join(name)).unwrap(); }
+        }
+        for entry in fs::read_dir(source.join("Backups")).unwrap() {
+            let entry = entry.unwrap();
+            if entry.file_type().unwrap().is_file() { fs::copy(entry.path(), backups.join(entry.file_name())).unwrap(); }
+        }
+        let result = restore_with_list(&cooked, &backups, || Ok(()));
+        println!("Workshop uninstall result: {result:?}");
+        assert!(result.is_ok());
+        assert!(!status(&cooked).unwrap());
+        fs::remove_dir_all(root).unwrap();
+    }
+
     #[test]
     fn workshop_freeplay_settings_are_off_until_explicitly_enabled() {
         let root = std::env::temp_dir().join(format!("hebnix-solo-gate-{:032x}", rand::random::<u128>()));

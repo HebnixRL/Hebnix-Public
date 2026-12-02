@@ -438,6 +438,32 @@ pub fn restore(cooked: &Path, backups: &Path) -> Result<(), String> {
 mod tests {
     use super::*;
 
+    /// Exercise the Dashboard installer's movie stage without changing the game.
+    #[test]
+    #[ignore]
+    fn dashboard_lan_browser_install_on_copy() {
+        let source = std::env::var("HEBNIX_INSTALLED_COOKED").expect("set HEBNIX_INSTALLED_COOKED");
+        let source = Path::new(&source);
+        let movie = &MOVIES[1];
+        println!("Installed LAN browser has Sync Map: {}", movie.status(source));
+        let dir = std::env::temp_dir().join(format!("hebnix-dashboard-lan-{}", std::process::id()));
+        let cooked = dir.join("TAGame").join("CookedPCConsole");
+        let binaries = dir.join("Binaries").join("Win64");
+        fs::create_dir_all(&binaries).unwrap();
+        fs::write(binaries.join("RocketLeague.exe"), b"dashboard install fixture").unwrap();
+        let backups = cooked.join("Backups");
+        fs::create_dir_all(&backups).unwrap();
+        fs::copy(source.join("Backups").join(format!("{}.bak", movie.package)), cooked.join(movie.package)).unwrap();
+        movie.apply(&cooked, &backups).unwrap();
+        assert!(movie.status(&cooked));
+        let installed = movie.movie(&UpkPackage::load(&cooked.join(movie.package)).unwrap()).unwrap();
+        assert_eq!(digest(&installed), digest(movie.patched));
+        assert!(installed.windows(b"SYNC MAP".len()).any(|s| s == b"SYNC MAP"));
+        movie.apply(&cooked, &backups).unwrap();
+        assert!(movie.status(&cooked));
+        fs::remove_dir_all(dir).unwrap();
+    }
+
     /// Validate an actual legacy package without modifying the installation.
     #[test]
     #[ignore]

@@ -645,7 +645,11 @@ impl InGameMenuState {
 
     fn poll(&mut self, cooked: &Path, ctx: &egui::Context) {
         let Some(rx) = &self.pending else { return };
-        let Ok(job) = rx.try_recv() else { return };
+        let job = match rx.try_recv() {
+            Ok(job) => job,
+            Err(std::sync::mpsc::TryRecvError::Empty) => return,
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => Job::Done(Err("Workshop operation stopped unexpectedly. Check the Console before retrying.".into())),
+        };
         self.pending = None;
         match job {
             Job::Status(enabled) => self.enabled = Some(enabled),
@@ -708,7 +712,7 @@ impl InGameMenuState {
             });
         } else {
             self.spawn(ctx, move || {
-                Job::Done(workshop_menu::restore(&cooked, &backups))
+                Job::Done(workshop_menu::restore_from_dashboard(&cooked, &backups))
             });
         }
     }
