@@ -103,6 +103,8 @@ struct TextureExport {
     export_name: String,
     tfc_name: Option<String>,
     mips: Vec<TextureMip>,
+    /// Lowercase material texture parameters bound to this export.
+    parameters: Vec<String>,
 }
 
 struct EncryptedPackage {
@@ -637,6 +639,7 @@ fn keywords_for_field(field_key: &str) -> &'static [&'static str] {
         "diffuse" | "1_diffuse_skin" => &["_d", "_diffuse", "_basecolor", "_basecoloropacity"],
         "curvaturepack" => &["curvature"],
         "masks" | "bodymasks" | "2_diffuse_skin_mask" => &["mask", "_rgb"],
+        "skin" => &["_rgb"],
         "normal" => &["_n", "_normal"],
         "f1detailnormal" | "f2detailnormal" => &["detailnormal", "detail_n"],
         "detail_emissive" => &["emissive", "_e"],
@@ -737,6 +740,26 @@ fn match_texture_export<'a>(
     // the equipped decal. Base-paint textures may be bundled in its package
     // without being used by the decal material (including on other cars).
     if skin_specific_upk {
+        // Body.Skin is the material's Skin parameter: a normal decal's colour
+        // mask, painted with the car's colours. Full-colour (esports) decals
+        // have no such slot, and name matching hits detail or blend masks.
+        if field_key == "skin" {
+            // Esports decals such as G2 also bind their own art to Diffuse,
+            // which would show under the mask. Their base paint is Body_*_D.
+            if textures.iter().any(|texture| {
+                let name = texture.export_name.to_ascii_lowercase();
+                texture.parameters.iter().any(|parameter| parameter == "diffuse")
+                    && !name.contains("body_")
+                    && !name.starts_with("chassis_")
+            }) {
+                return None;
+            }
+            return textures.iter().find(|texture| {
+                texture.parameters.iter().any(|parameter| parameter == "skin")
+                    && !texture.export_name.to_ascii_lowercase().contains("blankskin")
+                    && !exclude.is_some_and(|x| texture.export_name.eq_ignore_ascii_case(x))
+            });
+        }
         if field_key.contains("diffuse") && !field_key.contains("mask") {
             // Body_*_D is the car's base paint in many decal packages. Patching
             // it reports success while leaving the equipped decal unchanged.
@@ -1042,6 +1065,7 @@ fn parse_texture_exports(
         .enumerate()
         .filter(|(_, name)| is_tfc_name(name))
         .collect();
+    let bindings = material_texture_parameters(&package.raw);
     let mut textures = Vec::new();
     for export in package
         .exports
@@ -1161,6 +1185,11 @@ fn parse_texture_exports(
         }
         if !mips.is_empty() {
             textures.push(TextureExport {
+                parameters: bindings
+                    .iter()
+                    .filter(|(_, texture)| texture.eq_ignore_ascii_case(export_name))
+                    .map(|(parameter, _)| parameter.clone())
+                    .collect(),
                 export_name: export_name.clone(),
                 tfc_name,
                 mips,
@@ -1168,6 +1197,59 @@ fn parse_texture_exports(
         }
     }
     Ok(textures)
+}
+
+/// (lowercase parameter, texture export) pairs from the package's material
+/// instances. Only textures exported by this package are listed.
+fn material_texture_parameters(raw: &[u8]) -> Vec<(String, String)> {
+    let Ok(package) = super::upk_package::UpkPackage::from_bytes(raw.to_vec()) else {
+        return Vec::new();
+    };
+    let name = |index: i32| usize::try_from(index).ok().and_then(|i| package.names.get(i));
+    let mut bindings = Vec::new();
+    for export in &package.exports {
+        if !package.class_of(export).starts_with("MaterialInstance") {
+            continue;
+        }
+        let Ok((props, _)) = package.serialized_props(export) else {
+            continue;
+        };
+        let Some(array) = props
+            .iter()
+            .find(|prop| prop.name == "TextureParameterValues" && prop.tag_type == "ArrayProperty")
+        else {
+            continue;
+        };
+        let start = export.serial_offset + array.value_offset;
+        let Ok(count) = package.read_int(start) else {
+            continue;
+        };
+        let mut at = start + 4;
+        for _ in 0..count.max(0) {
+            let Ok((fields, next)) = package.nested_props(at, start + array.size) else {
+                break;
+            };
+            let value = |field: &str| {
+                fields
+                    .iter()
+                    .find(|prop| prop.name == field)
+                    .and_then(|prop| package.read_int(prop.value_offset).ok())
+            };
+            if let (Some(parameter), Some(texture)) =
+                (value("ParameterName").and_then(name), value("ParameterValue"))
+            {
+                if let Some(texture) = usize::try_from(texture - 1)
+                    .ok()
+                    .and_then(|index| package.exports.get(index))
+                    .and_then(|export| package.names.get(export.object_name.name_index))
+                {
+                    bindings.push((parameter.to_ascii_lowercase(), texture.clone()));
+                }
+            }
+            at = next;
+        }
+    }
+    bindings
 }
 
 impl EncryptedPackage {
@@ -1915,15 +1997,29 @@ fn prepare_specific_decal_carrier(
         {
             continue;
         }
-        crate::cosmetic_upk::patch_for_target(
-            donor,
-            &target_backup,
-            &target_live,
-            base_dir,
-            None,
-            None,
-        )
-        .map_err(|error| {
+        // Build beside the backups and install through the UPK history, so a
+        // later restore or apply does not see the carrier as an outside edit.
+        let staged_dir = backup_dir.join("decal-carrier");
+        let staged = staged_dir.join(target_upk);
+        let result = fs::create_dir_all(&staged_dir)
+            .map_err(|error| error.to_string())
+            .and_then(|()| {
+                crate::cosmetic_upk::patch_for_target(
+                    donor,
+                    &target_backup,
+                    &staged,
+                    base_dir,
+                    None,
+                    None,
+                )
+            })
+            .and_then(|()| fs::read(&staged).map_err(|error| error.to_string()))
+            .and_then(|bytes| {
+                super::upk_history::install_linked(game_dir, &target_live, &bytes, "Custom decal carrier")
+            });
+        let _ = fs::remove_file(&staged);
+        let _ = fs::remove_dir(&staged_dir);
+        result.map_err(|error| {
             format!("Failed to prepare {target_upk} from carrier {donor_upk}: {error}")
         })?;
         progress(0.2, &format!("Using {donor_upk} as the decal carrier..."));
@@ -2064,8 +2160,9 @@ fn patch_decal_on_skin(
             ));
         }
         tracing::info!(
-            "[Decals] {field_key} ({label}) -> {} in {target_upk}",
-            texture.export_name
+            "[Decals] {field_key} ({label}) -> {} ({:?}) in {target_upk}",
+            texture.export_name,
+            texture.mips.first().map(|mip| mip.format)
         );
         let tfc_name = texture.tfc_name.as_ref().ok_or_else(|| {
             format!(
@@ -3229,7 +3326,12 @@ impl DecalPatcherState {
             };
             if result.is_err() {
                 if let Ok(bytes) = snapshot {
-                    if let Err(error) = fs::write(crate::patcher::game_path::resolve(&cooked_clone, &selected_skin_upk), bytes) {
+                    let live = crate::patcher::game_path::resolve(&cooked_clone, &selected_skin_upk);
+                    // A carrier may already be recorded; roll back through the
+                    // history so the next apply does not see an outside edit.
+                    if let Err(error) = super::upk_history::install_linked(&cooked_clone, &live, &bytes, "Custom decal rollback")
+                        .or_else(|_| fs::write(&live, &bytes).map_err(|error| error.to_string()))
+                    {
                         let _ = local_tx.send(DecalOp::Error(format!(
                             "Could not roll back {selected_skin_upk}: {error}"
                         )));
@@ -5138,6 +5240,7 @@ mod decal_matching_tests {
             export_name: name.into(),
             tfc_name: Some("Textures2".into()),
             mips: Vec::new(),
+            parameters: Vec::new(),
         }
     }
 
@@ -5188,6 +5291,41 @@ mod decal_matching_tests {
             )
             .is_none()
         );
+    }
+
+    #[test]
+    fn skin_field_targets_the_material_skin_parameter() {
+        let bound = |name: &str, parameter: &str| TextureExport {
+            parameters: vec![parameter.into()],
+            ..texture(name)
+        };
+        let field = effective_field_key_for_matching("Skin", 1);
+        let bolty = vec![
+            bound("Body_Grain_D", "diffuse"),
+            bound("Body_Ron_BlankSkin_RGB", "skin"),
+            bound("Skin_Grain_Bolty_RGB", "skin"),
+        ];
+        assert_eq!(
+            match_texture_export(4284, &field, &bolty, None, true)
+                .unwrap()
+                .export_name,
+            "Skin_Grain_Bolty_RGB"
+        );
+        // Full-colour decals bind their art and mask to other slots, and
+        // Chameleon's _RGB is a detail map.
+        let complexity = vec![
+            bound("skin_grain_complexity_Away", "1_diffuse_skin"),
+            bound("skin_grain_complexity_Away_RGB", "2_diffuse_skin_mask"),
+            bound("Detail_Rocky_RGB", "detail1"),
+            texture("Skin_Grain_Flames_RGB"),
+        ];
+        assert!(match_texture_export(4284, &field, &complexity, None, true).is_none());
+        // G2's mask sits over its own Diffuse art.
+        let g2 = vec![
+            bound("Skin_Octane_G2_Diffuse", "diffuse"),
+            bound("Skin_Octane_G2_RGB", "skin"),
+        ];
+        assert!(match_texture_export(23, &field, &g2, None, true).is_none());
     }
 
     #[test]
@@ -5360,6 +5498,7 @@ mod decal_pack_tests {
             export_name: name.into(),
             tfc_name: None,
             mips: vec![],
+            parameters: vec![],
         });
         for (field, expected) in [
             ("Diffuse", "Skin_Grain_Esports_D"),
@@ -5390,12 +5529,14 @@ mod decal_pack_tests {
             export_name: "Skin_Grain_Audio_M1".into(),
             tfc_name: None,
             mips: vec![],
+            parameters: vec![],
         }];
         assert!(match_texture_export(4284, "Diffuse", &material_only, None, true).is_none());
         let colors = [TextureExport {
             export_name: "Fennec_Boston_BaseColorOpacity".into(),
             tfc_name: None,
             mips: vec![],
+            parameters: vec![],
         }];
         assert!(match_texture_export(4284, "Diffuse", &colors, None, true).is_some());
     }
