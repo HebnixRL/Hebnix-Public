@@ -1,5 +1,6 @@
 /hebnix_rs/target/
 /hebnix_rs/dist/
+/.codex-items-reference/
 
 
 /.claude/

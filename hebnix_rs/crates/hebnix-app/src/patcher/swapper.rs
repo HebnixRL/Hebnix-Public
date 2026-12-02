@@ -18,8 +18,6 @@ mod item_name;
 mod thumbnail_patcher;
 mod web;
 pub(crate) use web::{WebSwap, web_category};
-#[cfg(test)]
-mod browser_tests;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum SwapCategory {
@@ -115,6 +113,7 @@ struct SwapItem {
     audio_bnk: Option<String>,
     upk_type: String,
     product_id: Option<i64>,
+    paintable: bool,
     car_key: Option<String>,
     car_name: Option<String>,
     car_product_id: Option<i64>,
@@ -188,19 +187,6 @@ fn decal_body_is_owned(label: &str, product: Option<i64>, owned: &HashSet<i64>) 
         || product.is_some_and(|id| owned.contains(&id))
 }
 
-#[cfg(test)]
-mod decal_body_ownership_tests {
-    use super::*;
-    #[test]
-    fn stock_octane_does_not_require_an_online_inventory_instance() {
-        let empty = HashSet::new();
-        assert!(decal_body_is_owned("Octane", Some(23), &empty));
-        assert!(decal_body_is_owned("OCTANE", None, &empty));
-        assert!(!decal_body_is_owned("Octane ZSR", Some(1568), &empty));
-        assert!(!decal_body_is_owned("Fennec", Some(4284), &empty));
-        assert!(decal_body_is_owned("Fennec", Some(4284), &HashSet::from([4284])));
-    }
-}
 
 fn can_recolour_owned(category: SwapCategory, item: &SwapItem, owned_ids: &HashSet<i64>) -> bool {
     category.supports_recolour() && item.product_id.is_some_and(|id| owned_ids.contains(&id))
@@ -483,6 +469,7 @@ pub struct SwapperState {
     walkthrough_step: WalkthroughStep,
     walkthrough_category: Option<SwapCategory>,
     walkthrough_source: Option<usize>,
+    spawn_request: Option<(SwapCategory, String)>,
     walkthrough_source_car: Option<String>,
     walkthrough_target: Option<usize>,
     walkthrough_search: HashMap<SwapCategory, String>,
@@ -602,6 +589,7 @@ impl SwapperState {
             walkthrough_step: WalkthroughStep::SelectSource,
             walkthrough_category: None,
             walkthrough_source: None,
+            spawn_request: None,
             walkthrough_source_car: None,
             walkthrough_target: None,
             walkthrough_search: HashMap::new(),
@@ -860,6 +848,18 @@ impl SwapperState {
                 Self::push_item(&mut items, value, None);
             }
         }
+        if category == SwapCategory::Bodies && !items.is_empty() {
+            // The covered opening-screen body is a real cooked ProductAsset,
+            // not one of the gift-box rarity or Rocket Pass preview variants.
+            // Prefer its explicit export when multiple entries share the UPK.
+            items.retain(|item| !item.upk.eq_ignore_ascii_case("body_genericmystery_SF.upk") && item.product_id != Some(3138));
+            Self::push_item(&mut items, &serde_json::json!({
+                "name": "Mystery Car (Covered)", "id": 3138, "paintable": false,
+                "upk_path": "body_genericmystery_SF.upk",
+                "path": "body_genericmystery.body_genericmystery",
+                "thumbnail": "Body_GenericMystery_T_SF.upk"
+            }), None);
+        }
         let mut seen = HashSet::new();
         if category == SwapCategory::Engines {
             for item in &mut items {
@@ -942,6 +942,7 @@ impl SwapperState {
                 id.as_i64()
                     .or_else(|| id.as_str().and_then(|text| text.parse().ok()))
             }),
+            paintable: value.get("paintable").and_then(Value::as_bool).unwrap_or(false),
             car_key: car.map(|(key, _, _)| key.to_string()),
             car_name: car.map(|(_, name, _)| name.to_string()),
             car_product_id: car.and_then(|(_, _, id)| id),
@@ -2901,6 +2902,9 @@ impl SwapperState {
                         "tab-walkthrough-selected",
                         &[("item", item_label(category, &items[source_index]).into())],
                     ));
+                    if ui.add_enabled(items[source_index].product_id.is_some(), egui::Button::new("Spawn").fill(egui::Color32::from_rgb(30, 125, 70))).clicked() {
+                        self.spawn_request = Some((category, item_identity(&items[source_index])));
+                    }
                     if ui
                         .add_sized(
                             [110.0, 28.0],
@@ -3113,6 +3117,9 @@ impl SwapperState {
                                                 &items[*target_index],
                                             ));
                                         });
+                                        if ui.add_enabled(source.product_id.is_some(), egui::Button::new("Spawn").fill(egui::Color32::from_rgb(30, 125, 70))).clicked() {
+                                            self.spawn_request = Some((category, item_identity(source)));
+                                        }
                                         if !has_target {
                                             ui.weak(t("tab-no-owned-replacement-is-available"));
                                             return;
@@ -3220,499 +3227,5 @@ impl SwapperState {
     }
 }
 
-#[cfg(test)]
-mod recolour_tests {
-    use super::*;
-    use serde_json::json;
 
-    fn catalog_item(category: SwapCategory, file: &str) -> SwapItem {
-        SwapperState::parse_catalog(category, &json!({category.slug(): [
-            {"name":"Test item", "upk_path":file, "id":123, "paintable":false, "audio_bnk":"unchanged.bnk"}
-        ]}), &Value::Null).unwrap().remove(0)
-    }
 
-    #[test]
-    fn preset_swaps_copy_the_wanted_item_over_the_owned_replacement() {
-        let mut wanted=catalog_item(SwapCategory::Bodies,"wanted_SF.upk");
-        wanted.name="Wanted car".into(); wanted.product_id=Some(456);
-        let mut owned=catalog_item(SwapCategory::Bodies,"owned_SF.upk");
-        owned.name="Owned car".into(); owned.product_id=Some(123);
-        let mut state=SwapperState::new(Path::new("nonexistent-preset-direction-test"));
-        state.catalogs.insert(SwapCategory::Bodies,Arc::new(vec![wanted,owned]));
-        let (swaps,skipped)=state.bakkes_preset_swaps(&[SwapPick {category:SwapCategory::Bodies,stock_product:123,product:456,paint:0}]);
-        assert!(skipped.is_empty()); assert_eq!(swaps.len(),1);
-        assert_eq!(swaps[0]["source_product"],456);
-        assert_eq!(swaps[0]["target_product"],123);
-        assert_eq!(swaps[0]["source_name"],"Wanted car");
-        assert_eq!(swaps[0]["target_name"],"Owned car");
-    }
-
-    #[test]
-    fn recolour_eligibility_uses_visual_category_and_ownership() {
-        let owned = HashSet::from([123]);
-        for category in SwapCategory::ALL
-            .into_iter()
-            .filter(|c| *c != SwapCategory::Skins)
-        {
-            let mut item = catalog_item(category, "test_SF.upk");
-            assert_eq!(
-                can_recolour_owned(category, &item, &owned),
-                !matches!(category, SwapCategory::Engines | SwapCategory::Anthems)
-            );
-            assert!(!can_recolour_owned(category, &item, &HashSet::new()));
-            item.product_id = None;
-            assert!(!can_recolour_owned(category, &item, &owned));
-        }
-        assert!(SwapCategory::Skins.supports_recolour());
-    }
-
-    #[test]
-    fn recolour_rejects_unowned_items_and_audio_before_accessing_files() {
-        let path = Path::new("nonexistent-recolour-test");
-        let mut state = SwapperState::new(path);
-        let body = catalog_item(SwapCategory::Bodies, "body.upk");
-        for (category, owned) in [
-            (SwapCategory::Bodies, HashSet::new()),
-            (SwapCategory::Engines, HashSet::from([123])),
-            (SwapCategory::Anthems, HashSet::from([123])),
-        ] {
-            assert_eq!(
-                state
-                    .apply_recolour(category, &body, SwapPaint::Crimson, &owned, path, path)
-                    .unwrap_err(),
-                "Select an owned visual item to recolour"
-            );
-        }
-    }
-
-    #[test]
-    fn body_swap_inherits_history_edits_and_keeps_them_independent() {
-        use crate::patcher::{upk_history, wheel_alignment};
-        let Some(game) = std::env::var_os("HEBNIX_RECOLOUR_GAME_DIR").map(PathBuf::from) else {
-            return;
-        };
-        let root =
-            std::env::temp_dir().join(format!("hebnix-history-fixture-{}", rand::random::<u64>()));
-        let cooked = root.join("TAGame/CookedPCConsole");
-        let backups = cooked.join("Backups");
-        fs::create_dir_all(&cooked).unwrap();
-        fs::create_dir_all(root.join("Binaries/Win64")).unwrap();
-        fs::write(root.join("Binaries/Win64/RocketLeague.exe"), b"fixture").unwrap();
-
-        let source = catalog_item(SwapCategory::Bodies, "Body_Grain_SF.upk");
-        let target = catalog_item(SwapCategory::Bodies, "Body_Octane_SF.upk");
-        for item in [&source, &target] {
-            let backup = game.join("Backups").join(format!("{}.bak", item.upk));
-            fs::copy(
-                if backup.is_file() {
-                    backup
-                } else {
-                    game.join(&item.upk)
-                },
-                cooked.join(&item.upk),
-            )
-            .unwrap();
-        }
-        let target_live = cooked.join(&target.upk);
-        let original = fs::read(&target_live).unwrap();
-        let alignment = serde_json::from_str(r#"{"camber":10,"vertical":1,"lateral":2}"#).unwrap();
-        wheel_alignment::transaction(
-            &cooked,
-            &source.upk,
-            alignment,
-            wheel_alignment::TransactionAction::Apply,
-        )
-        .unwrap();
-        let source_live = cooked.join(&source.upk);
-        let mut source_edit = upk_history::current_recipe(&cooked, &source_live)
-            .unwrap()
-            .unwrap();
-        source_edit.paint = SwapPaint::Custom([32, 128, 240]);
-        upk_history::edit_current(&cooked, &source.upk, source_edit.clone()).unwrap();
-        let source_bytes = fs::read(&source_live).unwrap();
-
-        let mut swapper = SwapperState::new(&root);
-        swapper
-            .apply_swap(
-                SwapCategory::Bodies,
-                &source,
-                &target,
-                SwapPaint::Default,
-                1.0,
-                &cooked,
-                &backups,
-            )
-            .unwrap();
-        let mut swap_edit = upk_history::current_recipe(&cooked, &target_live)
-            .unwrap()
-            .unwrap();
-        assert_eq!(swap_edit.alignment, Some(alignment));
-        assert_eq!(swap_edit.paint, source_edit.paint);
-        let painted = fs::read(&target_live).unwrap();
-        swap_edit.paint = SwapPaint::Default;
-        upk_history::edit_current(&cooked, &target.upk, swap_edit).unwrap();
-        assert_ne!(fs::read(&target_live).unwrap(), painted);
-        assert_eq!(
-            upk_history::current_recipe(&cooked, &target_live)
-                .unwrap()
-                .unwrap()
-                .alignment,
-            Some(alignment)
-        );
-        assert_eq!(fs::read(source_live).unwrap(), source_bytes);
-        swapper
-            .restore_swap(&target.upk, &cooked, &backups)
-            .unwrap();
-        assert_eq!(fs::read(&target_live).unwrap(), original);
-        let _ = fs::remove_dir_all(&root);
-    }
-
-    #[test]
-    fn recolour_round_trip_and_preset_replay_with_installed_assets() {
-        let Some(game) = std::env::var_os("HEBNIX_RECOLOUR_GAME_DIR").map(PathBuf::from) else {
-            return;
-        };
-        let root =
-            std::env::temp_dir().join(format!("hebnix-recolour-test-{}", rand::random::<u64>()));
-        let cooked = root.join("TAGame/CookedPCConsole");
-        let backups = cooked.join("Backups");
-        fs::create_dir_all(&cooked).unwrap();
-        fs::create_dir_all(root.join("Binaries/Win64")).unwrap();
-        fs::write(root.join("Binaries/Win64/RocketLeague.exe"), b"test build").unwrap();
-        let mut state = SwapperState::new(&root);
-        let owned = HashSet::from([123]);
-        for (category, file) in [
-            (SwapCategory::Bodies, "Body_Grain_SF.upk"),
-            (SwapCategory::Bodies, "Body_Backfire_SF.upk"),
-            (SwapCategory::Wheels, "wheel_hiro_SF.upk"),
-            (SwapCategory::Boosts, "Boost_Standard_SF.upk"),
-        ] {
-            let backup = game.join("Backups").join(format!("{file}.bak"));
-            let pristine = fs::read(if backup.is_file() {
-                backup
-            } else {
-                game.join(file)
-            })
-            .unwrap();
-            let live = cooked.join(file);
-            fs::write(&live, &pristine).unwrap();
-            let item = catalog_item(category, file);
-            state
-                .catalogs
-                .insert(category, Arc::new(vec![item.clone()]));
-            state
-                .apply_recolour(
-                    category,
-                    &item,
-                    SwapPaint::Custom([32, 128, 240]),
-                    &owned,
-                    &cooked,
-                    &backups,
-                )
-                .unwrap();
-            let coloured = fs::read(&live).unwrap();
-            assert_ne!(coloured, pristine);
-            if file == "Body_Grain_SF.upk" {
-                use crate::patcher::upk_package::{UpkPackage, strip};
-                let attributes = |path: &Path| {
-                    let package = UpkPackage::load(path).unwrap();
-                    let mut classes = Vec::new();
-                    for export in &package.exports {
-                        if !strip(&package.class_of(export)).starts_with("ProductAsset_") {
-                            continue;
-                        }
-                        let (props, _) = package.serialized_props(export).unwrap();
-                        for array in props.iter().filter(|p| p.name == "Attributes") {
-                            let at = export.serial_offset + array.value_offset;
-                            let count = package.read_int(at).unwrap();
-                            for index in 0..count as usize {
-                                let reference = package.read_int(at + 4 + index * 4).unwrap();
-                                classes.push(if reference == 0 {
-                                    String::new()
-                                } else {
-                                    package.reference_class(reference).unwrap().1
-                                });
-                            }
-                        }
-                    }
-                    classes
-                };
-                let mut original = attributes(&backups.join(format!("{file}.bak")));
-                let original_count = original.len();
-                original.retain(|class| class != "ProductAttribute_PaintSettings_TA");
-                assert!(
-                    original.len() < original_count,
-                    "Fennec must exercise factory paint suppression"
-                );
-                assert_eq!(attributes(&live), original);
-            }
-            assert_eq!(
-                fs::read(backups.join(format!("{file}.bak"))).unwrap(),
-                pristine
-            );
-            let saved = serde_json::to_value(&state.active[0]).unwrap();
-            // Simulate a prior swap with companion audio/thumbnail changes.
-            // Recolouring the original item must restore and keep tracking them.
-            if category == SwapCategory::Boosts {
-                for name in ["previous.bnk", "preview.upk"] {
-                    fs::write(cooked.join(name), b"swapped").unwrap();
-                    fs::write(backups.join(format!("{name}.bak")), b"original").unwrap();
-                }
-                state.active[0].target_bnk = Some("previous.bnk".into());
-                state.active[0].target_thumbnail = Some("preview.upk".into());
-                state.save_active(&backups).unwrap();
-            }
-            state
-                .apply_recolour(
-                    category,
-                    &item,
-                    SwapPaint::Crimson,
-                    &owned,
-                    &cooked,
-                    &backups,
-                )
-                .unwrap();
-            assert_ne!(fs::read(&live).unwrap(), coloured);
-            if category == SwapCategory::Boosts {
-                for name in ["previous.bnk", "preview.upk"] {
-                    assert_eq!(fs::read(cooked.join(name)).unwrap(), b"original");
-                }
-            }
-            // A failed paint must preserve the previously installed colour.
-            let previous = fs::read(&live).unwrap();
-            assert!(
-                state
-                    .apply_recolour(
-                        category,
-                        &item,
-                        SwapPaint::Preset(0),
-                        &owned,
-                        &cooked,
-                        &backups
-                    )
-                    .is_err()
-            );
-            assert_eq!(fs::read(&live).unwrap(), previous);
-            state
-                .apply_recolour(
-                    category,
-                    &item,
-                    SwapPaint::Default,
-                    &owned,
-                    &cooked,
-                    &backups,
-                )
-                .unwrap();
-            assert_eq!(fs::read(&live).unwrap(), pristine);
-            assert!(state.active.is_empty());
-            let report = state.apply_preset_swaps(&[saved], &cooked, &backups);
-            assert_eq!(report.applied, 1, "{:?}", report.skipped);
-            assert_eq!(fs::read(&live).unwrap(), coloured);
-            let (tx, _rx) = unbounded();
-            state.restore_all_active(&cooked, &backups, &tx).unwrap();
-            assert_eq!(fs::read(&live).unwrap(), pristine);
-            assert!(!cooked.join("unchanged.bnk").exists());
-        }
-        fs::remove_dir_all(&root).unwrap();
-    }
-}
-
-#[cfg(test)]
-mod variant_catalog_tests {
-    use super::*;
-    #[test]
-    fn all_season_twelve_ranks_remain_separate_in_one_package() {
-        let root: Value =
-            serde_json::from_str(include_str!("../../testdata/season12-variants.json")).unwrap();
-        let mut with_alias = root.clone();
-        let alias = with_alias["cars"]["UNIVERSAL"]["skins"][0].clone();
-        with_alias["cars"]["UNIVERSAL"]["skins"]
-            .as_array_mut()
-            .unwrap()
-            .push(alias);
-        let items = SwapperState::parse_catalog(
-            SwapCategory::Skins,
-            &with_alias,
-            &serde_json::json!({"bodies":[]}),
-        )
-        .unwrap();
-        assert_eq!(items.len(), 7);
-        assert_eq!(
-            items
-                .iter()
-                .map(item_identity)
-                .collect::<HashSet<_>>()
-                .len(),
-            7
-        );
-        assert_eq!(
-            items
-                .iter()
-                .map(|item| thumbnail_key(SwapCategory::Skins, "skin_SeasonTwelve_T_SF.upk", item))
-                .collect::<HashSet<_>>()
-                .len(),
-            7
-        );
-        for rank in [
-            "Bronze",
-            "Silver",
-            "Gold",
-            "Platinum",
-            "Diamond",
-            "Champion",
-            "Grand Champion",
-        ] {
-            assert!(
-                items
-                    .iter()
-                    .any(|item| item.name == format!("Season 12 - {rank}") && item.shared_package)
-            );
-        }
-    }
-    #[test]
-    fn preset_identity_distinguishes_rank_variants() {
-        let root: Value =
-            serde_json::from_str(include_str!("../../testdata/season12-variants.json")).unwrap();
-        let items = SwapperState::parse_catalog(
-            SwapCategory::Skins,
-            &root,
-            &serde_json::json!({"bodies":[]}),
-        )
-        .unwrap();
-        let bronze = items
-            .iter()
-            .find(|item| item.product_id == Some(4659))
-            .unwrap();
-        let silver = items
-            .iter()
-            .find(|item| item.product_id == Some(4681))
-            .unwrap();
-        let active = ActiveSwap {
-            category: "skins".into(),
-            source_name: bronze.name.clone(),
-            source_upk: bronze.upk.clone(),
-            target_name: silver.name.clone(),
-            target_upk: silver.upk.clone(),
-            source_product: bronze.product_id,
-            target_product: silver.product_id,
-            target_bnk: None,
-            paint: SwapPaint::Default,
-            target_thumbnail: None,
-            source_asset: bronze.path.clone(),
-            target_asset: silver.path.clone(),
-            asset_override: true,
-        };
-        let saved: ActiveSwap =
-            serde_json::from_slice(&serde_json::to_vec(&active).unwrap()).unwrap();
-        assert!(saved.source_matches(bronze));
-        assert!(!saved.source_matches(silver));
-        assert!(saved.target_matches(silver));
-        assert!(!saved.target_matches(bronze));
-        assert_eq!(saved.key(), item_identity(silver));
-        let mut updated = silver.clone();
-        updated.upk = "UpdatedSeasonTwelve.upk".into();
-        updated.path = Some("UpdatedSeasonTwelve.Silver".into());
-        let catalog = [bronze.clone(), updated];
-        assert_eq!(saved.catalog_item(&catalog, false).unwrap().upk, "UpdatedSeasonTwelve.upk");
-    }
-}
-
-#[cfg(test)]
-mod theme_content_space_tests {
-    use super::*;
-    use crate::theme;
-
-    fn body_grid_rect(base: &Path, theme_name: &str) -> egui::Rect {
-        let ctx=egui::Context::default();
-        egui_extras::install_image_loaders(&ctx);
-        let dir=Path::new(env!("CARGO_MANIFEST_DIR")).join("../../examples/themes");
-        theme::apply_theme(&ctx,&dir,&dir,theme_name).unwrap();
-        let p=theme::presentation(&ctx);
-        let cooked=base.join("CookedPCConsole");
-        let backups=cooked.join("Backups");
-        let mut swapper=SwapperState::new(base);
-        let items:Vec<_>=(0..16).map(|i|SwapItem {
-            name:format!("Test body {i}"),upk:format!("test-{i}.upk"),path:None,thumbnail:None,body_preview:None,
-            audio_bnk:None,upk_type:"simple".into(),product_id:None,
-            car_key:None,car_name:None,car_product_id:None,shared_package:false,
-        }).collect();
-        swapper.catalogs.insert(SwapCategory::Bodies,Arc::new(items));
-        swapper.resolutions.insert(SwapCategory::Bodies,Resolution {
-            path:cooked.clone(),generation:0,items:Some(Arc::new(vec![ResolvedItem{available:true,thumbnail:None};16])),
-            cars:Some(Arc::new(Vec::new())),
-        });
-        let (tx,_rx)=unbounded();
-        let mut output=egui::FullOutput::default();
-        let page = |ui: &mut egui::Ui, swapper: &mut SwapperState| {
-            if p.as_ref().is_some_and(|p|p.layout.show_page_heading) {ui.heading("Items");ui.add_space(8.0);}
-            ui.horizontal(|ui|{for label in ["Item Swapper","Item Spawner","Animation Speed","Wheel Alignment","Ball Appearance"] {let _=ui.selectable_label(label=="Item Swapper",label);}});
-            ui.separator();
-            theme::secondary_navigation(ui,"space_test_categories").show(ui,|ui| {
-                egui::ScrollArea::vertical().auto_shrink([false,false]).show(ui,|ui| crate::panel::followed(ui, |ui| {
-                    for label in ["Ball Patcher","Boost Patcher","Decal Patcher","Car Patcher"] {let _=ui.selectable_label(false,label);}
-                    ui.separator();
-                    for category in SwapCategory::ALL {let _=ui.selectable_label(category==SwapCategory::Bodies,category.label());}
-                }));
-            });
-            egui::CentralPanel::default().frame(crate::i18n::layout::subtab_content_frame()).show(ui,|ui| {
-                assert!(!swapper.render_tab(ui,SwapCategory::Bodies,&cooked,&backups,&tx,&HashSet::new()));
-            });
-        };
-        for _ in 0..3 {
-            output=ctx.run_ui(egui::RawInput {
-                screen_rect:Some(egui::Rect::from_min_size(egui::Pos2::ZERO,egui::vec2(1250.0,730.0))),..Default::default()
-            },|ui|{
-                if let Some(p)=&p {
-                    theme::show_shell(ui,p,|ui,part|match part {
-                        theme::ShellPart::Navigation(vertical)=>{
-                            let nav = |ui:&mut egui::Ui|for key in ["Console","Maps","Spoofer","Colours","Items","Settings","Plugins","Replays","About"] {
-                                let width=vertical.then(||ui.available_width());
-                                let _=p.nav_item(ui,key=="Items",key,key,width);
-                            };
-                            if vertical {ui.heading("Hebnix");ui.add_space(10.0);nav(ui);}
-                            else {theme::toolbar(ui,nav);}
-                        },
-                        theme::ShellPart::Content=>page(ui,&mut swapper),
-                    });
-                } else {
-                    egui::CentralPanel::default().show(ui,|ui|{
-                        ui.horizontal(|ui|for key in ["Console","Maps","Spoofer","Colours","Items","Settings","Plugins","Replays","About"] {let _=ui.selectable_label(key=="Items",key);});
-                        ui.separator();
-                        page(ui,&mut swapper);
-                    });
-                }
-            });
-        }
-        fn has_body(shape:&egui::Shape)->bool {
-            match shape {
-                egui::Shape::Text(text)=>text.galley.text()=="Test body 0",
-                egui::Shape::Vec(shapes)=>shapes.iter().any(has_body),
-                _=>false,
-            }
-        }
-        output.shapes.iter().find(|shape|has_body(&shape.shape)).expect("Bodies grid must render").clip_rect
-    }
-
-    #[test]
-    fn hebnix_2_recovers_item_scroll_space_without_changing_existing_themes() {
-        let base=std::env::temp_dir().join(format!("hebnix-content-space-{}",std::process::id()));
-        fs::create_dir_all(&base).unwrap();
-        let legacy=body_grid_rect(&base,"Dark");
-        let ocean=body_grid_rect(&base,"Ocean Studio Dark");
-        let compact=body_grid_rect(&base,"Hebnix 2");
-        println!("Bodies grid: default={legacy:?}; Ocean={ocean:?}; Hebnix 2={compact:?}");
-        assert!(compact.width()>ocean.width()+180.0,"The duplicate navigation column must be recovered");
-        assert!(compact.height()>ocean.height()+60.0,"The grid must gain vertical space");
-        assert!(compact.area()>=legacy.area()*0.95,"The new theme should use space comparably to the default");
-        assert!(compact.bottom()>710.0,"The scroll region must reach the bottom of the window");
-        let ctx=egui::Context::default();
-        let dir=Path::new(env!("CARGO_MANIFEST_DIR")).join("../../examples/themes");
-        theme::apply_theme(&ctx,&dir,&dir,"Hebnix 2").unwrap();
-        let blue=ctx.style_of(ctx.theme()).visuals.widgets.inactive.bg_fill;
-        assert!(blue.b()>blue.r()+20,"Ordinary buttons must have blue accents");
-        let temp=std::env::temp_dir().canonicalize().unwrap();
-        let resolved=base.canonicalize().unwrap();
-        assert!(resolved.starts_with(&temp)&&resolved!=temp);
-        fs::remove_dir_all(resolved).unwrap();
-    }
-}

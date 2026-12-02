@@ -43,6 +43,7 @@ impl BrowserFixture {
                         audio_bnk: None,
                         upk_type: "simple".into(),
                         product_id: Some(i),
+                        paintable: false,
                         car_key: Some("UNIVERSAL".into()),
                         car_name: Some("Universal".into()),
                         car_product_id: None,

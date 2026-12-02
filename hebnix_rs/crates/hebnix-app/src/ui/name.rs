@@ -2,6 +2,20 @@
 use super::*;
 
 impl HebnixApp {
+    pub(super) fn sync_live_player_name(&mut self) {
+        let name = if self.spoofer_username_enabled {
+            self.spoofer_username.trim()
+        } else {
+            ""
+        };
+        if let Err(error) = crate::patcher::live_cosmetics::set_player_name(
+            std::path::Path::new(&self.config.settings.rl_path),
+            name,
+        ) {
+            self.console.write(format!("[Player Name] Live update unavailable: {error}"));
+        }
+    }
+
     pub(super) fn render_name_page(&mut self, ui: &mut egui::Ui) {
         let height_id = ui.make_persistent_id("name_content_height");
         egui::ScrollArea::vertical()
@@ -94,6 +108,7 @@ impl HebnixApp {
                         }
                         self.save_config();
                         self.evaluate_proxies();
+                        self.sync_live_player_name();
                     }
                 });
             });
@@ -163,6 +178,7 @@ impl HebnixApp {
         if completed {
             self.remember_username_spoof();
             self.save_config();
+            self.sync_live_player_name();
         }
         if let Some(name) = chosen_name {
             self.spoofer_username = name;
@@ -175,6 +191,7 @@ impl HebnixApp {
             );
             self.remember_username_spoof();
             self.save_config();
+            self.sync_live_player_name();
         }
 
         ui.add_space(spacing.y * 2.0);

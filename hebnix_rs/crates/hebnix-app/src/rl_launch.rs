@@ -35,6 +35,14 @@ fn steam_install_dir() -> Option<PathBuf> {
     Some(PathBuf::from(path))
 }
 
+pub(crate) fn steam_executable() -> Option<PathBuf> {
+    let registered = winreg::RegKey::predef(winreg::enums::HKEY_CURRENT_USER)
+        .open_subkey(r"Software\Valve\Steam").ok()
+        .and_then(|key| key.get_value::<String, _>("SteamExe").ok()).map(PathBuf::from);
+    registered.filter(|path| path.is_file())
+        .or_else(|| steam_install_dir().map(|path| path.join("steam.exe")).filter(|path| path.is_file()))
+}
+
 fn shortcuts_vdf_path() -> Option<PathBuf> {
     let userdata = steam_install_dir()?.join("userdata");
     let entries = std::fs::read_dir(&userdata).ok()?;

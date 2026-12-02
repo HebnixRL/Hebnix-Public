@@ -4,7 +4,7 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'self'; script-src 'self'; img-src data:">
-  <title>Item Swapper</title>
+  <title>Items</title>
   <link rel="stylesheet" href="/bootstrap.min.css">
   <link rel="stylesheet" href="/styles.css">
 </head>
@@ -50,7 +50,8 @@
             <button type="button" class="btn btn-sm btn-outline-secondary" id="next-page">Next</button>
           </nav>
           <div class="swapper-footer-right">
-            <button type="button" class="btn btn-sm btn-primary" id="choose-replacement" disabled>Choose Replacement <span aria-hidden="true">→</span></button>
+            <button type="button" class="btn btn-sm btn-primary" id="choose-replacement" hidden disabled>Swap</button>
+            <button type="button" class="btn btn-sm btn-success" id="spawn" hidden disabled>Spawn</button>
             <button type="button" class="btn btn-sm btn-primary" id="apply" hidden disabled>Apply <span aria-hidden="true">✓</span></button>
             <button type="button" class="btn btn-sm btn-outline-secondary" id="restore-all" hidden>Restore all</button>
           </div>
@@ -63,6 +64,19 @@
       <button type="button" class="btn btn-sm btn-outline-secondary ms-2" id="infinium-vanilla">Use vanilla Infinium</button>
     </div>
   </main>
+  <dialog id="spawn-dialog" class="items-spawn-dialog" aria-labelledby="spawn-title">
+    <form method="dialog">
+      <h2 id="spawn-title" class="h5">Spawn item</h2>
+      <p id="spawn-item-name"></p>
+      <div id="spawn-palette" class="items-spawn-palette" role="group" aria-label="Item colour"></div>
+      <p id="spawn-colour-name" class="small text-body-secondary" aria-live="polite">None</p>
+      <p id="spawn-availability" class="small text-body-secondary" role="status" hidden></p>
+      <div class="d-flex justify-content-end gap-2 mt-3">
+        <button class="btn btn-sm btn-outline-secondary" value="cancel">Cancel</button>
+        <button type="button" class="btn btn-sm btn-success" id="spawn-confirm" disabled>Spawn</button>
+      </div>
+    </form>
+  </dialog>
   <script src="/swapper.js"></script>
 </body>
 </html>

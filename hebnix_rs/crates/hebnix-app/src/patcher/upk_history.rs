@@ -72,7 +72,7 @@ fn read(path: &Path) -> Result<Vec<u8>, String> {
     fs::read(path).map_err(|e| format!("{}: {e}", path.display()))
 }
 
-pub(super) fn replace(path: &Path, bytes: &[u8]) -> Result<(), String> {
+pub(crate) fn replace(path: &Path, bytes: &[u8]) -> Result<(), String> {
     let temporary = path.with_extension(format!("{}.pending", rand::random::<u64>()));
     // only game-sized packages are worth a console line; settings files stay quiet
     let large = bytes.len() > 1 << 20;

@@ -381,6 +381,48 @@ pub(crate) fn workshop_description(cooked: &Path, backups: &Path, on: bool) -> R
     )
 }
 
+/// Rebase the shared name snapshot onto valid live localization, undoing only
+/// values still owned by our manifest. External edits become part of the baseline.
+fn restore_changed_workshop(cooked: &Path, backups: &Path, file: &str, live: &[u8], mut manifest: Manifest) -> Result<(), String> {
+    let dir = directory(backups, file)?;
+    let previous_original = snapshot(backups, file, &manifest)?;
+    let labels = parse(&decode(live)?.0)?.0;
+    let originals = parse(&decode(&previous_original)?.0)?.0;
+    let mut inverse = Vec::new();
+    let mut remaining = Vec::new();
+    for mut patch in manifest.patches {
+        // A receipt alone must never supply replacement text without its verified backup.
+        if patch.aliases.iter().any(|section| !originals.iter().any(|label|
+            label.section == *section && label.field == patch.field && label.name == patch.original)) {
+            return Err("Original localization label is missing from the verified backup".into());
+        }
+        patch.aliases.retain(|section| labels.iter().any(|label|
+            label.section == *section && label.field == patch.field && label.name == patch.name));
+        if patch.aliases.is_empty() { continue; }
+        inverse.push(Patch { section: patch.section.clone(), field: patch.field.clone(),
+            original: patch.name.clone(), name: patch.original.clone(), aliases: patch.aliases.clone() });
+        if patch.section != WORKSHOP_SECTION || patch.field != WORKSHOP_FIELD { remaining.push(patch); }
+    }
+    let original = rebuild(live, &inverse)?;
+    let after = rebuild(&original, &remaining)?;
+    manifest.patches = remaining;
+    manifest.original_hash = hash(&original);
+    manifest.patched_hash = hash(&after);
+    let saved = serde_json::to_vec_pretty(&manifest).map_err(|error| error.to_string())?;
+    atomic_write(&dir.join("original.bin"), &original)?;
+    let result = atomic_write(&cooked.join(file), &after)
+        .and_then(|_| atomic_write(&dir.join("patches.json"), &saved));
+    if let Err(error) = result {
+        let live_rollback = atomic_write(&cooked.join(file), live);
+        let backup_rollback = atomic_write(&dir.join("original.bin"), &previous_original);
+        if let Err(rollback) = live_rollback.and(backup_rollback) {
+            return Err(format!("{error}; localization rollback failed: {rollback}"));
+        }
+        return Err(error);
+    }
+    Ok(())
+}
+
 fn edit(
     cooked: &Path,
     backups: &Path,
@@ -406,6 +448,14 @@ fn edit(
     let _handle = handle;
     let mut manifest = load(backups, file)?;
     let live = fs::read(cooked.join(file)).map_err(|e| e.to_string())?;
+    if section == WORKSHOP_SECTION && changes.is_none() {
+        if !manifest.patches.iter().any(|patch| patch.section == WORKSHOP_SECTION && patch.field == WORKSHOP_FIELD) {
+            return Ok(());
+        }
+        if check_live(&live, &manifest).is_err() {
+            return restore_changed_workshop(cooked, backups, file, &live, manifest);
+        }
+    }
     check_live(&live, &manifest)?;
     let original = if manifest.patches.is_empty() {
         live.clone()
@@ -606,6 +656,75 @@ mod tests {
             fs::read(install.cooked.join("Coalesced_INT.bin")).unwrap(),
             bytes
         );
+    }
+
+    fn external_edit(install: &Install, section: &str, field: &str, name: &str) {
+        let live = fs::read(install.cooked.join("Coalesced_INT.bin")).unwrap();
+        let labels = parse(&decode(&live).unwrap().0).unwrap().0;
+        let label = labels.iter().find(|label| label.section == section && label.field == field).unwrap();
+        let patch = Patch { section: section.into(), field: field.into(), original: label.name.clone(),
+            name: name.into(), aliases: vec![section.into()] };
+        fs::write(install.cooked.join("Coalesced_INT.bin"), rebuild(&live, &[patch]).unwrap()).unwrap();
+    }
+
+    #[test]
+    fn workshop_undo_rebases_external_changes_and_preserves_item_renames() {
+        let install = Install::new(&fixture());
+        workshop_description(&install.cooked, &install.backups, true).unwrap();
+        install.edit("Body_MuscleCar", Some(&[("Label", "Custom Dominus")])).unwrap();
+        external_edit(&install, "Body_Octane", "Label", "External Octane");
+        workshop_description(&install.cooked, &install.backups, false).unwrap();
+        let labels = install.labels();
+        assert_eq!(labels.iter().find(|l| l.section == "Body_Octane").unwrap().name, "External Octane");
+        assert_eq!(labels.iter().find(|l| l.section == "Body_MuscleCar").unwrap().name, "Custom Dominus");
+        assert_eq!(labels.iter().find(|l| l.field == WORKSHOP_FIELD).unwrap().name, "Try out custom maps created in Steam Workshop");
+        install.edit("Body_MuscleCar", None).unwrap();
+        let labels = install.labels();
+        assert_eq!(labels.iter().find(|l| l.section == "Body_Octane").unwrap().name, "External Octane");
+        assert_eq!(labels.iter().find(|l| l.section == "Body_MuscleCar").unwrap().name, "Dominus");
+        workshop_description(&install.cooked, &install.backups, false).unwrap();
+    }
+
+    #[test]
+    fn workshop_undo_preserves_updated_description_and_overridden_item_name() {
+        let install = Install::new(&fixture());
+        workshop_description(&install.cooked, &install.backups, true).unwrap();
+        install.edit("Body_Octane", Some(&[("Label", "Custom Octane")])).unwrap();
+        external_edit(&install, WORKSHOP_SECTION, WORKSHOP_FIELD, "Updated game description");
+        external_edit(&install, "Body_Octane", "Label", "External replacement");
+        let live = fs::read(install.cooked.join("Coalesced_INT.bin")).unwrap();
+        workshop_description(&install.cooked, &install.backups, false).unwrap();
+        assert_eq!(fs::read(install.cooked.join("Coalesced_INT.bin")).unwrap(), live);
+        assert!(load(&install.backups, "Coalesced_INT.bin").unwrap().patches.is_empty());
+    }
+
+    #[test]
+    fn workshop_undo_without_workshop_receipt_ignores_unrelated_name_conflict() {
+        let install = Install::new(&fixture());
+        install.edit("Body_Octane", Some(&[("Label", "Custom Octane")])).unwrap();
+        external_edit(&install, "Body_MuscleCar", "Label", "External Dominus");
+        let live = fs::read(install.cooked.join("Coalesced_INT.bin")).unwrap();
+        workshop_description(&install.cooked, &install.backups, false).unwrap();
+        assert_eq!(fs::read(install.cooked.join("Coalesced_INT.bin")).unwrap(), live);
+        assert!(install.edit("Body_Octane", None).is_err());
+    }
+
+    #[test]
+    fn workshop_rebase_rolls_back_if_manifest_cannot_be_written() {
+        let install = Install::new(&fixture());
+        workshop_description(&install.cooked, &install.backups, true).unwrap();
+        external_edit(&install, "Body_Octane", "Label", "External Octane");
+        let dir = directory(&install.backups, "Coalesced_INT.bin").unwrap();
+        let original = fs::read(dir.join("original.bin")).unwrap();
+        let live = fs::read(install.cooked.join("Coalesced_INT.bin")).unwrap();
+        let manifest_path = dir.join("patches.json");
+        let receipt = fs::read(&manifest_path).unwrap();
+        fs::remove_file(&manifest_path).unwrap();
+        fs::create_dir(&manifest_path).unwrap();
+        assert!(restore_changed_workshop(&install.cooked, &install.backups, "Coalesced_INT.bin", &live,
+            serde_json::from_slice(&receipt).unwrap()).is_err());
+        assert_eq!(fs::read(install.cooked.join("Coalesced_INT.bin")).unwrap(), live);
+        assert_eq!(fs::read(dir.join("original.bin")).unwrap(), original);
     }
 
     #[test]

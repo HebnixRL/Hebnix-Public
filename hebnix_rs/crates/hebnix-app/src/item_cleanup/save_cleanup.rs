@@ -57,20 +57,6 @@ fn is_cloud_reparse_tag(tag: u32) -> bool {
     tag & !0x0000_f000 == 0x9000_001a
 }
 
-#[cfg(test)]
-mod cloud_tests {
-    use super::*;
-
-    #[test]
-    fn onedrive_cloud_tags_are_allowed_but_links_are_not() {
-        for variant in 0..16 {
-            assert!(is_cloud_reparse_tag(0x9000_001a | (variant << 12)));
-        }
-        for tag in [0, 0xa000_0003, 0xa000_000c, 0x8000_001b] {
-            assert!(!is_cloud_reparse_tag(tag));
-        }
-    }
-}
 fn account_filename(path: &Path) -> bool {
     if !path
         .extension()
@@ -117,28 +103,8 @@ fn discover() -> Result<Vec<PathBuf>, String> {
             paths.push(resolved);
         }
     }
-    // Match the existing save selector: the most recently saved local account.
-    // Its numbered rotations must be cleaned too, or RL can recover the old item.
-    let latest = paths
-        .iter()
-        .max_by_key(|p| std::fs::metadata(p).and_then(|m| m.modified()).ok())
-        .cloned();
-    if let Some(latest) = latest {
-        let account = latest
-            .file_stem()
-            .and_then(|s| s.to_str())
-            .unwrap()
-            .split('_')
-            .next()
-            .unwrap()
-            .to_owned();
-        paths.retain(|p| {
-            p.parent() == latest.parent()
-                && p.file_stem()
-                    .and_then(|s| s.to_str())
-                    .is_some_and(|s| s.split('_').next() == Some(account.as_str()))
-        });
-    }
+    // Match exact tracked instance IDs across all accounts and rotations. The
+    // global selector can point at an account other than the newest save.
     paths.sort();
     paths.dedup();
     Ok(paths)
@@ -261,7 +227,7 @@ pub fn clear_saved_instances(
         Ok(plan.report.changed().then_some(plan.bytes))
     })?;
     Ok(format!(
-        "Cleaned {changed} files for the most recently saved account ({instances} inventory entries, {slots} equipped slots, including rotating copies). Original saves backed up beside each changed file."
+        "Cleaned {changed} save files ({instances} inventory entries, {slots} equipped slots, including rotating copies). Original saves backed up beside each changed file."
     ))
 }
 

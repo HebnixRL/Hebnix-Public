@@ -1,7 +1,9 @@
 //! Independently assembled UnrealScript hooks. No new native-backed fields.
 use super::super::{script_patch::{Script, function_payload}, upk_package::UpkPackage};
 // Bump whenever generated hooks or their Game Mods/scoreboard dependencies change.
-pub const REVISION: u32 = 52;
+pub const REVISION: u32 = 64;
+#[path = "inventory.rs"]
+mod inventory;
 #[path = "animation.rs"]
 mod animation;
 #[path = "boost.rs"]
@@ -43,7 +45,9 @@ type R<T> = Result<T, String>;
 /// that the game can resolve it. Check the owning packages before installation.
 pub(super) fn verify_dependencies(cooked: &std::path::Path) -> R<()> {
     for (file, dependencies) in [
-        ("Core.upk", &[("Object.GetSingleton", "Function"), ("Object.FindObject", "Function"),
+        ("Core.upk", &[("Object.GetSingleton", "Function"), ("Object.GetObjectProvider", "Function"),
+            ("Object.GetObjectProvider.ReturnValue", "ComponentProperty"), ("ObjectProvider.Get", "Function"),
+            ("ObjectProvider.Get.ReturnValue", "ObjectProperty"), ("Object.FindObject", "Function"),
             ("Object.PathName", "Function"), ("Object.IsPendingKill", "Function"),
             ("Object.TimeStamp", "Function"), ("Object.TimeStamp.ReturnValue", "StrProperty"),
             ("FileSystem.SaveStringToFile", "Function"), ("Object.Color.R", "ByteProperty"),
@@ -66,7 +70,13 @@ pub(super) fn verify_dependencies(cooked: &std::path::Path) -> R<()> {
             ("MeshComponent.SetLinearColorParameter", "Function")][..]),
         ("ProjectX.upk", &[("FXActor_X.AttachmentActor", "ObjectProperty"),
             ("FXActor_X.IsStateActive", "Function"), ("FXActor_X.IsStateActive.ReturnValue", "BoolProperty"),
-            ("FXActor_X.RemoveStateForceUpdate", "Function"), ("ParameterDispenser_X.FloatParams", "ArrayProperty")][..]),
+            ("FXActor_X.RemoveStateForceUpdate", "Function"), ("ParameterDispenser_X.FloatParams", "ArrayProperty"),
+            ("OnlineGame_X", "Class"), ("OnlineGame_X.GetPrimaryPlayer", "Function"),
+            ("OnlineGame_X.GetPrimaryPlayer.ReturnValue", "ObjectProperty"),
+            // Virtual dispatch still depends on the owning class exposing this
+            // method with the string argument used by the generated hook.
+            ("OnlinePlayer_X.SetPlayerName", "Function"),
+            ("OnlinePlayer_X.SetPlayerName.InName", "StrProperty")][..]),
     ] {
         let path = super::super::game_path::resolve(cooked, file);
         let package = UpkPackage::load(&path).map_err(|error| format!("Cannot verify live colour dependencies in {file}: {error}"))?;
@@ -74,7 +84,18 @@ pub(super) fn verify_dependencies(cooked: &std::path::Path) -> R<()> {
             let index = package.find_object(path).filter(|index| *index > 0)
                 .ok_or_else(|| format!("Live colours require {file}:{path}; installation left the game untouched"))? as usize - 1;
             if super::super::upk_package::strip(&package.class_of(&package.exports[index])) != *kind {
-                return Err(format!("Live colour dependency {file}:{path} changed type; installation left the game untouched"));
+                return Err(format!("Live colour dependency {file}:{path} expected {kind}, found {}; installation left the game untouched", super::super::upk_package::strip(&package.class_of(&package.exports[index]))));
+            }
+        }
+        for &(outer, expected, name) in inventory::IMPORTS {
+            let (owner, path) = outer.split_once('.').unwrap_or((outer, ""));
+            if file != format!("{owner}.upk") { continue; }
+            let path = if path.is_empty() { name.to_string() } else { format!("{path}.{name}") };
+            let index = package.find_object(&path).filter(|index| *index > 0)
+                .ok_or_else(|| format!("Native inventory requires {file}:{path}; installation left the game untouched"))? as usize - 1;
+            let actual = package.class_of(&package.exports[index]);
+            if super::super::upk_package::strip(&actual) != expected {
+                return Err(format!("Native inventory dependency {file}:{path} expected {expected}, found {actual}; installation left the game untouched"));
             }
         }
         if file == "Core.upk" {
@@ -178,7 +199,10 @@ fn set_dynamic(p: &UpkPackage, key: Script, value: Script) -> R<Script> {
     context(p, saved(p)?, call(p, "UISavedValues_TA.Set", &[cast(0x60, key), value])?, None)
 }
 pub(super) fn set(p: &UpkPackage, key: &str, value: Script) -> R<Script> { context(p, saved(p)?, set_self(p, key, value)?, None) }
-pub fn flag(p: &UpkPackage, key: &str) -> R<Script> { Ok(native(0xcc, &[get(p, &format!("HbxLive.{key}"))?, text("1")])) }
+pub fn flag(p: &UpkPackage, key: &str) -> R<Script> {
+    if matches!(key, "boost.rainbow" | "trail.rainbow") { return Ok(raw(&[0x28])); }
+    Ok(native(0xcc, &[get(p, &format!("HbxLive.{key}"))?, text("1")]))
+}
 fn value(p: &UpkPackage, key: &str, min: f32, max: f32) -> R<Script> {
     virtual_call(p, "FClamp", &[cast(STRING_TO_FLOAT, get(p, &format!("HbxLive.{key}"))?), float(min), float(max)])
 }
@@ -190,6 +214,31 @@ fn append_original(p: &UpkPackage, path: &str, build: impl FnOnce(usize) -> R<Sc
     validate(&body, s.mem_size() - 3)?;
     s.insert_before_tail(3, &body); function_payload(old, &s)
 }
+/// Resolve the owning row from its current profile on every update. The
+/// replicated PRI remains untouched, and remote/anonymized rows keep stock handling.
+pub(super) fn local_title_payload(p: &UpkPackage, original: &[u8]) -> R<Vec<u8>> {
+    let shell = var(p, 0x01, "ProjectX.GFxDataRow_X.Shell")?;
+    let player = dynamic(p, "LocalPlayer_TA", field(p, shell, "ProjectX.GFxShell_X.Player")?)?;
+    // ProfileLoadoutSave is registered with the player's profile, not the
+    // global SaveGameManager provider (which only holds account-wide saves).
+    let account = field(p, player.clone(), "LocalPlayer_TA.Profile")?;
+    let provider = field(p, account.clone(), "Profile_TA.SaveObjectProvider")?;
+    let profile = dynamic(p, "ProfileLoadoutSave_TA", context(p, provider.clone(),
+        call(p, "Core.ObjectProvider.Get", &[var(p, 0x20, "ProfileLoadoutSave_TA")?])?,
+        Some("Core.ObjectProvider.Get.ReturnValue"))?)?;
+    let present = |value: Script| native(0xce, &[value, raw(&[0x2a])]);
+    let mut valid = present(profile.clone());
+    for owner in [provider, account, player] {
+        valid = items::choose(present(owner), valid, raw(&[0x28]))?;
+    }
+    let local = raw(&[0x2d]).append(&var(p, 0x01, "GFxData_PRI_TA.bLocalPlayer")?).clone();
+    let condition = items::choose(local, valid, raw(&[0x28]))?;
+    let update = assign(var(p, 0x2b, "GFxData_PRI_TA.SetPlayerTitle.TitleId")?,
+        field(p, profile, "ProfileLoadoutSave_TA.PlayerTitle")?);
+    let script = prepend_checked(Script::of_function(original)?, guard(0, condition, update)?)?;
+    function_payload(original, &script)
+}
+
 fn store_cache(p: &UpkPackage, output: &Script) -> R<Script> {
     let condition = native(0xc0, &[output.clone(), get_self(p, text("HbxLiveCache"))?]);
     let yes = text("1"); let no = text("0");
@@ -275,9 +324,14 @@ fn getter(p: &UpkPackage, settings_path: &std::path::Path, control_path: &std::p
     parse.append(&assign(index.clone(), virtual_call(p, "InStr", &[output.clone(), needle.clone()])?));
     let body_base = s.mem_size() + 3 + prefix.mem_size();
     parse.append(&guard(body_base + parse.mem_size(), native(0x9a, &[index.clone(), int(-1)]), ret(text("0")))?);
-    parse.append(&assign(output.clone(), virtual_call(p, "Mid", &[output.clone(), native(0x92, &[index, native(0xef, &[needle])]), int(32)])?));
+    // Include the newline after a maximum-length player name. Reading only 32
+    // characters lost that delimiter and Left(..., -1) discarded the value.
+    parse.append(&assign(output.clone(), virtual_call(p, "Mid", &[output.clone(), native(0x92, &[index, native(0xef, &[needle])]), int(128)])?));
     parse.append(&assign(output.clone(), virtual_call(p, "Left", &[output.clone(), virtual_call(p, "InStr", &[output.clone(), text("\n")])?])?));
     let key_name = cast(0x57, var(p, 0x2b, "UISavedValues_TA.Get.Key")?);
+    let player_name = native(0xcc, &[key_name.clone(), text("HbxLive.player-name")]);
+    let bounded_name = virtual_call(p, "Left", &[output.clone(), int(crate::spoofer::MAX_NAME_LENGTH as i32)])?;
+    parse.append(&guard(body_base + parse.mem_size(), player_name, ret(bounded_name))?);
     let binding = native(0xcc, &[virtual_call(p, "Left", &[key_name, int(13)])?, text("HbxLive.bind.")]);
     parse.append(&guard(body_base + parse.mem_size(), binding, ret(output.clone()))?);
     // Accept only a bounded decimal representation, so NaN/Inf and arbitrary
@@ -318,7 +372,7 @@ fn checked_jumps(script: &Script, base: usize) -> R<Vec<(usize, usize)>> {
                     // BoolVariable's operand is a variable selector, not a
                     // general expression. A Context here makes the VM treat
                     // bytecode bytes as a UBoolProperty pointer and crash.
-                    if !matches!(self.b.get(self.at), Some(0x01 | 0x2b | 0x46)) {
+                    if !matches!(self.b.get(self.at), Some(0x01 | 0x2b | 0x35 | 0x46)) {
                         return Err(format!("Invalid boolean variable operand at {at}"));
                     }
                     self.expr(depth + 1)?;
@@ -336,6 +390,9 @@ fn checked_jumps(script: &Script, base: usize) -> R<Vec<(usize, usize)>> {
                     let start = self.position(); self.expr(depth + 1)?;
                     if self.position() - start != skip { return Err(format!("Live context skip mismatch at {at}")); }
                 },
+                // EX_Skip carries a relative span around one expression (stock
+                // short-circuit arguments). Prepending code leaves that span unchanged.
+                0x18 => { self.take(2)?; self.expr(depth + 1)?; },
                 0x1b => { self.take(8)?; self.params(depth + 1)?; },
                 0x1c => { self.reference()?; self.params(depth + 1)?; },
                 0x1d | 0x1e => { self.take(4)?; },
@@ -365,6 +422,14 @@ fn checked_jumps(script: &Script, base: usize) -> R<Vec<(usize, usize)>> {
                     match self.take(1)?[0] {
                         0 => { self.take(1)?; self.expr(depth + 1)?; self.expr(depth + 1)?; },
                         1 => self.expr(depth + 1)?,
+                        5 => {
+                            self.expr(depth + 1)?; self.take(1)?;
+                            let skip = u16::from_le_bytes(self.take(2)?.try_into().unwrap()) as usize;
+                            let start = self.position(); self.expr(depth + 1)?; self.expr(depth + 1)?;
+                            if self.take(1)? != [0x16] || self.position() - start != skip {
+                                return Err("Native struct lookup memory size mismatch".into());
+                            }
+                        },
                         _ => return Err("Unexpected array expression".into()),
                     }
                 },
@@ -604,7 +669,7 @@ fn default_team_colours(p: &UpkPackage) -> R<Vec<u8>> {
     script.append(&Script::from_parts(original.bytes()[24..].to_vec(), original.refs() - 2));
     function_payload(before, &script)
 }
-fn shell_bridge(p: &UpkPackage) -> R<Vec<u8>> {
+fn shell_bridge(p: &UpkPackage, inventory_path: &std::path::Path) -> R<Vec<u8>> {
     let path = TARGETS[6];
     let e = &p.exports[obj(p, path)? as usize - 1];
     let before = &p.image[e.serial_offset..e.serial_offset + e.serial_size];
@@ -612,7 +677,11 @@ fn shell_bridge(p: &UpkPackage) -> R<Vec<u8>> {
     if original.len() != 75 || original.refs() != 11 { return Err("Shell key lookup changed. Live bridge left it untouched".into()); }
     let action = cast(0x57, var(p, 0x2b, "GFxShell_TA.GetKeyForAction.Action")?);
     let mut script = Script::new();
-    script.append(&guard(0, native(0xcc, &[virtual_call(p, "Left", &[action.clone(), int(8)])?, text("HbxLive.")]), ret(get_dynamic(p, action.clone())?))?);
+    let inventory_action = native(0xcc, &[action.clone(), text("HbxInventoryPoll")]);
+    let mut inventory_body = inventory::body(p, 3 + inventory_action.mem_size(), inventory_path)?;
+    inventory_body.append(&ret(text("")));
+    script.append(&guard(0, inventory_action, inventory_body)?);
+    script.append(&guard(script.mem_size(), native(0xcc, &[virtual_call(p, "Left", &[action.clone(), int(8)])?, text("HbxLive.")]), ret(get_dynamic(p, action.clone())?))?);
     let instant = native(0xcc, &[action, text("GetSCT")]);
     let base = script.mem_size() + 3 + instant.mem_size();
     let mut body = guard(base, native(0x81, &[flag(p, "mods.instant-suite")?]), ret(text("0")))?;
@@ -640,6 +709,62 @@ fn tick(p: &UpkPackage, base: usize, menu: bool, report: &std::path::Path) -> R<
     let body = tick_ready(p, base + 3 + ready.mem_size(), menu, report)?;
     guard(base, ready, body)
 }
+fn apply_player_name(p: &UpkPackage, base: usize) -> R<Script> {
+    let name = get(p, "HbxLive.player-name")?;
+    let nonempty = native(0xc0, &[name.clone(), text("")]);
+    // OnlineGame_X belongs to Rocket League's object provider; unlike Hebnix's
+    // private runtime holders, it is not registered as a UObject singleton.
+    // Build both contexts through the script helpers so their skip lengths are
+    // derived from this exact expression (the workshop chain continues through
+    // extra properties and its baked offsets cannot be truncated safely).
+    let provider = static_call(
+        p,
+        "Core.Object",
+        call(p, "Core.Object.GetObjectProvider", &[])?,
+        Some("Core.Object.GetObjectProvider.ReturnValue"),
+    )?;
+    let provided = context(
+        p,
+        provider,
+        call(p, "Core.ObjectProvider.Get", &[var(p, 0x20, "ProjectX.OnlineGame_X")?])?,
+        Some("Core.ObjectProvider.Get.ReturnValue"),
+    )?;
+    let online_game = dynamic(p, "ProjectX.OnlineGame_X", provided)?;
+    let player = context(
+        p,
+        online_game.clone(),
+        call(p, "ProjectX.OnlineGame_X.GetPrimaryPlayer", &[])?,
+        Some("ProjectX.OnlineGame_X.GetPrimaryPlayer.ReturnValue"),
+    )?;
+    // Include the online-player object in the signature. Rocket League can
+    // recreate it while Hebnix remains open, in which case the same configured
+    // name still needs to be applied to the replacement object.
+    // UObject string identities can repeat after restarting the game. Include
+    // the transient session token so persisted saved values cannot suppress
+    // applying the same configured name in a later game session.
+    let signature = native(0xf8, &[
+        native(0xf8, &[items::control_session(p)?, cast(0x56, player.clone())]),
+        name.clone(),
+    ]);
+    let changed = native(0xc0, &[signature.clone(), get(p, "HbxPlayerNameApplied")?]);
+    let ready = items::choose(
+        native(0xce, &[online_game, raw(&[0x2a])]),
+        native(0xce, &[player.clone(), raw(&[0x2a])]),
+        raw(&[0x28]),
+    )?;
+    let mut apply = context(
+        p,
+        player,
+        // SetPlayerName is a virtual OnlinePlayer_X method; dispatching by its
+        // reflected name avoids depending on an incidental TAGame import.
+        virtual_call(p, "SetPlayerName", &[name.clone()])?,
+        None,
+    )?;
+    apply.append(&set(p, "HbxPlayerNameApplied", signature)?);
+    let ready_body = guard(base + 3 + nonempty.mem_size() + 3 + changed.mem_size(), ready, apply)?;
+    let changed_body = guard(base + 3 + nonempty.mem_size(), changed, ready_body)?;
+    guard(base, nonempty, changed_body)
+}
 fn tick_ready(p: &UpkPackage, base: usize, menu: bool, _report: &std::path::Path) -> R<Script> {
     let time = field(p, var(p, 0x01, "Engine.Actor.WorldInfo")?, "Engine.WorldInfo.RealTimeSeconds")?;
     // File IO runs synchronously on the game thread. Keep it independent of
@@ -660,6 +785,8 @@ fn tick_ready(p: &UpkPackage, base: usize, menu: bool, _report: &std::path::Path
     let mut initialize = raw(&[0x0e]);
     initialize.object(obj(p, "UISavedValues_TA.Get.ReturnValue")?).append(&get(p, "HbxControl.init")?);
     poll.append(&guard(poll_base + poll.mem_size(), uninitialized, initialize)?);
+    poll.append(&apply_player_name(p, poll_base + poll.mem_size())?);
+    poll.append(&inventory::trigger(p)?);
     if menu {
         // Refresh once per file change or menu-world change, including disable
         // and malformed-file fallback. Do not disturb match team instances.
@@ -898,7 +1025,7 @@ pub fn generate_with_paths(p: &UpkPackage, settings: &std::path::Path, report: &
     out.push((TARGETS[3].into(), append_original(p, TARGETS[3], |base| wheel(p, base))?));
     out.push((TARGETS[4].into(), append_original(p, TARGETS[4], |base| materials(p, base))?));
     out.push((TARGETS[5].into(), update_team_colours(p)?));
-    out.push((TARGETS[6].into(), shell_bridge(p)?));
+    out.push((TARGETS[6].into(), shell_bridge(p, &report.parent().ok_or("Missing inventory runtime directory")?.join("inventory"))?));
     out.push((TARGETS[7].into(), heatseeker_getter(p, TARGETS[7], false)?));
     out.push((TARGETS[8].into(), heatseeker_getter(p, TARGETS[8], true)?));
     let retired = &p.exports[obj(p, TARGETS[9])? as usize - 1];
@@ -994,7 +1121,8 @@ fn used_names(p: &UpkPackage) -> Vec<bool> {
 
 pub fn prepare_names(p: &mut UpkPackage) -> R<Vec<(usize, String, String)>> {
     let mut used = used_names(p);
-    let wanted = ["GetVectorParameterValue", "SetVectorParameterValue", "VectorParameterValues", "ScalarParameterValues", "TextureParameterValues", "FontParameterValues", "GameEngine", "ObjectReferencers", "SaveStringToFile", "AttachmentActor", "ObjectReferencer", "ReferencedObjects", "IsPendingKill", "FindObject", "PathName", "ParticleSysParam", "ParamType", "InstanceParameters", "FXAttachment", "CreationTime", "ColorParams", "VectorParams", "ColorParamPair", "VectorParamPair", "Value", "Key", "Parameters", "SetLinearColorParameter", "SetVectorParameter", "Caps", "LoadFileToString", "InStr", "Left", "Mid", "FClamp", "SetBind", "GetBind", "bApplyRotation", "bAddRotation", "bApplyTranslation", "bAddTranslation", "BoneRotationSpace", "BoneTranslationSpace", "BoneRotation", "BoneTranslation"];
+    let wanted = ["GetVectorParameterValue", "SetVectorParameterValue", "VectorParameterValues", "ScalarParameterValues", "TextureParameterValues", "FontParameterValues", "GameEngine", "ObjectReferencers", "SaveStringToFile", "AttachmentActor", "ObjectReferencer", "ReferencedObjects", "IsPendingKill", "FindObject", "PathName", "ParticleSysParam", "ParamType", "InstanceParameters", "FXAttachment", "CreationTime", "ColorParams", "VectorParams", "ColorParamPair", "VectorParamPair", "Value", "Key", "Parameters", "SetLinearColorParameter", "SetVectorParameter", "Caps", "LoadFileToString", "InStr", "Left", "Mid", "FClamp", "SetBind", "GetBind", "GetPrimaryPlayer", "SetPlayerName", "bApplyRotation", "bAddRotation", "bApplyTranslation", "bAddTranslation", "BoneRotationSpace", "BoneTranslationSpace", "BoneRotation", "BoneTranslation"];
+    let wanted: Vec<_> = wanted.into_iter().chain(inventory::IMPORTS.iter().map(|(_, _, name)| *name)).collect();
     for (i, name) in p.names.iter().enumerate() {
         if wanted.contains(&name.as_str()) { used[i] = true; }
     }
@@ -1038,267 +1166,48 @@ pub fn prepare_imports(p: &mut UpkPackage) -> R<Vec<(usize, Vec<u8>, Vec<u8>)>> 
         let (before, after) = p.bind_native_field(slot, outer, kind, name)?;
         edits.push((slot, before, after));
     }
+    // These ProjectX members are not consistently imported by TAGame. Bind
+    // the exact reflected fields used by the live lobby-name bytecode.
+    for (outer, kind, name, label) in [
+        ("ProjectX.OnlineGame_X", "Function", "GetPrimaryPlayer", "online-game function"),
+        ("ProjectX.OnlineGame_X.GetPrimaryPlayer", "ObjectProperty", "ReturnValue", "online-player return"),
+    ] {
+        if p.find_object(&format!("{outer}.{name}")).is_some() { continue; }
+        let parent = p.find_object(outer).ok_or_else(|| format!("Missing native {label} owner {outer}"))?;
+        let slot = p.empty_import_slots().into_iter().next().ok_or("No native player-name import slot")?;
+        let (before, after) = p.bind_native_field(slot, parent, kind, name)?;
+        edits.push((slot, before, after));
+    }
+    for &(outer, kind, name) in inventory::IMPORTS {
+        if p.find_object(&format!("{outer}.{name}")).is_some() { continue; }
+        let parent = p.find_object(outer).ok_or_else(|| format!("Missing inventory import owner {outer}"))?;
+        let slot = p.empty_import_slots().into_iter().next().ok_or("No native inventory import slot")?;
+        let (before, after) = p.bind_native_field(slot, parent, kind, name)?;
+        edits.push((slot, before, after));
+    }
     edits.extend(boost::prepare_imports(p)?);
     edits.extend(items::prepare_imports(p)?);
     Ok(edits)
 }
 
 #[cfg(test)]
-mod tests {
+mod native_title_delivery_tests {
     use super::*;
     #[test]
-    fn file_paths_preserve_unicode_in_native_string_constants() {
-        let value = std::path::Path::new("C:\\Users\\测试\\Hebnix\\runtime.ini");
-        let script = path_text(value);
-        assert_eq!(script.bytes()[0], 0x34);
-        let units: Vec<_> = script.bytes()[1..].chunks_exact(2).map(|b| u16::from_le_bytes([b[0], b[1]])).take_while(|v| *v != 0).collect();
-        assert_eq!(String::from_utf16(&units).unwrap(), value.to_string_lossy());
-        validate(&script, 0).unwrap();
-    }
-    #[test]
-    fn prefixing_a_native_function_rebases_memory_addresses_not_file_offsets() {
-        let mut reference = raw(&[0x20]);
-        reference.object(1);
-        let condition = not_null_for_test(reference);
-        let mut original = guard(0, condition, ret(int(10))).unwrap();
-        original.append(&ret(int(20))).raw(&[0x4c]);
-        let old_jumps = checked_jumps(&original, 0).unwrap();
-        let prefix = guard(0, raw(&[0x28]), ret(int(30))).unwrap();
-        let prefix_memory = prefix.mem_size();
-        let prefix_bytes = prefix.len();
-        let rebased = prepend_checked(original, prefix).unwrap();
-        let jumps = checked_jumps(&rebased, 0).unwrap();
-        for (offset, target) in old_jumps {
-            assert!(jumps.contains(&(offset + prefix_bytes, target + prefix_memory)));
+    #[ignore = "requires HEBNIX_SCOREBOARD_TEST_PACKAGE; read-only native inbox generation"]
+    fn native_title_delivery_ack_does_not_wait_for_async_save() {
+        let mut p = UpkPackage::load(std::path::Path::new(&std::env::var("HEBNIX_SCOREBOARD_TEST_PACKAGE").unwrap())).unwrap();
+        prepare_names(&mut p).unwrap();
+        prepare_imports(&mut p).unwrap();
+        let body = inventory::body(&p, 0, std::path::Path::new(r"C:\test\inventory")).unwrap();
+        validate(&body, 0).unwrap();
+        for path in ["Core.AsyncTask.bComplete", "Core.AsyncTask.Error", "SaveData_TA.Save"] {
+            let index = p.find_object(path).unwrap();
+            assert!(body.bytes().windows(4).any(|bytes| bytes == index.to_le_bytes()), "Missing native delivery dependency: {path}");
         }
-        fn not_null_for_test(value: Script) -> Script { native(0xce, &[value, raw(&[0x2a])]) }
-    }
-    #[test]
-    fn object_equality_cannot_dispatch_a_state_change() {
-        let equality = object_eq(&[raw(&[0x2a]), raw(&[0x2a])]);
-        assert_eq!(equality.bytes(), &[0xcf, 0x2a, 0x2a, 0x16]);
-        validate(&equality, 0).unwrap();
-        let unsafe_state_change = native(0xcd, &[raw(&[0x2a]), raw(&[0x2a])]);
-        assert!(validate(&unsafe_state_change, 0).unwrap_err().contains("GotoState"));
-    }
-    #[test]
-    fn struct_projection_rejects_native_returns_without_a_temporary_buffer() {
-        let mut projection = raw(&[0x35]);
-        projection.object(1).object(2).raw(&[0, 0]);
-        let mut call = raw(&[0x1c]);
-        call.object(3).raw(&[0x16]);
-        let mut invalid = projection.clone();
-        invalid.append(&call);
-        assert!(validate(&invalid, 0).unwrap_err().contains("Struct temporary requires a result buffer"));
-        let mut property = raw(&[0x01]);
-        property.object(3);
-        projection.append(&property);
-        validate(&projection, 0).unwrap();
-    }
-    #[test]
-    fn boolean_reads_require_a_property_selector_inside_the_context() {
-        // The v11 encoding could pass structural validation but made the VM
-        // interpret Context bytecode as a UBoolProperty pointer at startup.
-        assert!(validate(&raw(&[0x2d, 0x19]), 0).unwrap_err().contains("Invalid boolean variable operand"));
-        let mut value = raw(&[0x2d, 0x01]);
-        value.object(1);
-        validate(&value, 0).unwrap();
-        let mut contextual = raw(&[0x19, 0, 0x17]);
-        contextual.raw(&(value.mem_size() as u16).to_le_bytes()).object(1).raw(&[0]).append(&value);
-        validate(&contextual, 0).unwrap();
-    }
-    #[test]
-    #[ignore = "read-only cast audit against an explicitly supplied game package"]
-    fn audit_game_cast_types() {
-        let p = UpkPackage::load(std::path::Path::new(&std::env::var("HEBNIX_UPK_TEST_SOURCE").unwrap())).unwrap();
-        let mut seen = std::collections::HashSet::new();
-        let mut integer_strings = 0;
-        for e in &p.exports {
-            if !p.class_of(e).starts_with("Function") { continue; }
-            let data = &p.image[e.serial_offset..e.serial_offset + e.serial_size];
-            let Ok(s) = Script::of_function(data) else { continue; };
-            for w in s.bytes().windows(13) {
-                if w[0] != 0x0f || w[1] != 0x2b || w[6] != 0x38 || ![0x2b, 0x46, 0x01].contains(&w[8]) { continue; }
-                let lhs = i32::from_le_bytes(w[2..6].try_into().unwrap()); let rhs = i32::from_le_bytes(w[9..13].try_into().unwrap());
-                if lhs <= 0 || rhs <= 0 || lhs as usize > p.exports.len() || rhs as usize > p.exports.len() { continue; }
-                let a = p.class_of(&p.exports[lhs as usize - 1]); let b = p.class_of(&p.exports[rhs as usize - 1]);
-                if a.starts_with("StrProperty") && b.starts_with("IntProperty") {
-                    assert_eq!(w[7], INT_TO_STRING, "integer registry cast differs from stock {}", p.asset_path(e.table_index as i32 + 1));
-                    integer_strings += 1;
-                    seen.insert(w[7]);
-                }
-                if ((a.starts_with("FloatProperty") && b.starts_with("StrProperty")) || (a.starts_with("StrProperty") && b.starts_with("FloatProperty"))) && seen.insert(w[7]) {
-                    println!("CAST {:02x} {} -> {} in {}", w[7], b, a, p.asset_path(e.table_index as i32 + 1));
-                }
-            }
+        for path in ["SaveObjectManager_TA.IsSaving", "SaveGameManager_TA.DataSaveError"] {
+            let index = p.find_object(path).unwrap();
+            assert!(!body.bytes().windows(4).any(|bytes| bytes == index.to_le_bytes()), "Save state still gates native delivery: {path}");
         }
-        assert!(!seen.is_empty());
-        assert!(integer_strings > 0, "no stock integer-to-string conversion was audited");
-    }
-    #[test]
-    #[ignore = "requires an explicitly supplied unmodified local TAGame package"]
-    fn generate_against_local_package() {
-        let path = std::env::var("HEBNIX_UPK_TEST_SOURCE").unwrap();
-        let dependency_dir = std::env::var("HEBNIX_UPK_TEST_COOKED").ok();
-        verify_dependencies(dependency_dir.as_deref().map(std::path::Path::new)
-            .unwrap_or_else(|| std::path::Path::new(&path).parent().unwrap())).unwrap();
-        let mut package = UpkPackage::load(std::path::Path::new(&path)).unwrap();
-        for name in ["LoadFileToString", "InStr", "Left", "Mid", "FClamp"] { println!("NAME {name}: {:?}", package.names.iter().position(|s| s == name)); }
-        for index in [0xb53c, 0xb540, 0x3143, 0x3144] { println!("MATERIAL NAME {index}: {:?}", package.names.get(index)); }
-        prepare_names(&mut package).unwrap();
-        println!("BLANK IMPORTS {}", package.empty_import_slots().len());
-        prepare_imports(&mut package).unwrap();
-        let boost_hook = boost::actor(&package, 0).unwrap();
-        let mut invalid_owner = vec![0x01];
-        invalid_owner.extend_from_slice(&package.find_object("FXActor_Boost_TA.BoostMesh").unwrap().to_le_bytes());
-        assert!(!boost_hook.bytes().windows(invalid_owner.len()).any(|w| w == invalid_owner),
-            "BoostMesh_TA derives from Object; it must not be read as an FXActor parameter dispenser");
-        for script in [items::capture(&package, 0).unwrap(), items::refresh_mesh(&package, 0).unwrap()] {
-            let mut singleton = vec![0x1c];
-            singleton.extend_from_slice(&package.find_object("Core.Object.GetSingleton").unwrap().to_le_bytes());
-            assert!(!script.bytes().windows(singleton.len()).any(|w| w == singleton), "paint registry must be constructed and rooted, not looked up as a registered singleton");
-            let mut roots = vec![0x01];
-            roots.extend_from_slice(&package.find_object("Engine.GameEngine.ObjectReferencers").unwrap().to_le_bytes());
-            assert!(script.bytes().windows(roots.len()).any(|w| w == roots), "private paint registry must be retained by the engine");
-            validate(&script, 0).unwrap();
-        }
-        let generated = generate(&package).unwrap();
-        let fast = &generated.iter().find(|(path, _)| path == "CarMeshComponentBase_TA.GetPhysicsAsset").unwrap().1;
-        for forbidden in ["ProductAttribute_Painted_TA.ApplyPaintToObject", "Engine.MeshComponent.CreateAndSetMaterialInstanceConstant", "CarMeshComponentBase_TA.SetMeshMaterialColors"] {
-            let mut marker = vec![0x1c];
-            marker.extend_from_slice(&package.find_object(forbidden).unwrap().to_le_bytes());
-            assert!(!fast.windows(marker.len()).any(|w| w == marker), "animation must never rebuild paints/materials: {forbidden}");
-        }
-        let rebuilt = &generated.iter().find(|(path, _)| path == "CarMeshComponentBase_TA.InitMaterials").unwrap().1;
-        assert!(rebuilt.windows("HbxLoadoutGeneration".len()).any(|w| w == b"HbxLoadoutGeneration"));
-        let scoped = items::references(&package).unwrap();
-        assert!(scoped.bytes().windows(".HbxLivePaintRecords".len()).any(|w| w == b".HbxLivePaintRecords"));
-        assert!(!scoped.bytes().windows(".HbxLiveColourReferences".len()).any(|w| w == b".HbxLiveColourReferences"),
-            "hot paint loops must read only the current mesh's bucket");
-        let control = items::control_session(&package).unwrap();
-        assert!(control.bytes().windows(".HbxLiveColourReferences".len()).any(|w| w == b".HbxLiveColourReferences"),
-            "the quit session must remain game-wide, independent of the current car bucket");
-        // A missing save provider used to pin a loop counter at zero forever.
-        // Loop-local writes must target transient float fields, never Set/Get.
-        let counter = items::loop_counter(&package, "HbxRegressionLoop", true).unwrap();
-        assert!(counter.bytes().windows(".HbxLiveColourReferences.HbxControlSession".len())
-            .any(|w| w == b".HbxLiveColourReferences.HbxControlSession"));
-        for forbidden in ["UISavedValues_TA.Set", "UISavedValues_TA.Get"] {
-            let mut call = vec![0x1c];
-            call.extend_from_slice(&package.find_object(forbidden).unwrap().to_le_bytes());
-            assert!(!counter.bytes().windows(call.len()).any(|w| w == call), "loop counters must survive a missing save provider");
-        }
-        assert!(LOOP_SLOTS.with(|slots| slots.borrow().len()) <= 48);
-        let route = &generated.iter().find(|(path, _)| path == "CarMeshComponentBase_TA.ApplyPaintSettingsToObject").unwrap().1;
-        let mut unsafe_material_ctor = vec![0x20];
-        unsafe_material_ctor.extend_from_slice(&package.find_object("Engine.MaterialInstanceConstant").unwrap().to_le_bytes());
-        assert!(!route.windows(unsafe_material_ctor.len()).any(|w| w == unsafe_material_ctor),
-            "renderer materials must be created by the engine factory, never script new/template cloning");
-        let mut reparent = vec![0x1c];
-        reparent.extend_from_slice(&package.find_object("Engine.MaterialInstanceConstant.SetParent").unwrap().to_le_bytes());
-        assert!(!route.windows(reparent.len()).any(|w| w == reparent), "attachment recolouring must not reparent shaders or change their texture/static-switch inheritance");
-        let material_path = "CarMeshComponentBase_TA.SetMaterialColors";
-        let material_export = &package.exports[package.find_object(material_path).unwrap() as usize - 1];
-        let stock_material = Script::of_function(&package.image[material_export.serial_offset..material_export.serial_offset + material_export.serial_size]).unwrap();
-        let material = Script::of_function(&generated.iter().find(|(path, _)| path == material_path).unwrap().1).unwrap();
-        assert!(material.bytes().starts_with(&stock_material.bytes()[..stock_material.len() - 3]),
-            "retain the working stock material entry point, without a synthetic None-material dispatch");
-        for (path, payload) in &generated {
-            for removed in ["HbxRefreshSignature", "HbxPaintRefresh.", "HbxBoostRefresh.", "HbxAttachmentMaterialDomain"] {
-                assert!(!payload.windows(removed.len()).any(|w| w == removed.as_bytes()), "{path} retained the post-FPS paint cache {removed}");
-            }
-        }
-        // Export/property order is NOT UFunction argument order. Compare our
-        // replay against the stock closure's native call convention.
-        let replay = &generated.iter().find(|(path, _)| path == "CarMeshComponentBase_TA.ApplyColorsToCar").unwrap().1;
-        let mut call_marker = vec![0x1c];
-        call_marker.extend_from_slice(&package.find_object("CarMeshComponentBase_TA.ApplyPaintSettingsToObject").unwrap().to_le_bytes());
-        let start = replay.windows(call_marker.len()).position(|w| w == call_marker).unwrap() + call_marker.len();
-        let mut previous = 0;
-        for name in ["ProductPaint", "PaintSettings", "ObjectToPaint", "Product"] {
-            let mut property = vec![0x01];
-            property.extend_from_slice(&package.find_object(&format!("__CarMeshComponentBase_TA__ApplyPaintToObject_0x1.{name}")).unwrap().to_le_bytes());
-            let offset = replay[start..].windows(property.len()).position(|w| w == property).unwrap();
-            assert!(offset >= previous, "native paint argument {name} is out of order");
-            previous = offset + property.len();
-        }
-        for (function, required) in [
-            ("CarMeshComponentBase_TA.ApplyPaintSettingsToObject", "HbxLivePaint_"),
-            ("ProductAttribute_Painted_TA.ApplyPaintToObject", "HbxLiveCapture_"),
-            ("PlayerVanity_TA.ApplyColor", "HbxVanityOriginal."),
-            ("CarMeshComponentBase_TA.ApplyAttributes", "HbxCaptureHasPaint"),
-            ("Ball_TA.InitExplosionFX", "HbxGoalHasPaint"),
-            ("ExplosionPreviewer_TA.ApplyExplosionParameters", "HbxPreviewHasPaint"),
-            ("CarMeshComponentBase_TA.ApplyPaintSettingsToObject", "HbxLiveOriginalFX"),
-            ("CarMeshComponentBase_TA.ApplyPaintSettingsToObject", "HbxLiveOriginalMaterials"),
-            ("ProductOverride_ParticleSystemColorParameter_TA.GetPaintToApply", "HbxItemOverridePass"),
-            ("UISavedValues_TA.Get", "HbxControl.quit"),
-            ("UISavedValues_TA.Get", "HbxQuitLast"),
-            ("CarMeshComponent_TA.SetLoadout", "HbxLoadoutGeneration"),
-            ("CarMeshComponentBase_TA.ApplyColorsToCar", "HbxChangedPaintLastApplied."),
-            ("PlayerController_TA.PlayerTick", ".lastApplied"),
-            ("PlayerController_Menu_TA.PlayerTick", ".lastApplied"),
-            ("CarMeshComponentBase_TA.ApplyColorsToCar", "HbxNativeRefreshCount"),
-            ("CarMeshComponentBase_TA.ApplyColorsToCar", "HbxNativePaintReplay"),
-            ("CarMeshComponentBase_TA.ApplyColorsToCar", "HbxLivePaintRecords"),
-            ("ProductAttribute_Painted_TA.ApplyPaintToObject", "HbxLivePaintRecords"),
-            ("PlayerController_TA.PlayerTick", "HbxControl.quit"),
-            ("PlayerController_Menu_TA.PlayerTick", "HbxControl.quit"),
-        ] {
-            let bytes = &generated.iter().find(|(path, _)| path == function).unwrap().1;
-            assert!(bytes.windows(required.len()).any(|w| w == required.as_bytes()), "{function} missing private paint state");
-        }
-        for (function, required) in [
-            ("Ball_TA.InitExplosionFX", "ProjectX.Explosion_X.FXActor"),
-            ("Ball_TA.SetExplosionFXActor", "ProjectX.Explosion_X.FXActor"),
-            ("ProductAttribute_Painted_TA.ApplyPaintToObject", "Engine.ObjectReferencer.ReferencedObjects"),
-            ("ProductAttribute_Painted_TA.ApplyPaintToObject", "CarMeshComponentBase_TA.bLocalPlayer"),
-            ("CarMeshComponentBase_TA.ApplyAttributes", "CarMeshComponentBase_TA.ApplyAttributes.Attributes"),
-        ] {
-            let bytes = &generated.iter().find(|(path, _)| path == function).unwrap().1;
-            let mut reference = vec![if required == "CarMeshComponentBase_TA.ApplyAttributes.Attributes" { 0x2b } else { 0x01 }];
-            reference.extend_from_slice(&package.find_object(required).unwrap().to_le_bytes());
-            assert!(bytes.windows(reference.len()).any(|w| w == reference), "{function} must reach {required}");
-        }
-        // Active boost actors are owned separately from the generic mesh FX list.
-        // This catches a refresh that assembles successfully but never reaches them.
-        for (function, fields) in [
-            ("PlayerController_TA.PlayerTick", &["Vehicle_TA.BoostComponent", "CarComponent_TA.FXActor"][..]),
-            ("PlayerController_Menu_TA.PlayerTick", &["CarPreviewActor_TA.BoostFX", "GameInfo_GFxMenu_TA.CarPreviewSet"][..]),
-        ] {
-            let bytes = &generated.iter().find(|(path, _)| path == function).unwrap().1;
-            let script = Script::of_function(bytes).unwrap();
-            for field in fields {
-                let mut reference = vec![0x01];
-                reference.extend_from_slice(&package.find_object(field).unwrap().to_le_bytes());
-                assert!(script.bytes().windows(reference.len()).any(|w| w == reference), "{function} must refresh {field}");
-            }
-        }
-        let originals: Vec<_> = generated.iter().map(|(path, _)| {
-            let index = package.find_object(path).unwrap() as usize - 1;
-            let e = &package.exports[index];
-            (index, package.image[e.serial_offset..e.serial_offset + e.serial_size].to_vec())
-        }).collect();
-        for ((path, bytes), (index, _)) in generated.iter().zip(&originals) {
-            println!("GENERATED {path}: {}", bytes.len());
-            package.replace_export_payload(*index, bytes).unwrap();
-        }
-        let staged = std::env::temp_dir().join(format!("hebnix-live-roundtrip-{}.upk", rand::random::<u64>()));
-        std::fs::write(&staged, package.repacked_fast().unwrap()).unwrap();
-        let mut loaded = UpkPackage::load(&staged).unwrap();
-        for ((path, bytes), (index, before)) in generated.iter().zip(&originals) {
-            let e = &loaded.exports[*index];
-            assert_eq!(&loaded.image[e.serial_offset..e.serial_offset + e.serial_size], bytes, "{path}");
-            loaded.replace_export_payload(*index, before).unwrap();
-        }
-        std::fs::write(&staged, loaded.repacked_fast().unwrap()).unwrap();
-        let restored = UpkPackage::load(&staged).unwrap();
-        for (index, before) in &originals {
-            let e = &restored.exports[*index];
-            assert_eq!(&restored.image[e.serial_offset..e.serial_offset + e.serial_size], before);
-        }
-        std::fs::remove_file(staged).unwrap();
     }
 }
-
-

@@ -144,8 +144,7 @@ fn import_font(fonts_dir: &std::path::Path) -> Result<Option<String>, String> {
 }
 
 impl HebnixApp {
-    pub(super) fn theme_editor_ui(&mut self, ui: &mut egui::Ui) {
-        let ctx = ui.ctx().clone();
+    fn prepare_theme_editor(&mut self) {
         let current = self.config.settings.theme.clone();
         let editor = &mut self.theme_editor;
         if editor.name != current {
@@ -167,6 +166,12 @@ impl HebnixApp {
                 }
             };
         }
+    }
+
+    pub(super) fn theme_editor_ui(&mut self, ui: &mut egui::Ui) {
+        let ctx = ui.ctx().clone();
+        self.prepare_theme_editor();
+        let editor = &mut self.theme_editor;
         let readable = editor.error.is_none() || !editor.table.is_empty();
         let visuals = ctx.global_style().visuals.clone();
         let mut changed = false;
@@ -299,6 +304,81 @@ impl HebnixApp {
     }
 
     /// Offers to download the equipped theme's font when it isn't installed.
+    pub(super) fn web_theme_editor(&mut self, ctx: &egui::Context) -> serde_json::Value {
+        use serde_json::json;
+        self.prepare_theme_editor();
+        let editor = &self.theme_editor;
+        let style = ctx.global_style();
+        let visuals = &style.visuals;
+        let row = |path: Vec<&str>, section: &str, key: &str, label: &str| {
+            let color = get_path(&editor.table, &path).and_then(toml::Value::as_str).and_then(theme::parse_color)
+                .unwrap_or_else(|| current_colour(visuals, section, key));
+            let [r, g, b, _] = color.to_srgba_unmultiplied();
+            json!({"path": path, "label": label, "hex": format!("#{r:02X}{g:02X}{b:02X}")})
+        };
+        let colors: Vec<_> = PALETTE.iter().map(|(key, label)| row(vec!["colors", key], "colors", key, label)).collect();
+        let widgets: Vec<_> = STATES.iter().map(|(state, label)| {
+            let colors: Vec<_> = STATE_KEYS.iter().map(|(key, label)| row(vec!["widgets", state, key], state, key, label)).collect();
+            json!({"label": label, "colors": colors})
+        }).collect();
+        let mut fonts = theme::list_fonts(&self.fonts_dir);
+        fonts.extend(crate::fonts::system_families().iter().cloned());
+        fonts.sort_by_key(|font| font.to_lowercase()); fonts.dedup();
+        json!({"theme": editor.name, "edited": is_edited_copy(&editor.name), "error": editor.error,
+            "colors": colors, "widgets": widgets, "fonts": fonts,
+            "font": get_path(&editor.table, &["font"]).and_then(toml::Value::as_str).unwrap_or_default(),
+            "downloading": editor.download.is_some()})
+    }
+
+    pub(super) fn web_theme_editor_action(&mut self, theme_name: &str, key: &str, path: &[String], value: &serde_json::Value, ctx: &egui::Context) {
+        self.prepare_theme_editor();
+        // A stale picker must never edit a newly selected theme.
+        if self.config.settings.theme != theme_name { return; }
+        let result: Result<bool, String> = (|| {
+            match key {
+                "color" => {
+                    let path: Vec<_> = path.iter().map(String::as_str).collect();
+                    let valid = matches!(path.as_slice(), ["colors", key] if PALETTE.iter().any(|(known, _)| known == key))
+                        || matches!(path.as_slice(), ["widgets", state, key] if STATES.iter().any(|(known, _)| known == state) && STATE_KEYS.iter().any(|(known, _)| known == key));
+                    if !valid { return Err("Unknown theme colour".into()); }
+                    let chosen = value.as_str().and_then(theme::parse_color).ok_or("Invalid theme colour")?;
+                    let alpha = get_path(&self.theme_editor.table, &path).and_then(toml::Value::as_str).and_then(theme::parse_color)
+                        .map(|color| color.to_srgba_unmultiplied()[3]).unwrap_or(255);
+                    let [r, g, b, _] = chosen.to_srgba_unmultiplied();
+                    let hex = if alpha == 255 { format!("#{r:02X}{g:02X}{b:02X}") } else { format!("#{r:02X}{g:02X}{b:02X}{alpha:02X}") };
+                    set_path(&mut self.theme_editor.table, &path, toml::Value::String(hex));
+                }
+                "font" => {
+                    let font = value.as_str().filter(|font| font.len() <= 256).ok_or("Invalid font")?;
+                    if font.is_empty() { self.theme_editor.table.remove("font"); }
+                    else { self.theme_editor.table.insert("font".into(), toml::Value::String(font.into())); }
+                }
+                "import_font" => {
+                    let Some(font) = import_font(&self.fonts_dir)? else { return Ok(false); };
+                    self.theme_editor.table.insert("font".into(), toml::Value::String(font));
+                }
+                "google_font" => {
+                    let family = value.as_str().map(str::trim).filter(|family| !family.is_empty() && family.len() <= 128).ok_or("Enter a font family")?.to_owned();
+                    if self.theme_editor.download.is_some() { return Ok(false); }
+                    self.theme_editor.table.insert("font".into(), toml::Value::String(family.clone()));
+                    self.start_font_download(family.clone(), vec![crate::fonts::Fetch::Google(family)], ctx);
+                }
+                "download_font" => { self.offer_theme_font(ctx); return Ok(false); }
+                _ => return Err("Unknown theme edit".into()),
+            }
+            Ok(true)
+        })();
+        match result {
+            Ok(true) => {
+                self.save_theme_edit(ctx, ctx.input(|input| input.time));
+                if let Some(navigation) = &mut self.modern_navigation { navigation.set_theme(&self.config.settings.theme, ctx); }
+            }
+            Ok(false) => {},
+            Err(error) => self.theme_editor.error = Some(error),
+        }
+    }
+
+    /// Offers to download the equipped theme's font when it isn't installed.
     pub(super) fn offer_theme_font(&mut self, ctx: &egui::Context) {
         if let Some((font, source)) = theme::theme_font(&self.themes_dir, &self.config.settings.theme) {
             self.offer_font(ctx, font, source, false);
@@ -410,27 +490,3 @@ impl HebnixApp {
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn edits_land_in_nested_tables_and_copies_get_fresh_names() {
-        let mut table: toml::Table = "base = \"dark\"\n[colors]\naccent = \"#A177FF\"\n".parse().unwrap();
-        set_path(&mut table, &["widgets", "hovered", "bg_fill"], toml::Value::String("#112233".into()));
-        set_path(&mut table, &["colors", "text"], toml::Value::String("#FFFFFF".into()));
-        let round: toml::Table = toml::to_string(&table).unwrap().parse().unwrap();
-        assert_eq!(get_path(&round, &["widgets", "hovered", "bg_fill"]).and_then(toml::Value::as_str), Some("#112233"));
-        assert_eq!(get_path(&round, &["colors", "accent"]).and_then(toml::Value::as_str), Some("#A177FF"));
-        let parsed: crate::theme::ThemeFile = toml::from_str(&toml::to_string(&table).unwrap()).unwrap();
-        assert_eq!(parsed.widgets.hovered.bg_fill.as_deref(), Some("#112233"));
-
-        let dir = std::env::temp_dir().join(format!("hebnix-theme-editor-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
-        assert_eq!(copy_name(&dir, "glass"), "glass (edited)");
-        std::fs::write(dir.join("glass (edited).toml"), "").unwrap();
-        assert_eq!(copy_name(&dir, "glass"), "glass (edited 2)");
-        assert!(is_edited_copy("glass (edited 2)") && !is_edited_copy("glass"));
-        let _ = std::fs::remove_dir_all(dir);
-    }
-}

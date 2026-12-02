@@ -664,39 +664,53 @@ pub(super) fn edit_solo_freeplay(upk: &mut UpkPackage, freeplay: bool, workshop:
 
     let loader = name_index(upk, NAMES[0].0).or_else(|_| name_index(upk, NAMES[0].1))?;
     let file_system = object("Core.FileSystem")?;
-    let load_into = |name: &str, variable: u8, target: i32| {
+    let load_into = |name: &str, variable: u8, target: i32, result: i32| {
         let mut read = Script::new();
         read.raw(&[0x1b]).name(loader).raw(&[0x1f]).raw(INSTALL.as_bytes()).raw(name.as_bytes())
             .raw(&[0, variable]).object(target).raw(&[0x16]);
         let mut call = Script::new();
         call.raw(&[0x5e, 0x12, 0, 0x20]).object(file_system)
-            .raw(&(read.mem_size() as u16).to_le_bytes()).object(0).raw(&[0]).append(&read);
+            .raw(&(read.mem_size() as u16).to_le_bytes()).object(result).raw(&[0]).append(&read);
         call
     };
     let add_options = object("TravelManager_TA.AddOptions")?;
-    let build_patch = |with_options: bool| {
+    let bool_result = object("Core.FileSystem.LoadFileToBytes.ReturnValue")?;
+    let build_patch = |with_options: bool, gated: bool| {
         let mut patched = Script::new();
         let jump = super::celebration::jump(&mut patched, 0x07, &mut Vec::new());
         patched.raw(&[0xcc, 0x2b]).object(tags).raw(SOLO_MARKER).raw(&[0x16]);
+        // The hook can be installed while mutators are off. The active settings
+        // file is the switch; never read custom options/game type without it.
+        let disabled = if gated {
+            let jump = super::celebration::jump(&mut patched, 0x07, &mut Vec::new());
+            patched.append(&load_into(SOLO, 0x2b, tags, bool_result));
+            Some(jump)
+        } else { None };
         if with_options {
             patched.raw(&[0x0f, 0x2b]).object(tags).raw(&[0x1f, 0])
-                .append(&load_into(SOLO_OPTIONS, 0x2b, tags))
+                .append(&load_into(SOLO_OPTIONS, 0x2b, tags, 0))
                 .raw(&[0x1c]).object(add_options).raw(&[0x2b]).object(tags).raw(&[0x16]);
         }
         patched.raw(&[0x0f, 0x2b]).object(tags).raw(FREEPLAY_TAG)
-            .append(&load_into(SOLO, 0x2b, tags))
-            .append(&load_into(SOLO_GAME, 0x01, game));
+            .append(&load_into(SOLO, 0x2b, tags, 0))
+            .append(&load_into(SOLO_GAME, 0x01, game, 0));
+        if let Some(disabled) = disabled {
+            let done = super::celebration::jump(&mut patched, 0x06, &mut Vec::new());
+            super::celebration::land(&mut patched, disabled);
+            patched.raw(&[0x0f, 0x2b]).object(tags).raw(FREEPLAY_TAG);
+            super::celebration::land(&mut patched, done);
+        }
         super::celebration::land(&mut patched, jump);
         let jump = super::celebration::jump(&mut patched, 0x07, &mut Vec::new());
         patched.raw(&[0xcc, 0x2b]).object(tags).raw(&[0x1f]).raw(HEAT_MARKER.as_bytes()).raw(&[0, 0x16])
             .raw(b"\x0f\x2b").object(tags).raw(b"\x1fBall_God\0")
             .raw(b"\x0f\x01").object(game).raw(&[0x1f]).raw(HEAT_CLASS.as_bytes()).raw(&[0])
-            .append(&load_into(HEAT_HOST, 0x2b, tags));
+            .append(&load_into(HEAT_HOST, 0x2b, tags, 0));
         super::celebration::land(&mut patched, jump);
         patched.append(&vanilla);
         patched
     };
-    let patched = build_patch(true);
+    let patched = build_patch(true, true);
 
     let add = export(upk, ADD_TAGS)?;
     let current = Script::of_function(&upk.image[add.serial_offset..add.serial_offset + add.serial_size])?;
@@ -710,7 +724,8 @@ pub(super) fn edit_solo_freeplay(upk: &mut UpkPackage, freeplay: bool, workshop:
     }).ok_or("The Free Play picker changed layout in this Rocket League version")?;
     let at = picker.serial_offset + at + prefix.len();
     if current.bytes() != vanilla.bytes() && current.bytes() != patched.bytes()
-        && current.bytes() != build_patch(false).bytes()
+        && current.bytes() != build_patch(false, false).bytes()
+        && current.bytes() != build_patch(true, false).bytes()
     {
         return Err("AddGameTags changed layout in this Rocket League version".into());
     }
@@ -953,7 +968,11 @@ fn is_patched(upk: &UpkPackage, values: Values) -> Result<bool, String> {
 /// replace OnAvatarPersonaHandler without changing either of these hooks.
 pub fn status(cooked: &Path) -> Result<bool, String> {
     let upk = UpkPackage::load(&game_path::resolve(cooked, PACKAGE))?;
-    let menu = values(&upk, &locate(&upk)?, true)?;
+    status_in(&upk)
+}
+
+pub(super) fn status_in(upk: &UpkPackage) -> Result<bool, String> {
+    let menu = values(upk, &locate(upk)?, true)?;
     if !menu.iter().all(|(at, bytes)| upk.image.get(*at..*at + bytes.len()) == Some(bytes.as_slice())) {
         return Ok(false);
     }
@@ -1300,9 +1319,10 @@ pub fn reapply(cooked: &Path, backups: &Path) -> Result<(), String> {
 /// Put an enabled menu back when TAGame.upk lost it, e.g. after verifying the game.
 pub fn reapply_if_missing(cooked: &Path) -> Result<(), String> {
     let backups = cooked.join("Backups");
-    if !backups.join(ENABLED).is_file() || status(cooked)? {
-        return Ok(());
-    }
+    if !backups.join(ENABLED).is_file() { return Ok(()); }
+    let mut package = UpkPackage::load(&game_path::resolve(cooked, PACKAGE))?;
+    if status_in(&package)? && super::workshop_host::freeplay_patch_intact_in(&mut package) { return Ok(()); }
+    drop(package);
     reapply(cooked, &backups)
 }
 
@@ -1327,6 +1347,25 @@ pub(super) fn recover_after_update(cooked: &Path, archive: &Path) -> Result<(), 
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn workshop_freeplay_settings_are_off_until_explicitly_enabled() {
+        let root = std::env::temp_dir().join(format!("hebnix-solo-gate-{:032x}", rand::random::<u128>()));
+        let cooked = root.join("TAGame/CookedPCConsole");
+        fs::create_dir_all(&cooked).unwrap();
+        assert_eq!(read_solo_preferences(&cooked), (false, String::new()));
+        store_solo_preferences(&cooked, false, "Freeplay,BallMaxSpeedSlow", false).unwrap();
+        assert!(read_solo(&cooked).is_none());
+        assert_eq!(read_solo_preferences(&cooked), (false, "Freeplay,BallMaxSpeedSlow".into()));
+        store_solo_preferences(&cooked, true, "Freeplay,BallMaxSpeedSlow", false).unwrap();
+        assert!(read_solo_preferences(&cooked).0);
+        store_solo_preferences(&cooked, false, "Freeplay,BallMaxSpeedSlow", false).unwrap();
+        assert!(read_solo(&cooked).is_none());
+        assert!(!solo_path(&cooked).with_file_name(SOLO_GAME).exists());
+        assert!(!solo_path(&cooked).with_file_name(SOLO_OPTIONS).exists());
+        assert!(!cooked.join("TAGame.upk").exists());
+        fs::remove_dir_all(root).unwrap();
+    }
+
     #[test]
     fn list_path_is_hbxws_json_beside_cooked() {
         let cooked = std::path::Path::new("/game/TAGame/CookedPCConsole");
@@ -1407,7 +1446,7 @@ mod tests {
         set_all(&cooked, true).unwrap();
         assert!(status(&cooked).unwrap());
         let mut installed = UpkPackage::load(&cooked.join(PACKAGE)).unwrap();
-        assert!(!edit_solo_freeplay(&mut installed, false, true).unwrap());
+        assert!(!edit_solo_freeplay(&mut installed, true, true).unwrap());
         drop(installed);
         set_all(&cooked, false).unwrap();
         assert!(!status(&cooked).unwrap());

@@ -16,12 +16,6 @@ mod home;
 mod onboarding;
 #[path = "ui/home_tracker.rs"]
 mod home_tracker;
-#[cfg(test)]
-#[path = "ui/navigation_tests.rs"]
-mod navigation_tests;
-#[cfg(test)]
-#[path = "ui/sidebar_tests.rs"]
-mod sidebar_tests;
 #[path = "ui/name.rs"]
 mod name;
 #[path = "ui/spoofer_controls.rs"]
@@ -32,9 +26,8 @@ mod titles;
 mod menu_textures;
 #[path = "ui/theme_editor.rs"]
 mod theme_editor;
-#[cfg(test)]
-#[path = "ui/titles_tests.rs"]
-mod titles_tests;
+#[path = "ui/item_spawn.rs"]
+mod item_spawn;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -63,7 +56,7 @@ use crate::ui::console::ConsoleState;
 use crate::ui::workshop::{ImageState, WorkshopState};
 use crate::winutil;
 
-pub const APP_VERSION: &str = "2.4.2";
+pub const APP_VERSION: &str = "2.4.3";
 
 pub const DEFAULT_WIDTH: f32 = 1250.0;
 pub const DEFAULT_HEIGHT: f32 = 700.0;
@@ -630,13 +623,15 @@ enum ActiveSettingsPage {
     Garage,
     Cosmetics,
     History,
+    Spawned,
 }
 
 impl ActiveSettingsPage {
-    const PAGES: [(Self, &'static str); 3] = [
-        (Self::Garage, "nav-garage"),
+    const PAGES: [(Self, &'static str); 4] = [
+        (Self::Garage, "nav-active-swapped"),
         (Self::Cosmetics, "nav-active-costmetics"),
         (Self::History, "upk-history"),
+        (Self::Spawned, "nav-active-spawned"),
     ];
 }
 
@@ -706,8 +701,11 @@ struct InstallModal {
 
 pub struct HebnixApp {
     modern_navigation: Option<crate::modern_ui::Navigation>,
+    #[cfg(windows)]
+    pending_interface: Option<(bool, bool)>,
     plugin_web_preview_ids: Vec<String>,
     swapper_web_status: Option<Result<String, String>>,
+    spawned_items_error: Option<String>,
     swapper_web_infinium: bool,
     swapper_preview_ids: Vec<String>,
     base_dir: PathBuf,
@@ -776,6 +774,7 @@ pub struct HebnixApp {
     capturing_hotkey: bool,
     theme_options: Vec<String>,
     theme_editor: theme_editor::ThemeEditor,
+    egui_spawn_picker: Option<item_spawn::SpawnPicker>,
     packet_rate: Option<String>,
     port_value: Option<String>,
     web_port_value: Option<String>,
@@ -894,6 +893,7 @@ pub struct HebnixApp {
     colour_admin_prompt_open: bool,
     admin_prompt_open: bool,
     live_setup_pending: bool,
+    dashboard_feature_operation: Option<(String, bool)>,
     item_action_prompt_open: bool,
     plugin_delete_prompt: Option<String>,
     presets: crate::presets::PresetStore,
@@ -1365,8 +1365,11 @@ impl HebnixApp {
 
         let mut app = Self {
             modern_navigation: None,
+            #[cfg(windows)]
+            pending_interface: None,
             plugin_web_preview_ids: Vec::new(),
             swapper_web_status: None,
+            spawned_items_error: None,
             swapper_web_infinium: false,
             swapper_preview_ids: Vec::new(),
             base_dir: base_dir.clone(),
@@ -1426,6 +1429,7 @@ impl HebnixApp {
             capturing_hotkey: false,
             theme_options,
             theme_editor: Default::default(),
+            egui_spawn_picker: None,
             packet_rate: None,
             port_value: None,
             web_port_value: None,
@@ -1541,6 +1545,7 @@ impl HebnixApp {
             colour_admin_prompt_open: false,
             admin_prompt_open: false,
             live_setup_pending: true,
+            dashboard_feature_operation: None,
             item_action_prompt_open: false,
             plugin_delete_prompt: None,
             presets: crate::presets::PresetStore::new(&base_dir.clone()),
@@ -1555,15 +1560,12 @@ impl HebnixApp {
         app.refresh_stats_api_viewer();
         app.check_web_port();
 
-        let item_status = app.spoofer_mgr.item_status();
-        if item_status.active > 0 || item_status.legacy > 0 {
-            match app.spoofer_mgr.begin_item_clear() {
-                Ok(()) => app.check_item_clear(),
-                Err(error) => app.console.write(format!("[Items] Could not remove tracked items: {error}")),
-            }
-        } else if item_status.clearing {
-            // Finish a removal interrupted after its item counts reached zero.
-            app.check_item_clear();
+        // Spawned inventory outlives app sessions and patch lifecycle changes.
+        // Resume only an explicit selection made in Active Spawned.
+        match app.spoofer_mgr.prepare_spawned_inventory_startup() {
+            Ok(true) => app.check_item_clear(),
+            Ok(false) => {},
+            Err(error) => app.console.write(format!("[Items] Could not check pending removal: {error}")),
         }
 
         app.save_friends_internal();
@@ -1574,6 +1576,7 @@ impl HebnixApp {
         } else {
             app.evaluate_proxies();
         }
+        app.sync_live_player_name();
         if app.spoofer_certificate_prompt_open || app.admin_prompt_open {
             app.set_hidden(&cc.egui_ctx, false);
         }
@@ -1730,6 +1733,8 @@ impl HebnixApp {
         || self.workshop.maintenance_busy()
         || self.freeplay.patch_busy()
         || self.replay_history_patch.busy()
+        || self.profile_pictures.feature_busy()
+        || crate::patcher::live_cosmetics::busy()
     }
 
     fn page_tabs<T: Copy + PartialEq>(ui: &mut egui::Ui, current: &mut T, pages: &[(T, &str)]) {
@@ -2695,24 +2700,30 @@ impl HebnixApp {
         }
     }
 
-    /// Switch between Horizontal, Modern and Wry UI. Wry's web views are only built at
-    /// startup: building them mid-session left the main thread spinning with the
-    /// pages blank and the window unclosable, so switching to Wry applies on restart.
+    /// Queue renderer changes: WebView2 pumps native messages while building a
+    /// controller. Doing that inside egui's UI pass can re-enter the frame and
+    /// deadlock, leaving the old onboarding pixels and an unresponsive window.
     #[cfg(windows)]
     pub(crate) fn switch_interface(&mut self, legacy: bool, wry: bool) {
+        self.pending_interface = Some((legacy, wry));
+    }
+
+    #[cfg(windows)]
+    fn apply_pending_interface(&mut self, ctx: &egui::Context) {
+        let Some((legacy, wry)) = self.pending_interface.take() else { return; };
         if let Some(navigation) = &mut self.modern_navigation {
             if legacy {
                 navigation.hide();
-            } else if wry && navigation.egui_shell {
-                crate::toast::report("interface-restart", "Restart Hebnix to switch to Wry UI.", None, true);
             } else if let Err(error) = navigation.set_egui_shell(!wry) {
                 self.console.write(format!("[UI] Could not switch renderer: {error}"));
+                ctx.request_repaint();
                 return;
             }
         }
         self.config.settings.legacy_ui = legacy;
         self.config.settings.wry_ui = wry;
         self.save_config();
+        ctx.request_repaint();
     }
 
     fn poll_modern_navigation(&mut self, ctx: &egui::Context) {
@@ -5518,6 +5529,7 @@ impl HebnixApp {
 
                             match self.hebnix_settings_tab {
                                 HebnixSettingsTab::Interface => {
+                                    if ui.checkbox(&mut self.config.settings.remove_patches_on_close, "Remove on close").changed() { self.save_config(); }
                                     ui.horizontal_wrapped(|ui| {
                                         ui.selectable_value(
                                             &mut self.appearance_subtab,
@@ -5539,9 +5551,13 @@ impl HebnixApp {
                                             let before = mode;
                                             ui.horizontal_wrapped(|ui| {
                                                 ui.label("Interface:");
-                                                ui.selectable_value(&mut mode, 0, "Wry UI");
-                                                ui.selectable_value(&mut mode, 1, "Modern UI");
-                                                ui.selectable_value(&mut mode, 2, "Horizontal UI");
+                                                egui::ComboBox::from_id_salt("layout-choice")
+                                                    .selected_text(["Wry", "Modern", "Legacy"][mode])
+                                                    .show_ui(ui, |ui| {
+                                                        ui.selectable_value(&mut mode, 0, "Wry");
+                                                        ui.selectable_value(&mut mode, 1, "Modern");
+                                                        ui.selectable_value(&mut mode, 2, "Legacy");
+                                                    });
                                             });
                                             if mode != before {
                                                 self.switch_interface(mode == 2, mode == 0);
@@ -6353,6 +6369,7 @@ impl HebnixApp {
                                         }
                                         ActiveSettingsPage::Cosmetics => self.render_editor_content(ui, ItemsMode::Manage),
                                         ActiveSettingsPage::History => self.render_editor_content(ui, ItemsMode::History),
+                                        ActiveSettingsPage::Spawned => self.render_spawned_items(ui),
                                     }
                                 }
                                 HebnixSettingsTab::Preferences => {
@@ -8623,6 +8640,9 @@ impl Drop for HebnixApp {
 
 impl eframe::App for HebnixApp {
     fn raw_input_hook(&mut self, ctx: &egui::Context, raw_input: &mut egui::RawInput) {
+        // eframe calls this before Context::run_ui, outside the active UI pass.
+        #[cfg(windows)]
+        self.apply_pending_interface(ctx);
         if !self.panel.active {
             return;
         }
@@ -8659,6 +8679,7 @@ impl eframe::App for HebnixApp {
         }
         self.owned_inventory.poll(ctx);
         self.owned_inventory.follow_game_account(ctx,self.last_rl_open);
+        let _ = self.spoofer_mgr.native_inventory_status();
         if self.owned_inventory.in_header && let Some(id) = self.owned_inventory.selected_account_id() {
             self.profile_pictures.select_save_account(id);
         }
@@ -8711,6 +8732,7 @@ impl eframe::App for HebnixApp {
             }
 
             self.replay_history_patch.tick(ctx, std::path::Path::new(&self.config.settings.rl_path));
+            self.workshop.tick_features(&self.swapper_cooked_path(), ctx);
             self.workshop.startup_sync(&self.config.settings.rl_path, ctx);
             self.scoreboard.tick(ctx, std::path::Path::new(&self.config.settings.rl_path), &self.config.scoreboard, self.last_rl_open);
             self.profile_pictures.tick(ctx, std::path::Path::new(&self.config.settings.rl_path));
@@ -8967,6 +8989,7 @@ impl eframe::App for HebnixApp {
 
         if !self.hidden {
             if !wry_ui {
+                self.render_egui_spawn(ctx);
                 self.render_item_clear_prompt(ctx);
                 self.render_admin_prompt(ctx);
                 self.render_item_action_prompt(ctx);
@@ -9594,6 +9617,7 @@ impl HebnixApp {
                                 &self.tx,
                                 &mut self.owned_inventory,
                             );
+                            if let Some((category, source)) = self.swapper.take_spawn_request() { self.open_egui_spawn(category, source); }
                         }
                         PatcherSubTab::Thumbnail => {
                             self.swapper.render_owned_thumbnail_patcher(

@@ -418,12 +418,13 @@ fn edit_workshop_checked(
             return Err("Rocket League changed since the avatar snapshot was saved.".into());
         }
     }
+    let freeplay = super::workshop_menu::read_solo_preferences(directory).0;
+    let freeplay_changed = super::workshop_host::edit_freeplay_bundle(&mut package, on, freeplay)?;
+    // Shared loader names depend on the final hook set, including removal.
     let changes = values(&package, on)?;
     let workshop_changed = changes
         .iter()
         .any(|(at, value)| package.image.get(*at..*at + value.len()) != Some(value.as_slice()));
-    let freeplay = super::workshop_host::has_freeplay_restart(&package);
-    let freeplay_changed = super::workshop_menu::edit_solo_freeplay(&mut package, freeplay, on)?;
     let credentials_changed = super::workshop_host::edit_lan_credentials(&mut package, on)?;
     let menu_changed = workshop_changed || freeplay_changed || credentials_changed;
     if menu_changed {
@@ -492,7 +493,7 @@ fn edit_workshop_checked(
             restore_snapshot(&mut check, saved)?;
         }
     }
-    if super::workshop_menu::edit_solo_freeplay(&mut check, freeplay, on)?
+    if super::workshop_host::edit_freeplay_bundle(&mut check, on, freeplay)?
         || super::workshop_host::edit_lan_credentials(&mut check, on)?
         || !values(&check, on)?
         .iter()

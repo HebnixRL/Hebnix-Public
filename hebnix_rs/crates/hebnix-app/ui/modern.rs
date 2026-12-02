@@ -295,6 +295,7 @@ pub(crate) enum HeaderAction {
     TrackerAccount { account: String },
     RefreshSave,
     OwnedOnly { enabled: bool },
+    LaunchWithoutEac { enabled: bool },
     MoreSettings,
     ClearNotifications,
     Network {
@@ -305,6 +306,9 @@ pub(crate) enum HeaderAction {
 #[derive(serde::Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub(crate) enum ManageAction {
+    ThemeEditor { theme: String, key: String, #[serde(default)] path: Vec<String>, #[serde(default)] value: serde_json::Value },
+    SpawnedItems { key: String, id: Option<String>, #[serde(default)] scope: String },
+    SpawnedPreviews { ids: Vec<String> },
     MenuTextures { key: String, value: serde_json::Value },
     UpkHistory { key: String, index: Option<usize>, value: serde_json::Value },
     Anthem { key: String, id: Option<String>, value: serde_json::Value },
@@ -384,9 +388,17 @@ pub(crate) enum ManageAction {
     },
 }
 
+impl ManageAction {
+    pub(crate) fn is_dashboard_feature_action(&self) -> bool {
+        matches!(self, Self::Appearance { key, value } if value.is_boolean() && matches!(key.as_str(),
+            "live_cosmetics" | "remove_on_close" | "feature_profile" | "feature_workshop" | "feature_replays" | "feature_ranks"))
+    }
+}
+
 #[derive(serde::Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub(crate) enum TitlesAction {
+    Spawn { id: String, scope: String },
     Reload,
     Account { id: Option<String> },
     Owned { enabled: bool },
@@ -433,6 +445,7 @@ pub(crate) enum TrackerAction {
 #[derive(serde::Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub(crate) enum SwapperAction {
+    Spawn { source: String, paint: usize, scope: String },
     Category {
         index: usize,
     },
@@ -646,6 +659,8 @@ impl Navigation {
     pub(crate) fn set_egui_shell(&mut self, egui_shell: bool) -> wry::Result<()> {
         if self.egui_shell == egui_shell { return Ok(()); }
         self.hide();
+        // Messages from discarded controllers must not mark the new pages ready.
+        while self.messages.try_recv().is_ok() {}
         SEE_THROUGH_PAGES.store(egui_shell, std::sync::atomic::Ordering::Relaxed);
         self.content = None;
         self.cached_content.clear();
@@ -721,7 +736,9 @@ impl Navigation {
             })
             .with_initialization_script(include_str!("controller.js"))
             .with_https_scheme(true)
-            .with_custom_protocol(SCHEME.into(), move |_, request| {
+            .with_custom_protocol(SCHEME.into(), {
+                let font_ctx = ctx.clone();
+                move |_, request| {
                 let asset: Option<(&str, Cow<'static, [u8]>)> =
                     match (request.method(), request.uri().path()) {
                         (&Method::GET, "/index.html") => Some((
@@ -833,6 +850,8 @@ impl Navigation {
                         (&Method::GET, "/manage.js") => Some((
                             "text/javascript; charset=utf-8", Cow::Borrowed(include_bytes!("manage.js")),
                         )),
+                        (&Method::GET, "/theme-font") => crate::theme::web_font(&font_ctx).and_then(|font| font.bytes)
+                            .map(|bytes| ("font/ttf", Cow::Owned(bytes.as_ref().clone()))),
                         (&Method::GET, "/navigation.js") => Some((
                             "text/javascript; charset=utf-8",
                             Cow::Owned(script.as_bytes().to_vec()),
@@ -842,14 +861,17 @@ impl Navigation {
                     };
                 match asset {
                     Some((mime, bytes)) => {
-                        Response::builder().header(CONTENT_TYPE, mime).body(bytes)
+                        let bytes = if mime.starts_with("text/html") {
+                            Cow::Owned(String::from_utf8_lossy(&bytes).replace("default-src 'none';", "default-src 'none'; font-src 'self';").into_bytes())
+                        } else { bytes };
+                        Response::builder().header(CONTENT_TYPE, mime).header("Cache-Control", "no-store").body(bytes)
                     }
                     None => Response::builder()
                         .status(StatusCode::NOT_FOUND)
                         .body(Cow::<[u8]>::Borrowed(&[])),
                 }
                 .expect("static asset response")
-            })
+            }})
             .with_navigation_handler(move |url| {
                 if matches!(page, PAGE | HEADER_PAGE | DIALOG_PAGE) {
                     url == page || url == browser_page
@@ -925,7 +947,8 @@ impl Navigation {
                 Ok(NavigationMessage::LiveMatchReady) => self.content_ready(ContentPage::LiveMatch),
                 Ok(NavigationMessage::ManageReady) => self.content_ready(ContentPage::Manage),
                 Ok(NavigationMessage::Manage { action })
-                    if self.content_visible(ContentPage::Manage) =>
+                    if self.content_visible(ContentPage::Manage) || (self.content_visible(ContentPage::LiveMatch)
+                        && action.is_dashboard_feature_action()) =>
                 {
                     if let Some(content) = &mut self.content {
                         content.surface.data = None;
@@ -1141,6 +1164,11 @@ impl Navigation {
             if a == 255 { format!("#{r:02x}{g:02x}{b:02x}") } else { format!("rgba({r},{g},{b},{:.3})", f32::from(a) / 255.0) }
         };
         let presentation = crate::theme::presentation(ctx);
+        let font = crate::theme::web_font(ctx);
+        let widgets: serde_json::Map<String, serde_json::Value> = [
+            ("inactive", &visuals.widgets.inactive), ("hovered", &visuals.widgets.hovered),
+            ("active", &visuals.widgets.active), ("open", &visuals.widgets.open), ("noninteractive", &visuals.widgets.noninteractive),
+        ].into_iter().map(|(name, widget)| (name.into(), json!({"fill": color(widget.bg_fill), "weak": color(widget.weak_bg_fill), "border": color(widget.bg_stroke.color), "text": color(widget.fg_stroke.color)}))).collect();
         let values = json!({
             "mode": if ctx.theme() == egui::Theme::Light { "light" } else { "dark" },
             "background": color(visuals.panel_fill),
@@ -1149,7 +1177,14 @@ impl Navigation {
             "text": color(visuals.text_color()),
             "muted": color(visuals.weak_text_color.unwrap_or_else(|| visuals.widgets.noninteractive.fg_stroke.color)),
             "border": color(visuals.window_stroke.color),
-            "accent": color(visuals.hyperlink_color),
+            "accent": color(visuals.selection.bg_fill),
+            "link": color(visuals.hyperlink_color),
+            "warn": color(visuals.warn_fg_color), "error": color(visuals.error_fg_color),
+            "code": color(visuals.code_bg_color), "faint": color(visuals.faint_bg_color),
+            "widgets": widgets,
+            "font": font.as_ref().map(|font| &font.family),
+            "fontVersion": font.as_ref().map(|font| font.version.to_string()),
+            "fontFile": font.as_ref().is_some_and(|font| font.bytes.is_some()),
             "radius": visuals.window_corner_radius.nw,
             "padding": presentation.as_ref().map(|p| p.layout.content_padding),
             "navigation": presentation.as_ref().map(|p| (&p.components.navigation.surface, &p.components.navigation.selected, &p.components.navigation.text)),
@@ -1463,3 +1498,4 @@ impl Navigation {
         Ok(None)
     }
 }
+

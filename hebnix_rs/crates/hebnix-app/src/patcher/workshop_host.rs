@@ -395,7 +395,7 @@ fn relayout_tail(upk: &mut UpkPackage, change: impl FnOnce(&mut Vec<TailBlock>))
 
 /// `edit_freeplay_restart` wherever the block sits among the tail blocks.
 /// An older variant comes back as the current one.
-fn edit_freeplay_anywhere(upk: &mut UpkPackage, on: bool) -> Result<bool, String> {
+pub(super) fn edit_freeplay_anywhere(upk: &mut UpkPackage, on: bool) -> Result<bool, String> {
     relayout_tail(upk, |blocks| {
         let present = blocks.iter().any(|block| matches!(block, TailBlock::Freeplay(_)));
         if !on {
@@ -404,6 +404,15 @@ fn edit_freeplay_anywhere(upk: &mut UpkPackage, on: bool) -> Result<bool, String
             blocks.push(TailBlock::Freeplay(4));
         }
     })
+}
+
+/// Workshop owns the dormant hooks; the active preferences file controls mutators.
+/// Reusing the same installed hooks makes setting changes a configuration-only write.
+pub(super) fn edit_freeplay_bundle(upk: &mut UpkPackage, workshop: bool, enabled: bool) -> Result<bool, String> {
+    let installed = workshop || enabled;
+    let restart = edit_freeplay_anywhere(upk, installed)?;
+    let solo = super::workshop_menu::edit_solo_freeplay(upk, installed, workshop)?;
+    Ok(restart || solo)
 }
 
 pub(crate) fn attach_tail_blocks(upk: &mut UpkPackage, blocks: &[TailBlock]) -> Result<(), String> {
@@ -433,9 +442,13 @@ pub(crate) fn freeplay_patch_intact(cooked: &Path) -> bool {
     let Ok(mut package) = UpkPackage::load(&game_path::resolve(cooked, PACKAGE)) else {
         return false;
     };
+    freeplay_patch_intact_in(&mut package)
+}
+
+pub(super) fn freeplay_patch_intact_in(package: &mut UpkPackage) -> bool {
     package.names.iter().any(|name| name == "LoadFileToString")
-        && edit_freeplay_anywhere(&mut package, true) == Ok(false)
-        && super::workshop_menu::edit_solo_freeplay(&mut package, true, false) == Ok(false)
+        && edit_freeplay_anywhere(package, true) == Ok(false)
+        && super::workshop_menu::edit_solo_freeplay(package, true, false) == Ok(false)
 }
 
 pub(crate) fn set_freeplay_patch(cooked: &Path, enabled: bool) -> Result<(), String> {
@@ -446,15 +459,12 @@ pub(crate) fn set_freeplay_patch(cooked: &Path, enabled: bool) -> Result<(), Str
     let live = game_path::resolve(cooked, PACKAGE);
     let before = std::fs::read(&live).map_err(|error| error.to_string())?;
     let mut upk = UpkPackage::from_bytes(before.clone())?;
-    let workshop = super::workshop_menu::status(cooked)?;
-    let restart = edit_freeplay_anywhere(&mut upk, enabled)?;
-    let solo = super::workshop_menu::edit_solo_freeplay(&mut upk, enabled, workshop)?;
-    if restart || solo {
+    let workshop = super::workshop_menu::status_in(&upk)?;
+    if edit_freeplay_bundle(&mut upk, workshop, enabled)? {
         super::workshop_menu::rename_names(&mut upk, workshop)?;
         let after = upk.repacked_fast()?;
         let mut staged = UpkPackage::from_bytes(after.clone())?;
-        if edit_freeplay_anywhere(&mut staged, enabled)?
-            || super::workshop_menu::edit_solo_freeplay(&mut staged, enabled, workshop)?
+        if edit_freeplay_bundle(&mut staged, workshop, enabled)?
         {
             return Err("Freeplay patch validation failed.".into());
         }
@@ -680,8 +690,8 @@ pub fn ready(cooked: &Path) -> bool {
 /// travels with the text of FREEPLAY_FILE, so it opens the peer's address the
 /// way the browser does. Returns the socket command that runs it.
 pub fn join_lan(cooked: &Path, host: std::net::Ipv4Addr, password: &str) -> Result<hebnix_sdk::stats::WsCommand, String> {
-    if !cooked.join("Backups").join(FREEPLAY_ENABLED).is_file() {
-        return Err("turn on the Freeplay patch first, it is what joins the match".into());
+    if !freeplay_ready(cooked) {
+        return Err("Install Workshop Maps or enable the Freeplay patch before joining a peer match".into());
     }
     // URL options are split on '?', and ListenServer_TA.AllowPlayerLogin compares Password exactly
     if password.chars().any(|c| c == '?' || c == '"' || c.is_whitespace() || c.is_control()) {
@@ -708,6 +718,38 @@ pub(crate) fn reapply_freeplay(cooked: &Path) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    #[ignore = "requires HEBNIX_UPK_TEST_SOURCE; edits native package only in memory"]
+    fn workshop_freeplay_bundle_is_dormant_and_toggles_without_package_changes() {
+        let source = std::env::var("HEBNIX_UPK_TEST_SOURCE").unwrap();
+        let mut package = UpkPackage::load(Path::new(&source)).unwrap();
+        super::super::workshop_menu::rename_names(&mut package, true).unwrap();
+        edit_freeplay_bundle(&mut package, false, false).unwrap();
+        let paths = [COMMAND, "TravelManager_TA.AddGameTags", "GFxData_Training_TA.PlayFreeplayMap"];
+        let snapshot = |p: &UpkPackage| paths.map(|path| {
+            let e = &p.exports[p.find_object(path).unwrap() as usize - 1];
+            p.image[e.serial_offset..e.serial_offset + e.serial_size].to_vec()
+        });
+        let stock = snapshot(&package);
+        assert!(edit_freeplay_bundle(&mut package, true, false).unwrap());
+        assert!(has_freeplay_restart(&package));
+        let dormant = snapshot(&package);
+        assert!(!edit_freeplay_bundle(&mut package, true, false).unwrap());
+        assert!(!edit_freeplay_bundle(&mut package, true, true).unwrap());
+        assert!(!edit_freeplay_bundle(&mut package, true, false).unwrap());
+        assert_eq!(snapshot(&package), dormant);
+        let body = &dormant[1];
+        let active_file = body.windows(b"HbxSolo.txt".len()).position(|w| w == b"HbxSolo.txt").unwrap();
+        let options_file = body.windows(b"HbxSoloOptions.txt".len()).position(|w| w == b"HbxSoloOptions.txt").unwrap();
+        assert!(active_file < options_file);
+        let boolean = object(&package, "Core.FileSystem.LoadFileToBytes.ReturnValue").unwrap();
+        assert!(body[..active_file].windows(4).any(|w| w == boolean.to_le_bytes()));
+        assert!(edit_freeplay_bundle(&mut package, false, true).is_ok());
+        assert!(has_freeplay_restart(&package));
+        assert!(edit_freeplay_bundle(&mut package, false, false).unwrap());
+        assert_eq!(snapshot(&package), stock);
+    }
 
     /// Add and remove the block on a copy of a vanilla TAGame.upk with the
     /// Workshop menu's names (HEBNIX_UPK_TEST_SOURCE), and reload it between.

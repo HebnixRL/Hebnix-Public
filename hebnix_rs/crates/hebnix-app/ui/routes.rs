@@ -123,6 +123,10 @@ impl HebnixApp {
         self.tab == Tab::Settings && self.hebnix_settings_tab == HebnixSettingsTab::Active
             && self.active_settings_page == super::ActiveSettingsPage::History
     }
+    pub(super) fn on_active_spawned_page(&self) -> bool {
+        self.tab == Tab::Settings && self.hebnix_settings_tab == HebnixSettingsTab::Active
+            && self.active_settings_page == super::ActiveSettingsPage::Spawned
+    }
 
     /// True when the sidebar, header and pages come from egui rather than web views.
     pub(super) fn egui_shell(&self) -> bool {
@@ -553,7 +557,7 @@ impl HebnixApp {
                 action_width,
             } => {
                 navigation.header_panel = panel;
-                if panel == Some(HeaderPanel::Settings) { self.owned_inventory.refresh_web(ctx, None); }
+                if panel == Some(HeaderPanel::Settings) { self.owned_inventory.poll(ctx); }
                 if panel == Some(HeaderPanel::Actions) {
                     navigation.action_inset = action_inset;
                     navigation.action_width = action_width.clamp(100, 720);
@@ -589,6 +593,10 @@ impl HebnixApp {
             HeaderAction::OwnedOnly { enabled } => {
                 self.config.settings.owned_items_only = enabled;
                 self.config.patcher.decal_only_owned = enabled;
+                self.save_config();
+            }
+            HeaderAction::LaunchWithoutEac { enabled } => {
+                self.config.rl_launch.without_eac = enabled;
                 self.save_config();
             }
             HeaderAction::MoreSettings => {
@@ -669,7 +677,20 @@ impl HebnixApp {
         } else {
             serde_json::Value::Null
         };
+        let native = self.spoofer_mgr.native_inventory_status();
+        let native_account = native.scope.split('|').nth(1);
+        let selected = self.owned_inventory.selected_account_id();
+        let account_matches = native_account.zip(selected).is_some_and(|(game, selected)| game.eq_ignore_ascii_case(selected));
+        let paint_swatches: Vec<_> = crate::patcher::painted_swap::SwapPaint::SPAWN_ORDER.into_iter()
+            .map(|index| {
+                let paint = crate::patcher::painted_swap::SwapPaint::ALL[index];
+                serde_json::json!({"index": index, "label": paint.label(), "rgb": paint.rgb()})
+            })
+            .collect();
         let data = serde_json::json!({
+            "spawn_ready": self.config.settings.live_cosmetics_enabled && native.ready && account_matches,
+            "spawn_scope": native.scope,
+            "spawn_status": if native.ready && !account_matches { "Select the account currently connected to Rocket League" } else { &native.message },
             "ownedOnly": self.config.settings.owned_items_only,
             "categories": categories,
             "category_label": category.label(),
@@ -681,6 +702,7 @@ impl HebnixApp {
             "catalog_error": self.catalogs_error,
             "inventory": self.owned_inventory.web_snapshot(),
             "paint": category.supports_recolour().then(|| crate::patcher::painted_swap::SwapPaint::ALL.map(|paint| paint.label())),
+            "paint_swatches": paint_swatches,
             "speed": self.swapper.speed_enabled,
             "game_running": self.last_rl_open,
             "status": self.modern_swapper_status(),
@@ -752,6 +774,14 @@ impl HebnixApp {
                     self.swapper_subtab = PatcherSubTab::Swapper(category);
                     self.swapper_web_status = None;
                 }
+            }
+            SwapperAction::Spawn { source, paint, scope } => {
+                let result = self.spawn_inventory_selection(category, &source, paint, &scope);
+                match result {
+                    Ok(()) => self.swapper_web_status = None,
+                    Err(error) => self.report_web_swap(Err(error)),
+                }
+                self.owned_inventory.refresh_web(ctx, None);
             }
             SwapperAction::Reload => self.reload_catalogs(ctx),
             SwapperAction::Inventory { account } => {
@@ -1015,6 +1045,7 @@ impl HebnixApp {
         let mut rows: Vec<(usize, String)> = match page {
             Subtab::Studio(StudioSection::CustomAssets) => STUDIO_CUSTOM.iter().enumerate().map(|(i, (_, key))| (i, t(key))).collect(),
             Subtab::Studio(StudioSection::Appearance) => STUDIO_APPEARANCE.iter().enumerate().map(|(i, (_, key))| (i, t(key))).collect(),
+            Subtab::Player(SpooferSubTab::Titles) => return vec![(0, "Title Editor".into()), (1, "Title Spawning".into())],
             Subtab::Settings(HebnixSettingsTab::Interface) => return vec![(0, "General".into()), (1, "Theme".into())],
             Subtab::Settings(HebnixSettingsTab::Active) => return super::ActiveSettingsPage::PAGES.iter()
                 .enumerate().map(|(index, (_, key))| (index, t(key))).collect(),
@@ -1031,6 +1062,7 @@ impl HebnixApp {
         self.config.settings.navigation_memory.insert(key, leaf);
 
         match page {
+            Subtab::Player(SpooferSubTab::Titles) => self.title_editor.spawning = leaf == 1,
             Subtab::Studio(StudioSection::CustomAssets) => {
                 if let Some(&(tab, _)) = super::modern_manage::STUDIO_CUSTOM.get(leaf) {
                     if let Some(tab) = tab { self.items_mode = super::ItemsMode::Patching; self.patcher_subtab = tab; }

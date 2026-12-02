@@ -1,4 +1,4 @@
-//! First start: pick the Modern sidebar or the Horizontal tabs.
+//! First start: pick Wry, Modern or Legacy.
 
 use super::HebnixApp;
 use eframe::egui;
@@ -11,16 +11,16 @@ impl HebnixApp {
         }
         let ctx = ui.ctx().clone();
         let horizontal_id = egui::Id::new("onboarding_horizontal");
-        let mut horizontal = ctx.data_mut(|d| d.get_temp::<bool>(horizontal_id).unwrap_or(false));
+        let mut horizontal = ctx.data_mut(|d| d.get_temp::<u8>(horizontal_id).unwrap_or(0));
         let mut done = false;
         egui::CentralPanel::default().show(ui, |ui| {
             egui::ScrollArea::vertical().auto_shrink(false).show(ui, |ui| {
                 let available = ui.available_size();
                 let spacing = 16.0;
-                // previews are ~0.6 tall; keep both cards plus ~300 px of text on screen
-                let fit_height = ((available.y - 300.0) / 0.6 + 24.0) * 2.0 + spacing;
-                let width = (available.x - 48.0).min(1100.0).min(fit_height).max(280.0).min(available.x);
-                let stacked = width < 640.0;
+                // Use the full window for larger previews. Scroll on short windows
+                // rather than shrinking all three screenshots to fit vertically.
+                let width = (available.x - 32.0).min(1440.0).max(280.0).min(available.x);
+                let stacked = width < 900.0;
                 ui.add_space(28.0);
                 ui.horizontal(|ui| {
                     ui.add_space(((available.x - width) / 2.0).max(0.0));
@@ -32,12 +32,14 @@ impl HebnixApp {
                         });
                         ui.add_space(20.0);
                         let cards = [
-                            (false, "Modern", "Sidebar on the left. Menus fold open under each section.",
+                            (0, "Wry", "Web interface with a sidebar and theme fonts.",
+                                egui::include_image!("../../assets/onboarding/wry.png")),
+                            (1, "Modern", "Sidebar on the left. Menus fold open under each section.",
                                 egui::include_image!("../../assets/onboarding/modern.jpg")),
-                            (true, "Horizontal", "Tabs across the top, leaving more room for each page.",
+                            (2, "Legacy", "Tabs across the top, leaving more room for each page.",
                                 egui::include_image!("../../assets/onboarding/horizontal.jpg")),
                         ];
-                        let mut card = |ui: &mut egui::Ui, (value, title, about, image): (bool, &str, &str, egui::ImageSource<'static>)| {
+                        let mut card = |ui: &mut egui::Ui, (value, title, about, image): (u8, &str, &str, egui::ImageSource<'static>)| {
                             let selected = horizontal == value;
                             let visuals = ui.visuals();
                             let stroke = if selected {
@@ -45,12 +47,12 @@ impl HebnixApp {
                             } else {
                                 egui::Stroke::new(1.0, visuals.widgets.noninteractive.bg_stroke.color)
                             };
-                            let inner = ui.available_width() - 24.0;
+                            let inner = (ui.available_width() - 28.0).max(1.0);
                             let response = egui::Frame::new()
                                 .fill(visuals.faint_bg_color)
                                 .stroke(stroke)
                                 .corner_radius(10)
-                                .inner_margin(10)
+                                .inner_margin(12)
                                 .show(ui, |ui| {
                                     ui.vertical(|ui| {
                                         ui.set_width(inner);
@@ -75,10 +77,11 @@ impl HebnixApp {
                                 ui.add_space(spacing);
                             }
                         } else {
-                            let [a, b] = cards;
-                            ui.columns(2, |columns| {
+                            let [a, b, c] = cards;
+                            ui.columns(3, |columns| {
                                 card(&mut columns[0], a);
                                 card(&mut columns[1], b);
+                                card(&mut columns[2], c);
                             });
                         }
                         ui.add_space(18.0);
@@ -105,13 +108,15 @@ impl HebnixApp {
         ctx.data_mut(|d| d.insert_temp(horizontal_id, horizontal));
         if done {
             #[cfg(windows)]
-            self.switch_interface(horizontal, false);
+            self.switch_interface(horizontal == 2, horizontal == 0);
             #[cfg(not(windows))]
             {
-                self.config.settings.legacy_ui = horizontal;
+                self.config.settings.legacy_ui = horizontal == 2;
             }
             self.config.settings.onboarded = true;
+            self.config.settings.interface_choice_version = 1;
             self.save_config();
+            ctx.request_repaint();
         }
         true
     }

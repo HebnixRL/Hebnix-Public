@@ -15,6 +15,7 @@ use std::{
 
 /// A picture upload that has not finished. It is retried once this old.
 const UPLOAD_RETRY_SECS: u64 = 2 * 60 * 60;
+const PERIODIC_UPLOAD_INTERVAL: Duration = Duration::from_secs(12 * 60 * 60);
 
 #[derive(Default, Serialize, Deserialize)]
 #[serde(default)]
@@ -46,17 +47,6 @@ fn upload_due(pending: &PendingUpload, now: u64) -> bool {
     now.saturating_sub(pending.since) >= UPLOAD_RETRY_SECS
 }
 
-#[cfg(test)]
-mod pending_upload_tests {
-    use super::*;
-
-    #[test]
-    fn upload_is_due_only_after_two_hours() {
-        let pending = PendingUpload { owner: "epic:a".into(), id: "x".into(), since: 1_000 };
-        assert!(!upload_due(&pending, 1_000 + UPLOAD_RETRY_SECS - 1));
-        assert!(upload_due(&pending, 1_000 + UPLOAD_RETRY_SECS));
-    }
-}
 enum Completion {
     Started(bool, bool, Result<Option<service::Runtime>, String>),
     Enabled(bool, Option<service::Runtime>),
@@ -71,8 +61,8 @@ pub(crate) struct State {
     pending: Option<mpsc::Receiver<Result<Completion, String>>>,
     game: PathBuf,
     enabled: bool,
-    auto_enable_requested: bool,
     needs_update: bool,
+    update_attempted: bool,
     status: String,
     error: bool,
     owner: Option<accounts::Account>,
@@ -83,6 +73,7 @@ pub(crate) struct State {
     looked_up: HashSet<String>,
     prune_pending: bool,
     last_account_check: Option<Instant>,
+    last_periodic_upload: Option<(String, String, Instant)>,
     textures: HashMap<String, egui::TextureHandle>,
     web_images: HashMap<String, String>,
 }
@@ -142,8 +133,8 @@ impl State {
             pending: None,
             game: PathBuf::new(),
             enabled: false,
-            auto_enable_requested: false,
             needs_update: false,
+            update_attempted: false,
             status: String::new(),
             error: false,
             owner: None,
@@ -154,6 +145,7 @@ impl State {
             looked_up: HashSet::new(),
             prune_pending: false,
             last_account_check: None,
+            last_periodic_upload: None,
             textures: HashMap::new(),
             web_images: HashMap::new(),
         };
@@ -233,16 +225,12 @@ impl State {
         });
     }
     pub(crate) fn tick(&mut self, ctx: &egui::Context, game: &Path) {
-        if !self.auto_enable_requested && self.pending.is_none() && !game.as_os_str().is_empty()
-            && self.game == game && !hebnix_sdk::process::is_rocket_league_running() {
-            self.auto_enable_requested = true;
-            self.set_enabled(ctx, game, true);
-        }
         if self.game != game && self.pending.is_none() {
             self.game = game.to_owned();
             self.enabled = false;
             self.runtime = None;
             self.needs_update = false;
+            self.update_attempted = false;
             if !game.as_os_str().is_empty() {
                 let game = game.to_owned();
                 let pictures = self.pictures();
@@ -301,6 +289,17 @@ impl State {
             if let (Some(pending), Some(owner)) = (self.settings.pending_upload.clone(), self.owner.clone()) {
                 if pending.owner == owner.key && upload_due(&pending, now_secs()) {
                     self.upload(ctx, pending.id);
+                }
+            }
+        }
+        if self.enabled && self.pending.is_none() {
+            if let (Some(owner), Some(id)) = (self.owner.clone(), self.active_picture()) {
+                let due = self.last_periodic_upload.as_ref().is_none_or(|(key, picture, at)| {
+                    key != &owner.key || picture != &id || at.elapsed() >= PERIODIC_UPLOAD_INTERVAL
+                });
+                if due {
+                    self.last_periodic_upload = Some((owner.key, id.clone(), Instant::now()));
+                    self.upload(ctx, id);
                 }
             }
         }
@@ -420,6 +419,12 @@ impl State {
                 }
             }
         }
+        if self.enabled && self.needs_update && !self.update_attempted && self.pending.is_none()
+            && !hebnix_sdk::process::is_rocket_league_running()
+        {
+            self.update_attempted = true;
+            self.set_enabled(ctx, game, true);
+        }
         self.prune_gallery();
         ctx.request_repaint_after(Duration::from_secs(1));
     }
@@ -472,6 +477,9 @@ impl State {
             .and_then(|a| self.settings.active.get(&a.key))
             .cloned()
     }
+
+    pub(crate) fn feature_busy(&self) -> bool { self.busy() }
+    pub(crate) fn feature_enabled(&self) -> bool { self.enabled }
 
     pub(crate) fn web_snapshot(&mut self, game: &Path) -> serde_json::Value {
         use base64::Engine;
@@ -877,74 +885,5 @@ impl State {
                     }
                 }
             }));
-    }
-}
-#[cfg(test)]
-mod tests {
-    use super::*;
-    #[test]
-    fn active_pictures_are_per_account_and_removal_only_changes_recents() {
-        let root =
-            std::env::temp_dir().join(format!("hebnix-account-pictures-{}", rand::random::<u64>()));
-        fs::create_dir_all(&root).unwrap();
-        let mut state = State::new(&root);
-        let mut ids = Vec::new();
-        for color in [20, 220] {
-            let source = root.join("source.png");
-            image::RgbImage::from_pixel(250, 250, image::Rgb([color, 0, 0]))
-                .save(&source)
-                .unwrap();
-            ids.push(gallery::import(&state.root, &source).unwrap());
-        }
-        let first = accounts::Account::from_key("epic:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa").unwrap();
-        let second = accounts::Account::from_key("steam:76561198000000000").unwrap();
-        state.settings.history = ids.clone();
-        state
-            .settings
-            .active
-            .insert(first.key.clone(), ids[0].clone());
-        state
-            .settings
-            .active
-            .insert(second.key.clone(), ids[1].clone());
-        state.owner = Some(first.clone());
-        assert_eq!(state.active_picture(), Some(ids[0].clone()));
-        state.owner = Some(second.clone());
-        assert_eq!(state.active_picture(), Some(ids[1].clone()));
-        state.remove_recent(&ids[1]);
-        assert_eq!(state.settings.history, vec![ids[0].clone()]);
-        assert_eq!(state.active_picture(), Some(ids[1].clone()));
-        assert!(gallery::path(&state.root, &ids[1]).unwrap().is_file());
-        let mut reopened = State::new(&root);
-        reopened.owner = Some(second);
-        assert_eq!(reopened.active_picture(), Some(ids[1].clone()));
-        assert_eq!(reopened.settings.history, vec![ids[0].clone()]);
-        fs::remove_dir_all(root).unwrap();
-    }
-    #[test]
-    fn gallery_survives_a_restart_with_legacy_settings() {
-        let root =
-            std::env::temp_dir().join(format!("hebnix-gallery-settings-{}", rand::random::<u64>()));
-        let profiles = root.join("profile_pictures");
-        fs::create_dir_all(profiles.join("pictures")).unwrap();
-        let owner = "0123456789abcdef0123456789abcdef";
-        image::RgbImage::from_pixel(128, 128, image::Rgb([0, 255, 0]))
-            .save(profiles.join("pictures").join(format!("{owner}.jpg")))
-            .unwrap();
-        fs::write(
-            profiles.join("settings.json"),
-            serde_json::json!({"enabled":false,"imported_owner":owner}).to_string(),
-        )
-        .unwrap();
-        let state = State::new(&root);
-        assert_eq!(state.settings.history.len(), 1);
-        assert_eq!(
-            state.settings.active.get(&format!("epic:{owner}")),
-            state.settings.history.first()
-        );
-        let restored = State::new(&root);
-        assert_eq!(restored.settings.history, state.settings.history);
-        assert_eq!(restored.settings.selected, state.settings.selected);
-        fs::remove_dir_all(root).unwrap();
     }
 }

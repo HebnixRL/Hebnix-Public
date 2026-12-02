@@ -368,6 +368,7 @@ fn main() -> eframe::Result {
         winutil::focus_existing_instance();
         return Ok(());
     };
+    let cfg = config::Config::load(&base_dir);
     let shortcut_base = base_dir.clone();
     std::thread::spawn(move || maintenance::first_launch_shortcut(&shortcut_base));
     tracing::info!("startup single-instance guard acquired");

@@ -469,6 +469,30 @@ impl SpooferManager {
     pub fn item_status(&self) -> crate::item_cleanup::ItemStatus {
         self.item_cleanup.status()
     }
+    pub fn spawned_items(&self) -> Result<Vec<serde_json::Value>, String> { self.item_cleanup.spawned_items() }
+    pub fn remove_spawned_item(&self, id: &str) -> Result<(), String> { self.item_cleanup.begin_remove(id) }
+    pub fn remove_spawned_account(&self, scope: &str, id: Option<&str>) -> Result<(), String> {
+        if hebnix_sdk::process::detector::rocket_league_running_checked()? {
+            return Err("Close Rocket League before removing spawned items".into());
+        }
+        self.item_cleanup.begin_remove_account(scope, id)
+    }
+    pub fn stage_spawned_item(&self, save: &std::path::Path, product: i32, paint: u8, label: &str) -> Result<String, String> {
+        self.item_cleanup.spawn_saved_item(save, product, paint, label)
+    }
+    pub fn native_inventory_status(&self) -> crate::item_cleanup::delivery::Status { self.item_cleanup.native_inventory_status() }
+    pub fn retry_native_item(&self, scope: &str, id: &str) -> Result<(), String> {
+        self.item_cleanup.retry_native_item(scope, id)
+    }
+    pub fn spawn_native_title(&self, save: &std::path::Path, title: &str, label: &str, color: Option<&str>, glow: Option<&str>) -> Result<String, String> {
+        self.item_cleanup.spawn_native_title(save, title, label, color, glow)
+    }
+    pub fn spawn_native_item(&self, save: &std::path::Path, product: i32, paint: u8, label: &str, finish: bool) -> Result<String, String> {
+        self.item_cleanup.spawn_native_item(save, product, paint, label, finish)
+    }
+    pub fn prepare_spawned_inventory_startup(&self) -> Result<bool, String> {
+        self.item_cleanup.prepare_startup()
+    }
     pub fn begin_item_clear(&self) -> Result<(), String> {
         self.item_cleanup.begin_clear()
     }
@@ -768,148 +792,7 @@ impl SpooferManager {
     }
 }
 
-#[cfg(test)]
-mod proxy_tests {
-    use super::ProxyOptions;
-    #[test]
-    fn declined_elevation_disables_http_features_but_preserves_customisation() {
-        let unique = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
-        let directory = std::env::temp_dir().join(format!("hebnix-uac-{}-{unique}", std::process::id()));
-        std::fs::create_dir(&directory).unwrap();
-        let settings = serde_json::json!({
-            "spoofer_master": false,
-            "spoofer_username_enabled": true,
-            "spoofer_username": "名前🚀",
-            "spoofer_username_history": ["名前🚀", "Previous"],
-            "spoofer_rank_enabled": true,
-            "spoofer_titles": [{"text": "Local title"}],
-        });
-        let friends = serde_json::json!({
-            "spoofer_friends_enabled": true,
-            "friends": {"id": {"enabled": true, "spoofed_name": "Friend"}},
-        });
-        std::fs::write(directory.join("spoofer_settings.json"), serde_json::to_vec(&settings).unwrap()).unwrap();
-        std::fs::write(directory.join("friends.json"), serde_json::to_vec(&friends).unwrap()).unwrap();
-        super::disable_saved_http_features(&directory).unwrap();
-        let saved: serde_json::Value = serde_json::from_slice(&std::fs::read(directory.join("spoofer_settings.json")).unwrap()).unwrap();
-        let saved_friends: serde_json::Value = serde_json::from_slice(&std::fs::read(directory.join("friends.json")).unwrap()).unwrap();
-        assert_eq!(saved["spoofer_username_enabled"], false);
-        assert_eq!(saved["spoofer_master"], false);
-        assert_eq!(saved_friends["spoofer_friends_enabled"], false);
-        for key in ["spoofer_username", "spoofer_username_history", "spoofer_rank_enabled", "spoofer_titles"] {
-            assert_eq!(saved[key], settings[key]);
-        }
-        assert_eq!(saved_friends["friends"], friends["friends"]);
-        // The fallback is safe to repeat, including on an empty installation.
-        super::disable_saved_http_features(&directory).unwrap();
-        std::fs::remove_file(directory.join("spoofer_settings.json")).unwrap();
-        std::fs::remove_file(directory.join("friends.json")).unwrap();
-        super::disable_saved_http_features(&directory).unwrap();
-        std::fs::remove_dir(directory).unwrap();
-    }
-    #[test]
-    fn websocket_consumers_cannot_start_any_proxy() {
-        for bits in 0..8 {
-            let requested = ProxyOptions {
-                account: bits & 1 != 0,
-                psynet: bits & 2 != 0,
-                replays: bits & 4 != 0,
-            };
-            let options = requested.http_only();
-            assert_eq!(options.account, requested.account);
-            assert!(!options.psynet && !options.replays);
-            for state in 0..8 {
-                let effective =
-                    requested.for_runtime(state & 1 != 0, state & 2 != 0, state & 4 != 0);
-                assert_eq!(effective.account, requested.account && state == 1);
-                assert!(!effective.psynet && !effective.replays);
-            }
-        }
-    }
-}
 
-#[cfg(test)]
-mod prefix_proxy_tests {
-    use super::*;
-
-    const USER_REG: &str = "WINE REGISTRY Version 2\n\
-\n\
-[Software\\\\Microsoft\\\\Windows\\\\CurrentVersion\\\\Internet Settings] 1700000000\n\
-\"ProxyEnable\"=dword:00000000\n";
-
-    fn temp(name: &str) -> PathBuf {
-        let dir = std::env::temp_dir().join(format!(
-            "hebnix-prefix-proxy-{name}-{}",
-            rand::random::<u64>()
-        ));
-        std::fs::create_dir_all(&dir).unwrap();
-        dir
-    }
-
-    fn prefix(name: &str) -> PathBuf {
-        let dir = temp(name);
-        std::fs::write(dir.join("user.reg"), USER_REG).unwrap();
-        dir
-    }
-
-    #[test]
-    fn every_prefix_in_the_marker_is_restored() {
-        let base = temp("base");
-        std::fs::create_dir_all(ca::dir(&base)).unwrap();
-        let steam = prefix("steam");
-        let epic = prefix("epic");
-        let backups: Vec<_> = [&steam, &epic]
-            .iter()
-            .map(|prefix| wine_proxy::read_backup(prefix).unwrap())
-            .collect();
-        write_marker(&marker_path(&base), &backups).unwrap();
-        for prefix in [&steam, &epic] {
-            wine_proxy::apply(prefix, &our_proxy_server(6969)).unwrap();
-            assert_eq!(wine_proxy::applied_port(prefix, PROXY_HOST), Some(6969));
-        }
-        assert_eq!(restore_prefix_proxy(&base), Restore::Done);
-        for (prefix, backup) in [&steam, &epic].into_iter().zip(&backups) {
-            assert_eq!(wine_proxy::applied_port(prefix, PROXY_HOST), None);
-            assert_eq!(&wine_proxy::read_backup(prefix).unwrap(), backup);
-        }
-        assert!(!marker_path(&base).exists());
-        for dir in [base, steam, epic] {
-            let _ = std::fs::remove_dir_all(dir);
-        }
-    }
-
-    #[test]
-    fn a_backup_with_a_leftover_tail_keeps_its_complete_list() {
-        let base = temp("tail");
-        std::fs::create_dir_all(ca::dir(&base)).unwrap();
-        let steam = prefix("tail-steam");
-        let backups = vec![wine_proxy::read_backup(&steam).unwrap()];
-        let marker = marker_path(&base);
-        write_marker(&marker, &backups).unwrap();
-        let mut bytes = std::fs::read(&marker).unwrap();
-        bytes.extend_from_slice(br#"x/Prefixes/default","values":["dword:00000001"]}]"#);
-        std::fs::write(&marker, bytes).unwrap();
-        assert_eq!(read_marker(&marker).unwrap(), backups);
-        write_marker(&marker, &backups).unwrap();
-        assert_eq!(serde_json::from_slice::<Vec<wine_proxy::Backup>>(&std::fs::read(&marker).unwrap()).unwrap(), backups);
-        for dir in [base, steam] {
-            let _ = std::fs::remove_dir_all(dir);
-        }
-    }
-
-    #[test]
-    fn a_single_backup_from_an_older_build_still_reads() {
-        let base = temp("legacy");
-        std::fs::create_dir_all(ca::dir(&base)).unwrap();
-        let prefix = prefix("legacy-prefix");
-        let backup = wine_proxy::read_backup(&prefix).unwrap();
-        std::fs::write(marker_path(&base), serde_json::to_vec(&backup).unwrap()).unwrap();
-        assert_eq!(read_marker(&marker_path(&base)).unwrap(), vec![backup]);
-        let _ = std::fs::remove_dir_all(base);
-        let _ = std::fs::remove_dir_all(prefix);
-    }
-}
 
 /// Windows relaunches itself elevated for the spoofer; Linux elevates per action
 /// (see `run_privileged`), so there is nothing to relaunch

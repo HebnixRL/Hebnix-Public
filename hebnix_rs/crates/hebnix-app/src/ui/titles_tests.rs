@@ -15,6 +15,7 @@ mod view;
 struct Settings {
     rl_path: String,
     owned_items_only: bool,
+    live_cosmetics_enabled: bool,
 }
 struct Config {
     settings: Settings,
@@ -42,6 +43,7 @@ struct HebnixApp {
     last_rl_open: bool,
     first_status: bool,
     catalogs_loading: bool,
+    catalogs_loaded: bool,
     catalogs_error: Option<String>,
     config: Config,
     base_dir: PathBuf,
@@ -89,11 +91,13 @@ fn fixture() -> HebnixApp {
         last_rl_open: false,
         first_status: true,
         catalogs_loading: false,
+        catalogs_loaded: true,
         catalogs_error: None,
         config: Config {
             settings: Settings {
                 rl_path: String::new(),
                 owned_items_only: true,
+                live_cosmetics_enabled: false,
             },
         },
         base_dir: PathBuf::new(),

@@ -122,11 +122,15 @@ impl HebnixApp {
                 self.web_system_settings()
             }
             Tab::Settings if self.hebnix_settings_tab == HebnixSettingsTab::Interface => {
-                self.web_appearance()
+                let editor = if self.appearance_subtab == super::AppearanceSubTab::Theme { self.web_theme_editor(ui.ctx()) } else { Value::Null };
+                let mut model = self.web_appearance();
+                model["editor"] = editor;
+                model
             }
             Tab::Settings if self.hebnix_settings_tab == HebnixSettingsTab::Directories => {
                 self.web_files()
             }
+            Tab::Settings if self.on_active_spawned_page() => self.web_spawned_items(ui.ctx()),
             Tab::Settings if self.on_active_cosmetics_page() => self.web_active_patches(ui.ctx()),
             Tab::Settings if self.on_active_history_page() => {
                 let cooked = self.swapper_cooked_path();
@@ -160,6 +164,7 @@ impl HebnixApp {
                 };
                 if self.items_mode == super::ItemsMode::GameColours {
                     model["liveManaged"] = json!(crate::patcher::live_cosmetics::managed());
+                    model["live"] = crate::patcher::live_cosmetics::snapshot();
                 }
                 let mut pages: Vec<_> = STUDIO_APPEARANCE
                     .iter()
@@ -213,9 +218,11 @@ impl HebnixApp {
             Tab::Plugins if self.plugins_subtab == PluginsSubTab::Settings => self.web_plugin_settings(ui.ctx()),
             _ => self.modern_plugins_data(ui.ctx()),
         };
+        data["liveDisabled"] = json!(!self.config.settings.live_cosmetics_enabled
+            && (self.tab == Tab::GameMods || self.on_live_colours_page() || self.items_mode == super::ItemsMode::WheelAlignment || self.items_mode == super::ItemsMode::GoalExplosionScale));
         data["globalOwnedOnly"] = json!(self.config.settings.owned_items_only);
         if self.egui_shell() {
-            return self.show_manage_egui(ui, &data);
+            return ui.add_enabled_ui(!data["liveDisabled"].as_bool().unwrap_or(false), |ui| self.show_manage_egui(ui, &data)).inner;
         }
         let Some(navigation) = self.modern_navigation.as_mut() else {
             return false;
@@ -294,6 +301,48 @@ impl HebnixApp {
         }
     }
 
+    pub(super) fn render_spawned_items(&mut self, ui: &mut egui::Ui) {
+        let data = self.web_spawned_items(ui.ctx());
+        self.show_manage_egui(ui, &data);
+    }
+
+    fn web_spawned_items(&mut self, ctx: &egui::Context) -> Value {
+        if !self.catalogs_loaded && !self.catalogs_loading { self.reload_catalogs(ctx); }
+        let status = self.spoofer_mgr.item_status();
+        let scope = self.owned_inventory.selected_account_scope();
+        let cooked = self.swapper_cooked_path();
+        crate::patcher::title_icons::prepare(ctx, std::path::Path::new(&self.config.settings.rl_path));
+        let title_icons = crate::patcher::title_icons::web_loaded(ctx);
+        let mut items = self.spoofer_mgr.spawned_items();
+        if let Ok(items) = &mut items {
+            items.retain(|item| scope.as_deref().zip(item["account"].as_str())
+                .is_some_and(|(scope, account)| scope.eq_ignore_ascii_case(account)));
+            for item in items {
+                let paint = item["paint"].as_i64().unwrap_or(0);
+                item["paint_label"] = json!(if paint == 0 { "None".to_owned() }
+                    else { crate::patcher::painted_swap::factory_paint_label(paint) });
+                if let Some(title_id) = item["title_id"].as_str() {
+                    let title = self.title_catalog.iter().find(|title| title.id == title_id);
+                    if title.is_some() || !item["title"].is_object() { item["title"] = json!({
+                        "text": title.map(|title| title.text.as_str()).or(item["label"].as_str()).unwrap_or(title_id),
+                        "color": title.and_then(|title| title.color.as_deref()).unwrap_or("E8E8E8"),
+                        "glow": title.and_then(|title| title.glow.as_deref()),
+                    }); }
+                    continue;
+                }
+                if item["id"].as_str().is_some_and(|id| self.swapper_preview_ids.iter().any(|requested| requested == id)) {
+                    if let Some(product) = item["product"].as_i64() {
+                        item["image"] = json!(self.swapper.web_spawned_preview(ctx, &cooked, product));
+                    }
+                }
+            }
+        }
+        json!({"page": "active-spawned", "native": self.spoofer_mgr.native_inventory_status(), "icons": title_icons.as_ref(), "items": items.as_ref().ok(), "error": items.as_ref().err().or(self.spawned_items_error.as_ref()),
+            "scope": scope,
+            "clearing": status.clearing, "can_cancel": status.can_cancel, "message": status.text,
+            "closed": !hebnix_sdk::process::is_rocket_league_running()})
+    }
+
     fn web_plugin_settings(&mut self, ctx: &egui::Context) -> Value {
         let available: Vec<_> = self.plugin_mgr.plugins_by_name().filter(|plugin| plugin.enabled && plugin.has_settings())
             .map(|plugin| (plugin.slug.clone(), plugin.display_name().to_owned())).collect();
@@ -344,7 +393,7 @@ impl HebnixApp {
     }
 
     fn on_live_colours_page(&self) -> bool {
-        self.tab == Tab::Patcher && matches!(self.items_mode, super::ItemsMode::WheelAlignment | super::ItemsMode::GoalExplosionScale)
+        self.tab == Tab::Patcher && matches!(self.items_mode, super::ItemsMode::WheelAlignment | super::ItemsMode::GoalExplosionScale | super::ItemsMode::GameColours)
             || self.tab == Tab::Items && self.items_subtab == super::ItemsSubTab::Colours
     }
 
@@ -481,6 +530,7 @@ impl HebnixApp {
     }
 
     fn web_game_mod(&mut self, id: &str, key: &str, value: Value, ctx: &egui::Context) {
+        if !self.config.settings.live_cosmetics_enabled { return; }
         use crate::patcher::{bots_freeplay, celebration, forfeit_command};
         let cooked = self.swapper_cooked_path();
         let backups = cooked.join("Backups");
@@ -738,7 +788,7 @@ impl HebnixApp {
         json!({
             "page": "appearance-settings", "themePage": self.appearance_subtab == super::AppearanceSubTab::Theme,
             "theme": cfg.theme, "themes": self.theme_options,
-            "wry": Self::wry_setting(cfg), "legacy": cfg.legacy_ui, "cat": cfg.cat_follows_mouse,
+            "removeOnClose": cfg.remove_patches_on_close, "wry": Self::wry_setting(cfg), "legacy": cfg.legacy_ui, "cat": cfg.cat_follows_mouse,
             "general": general, "panel": panel, "labels": labels,
         })
     }
@@ -754,10 +804,59 @@ impl HebnixApp {
         None
     }
 
-    fn web_appearance_action(&mut self, key: &str, value: Value, ctx: &egui::Context) {
+    pub(super) fn web_appearance_action(&mut self, key: &str, value: Value, ctx: &egui::Context) {
         let boolean = value.as_bool();
         let number = value.as_f64().map(|n| n as f32).filter(|n| n.is_finite());
         let text = value.as_str().unwrap_or_default();
+        if key.starts_with("feature_") {
+            let Some(enabled) = boolean else { return; };
+            if hebnix_sdk::process::is_rocket_league_running() || self.any_patch_busy() { return; }
+            let game = std::path::PathBuf::from(&self.config.settings.rl_path);
+            let cooked = self.swapper_cooked_path();
+            self.dashboard_feature_operation = Some((key.to_owned(), enabled));
+            match key {
+                "feature_profile" => self.profile_pictures.web_action(&game, "enabled", &value, ctx),
+                "feature_workshop" => self.workshop.menu_web_action(crate::ui::workshop::ingame_menu::WebMenuAction::Enable { enabled }, &cooked, &self.tx, ctx),
+                "feature_replays" => self.replay_history_patch.request_enabled(ctx, enabled),
+                "feature_ranks" => self.update_rank_display(cooked, !enabled, ctx),
+                _ => {}
+            }
+            return;
+        }
+        if key == "remove_on_close" {
+            if let Some(enabled) = boolean {
+                self.config.settings.remove_patches_on_close = enabled;
+                self.save_config();
+            }
+            return;
+        }
+        if key == "live_cosmetics" {
+            if self.any_patch_busy() { return; }
+            if let Some(enabled) = boolean {
+                if hebnix_sdk::process::is_rocket_league_running() {
+                    self.console.write("Close Rocket League before changing installed features.");
+                    return;
+                }
+                self.dashboard_feature_operation = Some((key.to_owned(), enabled));
+                self.config.settings.live_cosmetics_enabled = enabled;
+                self.save_config();
+                if enabled { crate::patcher::live_cosmetics::reinstall_async(); }
+                else { crate::patcher::live_cosmetics::uninstall_async(); }
+            }
+            return;
+        }
+        if key == "layout" {
+            if !matches!(text, "wry" | "modern" | "legacy") { return; }
+            #[cfg(windows)]
+            self.switch_interface(text == "legacy", text == "wry");
+            #[cfg(not(windows))]
+            {
+                self.config.settings.legacy_ui = text == "legacy";
+                self.save_config();
+            }
+            ctx.request_repaint();
+            return;
+        }
         if key == "legacy" {
             let enabled = boolean.unwrap_or(self.config.settings.legacy_ui);
             #[cfg(windows)]
@@ -1288,7 +1387,8 @@ impl HebnixApp {
     }
 
     pub(super) fn handle_modern_manager(&mut self, action: ManageAction, ctx: &egui::Context) {
-        if !self.has_modern_manager() {
+        let dashboard_action = self.tab == Tab::Home && action.is_dashboard_feature_action();
+        if !self.has_modern_manager() && !dashboard_action {
             return;
         }
         match action {
@@ -1355,6 +1455,36 @@ impl HebnixApp {
                     self.patcher_anthem.web_action(&key, id, value, &cooked, ctx);
                 }
             }
+            ManageAction::ThemeEditor { theme, key, path, value }
+                if self.tab == Tab::Settings && self.hebnix_settings_tab == HebnixSettingsTab::Interface && self.appearance_subtab == super::AppearanceSubTab::Theme => {
+                    self.web_theme_editor_action(&theme, &key, &path, &value, ctx);
+                }
+            ManageAction::SpawnedPreviews { ids } if self.on_active_spawned_page() => {
+                self.swapper_preview_ids = ids.into_iter().take(36).collect();
+            }
+            ManageAction::SpawnedItems { key, id, scope } if self.on_active_spawned_page() => {
+                let result = if self.owned_inventory.selected_account_scope().as_deref() != Some(scope.as_str()) {
+                    Err("The selected account changed; select the item again".to_string())
+                } else { match key.as_str() {
+                    "retry" => id.as_deref().ok_or_else(|| "No spawned item selected".to_string())
+                        .and_then(|id| self.spoofer_mgr.retry_native_item(&scope, id)),
+                    "remove" => id.as_deref().ok_or_else(|| "No spawned item selected".to_string())
+                        .and_then(|id| self.spoofer_mgr.remove_spawned_account(&scope, Some(id))),
+                    "remove-all" => self.spoofer_mgr.remove_spawned_account(&scope, None),
+                    "cancel" => self.spoofer_mgr.cancel_item_clear(),
+                    "finish" => self.spoofer_mgr.finish_item_clear().map(|_| ()),
+                    _ => return,
+                }};
+                let result = result.and_then(|_| {
+                    if matches!(key.as_str(), "remove" | "remove-all") {
+                        self.spoofer_mgr.finish_item_clear().map(|_| ())
+                    } else { Ok(()) }
+                });
+                self.spawned_items_error = result.err();
+                if let Some(error) = &self.spawned_items_error {
+                    self.console.write(format!("[Items] {error}"));
+                }
+            }
             ManageAction::UpkHistory { key, index, value } if self.on_active_history_page() => {
                 let cooked = self.swapper_cooked_path();
                 self.upk_history.web_action(&cooked, &key, index, value, ctx);
@@ -1395,7 +1525,7 @@ impl HebnixApp {
             ManageAction::BallAppearance { key, value } if self.tab == Tab::Patcher && self.items_mode == super::ItemsMode::BallAppearance => {
                 if let Some(action) = self.colours.web_ball_action(&key, &value) { self.web_colour_action(action, ctx); }
             }
-            ManageAction::LiveCosmetics { settings } if self.on_live_colours_page() => {
+            ManageAction::LiveCosmetics { settings } if self.on_live_colours_page() && self.config.settings.live_cosmetics_enabled => {
                 let cooked = self.swapper_cooked_path();
                 if let Err(error) = crate::patcher::live_cosmetics::update(&cooked, settings) {
                     self.console.write(format!("[Live Cosmetics] {error}"));
@@ -1468,8 +1598,8 @@ impl HebnixApp {
                 self.web_files_action(&key, value);
             }
             ManageAction::Appearance { key, value }
-                if self.tab == Tab::Settings
-                    && self.hebnix_settings_tab == HebnixSettingsTab::Interface =>
+                if (self.tab == Tab::Settings && self.hebnix_settings_tab == HebnixSettingsTab::Interface)
+                    || (self.tab == Tab::Home && matches!(key.as_str(), "live_cosmetics" | "remove_on_close" | "feature_profile" | "feature_workshop" | "feature_replays" | "feature_ranks")) =>
             {
                 self.web_appearance_action(&key, value, ctx);
             }
@@ -1686,6 +1816,7 @@ impl HebnixApp {
                 if commit {
                     self.remember_username_spoof();
                     self.save_config();
+                    self.sync_live_player_name();
                 }
             }
             ManageAction::PlayerNameEnabled { enabled }
@@ -1697,6 +1828,7 @@ impl HebnixApp {
                 }
                 self.save_config();
                 self.evaluate_proxies();
+                self.sync_live_player_name();
             }
             ManageAction::FriendNamesEnabled { enabled }
                 if self.tab == Tab::Spoofer && self.spoofer_subtab == SpooferSubTab::Friends =>
@@ -2131,6 +2263,7 @@ impl HebnixApp {
                 self.spoofer_subtab,
                 SpooferSubTab::Username | SpooferSubTab::Friends | SpooferSubTab::Scoreboard | SpooferSubTab::ProfilePictures
             ),
+            Tab::Settings if self.on_active_spawned_page() => true,
             Tab::Settings => matches!(
                 self.hebnix_settings_tab,
                 HebnixSettingsTab::ActionButton | HebnixSettingsTab::Interface | HebnixSettingsTab::Directories | HebnixSettingsTab::Discord | HebnixSettingsTab::System
@@ -2199,14 +2332,14 @@ impl HebnixApp {
                 "goal-explosion" => Self::egui_goal_explosion(ui, data, &mut actions),
                 "speed-patch" => Self::egui_speed_patch(ui, data, &mut actions),
                 "wheel-alignment" => Self::egui_wheel_alignment(ui, data, &mut actions),
-                "game-colours" => Self::egui_game_colours(ui, data, &mut actions),
+                "game-colours" => Self::egui_live_editor(ui, data, &mut actions),
                 "live-colours" | "live-wheels" | "live-goal-explosion" => {
                     if page == "live-colours" {
-                        // the car palette itself is a Visual Patch, a few clicks away from here
+                        // Stadium and HUD controls live in Visual Patches.
                         // one row: a bare right_to_left layout takes the page's whole height
                         ui.horizontal(|ui| {
                             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                                open_palettes = ui.button("Edit colour palettes")
+                                open_palettes = ui.button("Game colours")
                                     .on_hover_text("Cosmetics > Visual Patches > Game Colours")
                                     .clicked();
                             });
@@ -2214,6 +2347,7 @@ impl HebnixApp {
                     }
                     Self::egui_live_editor(ui, data, &mut actions);
                 }
+                "active-spawned" => Self::egui_active_spawned(ui, data, &mut actions),
                 "studio-active" => Self::egui_studio_active(ui, data, &mut actions),
                 "maintenance" => Self::egui_maintenance(ui, data, &mut actions),
                 "menu-textures" => Self::egui_menu_textures(ui, data, &mut actions),
@@ -3918,16 +4052,21 @@ impl HebnixApp {
         web_card(ui, |ui| {
             if data["themePage"].as_bool().unwrap_or(false) {
                 let legacy = data["legacy"].as_bool().unwrap_or(false);
-                if let Some(wry) = data["wry"].as_bool() {
-                    if let Some(value) = web_toggle(ui, &label("wry"), wry && !legacy, true) {
-                        actions.push(update("wry", json!(value)));
+                let wry = data["wry"].as_bool();
+                let current = if legacy { "legacy" } else if wry == Some(true) { "wry" } else { "modern" };
+                let mut layouts = Vec::new();
+                if wry.is_some() {
+                    layouts.push(("wry".to_owned(), "Wry".to_owned()));
+                }
+                layouts.extend([
+                    ("modern".to_owned(), "Modern".to_owned()),
+                    ("legacy".to_owned(), "Legacy".to_owned()),
+                ]);
+                web_row(ui, "Layout", |ui| {
+                    if let Some(value) = web_select(ui, "appearance_layout", current, &layouts, true) {
+                        actions.push(update("layout", json!(value)));
                     }
-                    ui.label(egui::RichText::new(label("wryHint")).small().weak());
-                }
-                if let Some(value) = web_toggle(ui, &label("legacy"), legacy, true) {
-                    actions.push(update("legacy", json!(value)));
-                }
-                ui.label(egui::RichText::new(label("legacyHint")).small().weak());
+                });
                 if let Some(value) = web_toggle(ui, &label("cat"), data["cat"].as_bool().unwrap_or(false), true) {
                     actions.push(update("cat", json!(value)));
                 }
@@ -4623,8 +4762,7 @@ impl HebnixApp {
                 }
             }),
             _ => {
-                Self::egui_live_colours(ui, &mut settings, &mut changed);
-                // team colours live in the game colours editor too
+                Self::egui_live_colours(ui, &mut settings, &mut changed, page == "game-colours");
                 let team_card = |ui: &mut egui::Ui, settings: &mut Value, changed: &mut bool, key: &str, title: &str| {
                     web_card(ui, |ui| {
                         web_heading(ui, title);
@@ -4648,10 +4786,10 @@ impl HebnixApp {
                     ui.add_space(8.0);
                 };
                 ui.add_space(8.0);
-                if settings["stadium"].is_object() {
+                if page == "game-colours" && settings["stadium"].is_object() {
                     team_card(ui, &mut settings, &mut changed, "stadium", "Stadium colours");
                 }
-                if settings["hud"].is_object() {
+                if page == "game-colours" && settings["hud"].is_object() {
                     team_card(ui, &mut settings, &mut changed, "hud", "HUD colours");
                 }
             }
@@ -4662,9 +4800,9 @@ impl HebnixApp {
         ui.ctx().data_mut(|d| d.insert_temp(id, settings));
     }
 
-    fn egui_live_colours(ui: &mut egui::Ui, settings: &mut Value, changed: &mut bool) {
+    fn egui_live_colours(ui: &mut egui::Ui, settings: &mut Value, changed: &mut bool, game_only: bool) {
         web_card(ui, |ui| {
-            web_heading(ui, "Colours");
+            web_heading(ui, if game_only { "Heatseeker Ball" } else { "Colours" });
             let sections: [(&str, &[(&str, &str)]); 4] = [
                 ("Car Colours", &[("primary", "Primary paint"), ("secondary", "Secondary paint"), ("trim", "Body / trim"), ("decal", "Decal"), ("wheels", "Wheels"), ("topper", "Topper")]),
                 ("Effects", &[("boost", "Boost"), ("trail", "Trail"), ("goal_explosion", "Goal explosion")]),
@@ -4672,13 +4810,15 @@ impl HebnixApp {
                 ("Heatseeker Ball", &[("heatseeker", "Heatseeker ball")]),
             ];
             for (title, entries) in sections {
+                if (title == "Heatseeker Ball") != game_only { continue; }
                 ui.add_space(8.0);
-                web_heading(ui, title);
+                if !game_only { web_heading(ui, title); }
                 for (key, name) in entries {
                     if !settings[*key].is_object() {
                         continue;
                     }
-                    let rainbow = *key != "goal_explosion" && settings[*key]["rainbow"].as_bool().unwrap_or(false);
+                    let disabled_rainbow = matches!(*key, "goal_explosion" | "boost" | "trail");
+                    let rainbow = !disabled_rainbow && settings[*key]["rainbow"].as_bool().unwrap_or(false);
                     ui.horizontal(|ui| {
                         let mut on = settings[*key]["enabled"].as_bool().unwrap_or(false);
                         if ui.checkbox(&mut on, *name).changed() {
@@ -4689,7 +4829,7 @@ impl HebnixApp {
                             settings[*key]["rgb"] = json!(rgb);
                             *changed = true;
                         }
-                        if *key != "goal_explosion" {
+                        if !disabled_rainbow {
                             let mut flag = rainbow;
                             if ui.checkbox(&mut flag, "Rainbow").changed() {
                                 settings[*key]["rainbow"] = json!(flag);
@@ -4703,6 +4843,84 @@ impl HebnixApp {
                 }
             }
         });
+    }
+
+    fn egui_active_spawned(ui: &mut egui::Ui, data: &Value, actions: &mut Vec<Value>) {
+        let items = data["items"].as_array().cloned().unwrap_or_default();
+        let scope = data["scope"].as_str().unwrap_or_default();
+        let closed = data["closed"].as_bool().unwrap_or(false);
+        let clearing = data["clearing"].as_bool().unwrap_or(false);
+        let enabled = closed && !clearing && !scope.is_empty();
+        let confirm_id = egui::Id::new(("spawned-removal-confirm", scope));
+        let mut confirm = ui.ctx().data_mut(|d| d.get_temp::<String>(confirm_id)).unwrap_or_default();
+        let action = |key: &str, id: Option<&str>| json!({"type": "spawned_items", "key": key, "id": id, "scope": scope});
+        crate::i18n::layout::bordered_panel(ui, |ui| {
+            ui.heading("Active spawned items");
+            ui.separator();
+            ui.horizontal(|ui| {
+                ui.label(super::t_n("items-active-changes", items.len() as i64));
+                if ui.add_enabled(enabled && !items.is_empty(), egui::Button::new(if confirm == "all" { "Confirm remove all" } else { "Remove all" })).clicked() {
+                    if confirm == "all" { actions.push(action("remove-all", None)); confirm.clear(); }
+                    else { confirm = "all".into(); }
+                }
+            });
+            if let Some(error) = data["error"].as_str() { ui.colored_label(egui::Color32::LIGHT_RED, error); }
+            if let Some(message) = data["message"].as_str().filter(|text| !text.is_empty()) { ui.weak(message); }
+            if scope.is_empty() { ui.weak("Select an account in the global account picker."); }
+            if !closed { ui.weak("Close Rocket League to remove spawned items."); }
+            if clearing {
+                ui.horizontal(|ui| {
+                    if ui.add_enabled(closed, egui::Button::new("Finish removal")).clicked() { actions.push(action("finish", None)); }
+                    if data["can_cancel"].as_bool().unwrap_or(false) && ui.button("Cancel removal").clicked() { actions.push(action("cancel", None)); }
+                });
+            }
+            if items.is_empty() { ui.weak("No spawned items are active."); }
+            let page_id = egui::Id::new(("spawned-page", scope));
+            let mut page = ui.ctx().data_mut(|d| d.get_temp::<usize>(page_id)).unwrap_or(0);
+            let pages = items.len().div_ceil(12).max(1);
+            page = page.min(pages - 1);
+            let visible: Vec<_> = items.iter().skip(page * 12).take(12).collect();
+            actions.push(json!({"type": "spawned_previews", "ids": visible.iter().map(|item| &item["id"]).collect::<Vec<_>>()}));
+            for row in visible.chunks(4) {
+                ui.columns(4, |columns| {
+                    for (column, item) in row.iter().enumerate() {
+                        let id = item["id"].as_str().unwrap_or_default();
+                        let name = item["label"].as_str().unwrap_or("Spawned item");
+                        let paint = item["paint_label"].as_str().unwrap_or("None");
+                        let detail = format!("{paint} · {}", if confirm == id { "Confirm removal" } else { "Remove" });
+                        let clicked = if let Some(title) = item.get("title") {
+                            let ui = &mut columns[column];
+                            egui::Frame::group(ui.style()).show(ui, |ui| {
+                                let color = super::parse_hex_color(title["color"].as_str().unwrap_or("E8E8E8"));
+                                let glow = title["glow"].as_str().map(super::parse_hex_color).map(|c| egui::Color32::from_rgb(c[0], c[1], c[2]));
+                                super::titles::title_text_single_line(ui, title["text"].as_str().unwrap_or(name), egui::Color32::from_rgb(color[0], color[1], color[2]), glow, 72.0);
+                                ui.add_enabled(enabled, egui::Button::new(if confirm == id { "Confirm removal" } else { "Remove" })).clicked()
+                            }).inner
+                        } else { web_tile(&mut columns[column], name, item["image"].as_str(), &detail, confirm == id, enabled) };
+                        if clicked {
+                            if confirm == id { actions.push(action("remove", Some(id))); confirm.clear(); }
+                            else { confirm = id.into(); }
+                        }
+                        if item["pending"].as_bool().unwrap_or(false) { columns[column].weak("Delivery pending"); }
+                        if let Some(error) = item["delivery_error"].as_str() {
+                            columns[column].colored_label(egui::Color32::LIGHT_RED, error);
+                            if columns[column].add_enabled(data["native"]["ready"].as_bool().unwrap_or(false), egui::Button::new("Retry delivery")).clicked() {
+                                actions.push(action("retry", Some(id)));
+                            }
+                        }
+                    }
+                });
+            }
+            if pages > 1 {
+                ui.horizontal(|ui| {
+                    if ui.add_enabled(page > 0, egui::Button::new("Previous")).clicked() { page -= 1; }
+                    ui.label(format!("{} / {pages}", page + 1));
+                    if ui.add_enabled(page + 1 < pages, egui::Button::new("Next")).clicked() { page += 1; }
+                });
+            }
+            ui.ctx().data_mut(|d| d.insert_temp(page_id, page));
+        });
+        ui.ctx().data_mut(|d| d.insert_temp(confirm_id, confirm));
     }
 
     fn egui_studio_active(ui: &mut egui::Ui, data: &Value, actions: &mut Vec<Value>) {

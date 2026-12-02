@@ -2973,7 +2973,7 @@ dependencies = [
 
 [[package]]
 name = "hebnix-app"
-version = "2.4.0"
+version = "2.4.3"
 dependencies = [
  "ab_glyph",
  "aes 0.8.4",
@@ -3059,7 +3059,7 @@ dependencies = [
 
 [[package]]
 name = "hebnix-sdk"
-version = "2.4.0"
+version = "2.4.3"
 dependencies = [
  "aes 0.8.4",
  "base64 0.21.7",

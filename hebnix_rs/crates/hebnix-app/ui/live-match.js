@@ -39,13 +39,48 @@ function teamCard(team, columns) {
 }
 
 const runDashboardAction = action => window.ipc.postMessage(JSON.stringify({type: "header", action: {type: "run", action}}));
+const featureAction = (key, value) => window.ipc.postMessage(JSON.stringify({type: "manage", action: {type: "appearance", key, value}}));
+field("remove-on-close").onchange = event => featureAction("remove_on_close", event.target.checked);
 let dashboardRunning = false;
 field("dashboard-start").addEventListener("click", () => runDashboardAction(dashboardRunning ? "close_rocket_league" : "start_rocket_league"));
+field("dashboard-without-eac").addEventListener("change", event => window.ipc.postMessage(JSON.stringify({type:"header", action:{type:"launch_without_eac", enabled:event.target.checked}})));
 window.showLiveMatch = (state) => {
   document.querySelector(".live-summary").hidden = !state.dashboard;
   document.querySelector(".live-columns").hidden = !!state.dashboard;
   field("dashboard-actions").hidden = !state.dashboard;
+  field("installed-features").hidden = !state.dashboard;
+  field("remove-on-close").checked = state.remove_on_close;
+  field("features-notice").hidden = !state.running;
+  const features = field("feature-rows");
+  const signature = JSON.stringify([state.features, state.running, state.features_busy, state.live_cosmetics]);
+  if (features.dataset.signature !== signature) {
+    features.dataset.signature = signature;
+    features.replaceChildren(...(state.features || []).map(feature => {
+      const row = node("div", "feature-row");
+      const info = node("div", "feature-info");
+      info.append(node("strong", "feature-name", feature.name), node("p", "feature-description", feature.description));
+      const actions = node("div", "feature-actions");
+      const live = feature.key === "live_cosmetics";
+      const status = live ? state.live_cosmetics.label : feature.enabled ? "Installed" : "Not installed";
+      actions.append(node("span", "feature-status " + (feature.enabled ? "is-installed" : ""), status));
+      const button = node("button", "btn btn-sm " + (feature.enabled ? "btn-outline-danger" : "btn-primary"), feature.enabled ? "Uninstall" : "Install");
+      button.disabled = state.running || state.features_busy;
+      button.onclick = () => { button.disabled = true; featureAction(feature.key, !feature.enabled); };
+      actions.append(button);
+      const progressSlot = node("div", "feature-progress-slot");
+      if (live && state.live_cosmetics.installing) {
+        const progress = node("progress", "feature-progress");
+        progress.max = 100; progress.value = state.live_cosmetics.progress || 0;
+        progress.setAttribute("aria-label", "Live Cosmetics installation");
+        progressSlot.append(progress, node("span", "feature-progress-label", progress.value + "%"));
+      }
+      row.append(info, progressSlot, actions);
+      if (live && state.live_cosmetics.detail?.startsWith("Error:")) row.append(node("p", "feature-error", state.live_cosmetics.detail));
+      return row;
+    }));
+  }
   dashboardRunning = state.running;
+  field("dashboard-without-eac").checked = !!state.without_eac;
   const launch = field("dashboard-start");
   launch.replaceChildren(document.createTextNode(state.running ? "Stop Rocket League" : "Start Rocket League"));
   const symbol = document.createElementNS("http://www.w3.org/2000/svg", "svg");
@@ -61,23 +96,6 @@ window.showLiveMatch = (state) => {
   field("running").classList.toggle("text-success", state.running);
   field("connection").textContent = state.connection_label;
   field("connection").classList.toggle("text-success", state.connected);
-  const cosmetics = field("live-cosmetics");
-  cosmetics.textContent = state.live_cosmetics.label;
-  cosmetics.className = "text-" + state.live_cosmetics.colour;
-  cosmetics.title = state.live_cosmetics.detail;
-  const installing = !!state.live_cosmetics.installing;
-  cosmetics.setAttribute("aria-busy", String(installing));
-  const progress = field("live-cosmetics-progress");
-  progress.hidden = !state.dashboard || !installing;
-  progress.title = state.live_cosmetics.detail;
-  let error = field("live-cosmetics-error");
-  if (!error) {
-    error = node("small", "text-danger text-break");
-    error.id = "live-cosmetics-error";
-    cosmetics.parentElement.append(error);
-  }
-  error.hidden = state.live_cosmetics.label !== "Error";
-  error.textContent = error.hidden ? "" : state.live_cosmetics.detail.replace(/^Error:\s*/i, "");
   const game = state.game;
   field("match-heading").hidden = !game;
   field("match-clock").hidden = !game;

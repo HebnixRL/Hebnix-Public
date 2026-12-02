@@ -483,6 +483,7 @@ pub(crate) fn prepare_live(raw: RawPackage) -> Result<(RawPackage, Vec<(String, 
         let result = SPECS.iter().map(|(path, memory, storage, _)| {
             let before = bytes(&p, path)?.1.to_vec();
             let after = payload(&p, path, &before, *memory, *storage, 3)?;
+            let after = if *path == TITLE { crate::patcher::live_cosmetics::local_title_payload(&p.inner, &after)? } else { after };
             Ok((path.to_string(), before, after))
         }).collect::<Result<Vec<_>, String>>();
         live.set(false);
@@ -496,6 +497,23 @@ pub(crate) fn prepare_live(raw: RawPackage) -> Result<(RawPackage, Vec<(String, 
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    #[ignore = "requires HEBNIX_SCOREBOARD_TEST_PACKAGE; generates hooks without changing the game"]
+    fn native_title_delivery_scoreboard_uses_equipped_profile_title_for_owning_row() {
+        let source = std::env::var("HEBNIX_SCOREBOARD_TEST_PACKAGE").unwrap();
+        let raw = RawPackage::load(Path::new(&source)).unwrap();
+        let (package, functions, _) = prepare_live(raw).unwrap();
+        let (_, before, after) = functions.iter().find(|(path, _, _)| path == TITLE).unwrap();
+        assert_ne!(before, after);
+        for path in ["GFxData_PRI_TA.bLocalPlayer", "LocalPlayer_TA.Profile", "Profile_TA.SaveObjectProvider", "ProfileLoadoutSave_TA.PlayerTitle", "GFxData_PRI_TA.SetPlayerTitle.TitleId"] {
+            let index = package.find_object(path).unwrap();
+            assert!(after.windows(4).any(|bytes| bytes == index.to_le_bytes()), "Missing title operand: {path}");
+        }
+        // This is a presentation fallback: the hook must not invoke a setter on the replicated PRI.
+        let setter = package.find_object("PRI_TA.SetTitle").unwrap();
+        assert!(!after.windows(5).any(|bytes| bytes[0] == 0x1c && bytes[1..] == setter.to_le_bytes()));
+    }
+
     #[test]
     #[ignore = "requires the installed Rocket League package"]
     fn scoreboard_round_trip() {

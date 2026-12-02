@@ -385,11 +385,29 @@ impl Document {
             }
             replace_field(&mut self.root, f, &payload);
         }
+        // Keep an existing unaffected choice for each equipped slot when one
+        // exists in another saved preset. Otherwise use the stock body/empty slot.
+        let mut replacements = BTreeMap::new();
+        for object in self.objects.iter().filter(|object| object.kind == "TAGame.Loadout_TA") {
+            let (props, _) = fields(&object.bytes)?;
+            if !props.iter().any(|p| p.name == "OnlineProducts128") { continue; }
+            let ids = field(&props, "OnlineProducts128", "ArrayProperty")?;
+            let products = field(&props, "Products", "ArrayProperty")?;
+            let entries = id_array(&object.bytes[ids.payload.clone()])?;
+            let product_ids = int_array(&object.bytes[products.payload.clone()])?;
+            if entries.len() != product_ids.len() { return Err("loadout product/instance length mismatch".into()); }
+            for (slot, ((id, _), product)) in entries.into_iter().zip(product_ids).enumerate() {
+                if product > 0 && !targets.contains(&id) {
+                    replacements.entry(slot).or_insert((product, id));
+                }
+            }
+        }
         for o in &mut self.objects {
             match o.kind.as_str() {
                 "TAGame.ProductsSave_TA" => {
                     report.inventory_memberships +=
                         filter_ids(&mut o.bytes, "OnlineProductInstanceIDs128", targets)?;
+                    report.auxiliary_references += filter_ids(&mut o.bytes, "NewProductIDs128", targets)?;
                     let (props, _) = fields(&o.bytes)?;
                     if props.iter().any(|p| p.name == "LastUnlockDisplayId128") {
                         let f = field(&props, "LastUnlockDisplayId128", "StructProperty")?;
@@ -422,12 +440,23 @@ impl Document {
                         if !targets.contains(&id) {
                             continue;
                         }
-                        zero_instance(
-                            &mut o.bytes
-                                [ids.payload.start + span.start..ids.payload.start + span.end],
-                        )?;
+                        let (product, replacement) = replacements.get(&slot).cloned().unwrap_or_else(|| {
+                            let product = if slot == 0 { 23 } else { 0 };
+                            (product, format!("{:032x}", product))
+                        });
+                        let destination = &mut o.bytes[ids.payload.start + span.start..ids.payload.start + span.end];
+                        let (props, _) = fields(destination)?;
+                        for property in props {
+                            let hex = match property.name.as_str() {
+                                "UpperBits" => &replacement[..16],
+                                "LowerBits" => &replacement[16..],
+                                _ => return Err("unknown instance ID field".into()),
+                            };
+                            let value = u64::from_str_radix(hex, 16).map_err(|_| "invalid replacement instance")?;
+                            destination[property.payload].copy_from_slice(&value.to_le_bytes());
+                        }
                         let at = products.payload.start + 4 + slot * 4;
-                        o.bytes[at..at + 4].fill(0);
+                        o.bytes[at..at + 4].copy_from_slice(&product.to_le_bytes());
                         report.equipped_slots += 1;
                     }
                 }
@@ -466,4 +495,5 @@ pub fn plan_cleanup(raw: &[u8], targets: &BTreeSet<String>) -> Result<CleanupPla
     }
     Ok(CleanupPlan { bytes, report })
 }
+
 

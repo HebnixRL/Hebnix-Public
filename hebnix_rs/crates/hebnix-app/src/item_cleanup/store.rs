@@ -22,6 +22,9 @@ pub struct ItemStore {
     pub schema_version: u32,
     pub generation: u64,
     pub pending_clear: bool,
+    /// None removes all tracked items; Some removes only these instance IDs.
+    #[serde(default)]
+    pub pending_instances: Option<BTreeSet<String>>,
     #[serde(default)]
     pub clear_committed: bool,
     pub active: BTreeMap<String, SyntheticItem>,
@@ -34,6 +37,7 @@ impl Default for ItemStore {
             schema_version: SCHEMA,
             generation: 0,
             pending_clear: false,
+            pending_instances: None,
             clear_committed: false,
             active: BTreeMap::new(),
             tombstones: BTreeSet::new(),
@@ -55,9 +59,13 @@ fn validate(store: &mut ItemStore) -> Result<(), String> {
         return Err("Unsupported item store schema".into());
     }
     if store.clear_committed
-        && (!store.pending_clear || !store.active.is_empty() || !store.legacy_ids.is_empty())
+        && (!store.pending_clear || store.active.keys().chain(store.legacy_ids.iter()).any(|id|
+            store.pending_instances.as_ref().is_none_or(|selected| selected.contains(id))))
     {
         return Err("Inconsistent committed-clear state; restoration blocked".into());
+    }
+    if store.pending_instances.as_ref().is_some_and(|ids| ids.is_empty() || ids.iter().any(|id| !valid_id(id))) {
+        return Err("Invalid pending item removal; restoration blocked".into());
     }
     // Canonicalize cleanup metadata; never reconstruct products from it.
     store.tombstones = store
@@ -134,7 +142,7 @@ pub(super) fn atomic_save(path: &Path, value: &ItemStore) -> Result<(), String> 
         replace(&temporary, path)
     })();
     let _ = std::fs::remove_file(temporary);
-    result
+    result.map_err(|error: String| format!("Cannot save spawned-item registry {}: {error}", path.display()))
 }
 
 #[cfg(windows)]

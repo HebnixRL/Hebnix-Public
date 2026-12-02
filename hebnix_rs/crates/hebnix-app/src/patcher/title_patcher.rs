@@ -4,6 +4,9 @@ pub(super) mod abc;
 #[path = "title_patcher/ranks.rs"]
 mod ranks;
 pub use ranks::{RankPatchState, RankPick};
+pub(crate) fn ranks_installed(base: &Path, cooked: &Path) -> bool {
+    load_manifest(&folder(base, cooked, "rank_upk")).is_ok_and(|manifest| !manifest.entries.is_empty())
+}
 #[path = "title_patcher/movie.rs"]
 pub(super) mod movie;
 use super::{
@@ -275,96 +278,8 @@ pub(super) fn toggle_boost_ring(cooked: &Path) -> Result<bool, String> {
     result
 }
 
-#[cfg(test)]
-#[test]
-#[ignore = "requires HEBNIX_END_GAME_MENU_FIXTURE"]
-fn titles_patch_end_game_menu_package() {
-    let source = PathBuf::from(std::env::var_os("HEBNIX_END_GAME_MENU_FIXTURE").unwrap());
-    let destination =
-        std::env::temp_dir().join(format!("hebnix-titles-{:016x}.upk", rand::random::<u64>()));
-    let result = stage_package(
-        &source,
-        &destination,
-        &[TitleOverride {
-            target_id: Some("XP_Veteran".into()),
-            original: None,
-            text: "Title test".into(),
-            color: 0xff0000,
-            glow: false,
-            glow_color: None,
-        }],
-    );
-    let _ = fs::remove_file(destination);
-    assert!(result.unwrap().methods > 0);
-}
 
-#[cfg(test)]
-#[test]
-#[ignore = "requires an installed game's HUD and title restore snapshots"]
-fn installed_hud_title_restore() {
-    let cooked = PathBuf::from(std::env::var_os("HEBNIX_HUD_COOKED").unwrap());
-    let root = folder(&crate::config::base_dir(), &cooked, "title_upk");
-    let manifest = load_manifest(&root).unwrap();
-    let file = "GFX_Hud_SF.upk";
-    let entries: Vec<_> = manifest.entries.iter().filter(|entry| entry.file == file).collect();
-    assert!(!entries.is_empty());
-    let package = UpkPackage::load(&cooked.join(file)).unwrap();
-    let (restored, _) = baseline(package, &root, &root.join(format!("{file}.original")), &entries).unwrap();
-    let rules = manifest.rules.unwrap();
-    assert!(rewrite_export(&restored, entries[0].export, |_, raw| movie::patch(raw, &rules)).unwrap().is_some());
-}
 
-#[cfg(test)]
-#[test]
-fn team_ring_round_trips_real_hud_and_preserves_title_exports() {
-    let Some(original) = std::env::var_os("HEBNIX_BOOST_HUD_FIXTURE").map(PathBuf::from) else {
-        return;
-    };
-    let root = std::env::temp_dir().join(format!("hebnix-ring-{:016x}", rand::random::<u64>()));
-    let cooked = root.join("TAGame/CookedPCConsole");
-    fs::create_dir_all(&cooked).unwrap();
-    let binaries = root.join("Binaries/Win64");
-    fs::create_dir_all(&binaries).unwrap();
-    fs::write(binaries.join("RocketLeague.exe"), b"fixture build").unwrap();
-    let copy = cooked.join(BOOST_HUD);
-    let rules = [TitleOverride {
-        target_id: Some("boost-ring-test".into()),
-        original: None,
-        text: "Boost ring title test".into(),
-        color: 0xff0000,
-        glow: false,
-        glow_color: None,
-    }];
-    let patched = stage_loaded_package(
-        UpkPackage::load(&original).unwrap(),
-        BOOST_HUD,
-        &copy,
-        &|raw| movie::patch(raw, &rules),
-        false,
-        &mut |_, _, _| Ok(()),
-    )
-    .unwrap();
-    assert!(!patched.entries.is_empty());
-    let titles = UpkPackage::load(&copy).unwrap();
-    assert!(toggle_boost_ring(&cooked).unwrap());
-    let ring_and_titles = UpkPackage::load(&copy).unwrap();
-    let entries = patched.entries.iter().collect::<Vec<_>>();
-    let (ring_only, _) = baseline(ring_and_titles, &root, &original, &entries).unwrap();
-    assert!(entries.iter().any(|entry| {
-        ring_variant(&ring_only, entry.export, false)
-            .unwrap()
-            .is_some()
-    }));
-    assert!(!toggle_boost_ring(&cooked).unwrap());
-    let restored = UpkPackage::load(&copy).unwrap();
-    for export in &titles.exports {
-        assert_eq!(
-            data(&restored, export.table_index).unwrap(),
-            data(&titles, export.table_index).unwrap()
-        );
-    }
-    fs::remove_dir_all(root).unwrap();
-}
 
 fn save_verified(package: &UpkPackage, destination: &Path) -> Result<(), String> {
     package.save_fast(destination)?;

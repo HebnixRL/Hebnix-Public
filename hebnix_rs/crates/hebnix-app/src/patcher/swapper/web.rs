@@ -22,6 +22,33 @@ pub(crate) fn web_category(index: usize) -> Option<SwapCategory> {
 }
 
 impl SwapperState {
+    pub(crate) fn take_spawn_request(&mut self) -> Option<(SwapCategory, String)> { self.spawn_request.take() }
+
+    pub(crate) fn spawn_item_details(&self, category: SwapCategory, source: &str) -> Option<(String, bool)> {
+        let item = self.catalogs.get(&category)?.iter().find(|item| item_identity(item) == source)?;
+        Some((item_label(category, item), item.paintable))
+    }
+    pub(crate) fn web_spawned_preview(&mut self, ctx: &eframe::egui::Context, cooked: &Path, product: i64) -> Option<String> {
+        let category = self.catalogs.iter().find(|(_, items)| items.iter().any(|item| item.product_id == Some(product)))
+            .map(|(category, _)| *category)?;
+        self.web_loadout_preview(ctx, category, cooked, product)
+    }
+
+    /// Resolve the browser identity server-side; the UI cannot invent product IDs.
+    pub(crate) fn web_spawn_selection(&self, category: SwapCategory, source: &str, paint: usize) -> Result<(i32, u8, String), String> {
+        let item = self.catalogs.get(&category).and_then(|items| items.iter().find(|item| item_identity(item) == source))
+            .ok_or("The selected item is no longer in the catalogue")?;
+        let product = item.product_id.and_then(|id| i32::try_from(id).ok()).filter(|id| *id > 0)
+            .ok_or("This item has no inventory product ID")?;
+        // UI index 1 is Custom and is never a valid inventory attribute.
+        let paint = match paint {
+            0 => 0,
+            index if SwapPaint::SPAWN_ORDER.contains(&index) => (index - 1) as u8,
+            _ => return Err("Unsupported inventory paint".into()),
+        };
+        if paint != 0 && !item.paintable { return Err("This product does not support painted inventory variants".into()); }
+        Ok((product, paint, item_label(category, item)))
+    }
     pub(crate) fn web_recolour_category(&mut self, next: Option<usize>) -> SwapCategory {
         if let Some(category) = next.and_then(web_category).filter(|category| category.supports_recolour()) {
             if self.recolour_category != category {
@@ -162,6 +189,7 @@ impl SwapperState {
                 json!({
                 "id": id,
                 "product": item.product_id,
+                "paintable": item.paintable,
                 "universal": item.car_name.as_deref().is_some_and(is_universal_car),
                 "label": item_label(category, item),
                 "package": item.upk,

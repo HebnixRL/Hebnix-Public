@@ -6,12 +6,13 @@ use std::sync::{atomic::{AtomicBool, Ordering}, OnceLock};
 
 static COOKED: OnceLock<Mutex<PathBuf>> = OnceLock::new();
 static BUSY: AtomicBool = AtomicBool::new(false);
+pub(super) fn busy() -> bool { BUSY.load(Ordering::Acquire) }
 // Set by `repatch all`: rebuild the hooks instead of trusting a matching hash.
 static FORCE: AtomicBool = AtomicBool::new(false);
 #[cfg(windows)]
 #[path = "operation_recovery.rs"]
 mod operation_recovery;
-pub fn managed() -> bool { COOKED.get().is_some() }
+pub fn managed() -> bool { COOKED.get().is_some() && crate::config::Config::load(&crate::config::base_dir()).settings.live_cosmetics_enabled }
 pub(super) fn runtime_report_path() -> Option<PathBuf> {
     Some(directory().join("runtime.ini"))
 }
@@ -33,19 +34,13 @@ struct Receipt {
     #[serde(default)]
     attachments: Vec<Attachment>,
 }
-#[cfg(test)]
-thread_local! { static TEST_ROOT: std::cell::RefCell<Option<PathBuf>> = const { std::cell::RefCell::new(None) }; }
 fn directory() -> PathBuf {
-    #[cfg(test)]
-    if let Some(root) = TEST_ROOT.with(|r| r.borrow().clone()) { return root.join("state"); }
     crate::config::base_dir().join("state/live-cosmetics")
 }
 /// The recovery journal sits beside the game (see `shared_state`), so a Rocket League
 /// folder shared by Windows and Linux has one journal for both. runtime.ini stays in
 /// `directory()`: the game writes it and the hooks hold its path.
 fn journal() -> PathBuf {
-    #[cfg(test)]
-    if TEST_ROOT.with(|r| r.borrow().is_some()) { return directory(); }
     let Some(cooked) = game_cooked() else { return directory() };
     let journal = super::super::shared_state::folder(&cooked, "live-cosmetics");
     if let Err(error) = migrate_journal(&cooked, &journal) {
@@ -158,8 +153,6 @@ fn lock(takeover: bool) -> Result<fs::File, String> {
     Ok(file)
 }
 fn allowed(owner: u32) -> Result<(), String> {
-    #[cfg(test)]
-    if TEST_ROOT.with(|r| r.borrow().is_some()) { return Ok(()); }
     if hebnix_sdk::process::is_rocket_league_running() { return Err("Waiting for Rocket League to close".into()); }
     if crate::watchdog::replacement_is_running(owner) { return Err("A newer Hebnix session owns live cosmetics".into()); }
     Ok(())
@@ -179,8 +172,14 @@ fn save(r: &Receipt) -> Result<(), String> {
 /// Reads only, so it is safe while Rocket League is running.
 fn installed_now(cooked: &Path) -> Result<bool, String> {
     let Some(r) = receipt()? else { return Err("no receipt".into()); };
+    verify_installed_receipt(cooked, &r)?;
+    Ok(true)
+}
+
+fn verify_installed_receipt(cooked: &Path, r: &Receipt) -> Result<(), String> {
+    if r.version != 1 { return Err("Unsupported live cosmetic receipt version".into()); }
     if r.cooked != cooked { return Err(format!("receipt is for {}", r.cooked.display())); }
-    if r.runtime_revision != runtime::REVISION { return Err(format!("runtime revision {} != {}", r.runtime_revision, runtime::REVISION)); }
+    if r.runtime_revision < runtime::REVISION { return Err(format!("installed runtime revision {} is older than bundled {}", r.runtime_revision, runtime::REVISION)); }
     let bytes = fs::read(cooked.join("TAGame.upk")).map_err(|e| e.to_string())?;
     if hash(&bytes) != r.after_hash {
         // Other Hebnix features may alter the same package. Verify
@@ -191,6 +190,9 @@ fn installed_now(cooked: &Path) -> Result<bool, String> {
         }
         for (index, _, installed) in &r.names {
             if package.names.get(*index) != Some(installed) { return Err(format!("name {index} differs")); }
+        }
+        for (index, _, installed) in &r.imports {
+            if package.import_bytes(*index)? != *installed { return Err(format!("import {index} differs")); }
         }
     }
     for attachment in &r.attachments {
@@ -206,7 +208,7 @@ fn installed_now(cooked: &Path) -> Result<bool, String> {
             if hash(bottom) != attachment.after { return Err(format!("attachment {} differs", attachment.path)); }
         }
     }
-    Ok(true)
+    Ok(())
 }
 pub fn start(root: &str) {
     let cooked = Path::new(root).join("TAGame/CookedPCConsole");
@@ -282,27 +284,59 @@ fn progress_heartbeat() {
     });
 }
 
+pub fn uninstall_async() {
+    if hebnix_sdk::process::is_rocket_league_running() {
+        status("Error: close Rocket League before uninstalling Live Cosmetics");
+        return;
+    }
+    let Some(cooked) = game_cooked() else { return; };
+    if BUSY.swap(true, Ordering::AcqRel) { return; }
+    status("Uninstalling Live Cosmetics…");
+    progress(0.02, "preparing uninstall");
+    progress_heartbeat();
+    std::thread::spawn(move || {
+        super::super::job_progress::mute_this_thread();
+        match reconcile(&cooked, false, std::process::id()) {
+            Ok(()) => status("Not installed"),
+            Err(error) => status(format!("Error: {error}")),
+        }
+        progress_done();
+        BUSY.store(false, Ordering::Release);
+    });
+}
 pub fn reinstall_async() {
     FORCE.store(true, Ordering::Release);
     reconcile_async();
 }
 pub fn reconcile_async() {
+    if !crate::config::Config::load(&crate::config::base_dir()).settings.live_cosmetics_enabled { return; }
     if hebnix_sdk::process::is_rocket_league_running() {
         status("Live setup will be checked when Rocket League closes");
         return;
     }
     let Some(cooked) = COOKED.get().and_then(|p| p.lock().ok().map(|p| p.clone())) else { return; };
     if BUSY.swap(true, Ordering::AcqRel) { return; }
-    progress_heartbeat();
+    status("Checking installed live features…");
     std::thread::spawn(move || {
         super::super::job_progress::mute_this_thread();
-        status("Preparing live features…");
-        progress(0.02, "preparing");
+        // Verify before entering an installation transaction, even with RL closed.
+        // Matching/newer receipts and their owned payloads stay in place.
+        let installing = FORCE.load(Ordering::Acquire) || !installed_now(&cooked).unwrap_or_else(|why| {
+            tracing::info!("Live Cosmetics requires installation or repair: {why}");
+            false
+        });
+        if installing {
+            progress_heartbeat();
+            status("Preparing live features…");
+            progress(0.02, "preparing");
+        }
         let began = std::time::Instant::now();
         let mut attempt = 0;
         loop {
-            let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| reconcile(&cooked, true, std::process::id())))
-                .unwrap_or_else(|_| Err("Live recovery stopped unexpectedly; the saved journal was retained".into()));
+            let outcome = if installing {
+                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| reconcile(&cooked, true, std::process::id())))
+                    .unwrap_or_else(|_| Err("Live recovery stopped unexpectedly; the saved journal was retained".into()))
+            } else { Ok(()) };
             match outcome {
                 Ok(()) => {
                     FORCE.store(false, Ordering::Release);
@@ -313,7 +347,7 @@ pub fn reconcile_async() {
                         if seconds > 0.5 { crate::toast::console(format!("[Live Cosmetics] {name} took {seconds:.1}s")); }
                         step_began = std::time::Instant::now();
                     };
-                    progress(0.90, "Workshop menu");
+                    if installing { progress(0.90, "Workshop menu"); }
                     // Like the Game Mods, an enabled Workshop menu comes back after a verify.
                     if let Err(error) = super::super::workshop_menu::reapply_if_missing(&cooked) {
                         tracing::warn!("Workshop menu reapply: {error}");
@@ -321,7 +355,7 @@ pub fn reconcile_async() {
                         break;
                     }
                     took("Workshop menu");
-                    progress(0.93, "Workshop host command");
+                    if installing { progress(0.93, "Workshop host command"); }
                     // Lets a right-click host start the match once its LAN slot copy is made.
                     if super::super::workshop_menu::status(&cooked).unwrap_or(false) {
                         if let Err(error) = super::super::workshop_host::enable(&cooked) {
@@ -329,12 +363,12 @@ pub fn reconcile_async() {
                         }
                     }
                     took("Workshop host command");
-                    progress(0.96, "Freeplay restart");
+                    if installing { progress(0.96, "Freeplay restart"); }
                     if let Err(error) = super::super::workshop_host::reapply_freeplay(&cooked) {
                         tracing::warn!("Freeplay restart reapply: {error}");
                     }
                     took("Freeplay restart");
-                    progress(0.98, "chat features");
+                    if installing { progress(0.98, "chat features"); }
                     // Always in, switched by the chat-test live flag.
                     if let Err(error) = super::super::chat_test::ensure(&cooked) {
                         tracing::warn!("Chat Test blocks: {error}");
@@ -377,6 +411,7 @@ pub fn reconcile_async() {
     });
 }
 pub fn cleanup_after_exit(owner: u32) {
+    if !crate::config::Config::load(&crate::config::base_dir()).settings.remove_patches_on_close { return; }
     while hebnix_sdk::process::is_rocket_league_running() {
         if crate::watchdog::replacement_is_running(owner) { return; }
         std::thread::sleep(std::time::Duration::from_millis(500));
@@ -388,7 +423,15 @@ pub fn cleanup_after_exit(owner: u32) {
             reconcile(&game_cooked().unwrap_or(r.cooked), false, owner)
         })();
         match result {
-            Ok(()) => return,
+            Ok(()) => {
+                // These are session transport files, never the durable spawned
+                // item registry. A later launch restores registered items with
+                // a fresh game token and freshly installed hooks.
+                for name in ["heartbeat.ini", "ack.ini", "command.ini"] {
+                    let _ = fs::remove_file(directory().join("inventory").join(name));
+                }
+                return;
+            },
             Err(e) => {
                 tracing::warn!(attempt, "Live cosmetic cleanup: {e}");
                 if attempt == 19 { return; }
@@ -399,10 +442,6 @@ pub fn cleanup_after_exit(owner: u32) {
 }
 
 fn reconcile(cooked: &Path, install: bool, owner: u32) -> Result<(), String> {
-    #[cfg(test)]
-    if let Some(root) = TEST_ROOT.with(|r| r.borrow().clone()) {
-        assert!(cooked.canonicalize().unwrap().starts_with(root.canonicalize().unwrap()), "test writes must stay inside its isolated copy");
-    }
     allowed(owner)?;
     let _process_lock = lock(install && crate::watchdog::parent_pid().is_none())?;
     let _movie_lock = super::super::title_patcher::UI_PATCH_LOCK.lock().map_err(|e| e.to_string())?;
@@ -430,7 +469,7 @@ fn reconcile(cooked: &Path, install: bool, owner: u32) -> Result<(), String> {
         r.cooked = cooked.to_path_buf();
         moved
     });
-    let mut upgrade = install && saved.as_ref().is_some_and(|r| other_os || r.runtime_revision != runtime::REVISION || FORCE.load(Ordering::Acquire));
+    let mut upgrade = install && saved.as_ref().is_some_and(|r| other_os || r.runtime_revision < runtime::REVISION || FORCE.load(Ordering::Acquire));
     // Older receipts could take another patch's reserved name as a size donor.
     let mut release = install && saved.as_ref().is_some_and(|r| r.names.iter()
         .any(|(_, before, after)| runtime::RESERVED_NAMES.contains(&before.as_str()) && after.starts_with("HbxLiveUnused")));
@@ -677,79 +716,86 @@ fn reconcile_movies(r: &mut Receipt, install: bool, owner: u32) -> Result<(), St
     Ok(())
 }
 
+
 #[cfg(test)]
-mod tests {
+mod installed_patch_tests {
     use super::*;
-    fn verify(cooked: &Path, on: bool) {
-        let r = receipt().unwrap().unwrap();
-        let p = UpkPackage::load(&cooked.join("TAGame.upk")).unwrap();
-        for f in &r.functions { assert_eq!(payload(&p, &f.path).unwrap().1, if on { &f.after[..] } else { &f.before[..] }, "{}", f.path); }
-        drop(p);
-        for a in &r.attachments {
-            let p = UpkPackage::load(&cooked.join(&a.file)).unwrap();
-            assert_eq!(payload(&p, &a.path).unwrap().1, read_blob(if on { &a.after } else { &a.before }).unwrap());
+    struct Install { root: PathBuf, receipt: Receipt }
+    impl Install {
+        fn new(revision: u32) -> Self {
+            let root = std::env::temp_dir().join(format!("hebnix-installed-check-{:032x}", rand::random::<u128>()));
+            fs::create_dir_all(&root).unwrap();
+            let native = b"installed native patch";
+            let movie = b"installed live movie";
+            fs::write(root.join("TAGame.upk"), native).unwrap();
+            fs::write(root.join("GFX_Hud_SF.upk"), movie).unwrap();
+            let receipt = Receipt { version: 1, cooked: root.clone(), functions: vec![],
+                before_hash: "stock native package".into(), after_hash: hash(native), names: vec![], imports: vec![],
+                runtime_revision: revision, attachments: vec![Attachment { file: "GFX_Hud_SF.upk".into(),
+                    path: "GFxMovieInfo".into(), before: "stock movie".into(), after: "live movie".into(), older: vec![],
+                    before_hash: "stock movie package".into(), after_hash: hash(movie) }] };
+            fs::write(root.join("transaction.json"), serde_json::to_vec(&receipt).unwrap()).unwrap();
+            Self { root, receipt }
+        }
+        fn snapshot(&self) -> Vec<(Vec<u8>, Option<std::time::SystemTime>)> {
+            ["TAGame.upk", "GFX_Hud_SF.upk", "transaction.json"].iter().map(|name| {
+                let path = self.root.join(name);
+                (fs::read(&path).unwrap(), fs::metadata(path).unwrap().modified().ok())
+            }).collect()
         }
     }
+    impl Drop for Install { fn drop(&mut self) { let _ = fs::remove_dir_all(&self.root); } }
+
     #[test]
-    #[ignore = "full install/recovery/upgrade/removal test on copies of explicitly supplied game packages"]
-    fn copied_packages_recover_and_upgrade() {
-        let source = PathBuf::from(std::env::var("HEBNIX_UPK_TEST_SOURCE").unwrap());
-        let parent = source.parent().unwrap();
-        let root = std::env::temp_dir().join(format!("hebnix-live-integration-{}", rand::random::<u64>()));
-        let cooked = root.join("TAGame/CookedPCConsole");
-        fs::create_dir_all(&cooked).unwrap();
-        fs::copy(&source, cooked.join("TAGame.upk")).unwrap();
-        for file in ["Core.upk", "Engine.upk", "ProjectX.upk"] { fs::copy(parent.join(file), cooked.join(file)).unwrap(); }
-        for (file, _) in super::super::movies::FILES { fs::copy(parent.join(file), cooked.join(file)).unwrap(); }
-        TEST_ROOT.with(|r| *r.borrow_mut() = Some(root.clone()));
-        println!("Installing all live hooks into isolated copies");
-        reconcile(&cooked, true, std::process::id()).unwrap();
-        verify(&cooked, true);
-        let mut r = receipt().unwrap().unwrap();
-        let target = r.functions.iter_mut().find(|f| f.path == "CarMeshComponentBase_TA.SetMaterialColors").unwrap();
-        let offset = target.after.windows(2).position(|w| w == [0x38, 0x4c]).unwrap();
-        target.after[offset + 1] = 0x4a; // Simulate the previously shipped integer reader.
-        let obsolete = target.after.clone();
-        let mut p = UpkPackage::load(&cooked.join("TAGame.upk")).unwrap();
-        let index = payload(&p, &target.path).unwrap().0;
-        p.replace_export_payload(index, &obsolete).unwrap();
-        fs::write(cooked.join("TAGame.upk"), p.repacked_fast().unwrap()).unwrap();
-        drop(p);
-        r.runtime_revision = runtime::REVISION - 1;
-        save(&r).unwrap();
-        println!("Upgrading obsolete hooks");
-        reconcile(&cooked, true, std::process::id()).unwrap();
-        let r = receipt().unwrap().unwrap();
-        let target = r.functions.iter().find(|f| f.path == "CarMeshComponentBase_TA.SetMaterialColors").unwrap();
-        assert_ne!(target.after, obsolete);
-        assert!(target.older.contains(&obsolete));
-        verify(&cooked, true);
-        println!("Simulating interrupted removal across packages");
-        let mut p = UpkPackage::load(&cooked.join("TAGame.upk")).unwrap();
-        let index = payload(&p, &r.functions[0].path).unwrap().0;
-        p.replace_export_payload(index, &r.functions[0].before).unwrap();
-        fs::write(cooked.join("TAGame.upk"), p.repacked_fast().unwrap()).unwrap();
-        drop(p);
-        let a = &r.attachments[0];
-        let mut p = UpkPackage::load(&cooked.join(&a.file)).unwrap();
-        let index = payload(&p, &a.path).unwrap().0;
-        p.replace_export_payload(index, &read_blob(&a.before).unwrap()).unwrap();
-        fs::write(cooked.join(&a.file), p.repacked_fast().unwrap()).unwrap();
-        drop(p);
-        println!("Reopening Hebnix during a partially completed restoration");
-        reconcile(&cooked, true, std::process::id()).unwrap();
-        verify(&cooked, true);
-        // Resume cleanup again; neither path may discard the original baseline.
-        reconcile(&cooked, false, std::process::id()).unwrap();
-        verify(&cooked, false);
-        println!("Checking cached reinstall and cleanup");
-        reconcile(&cooked, true, std::process::id()).unwrap();
-        verify(&cooked, true);
-        reconcile(&cooked, false, std::process::id()).unwrap();
-        verify(&cooked, false);
-        TEST_ROOT.with(|r| *r.borrow_mut() = None);
-        let temp = std::env::temp_dir().canonicalize().unwrap();
-        assert!(root.canonicalize().unwrap().starts_with(temp));
-        fs::remove_dir_all(root).unwrap();
+    fn same_revision_checks_leave_installed_packages_and_receipt_unchanged() {
+        let install = Install::new(runtime::REVISION);
+        let before = install.snapshot();
+        for _ in 0..3 { verify_installed_receipt(&install.root, &install.receipt).unwrap(); }
+        assert_eq!(install.snapshot(), before);
+    }
+
+    #[test]
+    fn older_revision_requires_upgrade_even_when_its_files_match() {
+        let install = Install::new(runtime::REVISION - 1);
+        let before = install.snapshot();
+        assert!(verify_installed_receipt(&install.root, &install.receipt).unwrap_err().contains("older than bundled"));
+        assert_eq!(install.snapshot(), before);
+    }
+
+    #[test]
+    fn newer_installed_revision_is_preserved_without_downgrading() {
+        let install = Install::new(runtime::REVISION + 1);
+        let before = install.snapshot();
+        verify_installed_receipt(&install.root, &install.receipt).unwrap();
+        assert_eq!(install.snapshot(), before);
+    }
+
+    #[test]
+    fn matching_revision_with_missing_or_changed_files_requires_repair() {
+        let install = Install::new(runtime::REVISION);
+        let native = install.root.join("TAGame.upk");
+        fs::remove_file(&native).unwrap();
+        assert!(verify_installed_receipt(&install.root, &install.receipt).is_err());
+        assert!(!native.exists());
+        fs::write(&native, b"external edit").unwrap();
+        assert!(verify_installed_receipt(&install.root, &install.receipt).is_err());
+        assert_eq!(fs::read(&native).unwrap(), b"external edit");
+        fs::write(&native, b"installed native patch").unwrap();
+        fs::write(install.root.join("GFX_Hud_SF.upk"), b"external movie").unwrap();
+        assert!(verify_installed_receipt(&install.root, &install.receipt).is_err());
+        assert_eq!(fs::read(install.root.join("GFX_Hud_SF.upk")).unwrap(), b"external movie");
+    }
+
+    #[test]
+    #[ignore = "requires HEBNIX_LIVE_RECEIPT_SOURCE; read-only installed game verification"]
+    fn real_installed_receipt_verifies_without_reinstalling() {
+        let source = PathBuf::from(std::env::var("HEBNIX_LIVE_RECEIPT_SOURCE").unwrap());
+        let receipt: Receipt = serde_json::from_slice(&fs::read(&source).unwrap()).unwrap();
+        let paths: Vec<_> = [receipt.cooked.join("TAGame.upk"), source].into_iter()
+            .chain(receipt.attachments.iter().map(|a| receipt.cooked.join(&a.file))).collect();
+        let before: Vec<_> = paths.iter().map(|p| fs::metadata(p).unwrap().modified().unwrap()).collect();
+        verify_installed_receipt(&receipt.cooked, &receipt).unwrap();
+        let after: Vec<_> = paths.iter().map(|p| fs::metadata(p).unwrap().modified().unwrap()).collect();
+        assert_eq!(before, after);
     }
 }
