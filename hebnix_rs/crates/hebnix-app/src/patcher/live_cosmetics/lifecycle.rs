@@ -355,6 +355,12 @@ pub fn reconcile_async() {
                         break;
                     }
                     took("Workshop menu");
+                    if let Err(error) = super::super::menu_access::reapply_if_missing(&cooked) {
+                        tracing::warn!("Menu access reapply: {error}");
+                    }
+                    if let Err(error) = super::super::goal_explosion::reapply_if_missing(&cooked, &cooked.join("Backups")) {
+                        tracing::warn!("Goal explosion reapply: {error}");
+                    }
                     if installing { progress(0.93, "Workshop host command"); }
                     // Lets a right-click host start the match once its LAN slot copy is made.
                     if super::super::workshop_menu::status(&cooked).unwrap_or(false) {

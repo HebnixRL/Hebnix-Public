@@ -342,3 +342,45 @@ impl SwapperState {
         Ok(format!("Restored {name}"))
     }
 }
+
+/// Console lookups: resolve typed names and product IDs against the loaded catalogues.
+impl SwapperState {
+    pub(crate) fn console_find(&self, category: Option<SwapCategory>, query: &str) -> Vec<(SwapCategory, String, String, Option<i64>)> {
+        let needle = query.trim().to_ascii_lowercase();
+        let id = needle.parse::<i64>().ok();
+        let mut out = Vec::new();
+        for cat in SwapCategory::ALL.into_iter().filter(|c| category.is_none_or(|only| only == *c)) {
+            for item in self.catalogs.get(&cat).map(|items| items.iter()).into_iter().flatten() {
+                let label = item_label(cat, item);
+                let hit = match id {
+                    Some(id) => item.product_id == Some(id),
+                    None => !needle.is_empty() && label.to_ascii_lowercase().contains(&needle),
+                };
+                if hit { out.push((cat, item_identity(item), label, item.product_id)); }
+            }
+        }
+        out
+    }
+
+    /// One identity, or an error that lists what matched.
+    pub(crate) fn console_resolve(&self, category: SwapCategory, query: &str) -> Result<(String, String), String> {
+        let mut found = self.console_find(Some(category), query);
+        if found.len() > 1 {
+            let exact: Vec<_> = found.iter().filter(|f| f.2.eq_ignore_ascii_case(query.trim())).cloned().collect();
+            if exact.len() == 1 { found = exact; }
+        }
+        match found.len() {
+            0 => Err(format!("No {} matches '{}'", category.slug(), query.trim())),
+            1 => Ok((found[0].1.clone(), found[0].2.clone())),
+            n => Err(format!("{n} matches for '{}': {}{}", query.trim(),
+                found.iter().take(5).map(|f| f.2.as_str()).collect::<Vec<_>>().join(", "), if n > 5 { ", ..." } else { "" })),
+        }
+    }
+
+    pub(crate) fn console_active(&mut self, cooked: &Path) -> Vec<(String, String, String)> {
+        self.load_active(&cooked.join("Backups"));
+        self.active.iter().map(|swap| (swap.key(), swap.source_name.clone(), swap.target_name.clone())).collect()
+    }
+
+    pub(crate) fn console_category(name: &str) -> Option<SwapCategory> { SwapCategory::from_slug(name) }
+}
