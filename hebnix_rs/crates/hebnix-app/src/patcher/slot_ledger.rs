@@ -406,6 +406,40 @@ mod tests {
         fs::remove_dir_all(root).unwrap();
     }
 
+    /// TAGame.upk renames outside the ledger are how patches took each other's slots.
+    /// Only the ledger's callers and patchers of other packages may rename names.
+    #[test]
+    fn no_tagame_rename_bypasses_ledger() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/patcher");
+        // Ledger owners re-apply or revert their own claimed slots from their receipts.
+        // Scoreboard, Workshop menu and Instant Suite only ever rename their own fixed
+        // slots (SpecialEventData, TransformedLeftX, TargetFind), which HEBNIX_NAMES
+        // keeps out of every allocation; they never pick a free slot.
+        let allowed = ["slot_ledger.rs", "upk_package.rs", "background_merger.rs", "map_swap.rs", "menu_map.rs",
+            "live_cosmetics/runtime.rs", "live_cosmetics/lifecycle.rs", "profile_pictures.rs", "profile_pictures/native.rs",
+            "name_bridge.rs", "scoreboard.rs", "workshop_menu.rs", "instant_suite.rs"];
+        let mut offenders = Vec::new();
+        let mut stack = vec![root.clone()];
+        while let Some(dir) = stack.pop() {
+            for entry in fs::read_dir(dir).unwrap().flatten() {
+                let path = entry.path();
+                if path.is_dir() { stack.push(path); continue; }
+                let relative = path.strip_prefix(&root).unwrap().to_string_lossy().replace('\\', "/");
+                if allowed.contains(&relative.as_str()) || !relative.ends_with(".rs") { continue; }
+                let text = fs::read_to_string(&path).unwrap();
+                // test modules may rename freely on their own package copies
+                let lines: Vec<_> = text.lines().collect();
+                let end = lines.windows(2).position(|w| w[0].trim() == "#[cfg(test)]" && w[1].trim_start().starts_with("mod ")).unwrap_or(lines.len());
+                for (n, line) in lines[..end].iter().enumerate() {
+                    if line.contains("rename_name(") || line.contains("rename_names_same_size(") {
+                        offenders.push(format!("{relative}:{}", n + 1));
+                    }
+                }
+            }
+        }
+        assert!(offenders.is_empty(), "rename through slot_ledger::Ledger instead: {offenders:?}");
+    }
+
     #[test]
     fn json_round_trip() {
         let root = std::env::temp_dir().join(format!("hebnix-slot-ledger-{:016x}", rand::random::<u64>()));
