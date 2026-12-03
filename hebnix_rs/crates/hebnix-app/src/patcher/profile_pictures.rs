@@ -215,6 +215,17 @@ fn restored_workshop_variant(package: &UpkPackage, receipt: &Receipt) -> bool {
         })
     })
 }
+/// Renamed names and hooks (path, patched bytes) in this game's receipt. Only reads;
+/// the slot ledger seeds from it.
+pub(crate) fn legacy_claims(cooked: &Path) -> Result<Option<(Vec<(usize, String, String)>, Vec<(String, Vec<u8>)>)>, String> {
+    let saved: Receipt = match fs::read(cooked.join("Backups/ProfilePictures/receipt.json")) {
+        Ok(bytes) => serde_json::from_slice(&bytes).map_err(|e| e.to_string())?,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e.to_string()),
+    };
+    let names = saved.names.into_iter().map(|n| (n.index, n.original, n.patched)).collect();
+    Ok(Some((names, saved.exports.into_iter().map(|e| (e.path, e.patched)).collect())))
+}
 fn read_receipt(game: &Path) -> Result<Receipt, String> {
     serde_json::from_slice(&fs::read(receipt_path(game)).map_err(|e| e.to_string())?)
         .map_err(|e| e.to_string())
@@ -1004,6 +1015,24 @@ fn name(package: &UpkPackage, value: &str) -> Result<Code, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The reported failure: disabling hands our slots back as unused, Live Cosmetics
+    /// takes them, and re-enabling no longer recognises the package.
+    #[test]
+    #[ignore = "requires HEBNIX_UPK_TEST_SOURCE pointing to an unpatched TAGame.upk"]
+    fn live_cosmetics_keeps_off_disabled_profile_picture_slots() {
+        let source = std::env::var_os("HEBNIX_UPK_TEST_SOURCE").expect("test package path");
+        let mut package = UpkPackage::load(Path::new(&source)).unwrap();
+        assert!(!package.names.iter().any(|n| n.starts_with("Hbx")), "test package is already patched");
+        let saved = create_receipt(&mut package, "test".into(), "TAGame.upk".into()).unwrap();
+        assert!(matches(&package, &saved, true));
+        restore_snapshot(&mut package, &saved).unwrap();
+        assert!(matches(&package, &saved, false));
+        let live = crate::patcher::live_cosmetics::prepare_names_for_test(&mut package).unwrap();
+        let ours: Vec<_> = saved.names.iter().map(|n| n.index).collect();
+        let taken: Vec<_> = live.iter().filter(|(i, ..)| ours.contains(i)).collect();
+        assert!(taken.is_empty(), "Live Cosmetics took Profile Pictures slots {taken:?}; re-enable fails with: {}", foreign_edit(&package, &saved));
+    }
 
     #[test]
     #[ignore = "requires HEBNIX_AVATAR_TEST_PACKAGE pointing to an already patched TAGame.upk"]

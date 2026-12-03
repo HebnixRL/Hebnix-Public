@@ -195,6 +195,59 @@ impl Ledger {
     }
 }
 
+/// The ledger for this package, without claims the package no longer matches. The
+/// first time, it starts from the receipts of patches installed before it existed.
+pub(crate) fn open(cooked: &Path, p: &UpkPackage) -> Result<Ledger, String> {
+    if path(cooked).exists() {
+        let mut ledger = Ledger::load(cooked)?;
+        ledger.reconcile(&p.names);
+        return Ok(ledger);
+    }
+    let payload = |path: &str| {
+        let index = p.find_object(path).filter(|i| *i > 0)? as usize - 1;
+        let e = &p.exports[index];
+        Some(&p.image[e.serial_offset..e.serial_offset + e.serial_size])
+    };
+    seeded(cooked, &p.names, |path, after| payload(path) == Some(after), |slot, after| p.import_bytes(slot).is_ok_and(|b| b == after))
+}
+
+/// Claims for what installed receipts say is in the package now. `hooked` and
+/// `imported` tell whether a recorded hook or import is in place.
+fn seeded(cooked: &Path, names: &[String], hooked: impl Fn(&str, &[u8]) -> bool, imported: impl Fn(usize, &[u8]) -> bool) -> Result<Ledger, String> {
+    let mut ledger = Ledger::default();
+    if let Some((renamed, imports, functions)) = super::live_cosmetics::legacy_claims(cooked)? {
+        ledger.seed_names(names, LIVE_COSMETICS, &renamed);
+        for (slot, before, after) in imports.into_iter().filter(|(slot, _, after)| imported(*slot, after)) {
+            ledger.record_import(slot, before, after, LIVE_COSMETICS);
+        }
+        for (path, _) in functions.iter().filter(|(path, after)| hooked(path, after)) {
+            let _ = ledger.claim_export(path, LIVE_COSMETICS);
+        }
+    }
+    if let Some((renamed, exports)) = super::profile_pictures::legacy_claims(cooked)? {
+        ledger.seed_names(names, PROFILE_PICTURES, &renamed);
+        for (path, _) in exports.iter().filter(|(path, after)| hooked(path, after)) {
+            // a hook both receipts claim keeps its first owner; claiming decides later
+            let _ = ledger.claim_export(path, PROFILE_PICTURES);
+        }
+    }
+    Ok(ledger)
+}
+
+impl Ledger {
+    /// Receipts do not say which rename was a size donor, so seeded slots are plain
+    /// claims. Releasing an owner reverts all its slots at once, which balances sizes.
+    fn seed_names(&mut self, names: &[String], owner: &str, renamed: &[(usize, String, String)]) {
+        for (index, original, current) in renamed.iter().filter(|(i, _, current)| names.get(*i) == Some(current)) {
+            match self.names.iter_mut().find(|c| c.index == *index) {
+                Some(claim) if !claim.owners.iter().any(|o| o == owner) => claim.owners.push(owner.into()),
+                Some(_) => {}
+                None => self.names.push(NameClaim { index: *index, original: original.clone(), current: current.clone(), owners: vec![owner.into()], donor_for: None }),
+            }
+        }
+    }
+}
+
 /// The slot a claim belongs with: its own index, or the slot it donates size to.
 fn group(c: &NameClaim) -> usize {
     c.donor_for.unwrap_or(c.index)
@@ -311,6 +364,37 @@ mod tests {
         let second = ledger.claim_import(&[7, 9], "b").unwrap();
         assert_ne!(first, second);
         assert!(ledger.claim_import(&[7, 9], "c").is_err());
+    }
+
+    #[test]
+    fn seed_keeps_only_live_receipt_slots() {
+        let root = std::env::temp_dir().join(format!("hebnix-slot-seed-{:016x}", rand::random::<u64>()));
+        let cooked = root.join("TAGame/CookedPCConsole");
+        let mut names = table();
+        names[300] = "ObjectReferencers".into();
+        names[302] = "QueueURLForDownload".into();
+        let journal = super::super::shared_state::folder(&cooked, "live-cosmetics");
+        fs::create_dir_all(&journal).unwrap();
+        fs::write(journal.join("transaction.json"), serde_json::to_vec(&serde_json::json!({
+            "version": 1, "cooked": cooked, "before_hash": "", "after_hash": "", "imports": [[40, [0], [1]], [41, [0], [1]]],
+            "names": [[300, table()[300], "ObjectReferencers"], [301, table()[301], "MovedByAVerify"]],
+            "functions": [{"path": "A.Hooked", "before": [1], "after": [2]}, {"path": "A.Restored", "before": [1], "after": [3]}],
+        })).unwrap()).unwrap();
+        fs::create_dir_all(cooked.join("Backups/ProfilePictures")).unwrap();
+        fs::write(cooked.join("Backups/ProfilePictures/receipt.json"), serde_json::to_vec(&serde_json::json!({
+            "version": 6, "build": "b", "source": "TAGame.upk",
+            "names": [{"index": 302, "original": table()[302], "patched": "QueueURLForDownload"}],
+            "exports": [{"path": "B.Avatar", "original": [1], "patched": [2]}],
+        })).unwrap()).unwrap();
+        let ledger = seeded(&cooked, &names, |_, after| after == [2], |slot, after| slot == 40 && after == [1]).unwrap();
+        let owners = |i: usize| ledger.names.iter().find(|c| c.index == i).map(|c| c.owners.clone());
+        assert_eq!(owners(300), Some(vec![LIVE_COSMETICS.to_string()]));
+        assert_eq!(owners(302), Some(vec![PROFILE_PICTURES.to_string()]));
+        assert_eq!(owners(301), None, "a slot that no longer holds our name is not claimed");
+        assert_eq!(ledger.imports.iter().map(|c| c.slot).collect::<Vec<_>>(), [40]);
+        let hooks: Vec<_> = ledger.exports.iter().map(|c| (c.path.as_str(), c.owner.as_str())).collect();
+        assert_eq!(hooks, [("A.Hooked", LIVE_COSMETICS), ("B.Avatar", PROFILE_PICTURES)]);
+        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]

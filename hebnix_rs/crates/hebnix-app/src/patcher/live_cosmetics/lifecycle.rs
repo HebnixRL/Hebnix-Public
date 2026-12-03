@@ -80,6 +80,22 @@ fn migrate_journal(cooked: &Path, journal: &Path) -> Result<(), String> {
     Ok(())
 }
 fn receipt_path() -> PathBuf { journal().join("transaction.json") }
+
+/// Renamed names, imports and hooks (path, installed bytes) in this game's journal,
+/// wherever an older build left it. Only reads; the slot ledger seeds from it.
+pub(crate) fn legacy_claims(cooked: &Path) -> Result<Option<(Vec<(usize, String, String)>, Vec<(usize, Vec<u8>, Vec<u8>)>, Vec<(String, Vec<u8>)>)>, String> {
+    let own = directory();
+    for folder in [super::super::shared_state::folder(cooked, "live-cosmetics"), cooked.join("Backups/LiveCosmetics"), own.clone()] {
+        let Ok(bytes) = fs::read(folder.join("transaction.json")) else { continue };
+        let r: Receipt = serde_json::from_slice(&bytes).map_err(|e| format!("Live cosmetic recovery journal could not be read: {e}"))?;
+        // Hebnix's own folder is per OS and may hold another installation's journal.
+        // Beside the game, a different path only means the other OS wrote it.
+        if folder == own && r.cooked != cooked { continue; }
+        let hooks = r.functions.into_iter().filter(|f| f.after != f.before).map(|f| (f.path, f.after)).collect();
+        return Ok(Some((r.names, r.imports, hooks)));
+    }
+    Ok(None)
+}
 fn hash(bytes: &[u8]) -> String { format!("{:x}", Sha256::digest(bytes)) }
 fn blob(bytes: &[u8]) -> Result<String, String> {
     let digest = hash(bytes);
