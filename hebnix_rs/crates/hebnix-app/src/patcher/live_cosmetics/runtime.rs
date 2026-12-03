@@ -1094,9 +1094,14 @@ pub(super) fn release_reserved_names(p: &mut UpkPackage, ledger: &Ledger, names:
 
 /// Rename unused slots to the names the hooks call, through the slot ledger so no
 /// other patch's slot is taken. Returns (index, before, after) for the journal.
-pub fn prepare_names(p: &mut UpkPackage, ledger: &mut Ledger) -> R<Vec<(usize, String, String)>> {
+/// Every name the live hooks call.
+pub(crate) fn wanted_names() -> Vec<&'static str> {
     let wanted = ["GetVectorParameterValue", "SetVectorParameterValue", "VectorParameterValues", "ScalarParameterValues", "TextureParameterValues", "FontParameterValues", "GameEngine", "ObjectReferencers", "SaveStringToFile", "AttachmentActor", "ObjectReferencer", "ReferencedObjects", "IsPendingKill", "FindObject", "PathName", "ParticleSysParam", "ParamType", "InstanceParameters", "FXAttachment", "CreationTime", "ColorParams", "VectorParams", "ColorParamPair", "VectorParamPair", "Value", "Key", "Parameters", "SetLinearColorParameter", "SetVectorParameter", "Caps", "LoadFileToString", "InStr", "Left", "Mid", "FClamp", "SetBind", "GetBind", "GetPrimaryPlayer", "SetPlayerName", "bApplyRotation", "bAddRotation", "bApplyTranslation", "bAddTranslation", "BoneRotationSpace", "BoneTranslationSpace", "BoneRotation", "BoneTranslation"];
-    let wanted: Vec<_> = wanted.into_iter().chain(inventory::IMPORTS.iter().map(|(_, _, name)| *name)).collect();
+    wanted.into_iter().chain(inventory::IMPORTS.iter().map(|(_, _, name)| *name)).collect()
+}
+
+pub fn prepare_names(p: &mut UpkPackage, ledger: &mut Ledger) -> R<Vec<(usize, String, String)>> {
+    let wanted = wanted_names();
     let mut edits = Vec::new();
     // The Workshop's loader slot, when still unrenamed, is the same length.
     if !p.names.iter().any(|s| s == "LoadFileToString") {

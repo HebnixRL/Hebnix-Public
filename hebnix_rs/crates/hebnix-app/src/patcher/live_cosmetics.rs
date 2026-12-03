@@ -9,6 +9,11 @@ use std::{fs, path::{Path, PathBuf}, sync::Mutex};
 
 pub const FILE: &str = "HbxLiveCosmetics.ini";
 
+/// Every name the live hooks call, renamed or vanilla.
+pub(crate) fn hook_names() -> Vec<&'static str> {
+    runtime::wanted_names()
+}
+
 /// Live Cosmetics' name-slot choice, for tests in other patchers that share TAGame.upk.
 #[cfg(test)]
 pub(crate) fn prepare_names_for_test(p: &mut super::upk_package::UpkPackage, ledger: &mut super::slot_ledger::Ledger) -> Result<Vec<(usize, String, String)>, String> {

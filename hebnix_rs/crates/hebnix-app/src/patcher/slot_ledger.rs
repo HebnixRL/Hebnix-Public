@@ -214,8 +214,20 @@ pub(crate) fn open(cooked: &Path, p: &UpkPackage) -> Result<Ledger, String> {
 /// Claim what installed receipts say is in the package now. `hooked` and `imported`
 /// tell whether a recorded hook or import is in place. Claiming twice changes nothing.
 fn seed(ledger: &mut Ledger, cooked: &Path, names: &[String], hooked: impl Fn(&str, &[u8]) -> bool, imported: impl Fn(usize, &[u8]) -> bool) -> Result<(), String> {
-    if let Some((renamed, imports, functions)) = super::live_cosmetics::legacy_claims(cooked)? {
+    // Seeding only protects; a receipt it cannot read must not block every patch.
+    let live = super::live_cosmetics::legacy_claims(cooked).unwrap_or_else(|error| {
+        tracing::warn!("slot ledger: skipped the live cosmetics journal: {error}");
+        None
+    });
+    if let Some((renamed, imports, functions)) = live {
         ledger.record_names(names, LIVE_COSMETICS, &renamed);
+        // The hooks also call names the package already had. The hooks come out
+        // after every session, so nothing else would show those names are in use.
+        let index: HashMap<_, _> = names.iter().enumerate().map(|(i, n)| (n.as_str(), i)).collect();
+        let present: Vec<_> = super::live_cosmetics::hook_names().into_iter()
+            .filter_map(|n| index.get(n).map(|i| (*i, n.to_string(), n.to_string())))
+            .collect();
+        ledger.record_names(names, LIVE_COSMETICS, &present);
         for (slot, before, after) in imports.into_iter().filter(|(slot, _, after)| imported(*slot, after)) {
             ledger.record_import(slot, before, after, LIVE_COSMETICS);
         }
@@ -223,7 +235,11 @@ fn seed(ledger: &mut Ledger, cooked: &Path, names: &[String], hooked: impl Fn(&s
             let _ = ledger.claim_export(path, LIVE_COSMETICS);
         }
     }
-    if let Some((renamed, exports)) = super::profile_pictures::legacy_claims(cooked)? {
+    let avatars = super::profile_pictures::legacy_claims(cooked).unwrap_or_else(|error| {
+        tracing::warn!("slot ledger: skipped the profile picture receipt: {error}");
+        None
+    });
+    if let Some((renamed, exports)) = avatars {
         ledger.record_names(names, PROFILE_PICTURES, &renamed);
         for (path, _) in exports.iter().filter(|(path, after)| hooked(path, after)) {
             // a hook both receipts claim keeps its first owner; claiming decides later
@@ -379,6 +395,7 @@ mod tests {
         let mut names = table();
         names[300] = "ObjectReferencers".into();
         names[302] = "QueueURLForDownload".into();
+        names[310] = "GameEngine".into(); // a vanilla name the live hooks call
         let journal = super::super::shared_state::folder(&cooked, "live-cosmetics");
         fs::create_dir_all(&journal).unwrap();
         fs::write(journal.join("transaction.json"), serde_json::to_vec(&serde_json::json!({
@@ -400,6 +417,7 @@ mod tests {
         assert_eq!(owners(300), Some(vec![LIVE_COSMETICS.to_string()]));
         assert_eq!(owners(302), Some(vec![PROFILE_PICTURES.to_string()]));
         assert_eq!(owners(301), None, "a slot that no longer holds our name is not claimed");
+        assert_eq!(owners(310), Some(vec![LIVE_COSMETICS.to_string()]), "names the hooks call stay put between sessions");
         assert_eq!(ledger.imports.iter().map(|c| c.slot).collect::<Vec<_>>(), [40]);
         let hooks: Vec<_> = ledger.exports.iter().map(|c| (c.path.as_str(), c.owner.as_str())).collect();
         assert_eq!(hooks, [("A.Hooked", LIVE_COSMETICS), ("B.Avatar", PROFILE_PICTURES)]);
