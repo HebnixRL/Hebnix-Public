@@ -11,8 +11,8 @@ pub const FILE: &str = "HbxLiveCosmetics.ini";
 
 /// Live Cosmetics' name-slot choice, for tests in other patchers that share TAGame.upk.
 #[cfg(test)]
-pub(crate) fn prepare_names_for_test(p: &mut super::upk_package::UpkPackage) -> Result<Vec<(usize, String, String)>, String> {
-    runtime::prepare_names(p)
+pub(crate) fn prepare_names_for_test(p: &mut super::upk_package::UpkPackage, ledger: &mut super::slot_ledger::Ledger) -> Result<Vec<(usize, String, String)>, String> {
+    runtime::prepare_names(p, ledger)
 }
 static SETTINGS: Mutex<Option<Settings>> = Mutex::new(None);
 static STATUS: Mutex<String> = Mutex::new(String::new());

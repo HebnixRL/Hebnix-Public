@@ -1,5 +1,6 @@
 //! Independently assembled UnrealScript hooks. No new native-backed fields.
 use super::super::{script_patch::{Script, function_payload}, upk_package::UpkPackage};
+use super::super::slot_ledger::{LIVE_COSMETICS, Ledger, is_hebnix_name, referenced_names};
 // Bump whenever generated hooks or their Game Mods/scoreboard dependencies change.
 pub const REVISION: u32 = 64;
 #[path = "inventory.rs"]
@@ -1065,13 +1066,8 @@ pub fn generate_with_paths(p: &UpkPackage, settings: &std::path::Path, report: &
     Ok(out)
 }
 
-/// Names other Hebnix patches rename slots to. Their code can call them without a
-/// payload reference our scan sees, so they are never slots or size donors.
-pub(super) const RESERVED_NAMES: [&str; 10] = ["TransformedLeftX", "SpecialEventData", "TargetFind", "ImportJSON",
-    "StringToUniqueNetId", "QueueURLForDownload", "IsURLTracked", "AddCallbackToDownload", "OnDownloadComplete", "DownloadNextImage"];
-
-fn size_donor(p: &UpkPackage, used: &[bool], skip: usize, delta: isize) -> Option<usize> {
-    p.names.iter().enumerate().find(|(i, s)| *i != skip && *i > 256 && !used[*i]
+fn size_donor(p: &UpkPackage, ledger: &Ledger, used: &[bool], skip: usize, delta: isize) -> Option<usize> {
+    p.names.iter().enumerate().find(|(i, s)| *i != skip && *i > 256 && !used[*i] && !ledger.claimed(*i)
         && s.bytes().all(|b| b.is_ascii_alphanumeric()) && s.len() as isize - delta >= 24).map(|(i, _)| i)
 }
 
@@ -1079,14 +1075,14 @@ fn donor_name(donor: usize, size: usize) -> String { format!("HbxLiveUnused{dono
 
 /// Gives back reserved names older receipts took as size donors, moving the size
 /// difference onto a fresh donor. Returns whether the package changed.
-pub(super) fn release_reserved_names(p: &mut UpkPackage, names: &mut [(usize, String, String)]) -> R<bool> {
+pub(super) fn release_reserved_names(p: &mut UpkPackage, ledger: &Ledger, names: &mut [(usize, String, String)]) -> R<bool> {
     let mut changed = false;
     for entry in names.iter_mut() {
         let (index, before, after) = entry.clone();
-        if !RESERVED_NAMES.contains(&before.as_str()) || !after.starts_with("HbxLiveUnused") || p.names.get(index) != Some(&after) { continue; }
-        let used = used_names(p);
+        if !is_hebnix_name(&before) || !after.starts_with("HbxLiveUnused") || p.names.get(index) != Some(&after) { continue; }
+        let used = referenced_names(p);
         let delta = before.len() as isize - after.len() as isize;
-        let donor = size_donor(p, &used, index, delta).ok_or_else(|| format!("No name-size donor to release {before}"))?;
+        let donor = size_donor(p, ledger, &used, index, delta).ok_or_else(|| format!("No name-size donor to release {before}"))?;
         let original = p.names[donor].clone();
         let replacement = donor_name(donor, (original.len() as isize - delta) as usize);
         p.rename_names_same_size(&[(index, before), (donor, replacement.clone())])?;
@@ -1096,65 +1092,25 @@ pub(super) fn release_reserved_names(p: &mut UpkPackage, names: &mut [(usize, St
     Ok(changed)
 }
 
-fn used_names(p: &UpkPackage) -> Vec<bool> {
-    let mut used = vec![false; p.names.len()];
-    for (i, name) in p.names.iter().enumerate() {
-        if name.starts_with("Hbx") || name.starts_with("HBX") || RESERVED_NAMES.contains(&name.as_str())
-            || name.eq_ignore_ascii_case("LoadFileToString") || name.eq_ignore_ascii_case("DeleteFile") { used[i] = true; }
-    }
-    for export in &p.exports {
-        used[export.object_name.name_index] = true;
-        let bytes = &p.image[export.serial_offset..export.serial_offset + export.serial_size];
-        for window in bytes.windows(8) {
-            let index = u32::from_le_bytes(window[..4].try_into().unwrap()) as usize;
-            let instance = u32::from_le_bytes(window[4..].try_into().unwrap());
-            if index < used.len() && (instance <= 1000 || instance == u32::MAX) { used[index] = true; }
-        }
-    }
-    for (a, b, c) in p.import_debug() {
-        for part in [&a, &b, &c].into_iter().flat_map(|s| s.split('.')) {
-            if let Some(index) = p.names.iter().position(|n| n == super::super::upk_package::strip(part)) { used[index] = true; }
-        }
-    }
-    used
-}
-
-pub fn prepare_names(p: &mut UpkPackage) -> R<Vec<(usize, String, String)>> {
-    let mut used = used_names(p);
+/// Rename unused slots to the names the hooks call, through the slot ledger so no
+/// other patch's slot is taken. Returns (index, before, after) for the journal.
+pub fn prepare_names(p: &mut UpkPackage, ledger: &mut Ledger) -> R<Vec<(usize, String, String)>> {
     let wanted = ["GetVectorParameterValue", "SetVectorParameterValue", "VectorParameterValues", "ScalarParameterValues", "TextureParameterValues", "FontParameterValues", "GameEngine", "ObjectReferencers", "SaveStringToFile", "AttachmentActor", "ObjectReferencer", "ReferencedObjects", "IsPendingKill", "FindObject", "PathName", "ParticleSysParam", "ParamType", "InstanceParameters", "FXAttachment", "CreationTime", "ColorParams", "VectorParams", "ColorParamPair", "VectorParamPair", "Value", "Key", "Parameters", "SetLinearColorParameter", "SetVectorParameter", "Caps", "LoadFileToString", "InStr", "Left", "Mid", "FClamp", "SetBind", "GetBind", "GetPrimaryPlayer", "SetPlayerName", "bApplyRotation", "bAddRotation", "bApplyTranslation", "bAddTranslation", "BoneRotationSpace", "BoneTranslationSpace", "BoneRotation", "BoneTranslation"];
     let wanted: Vec<_> = wanted.into_iter().chain(inventory::IMPORTS.iter().map(|(_, _, name)| *name)).collect();
-    for (i, name) in p.names.iter().enumerate() {
-        if wanted.contains(&name.as_str()) { used[i] = true; }
-    }
     let mut edits = Vec::new();
-    for name in wanted {
-        if p.names.iter().any(|s| s == name) { continue; }
-        if name == "LoadFileToString" {
-            if let Some(index) = p.names.iter().position(|s| s == "TransformedLeftX") {
-                edits.push((index, p.names[index].clone(), name.to_string()));
-                p.rename_name(index, name)?;
-                used[index] = true;
-                continue;
-            }
+    // The Workshop's loader slot, when still unrenamed, is the same length.
+    if !p.names.iter().any(|s| s == "LoadFileToString") {
+        if let Some(index) = p.names.iter().position(|s| s == "TransformedLeftX").filter(|i| !ledger.claimed(*i)) {
+            edits.push((index, p.names[index].clone(), "LoadFileToString".to_string()));
+            p.rename_name(index, "LoadFileToString")?;
+            ledger.record_names(&p.names, LIVE_COSMETICS, &edits);
         }
-        let index = p.names.iter().enumerate().filter(|(i, s)| *i > 256 && !used[*i] && s.len() > 4 && s.bytes().all(|b| b.is_ascii_alphanumeric())
-            && !["TransformedLeftX", "SpecialEventData", "TargetFind", "ImportJSON"].contains(&s.as_str()))
-            .min_by_key(|(_, s)| s.len().abs_diff(name.len())).map(|(i, _)| i).ok_or_else(|| format!("No unused name slot for {name}"))?;
-        let delta = name.len() as isize - p.names[index].len() as isize;
-        let mut replacements = vec![(index, name.to_string())];
-        if delta != 0 {
-            let donor = size_donor(p, &used, index, delta).ok_or_else(|| format!("No name-size donor for {name}"))?;
-            let size = (p.names[donor].len() as isize - delta) as usize;
-            let replacement = donor_name(donor, size);
-            replacements.push((donor, replacement));
-            used[donor] = true;
-        }
-        // Inert reflection names are shared infrastructure. Leave them available
-        // after removing our hooks, because other Hebnix patches may reuse them.
-        for (i, new) in &replacements { edits.push((*i, p.names[*i].clone(), new.clone())); }
-        p.rename_names_same_size(&replacements)?;
-        used[index] = true;
     }
+    let renames = ledger.plan_names(&p.names, &referenced_names(p), LIVE_COSMETICS, &wanted, 24)?;
+    edits.extend(renames.iter().map(|(i, name)| (*i, p.names[*i].clone(), name.clone())));
+    // Inert reflection names are shared infrastructure: they stay, and stay claimed,
+    // after our hooks are removed, because other Hebnix patches may reuse them.
+    p.rename_names_same_size(&renames)?;
     Ok(edits)
 }
 pub fn prepare_imports(p: &mut UpkPackage) -> R<Vec<(usize, Vec<u8>, Vec<u8>)>> {
@@ -1193,11 +1149,12 @@ pub fn prepare_imports(p: &mut UpkPackage) -> R<Vec<(usize, Vec<u8>, Vec<u8>)>> 
 #[cfg(test)]
 mod native_title_delivery_tests {
     use super::*;
+    use crate::patcher::slot_ledger::PROFILE_PICTURES;
     #[test]
     #[ignore = "requires HEBNIX_SCOREBOARD_TEST_PACKAGE; read-only native inbox generation"]
     fn native_title_delivery_ack_does_not_wait_for_async_save() {
         let mut p = UpkPackage::load(std::path::Path::new(&std::env::var("HEBNIX_SCOREBOARD_TEST_PACKAGE").unwrap())).unwrap();
-        prepare_names(&mut p).unwrap();
+        prepare_names(&mut p, &mut Ledger::default()).unwrap();
         prepare_imports(&mut p).unwrap();
         let body = inventory::body(&p, 0, std::path::Path::new(r"C:\test\inventory")).unwrap();
         validate(&body, 0).unwrap();
@@ -1209,5 +1166,24 @@ mod native_title_delivery_tests {
             let index = p.find_object(path).unwrap();
             assert!(!body.bytes().windows(4).any(|bytes| bytes == index.to_le_bytes()), "Save state still gates native delivery: {path}");
         }
+    }
+
+    #[test]
+    #[ignore = "requires HEBNIX_UPK_TEST_SOURCE pointing to an unpatched TAGame.upk"]
+    fn live_cosmetics_skips_profile_picture_slots() {
+        let source = std::env::var("HEBNIX_UPK_TEST_SOURCE").unwrap();
+        // The slots Live Cosmetics picks on its own...
+        let mut alone = UpkPackage::load(std::path::Path::new(&source)).unwrap();
+        let first = prepare_names(&mut alone, &mut Ledger::default()).unwrap();
+        // ...belong to another patch this time, which has not renamed them yet.
+        let mut p = UpkPackage::load(std::path::Path::new(&source)).unwrap();
+        let mut ledger = Ledger::default();
+        let theirs: Vec<_> = first.iter().map(|(i, before, _)| (*i, before.clone(), before.clone())).collect();
+        ledger.record_names(&p.names, PROFILE_PICTURES, &theirs);
+        let ours = prepare_names(&mut p, &mut ledger).unwrap();
+        assert!(!ours.is_empty());
+        let taken: Vec<_> = ours.iter().filter(|(i, ..)| theirs.iter().any(|(t, ..)| t == i)).collect();
+        assert!(taken.is_empty(), "Live Cosmetics took Profile Pictures slots {taken:?}");
+        assert!(ours.iter().all(|(i, _, name)| ledger.names.iter().any(|c| c.index == *i && c.current == *name)), "every rename is claimed");
     }
 }

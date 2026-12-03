@@ -1028,7 +1028,7 @@ mod tests {
         assert!(matches(&package, &saved, true));
         restore_snapshot(&mut package, &saved).unwrap();
         assert!(matches(&package, &saved, false));
-        let live = crate::patcher::live_cosmetics::prepare_names_for_test(&mut package).unwrap();
+        let live = crate::patcher::live_cosmetics::prepare_names_for_test(&mut package, &mut crate::patcher::slot_ledger::Ledger::default()).unwrap();
         let ours: Vec<_> = saved.names.iter().map(|n| n.index).collect();
         let taken: Vec<_> = live.iter().filter(|(i, ..)| ours.contains(i)).collect();
         assert!(taken.is_empty(), "Live Cosmetics took Profile Pictures slots {taken:?}; re-enable fails with: {}", foreign_edit(&package, &saved));

@@ -94,7 +94,7 @@ impl Ledger {
         self.names.retain(|c| !drifted.contains(&group(c)));
     }
 
-    fn claimed(&self, index: usize) -> bool {
+    pub(crate) fn claimed(&self, index: usize) -> bool {
         self.names.iter().any(|c| c.index == index)
     }
 
@@ -195,28 +195,27 @@ impl Ledger {
     }
 }
 
-/// The ledger for this package, without claims the package no longer matches. The
-/// first time, it starts from the receipts of patches installed before it existed.
+/// The ledger for this package, without claims the package no longer matches. Call
+/// it under `profile_pictures::PACKAGE_EDIT`, after reading the package.
 pub(crate) fn open(cooked: &Path, p: &UpkPackage) -> Result<Ledger, String> {
-    if path(cooked).exists() {
-        let mut ledger = Ledger::load(cooked)?;
-        ledger.reconcile(&p.names);
-        return Ok(ledger);
-    }
+    let mut ledger = Ledger::load(cooked)?;
+    ledger.reconcile(&p.names);
     let payload = |path: &str| {
         let index = p.find_object(path).filter(|i| *i > 0)? as usize - 1;
         let e = &p.exports[index];
         Some(&p.image[e.serial_offset..e.serial_offset + e.serial_size])
     };
-    seeded(cooked, &p.names, |path, after| payload(path) == Some(after), |slot, after| p.import_bytes(slot).is_ok_and(|b| b == after))
+    // Every open, not only the first: patches installed before the ledger existed,
+    // or a save lost to another process, are claimed again from their receipts.
+    seed(&mut ledger, cooked, &p.names, |path, after| payload(path) == Some(after), |slot, after| p.import_bytes(slot).is_ok_and(|b| b == after))?;
+    Ok(ledger)
 }
 
-/// Claims for what installed receipts say is in the package now. `hooked` and
-/// `imported` tell whether a recorded hook or import is in place.
-fn seeded(cooked: &Path, names: &[String], hooked: impl Fn(&str, &[u8]) -> bool, imported: impl Fn(usize, &[u8]) -> bool) -> Result<Ledger, String> {
-    let mut ledger = Ledger::default();
+/// Claim what installed receipts say is in the package now. `hooked` and `imported`
+/// tell whether a recorded hook or import is in place. Claiming twice changes nothing.
+fn seed(ledger: &mut Ledger, cooked: &Path, names: &[String], hooked: impl Fn(&str, &[u8]) -> bool, imported: impl Fn(usize, &[u8]) -> bool) -> Result<(), String> {
     if let Some((renamed, imports, functions)) = super::live_cosmetics::legacy_claims(cooked)? {
-        ledger.seed_names(names, LIVE_COSMETICS, &renamed);
+        ledger.record_names(names, LIVE_COSMETICS, &renamed);
         for (slot, before, after) in imports.into_iter().filter(|(slot, _, after)| imported(*slot, after)) {
             ledger.record_import(slot, before, after, LIVE_COSMETICS);
         }
@@ -225,19 +224,26 @@ fn seeded(cooked: &Path, names: &[String], hooked: impl Fn(&str, &[u8]) -> bool,
         }
     }
     if let Some((renamed, exports)) = super::profile_pictures::legacy_claims(cooked)? {
-        ledger.seed_names(names, PROFILE_PICTURES, &renamed);
+        ledger.record_names(names, PROFILE_PICTURES, &renamed);
         for (path, _) in exports.iter().filter(|(path, after)| hooked(path, after)) {
             // a hook both receipts claim keeps its first owner; claiming decides later
             let _ = ledger.claim_export(path, PROFILE_PICTURES);
         }
     }
-    Ok(ledger)
+    Ok(())
+}
+
+/// Whether a name is one Hebnix patches renamed to or from before the ledger existed.
+pub(crate) fn is_hebnix_name(name: &str) -> bool {
+    HEBNIX_NAMES.iter().any(|h| h.eq_ignore_ascii_case(name))
 }
 
 impl Ledger {
-    /// Receipts do not say which rename was a size donor, so seeded slots are plain
-    /// claims. Releasing an owner reverts all its slots at once, which balances sizes.
-    fn seed_names(&mut self, names: &[String], owner: &str, renamed: &[(usize, String, String)]) {
+    /// Claim renames `owner` made itself, as (index, original, current), where the
+    /// package still holds them. Receipts do not say which rename was a size donor, so
+    /// these are plain claims; releasing an owner reverts all its slots at once, which
+    /// keeps the table size.
+    pub(crate) fn record_names(&mut self, names: &[String], owner: &str, renamed: &[(usize, String, String)]) {
         for (index, original, current) in renamed.iter().filter(|(i, _, current)| names.get(*i) == Some(current)) {
             match self.names.iter_mut().find(|c| c.index == *index) {
                 Some(claim) if !claim.owners.iter().any(|o| o == owner) => claim.owners.push(owner.into()),
@@ -259,7 +265,7 @@ fn group(c: &NameClaim) -> usize {
 /// the image that are never loaded; only live payloads are scanned.
 pub(crate) fn referenced_names(p: &UpkPackage) -> Vec<bool> {
     let mut used: Vec<bool> = p.names.iter()
-        .map(|n| n.starts_with("Hbx") || n.starts_with("HBX") || HEBNIX_NAMES.iter().any(|h| h.eq_ignore_ascii_case(n)))
+        .map(|n| n.starts_with("Hbx") || n.starts_with("HBX") || is_hebnix_name(n))
         .collect();
     for export in &p.exports {
         used[export.object_name.name_index] = true;
@@ -386,7 +392,10 @@ mod tests {
             "names": [{"index": 302, "original": table()[302], "patched": "QueueURLForDownload"}],
             "exports": [{"path": "B.Avatar", "original": [1], "patched": [2]}],
         })).unwrap()).unwrap();
-        let ledger = seeded(&cooked, &names, |_, after| after == [2], |slot, after| slot == 40 && after == [1]).unwrap();
+        let mut ledger = Ledger::default();
+        for _ in 0..2 {
+            seed(&mut ledger, &cooked, &names, |_, after| after == [2], |slot, after| slot == 40 && after == [1]).unwrap();
+        }
         let owners = |i: usize| ledger.names.iter().find(|c| c.index == i).map(|c| c.owners.clone());
         assert_eq!(owners(300), Some(vec![LIVE_COSMETICS.to_string()]));
         assert_eq!(owners(302), Some(vec![PROFILE_PICTURES.to_string()]));

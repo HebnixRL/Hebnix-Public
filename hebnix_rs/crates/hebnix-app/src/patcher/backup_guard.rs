@@ -87,7 +87,7 @@ pub fn delete_backups(cooked_pc: &Path) -> Result<(), String> {
 /// patch refuses to run ("changed outside Hebnix") or moves it back into use.
 fn delete_records(cooked: &Path, base: &Path) -> Result<(), String> {
     let mut paths = vec![cooked.join("Backups")];
-    for feature in ["live-cosmetics", "title_upk", "rank_upk"] {
+    for feature in ["live-cosmetics", "title_upk", "rank_upk", "slot-ledger"] {
         paths.push(super::shared_state::folder(cooked, feature));
     }
     // Older builds kept these in Hebnix's own folder and adopt them on launch.
@@ -123,7 +123,7 @@ mod tests {
         let cooked = root.join("rl/TAGame/CookedPCConsole");
         let base = root.join("base");
         let state = root.join("rl/TAGame/HebnixState");
-        for dir in [cooked.join("Backups/ProfilePictures"), state.join("live-cosmetics"), state.join("title_upk"),
+        for dir in [cooked.join("Backups/ProfilePictures"), state.join("live-cosmetics"), state.join("title_upk"), state.join("slot-ledger"),
             base.join("rank_upk/abc"), base.join("state/live-cosmetics/inventory")] {
             fs::create_dir_all(dir).unwrap();
         }
@@ -134,7 +134,7 @@ mod tests {
         }
         delete_records(&cooked, &base).unwrap();
         assert!(!cooked.join("Backups").exists());
-        assert!(!state.join("live-cosmetics").exists() && !state.join("title_upk").exists());
+        assert!(!state.join("live-cosmetics").exists() && !state.join("title_upk").exists() && !state.join("slot-ledger").exists());
         assert!(!base.join("rank_upk").exists());
         assert!(!base.join("state/live-cosmetics/transaction.json").exists());
         assert!(!base.join("state/live-cosmetics/payload-ab.bin").exists());
