@@ -60,6 +60,8 @@ const ARENAS: &[(&str, &str)] = &[
 
 const NO_BACKGROUND: &str = "__HBNX_NO_BACKGROUND__";
 const ARENA_LOOK: &str = " — full arena look";
+/// Installs the donor's whole package, renumbered to answer to the server's copy of the host.
+const COMPLETE_MAP: &str = " — complete map";
 
 /// The arena package behind an `arena:` donor.
 fn arena_of(donor: &str) -> Option<&str> {
@@ -162,6 +164,9 @@ impl BackgroundChangerState {
                 .unwrap_or(file_name)
                 .replace(['_', '-'], " ");
         }
+        if let Some(arena) = package.strip_prefix(crate::patcher::background_merger::FULL_MAP_DONOR_PREFIX) {
+            return format!("{}{COMPLETE_MAP}", Self::display_name(arena));
+        }
         if let Some(arena) = arena_of(package) {
             return format!("{}{ARENA_LOOK}", Self::display_name(arena));
         }
@@ -178,6 +183,7 @@ impl BackgroundChangerState {
         display
             .strip_suffix(" — scenery")
             .or_else(|| display.strip_suffix(ARENA_LOOK))
+            .or_else(|| display.strip_suffix(COMPLETE_MAP))
             .unwrap_or(&display)
             .to_string()
     }
@@ -212,9 +218,10 @@ impl BackgroundChangerState {
             .collect();
         for index in &self.installed_hosts {
             let (package, display) = ARENAS[*index];
+            // The visual-only `arena:` look is no longer offered; old swaps still restore.
             self.installed_donors.push(DonorEntry {
                 package: format!("{}{package}", crate::patcher::background_merger::FULL_MAP_DONOR_PREFIX),
-                display: format!("{display}{ARENA_LOOK}"),
+                display: display.to_string(),
                 custom: false,
             });
         }

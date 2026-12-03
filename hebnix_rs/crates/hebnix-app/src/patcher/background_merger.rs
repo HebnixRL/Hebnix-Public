@@ -57,7 +57,8 @@ static BACKGROUND_EDIT: Mutex<()> = Mutex::new(());
 
 enum PreparedDonor {
     Arena { name: String, source: PathBuf },
-    FullMap { name: String, source: PathBuf },
+    /// `offline_only` is set when applying finds the server could not reach all of the swapped map.
+    FullMap { name: String, source: PathBuf, offline_only: bool },
     Scenery(PreparedScenery),
 }
 
@@ -225,7 +226,12 @@ fn apply(
         PreparedDonor::Arena { name, .. } => {
             format!("{} now looks like {}.", friendly(host_name), friendly(&name))
         }
-        PreparedDonor::FullMap { name, .. } => format!("{} now loads {}.", friendly(host_name), friendly(&name)),
+        PreparedDonor::FullMap { name, offline_only, .. } => format!(
+            "{} now loads {}.{}",
+            friendly(host_name),
+            friendly(&name),
+            if offline_only { " It only works offline: online servers cannot reach all of it." } else { "" }
+        ),
         PreparedDonor::Scenery(_) => format!(
             "{} now uses {}'s background.",
             friendly(host_name),
@@ -256,7 +262,11 @@ pub fn apply_all(
 fn prepare_donor(cooked: &Path, donor_name: &str) -> Result<PreparedDonor, String> {
     if let Some(name) = donor_name.strip_prefix(FULL_MAP_DONOR_PREFIX) {
         validate_name(name)?;
-        return Ok(PreparedDonor::FullMap { name: name.to_owned(), source: package_source(cooked, name)? });
+        return Ok(PreparedDonor::FullMap {
+            name: name.to_owned(),
+            source: package_source(cooked, name)?,
+            offline_only: false,
+        });
     }
     if let Some(name) = donor_name.strip_prefix(ARENA_DONOR_PREFIX) {
         validate_name(name)?;
@@ -343,7 +353,7 @@ fn apply_prepared(
         PreparedDonor::Arena { name, source } => {
             super::map_swap::apply_arena(cooked, host_name, source, name)
         }
-        PreparedDonor::FullMap { source, .. } => (|| {
+        PreparedDonor::FullMap { name, source, offline_only } => (|| {
             let bytes = std::fs::read(source.as_path()).map_err(|error| format!("Could not read the source map: {error}"))?;
             let mut keyed = UpkPackage::from_bytes(bytes).map_err(|error| format!("Source arena package is invalid: {error}"))?;
             // The game picks the key by file, so the donor's bytes must open with the host's key, not the donor's.
@@ -354,6 +364,7 @@ fn apply_prepared(
                     keyed.set_key_id(id)?;
                     // The server compares the header GUID with the host map's, so keep the original.
                     keyed.set_guid(host_package.guid()?)?;
+                    *offline_only = !super::map_swap::adopt_host_network(&mut keyed, &host_package, name, host_name)?;
                     keyed.repacked_fast()?
                 }
                 None => return Err("The host arena has no encrypted header to match.".into()),

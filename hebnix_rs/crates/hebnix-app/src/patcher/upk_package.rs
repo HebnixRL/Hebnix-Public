@@ -794,6 +794,52 @@ impl UpkPackage {
         Ok(())
     }
 
+    /// Image offset of an export's net index: the int just before its property stream. Actors
+    /// put a state frame and components a template owner ahead of it, so the stream is found
+    /// at the first offset where it parses. Dominant lights lead with their shadow map, a u16 array.
+    pub(crate) fn net_index_offset(&self, e: &ExportEntry) -> Option<usize> {
+        let shadow_map = self.read_int(e.serial_offset).ok().and_then(|n| usize::try_from(n).ok()).map(|n| 4 + n * 2);
+        [Some(0), shadow_map]
+            .into_iter()
+            .flatten()
+            .filter(|base| base + 8 <= e.serial_size)
+            .find_map(|base| {
+                // An empty stream must end in a plain None, not any FName that happens to read as one.
+                (base + 4..=(base + 64).min(e.serial_size)).find(|&start| match self.props_from(e, start) {
+                    Ok((props, _)) => !props.is_empty() || self.read_int(e.serial_offset + start + 4).is_ok_and(|n| n == 0),
+                    Err(_) => false,
+                })
+            })
+            .map(|start| e.serial_offset + start - 4)
+    }
+
+    /// Offsets of the net object counts in the summary's generation table, one per generation.
+    fn generation_net_count_offsets(&self) -> Result<Vec<usize>, String> {
+        let table = Self::guid_offset(&self.raw)? + 16;
+        let count = usize::try_from(read_i32(&self.raw, table)?).map_err(|_| "Invalid generation count")?;
+        Ok((0..count).map(|i| table + 4 + i * 12 + 8).collect())
+    }
+
+    /// Net object count of the package at each generation. Client and server must agree on it.
+    pub(crate) fn generation_net_counts(&self) -> Result<Vec<i32>, String> {
+        self.generation_net_count_offsets()?.into_iter().map(|at| read_i32(&self.raw, at)).collect()
+    }
+
+    pub(crate) fn set_generation_net_counts(&mut self, counts: &[i32]) -> Result<(), String> {
+        let offsets = self.generation_net_count_offsets()?;
+        if offsets.len() != counts.len() {
+            return Err("Generation tables differ in length".into());
+        }
+        for (at, count) in offsets.into_iter().zip(counts) {
+            write_i32(&mut self.raw, at, *count)?;
+            if self.chunks.is_empty() {
+                write_i32(&mut self.image, at, *count)?;
+                self.raw_dirty = true;
+            }
+        }
+        Ok(())
+    }
+
     /// Checks `raw` the way the game reads it: the header must open with the key the
     /// original file used, not whichever catalog key happens to fit.
     pub(crate) fn require_key_id(raw: Vec<u8>, expected: Option<usize>) -> Result<(), String> {
@@ -980,6 +1026,13 @@ impl UpkPackage {
                 )
             })
             .collect()
+    }
+
+    /// How many import and export table entries use name `index`.
+    pub(crate) fn name_users(&self, index: usize) -> usize {
+        let imports = self.imports.iter().flat_map(|i| [i.class_package, i.class_name, i.object_name]);
+        let exports = self.exports.iter().map(|e| e.object_name);
+        imports.chain(exports).filter(|f| f.name_index == index).count()
     }
 
     pub fn empty_import_slots(&self) -> Vec<usize> {
@@ -1235,11 +1288,16 @@ impl UpkPackage {
     /// Read the property stream immediately after UObject's net index. Unlike
     /// the recovery scanner, this never interprets texture pixels as tags.
     pub(crate) fn serialized_props(&self, e: &ExportEntry) -> Result<(Vec<Prop>, usize), String> {
+        self.props_from(e, 4)
+    }
+
+    /// The property stream starting `start` bytes into the export.
+    pub(crate) fn props_from(&self, e: &ExportEntry, start: usize) -> Result<(Vec<Prop>, usize), String> {
         let raw = self
             .image
             .get(e.serial_offset..e.serial_offset.saturating_add(e.serial_size))
             .ok_or("Truncated export")?;
-        let mut at = 4;
+        let mut at = start;
         let mut props = Vec::new();
         for _ in 0..4096 {
             let (prop, next, ended) = self.parse_tag(raw, at);
