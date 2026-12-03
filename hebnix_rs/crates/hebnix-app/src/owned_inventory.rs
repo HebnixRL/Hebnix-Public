@@ -224,16 +224,6 @@ impl OwnedInventory {
         let mut refresh = false;
         ui.horizontal(|ui| {
             ui.label("Account:");
-            egui::ComboBox::from_id_salt("settings_save_account")
-                .selected_text(selected)
-                .width(190.0)
-                .show_ui(ui, |ui| {
-                    for account in &self.accounts {
-                        if ui.selectable_label(Some(&account.path) == self.selected.as_ref(), &account.display_name).clicked() {
-                            next = Some(account.account_id.clone());
-                        }
-                    }
-                });
             if ui.add_enabled(self.result.is_none(), egui::Button::new("↻")).on_hover_text("Refresh save").clicked() {
                 refresh = true;
             }
@@ -241,6 +231,13 @@ impl OwnedInventory {
                 ui.spinner();
             }
         });
+        // an inline list: a ComboBox popup inside the Settings menu counts as an outside click and closes it
+        if self.accounts.is_empty() { ui.weak(&selected); }
+        for account in &self.accounts {
+            if ui.selectable_label(Some(&account.path) == self.selected.as_ref(), &account.display_name).clicked() {
+                next = Some(account.account_id.clone());
+            }
+        }
         if let Some(error) = &self.error {
             ui.weak(error);
         }
@@ -278,13 +275,25 @@ impl OwnedInventory {
         self.accounts.iter().find(|account| Some(&account.path) == self.selected.as_ref()).map(|account| account.account_id.as_str())
     }
 
-    pub(crate) fn selected_account_scope(&self) -> Option<String> {
-        let id = self.selected_account_id()?;
+    fn account_scope(id: &str) -> Option<String> {
         if id.len() == 32 && id.bytes().all(|b| b.is_ascii_hexdigit()) {
             Some(format!("Epic|{}|0", id.to_ascii_lowercase()))
         } else if (10..=20).contains(&id.len()) && id.bytes().all(|b| b.is_ascii_digit()) {
             Some(format!("Steam|{id}|0"))
         } else { None }
+    }
+
+    pub(crate) fn selected_account_scope(&self) -> Option<String> {
+        Self::account_scope(self.selected_account_id()?)
+    }
+
+    /// Select the account the running game reports, so Spawn works without picking it by hand.
+    pub(crate) fn select_scope(&mut self, scope: &str) -> bool {
+        let Some(path) = self.accounts.iter().find(|a| Self::account_scope(&a.account_id).as_deref() == Some(scope)).map(|a| a.path.clone()) else { return false; };
+        self.launch_watch_until = None;
+        self.selected = Some(path);
+        self.apply_cached_selection();
+        true
     }
 
     fn apply_cached_selection(&mut self) {

@@ -119,6 +119,18 @@ fn untouched(package: &UpkPackage, r: &Receipt) -> bool {
         && r.functions.iter().any(|f| current(f).is_some_and(|bytes| bytes != f.before && !f.older.contains(&bytes)))
 }
 
+/// No hook is installed, yet a journaled name slot is neither its original nor ours: a game
+/// update or another feature moved it, so the journal describes a package that is gone.
+fn stale_names(package: &UpkPackage, r: &Receipt) -> bool {
+    let hooked = r.functions.iter().any(|f| {
+        f.after != f.before && payload(package, &f.path).is_ok_and(|(_, bytes)| bytes == f.after)
+    });
+    !hooked
+        && r.names.iter().any(|(index, before, after)| {
+            package.names.get(*index).is_none_or(|current| current != before && current != after)
+        })
+}
+
 fn payload<'a>(p: &'a UpkPackage, path: &str) -> Result<(usize, &'a [u8]), String> {
     let i = p.find_object(path).filter(|i| *i > 0).ok_or_else(|| format!("Missing live cosmetic function: {path}"))? as usize - 1;
     let e = &p.exports[i];
@@ -355,6 +367,12 @@ pub fn reconcile_async() {
                         break;
                     }
                     took("Workshop menu");
+                    if let Err(error) = super::super::menu_access::reapply_if_missing(&cooked) {
+                        tracing::warn!("Menu access reapply: {error}");
+                    }
+                    if let Err(error) = super::super::goal_explosion::reapply_if_missing(&cooked, &cooked.join("Backups")) {
+                        tracing::warn!("Goal explosion reapply: {error}");
+                    }
                     if installing { progress(0.93, "Workshop host command"); }
                     // Lets a right-click host start the match once its LAN slot copy is made.
                     if super::super::workshop_menu::status(&cooked).unwrap_or(false) {
@@ -493,7 +511,7 @@ fn reconcile(cooked: &Path, install: bool, owner: u32) -> Result<(), String> {
     let mut package = UpkPackage::from_bytes(raw)?;
     // Verifying or reinstalling the game leaves none of our edits behind. The old
     // journal then describes a package that no longer exists, so install afresh.
-    if install && saved.as_ref().is_some_and(|r| untouched(&package, r)) {
+    if install && saved.as_ref().is_some_and(|r| untouched(&package, r) || stale_names(&package, r)) {
         saved = None;
         upgrade = false;
         release = false;

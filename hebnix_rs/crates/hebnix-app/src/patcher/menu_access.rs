@@ -120,6 +120,17 @@ pub fn enable(cooked: &Path, backups: &Path) -> Result<(), String> {
     std::fs::write(path, serde_json::to_vec(&Saved { build }).map_err(|e| e.to_string())?).map_err(|e| e.to_string())
 }
 
+/// Another TAGame.upk rewrite (a Live Cosmetics reconcile, a verify) drops the
+/// patch while state.json stays, so the page still says on. Put it back.
+pub fn reapply_if_missing(cooked: &Path) -> Result<(), String> {
+    let backups = cooked.join("Backups");
+    if !enabled(&backups) || hebnix_sdk::process::is_rocket_league_running() { return Ok(()); }
+    let upk = UpkPackage::load(&game_path::resolve(cooked, PACKAGE))?;
+    if state(&upk)?.2 { return Ok(()); }
+    drop(upk);
+    enable(cooked, &backups)
+}
+
 pub fn restore(cooked: &Path, backups: &Path) -> Result<(), String> {
     if !enabled(backups) {
         return Ok(());

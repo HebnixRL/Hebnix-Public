@@ -534,7 +534,7 @@ impl HebnixApp {
         }
     }
 
-    fn dashboard_feature_busy(&self, key: &str) -> bool {
+    pub(super) fn dashboard_feature_busy(&self, key: &str) -> bool {
         match key {
             "live_cosmetics" => crate::patcher::live_cosmetics::busy(),
             "feature_profile" => self.profile_pictures.feature_busy(),
@@ -579,7 +579,7 @@ impl HebnixApp {
             ui.heading("Installed Features");
             ui.label(egui::RichText::new("Manage the features installed in Rocket League.").weak());
             ui.add_space(12.0);
-            if self.last_rl_open { ui.label("Close Rocket League to install or uninstall features."); }
+            if self.last_rl_open { ui.colored_label(egui::Color32::from_rgb(255, 190, 0), "Close Rocket League to install or uninstall features."); }
             for feature in data["features"].as_array().into_iter().flatten() {
                 ui.separator();
                 ui.add_space(6.0);
@@ -591,12 +591,19 @@ impl HebnixApp {
                         columns[1].add(egui::ProgressBar::new(fraction as f32).show_percentage())
                             .on_hover_text(feature["progress_detail"].as_str().unwrap_or_default());
                     }
-                    columns[2].with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    // a bare right_to_left layout claims all remaining height and blows the row up
+                    let size = egui::vec2(columns[2].available_width(), 30.0);
+                    columns[2].allocate_ui_with_layout(size, egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         let available = !self.last_rl_open && !self.any_patch_busy();
-                        if ui.add_enabled(available, egui::Button::new(if enabled { "Uninstall" } else { "Install" }).min_size(egui::vec2(90.0, 30.0))).clicked() {
+                        let button = if enabled {
+                            let red = egui::Color32::from_rgb(200, 60, 70);
+                            egui::Button::new(egui::RichText::new("Uninstall").color(red)).fill(egui::Color32::TRANSPARENT).stroke(egui::Stroke::new(1.0, red))
+                        } else { egui::Button::new("Install") };
+                        if ui.add_enabled(available, button.min_size(egui::vec2(90.0, 30.0))).clicked() {
                             self.web_appearance_action(feature["key"].as_str().unwrap_or_default(), serde_json::json!(!enabled), ui.ctx());
                         }
-                        ui.label(feature["phase"].as_str().unwrap_or(if enabled { "Installed" } else { "Not installed" }));
+                        let phase = egui::RichText::new(feature["phase"].as_str().unwrap_or(if enabled { "Installed" } else { "Not installed" }));
+                        ui.label(if enabled { phase.color(egui::Color32::from_rgb(60, 180, 110)) } else { phase });
                     });
                 });
                 if feature["key"] == "live_cosmetics" {

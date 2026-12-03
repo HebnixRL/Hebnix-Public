@@ -56,7 +56,7 @@ use crate::ui::console::ConsoleState;
 use crate::ui::workshop::{ImageState, WorkshopState};
 use crate::winutil;
 
-pub const APP_VERSION: &str = "2.4.3";
+pub const APP_VERSION: &str = "2.4.4";
 
 pub const DEFAULT_WIDTH: f32 = 1250.0;
 pub const DEFAULT_HEIGHT: f32 = 700.0;
@@ -775,6 +775,12 @@ pub struct HebnixApp {
     theme_options: Vec<String>,
     theme_editor: theme_editor::ThemeEditor,
     egui_spawn_picker: Option<item_spawn::SpawnPicker>,
+    /// Features picked in the intro, installed one at a time once Rocket League is closed.
+    onboarding_queue: Vec<&'static str>,
+    /// Everything the intro queued, kept until the queue has run so the result can be checked.
+    onboarding_picked: Vec<&'static str>,
+    /// Picked features that were not on after the queue finished.
+    onboarding_failed: Vec<&'static str>,
     packet_rate: Option<String>,
     port_value: Option<String>,
     web_port_value: Option<String>,
@@ -1430,6 +1436,9 @@ impl HebnixApp {
             theme_options,
             theme_editor: Default::default(),
             egui_spawn_picker: None,
+            onboarding_queue: Vec::new(),
+            onboarding_picked: Vec::new(),
+            onboarding_failed: Vec::new(),
             packet_rate: None,
             port_value: None,
             web_port_value: None,
@@ -4404,12 +4413,20 @@ impl HebnixApp {
                 self.console
                     .write("  repatch              - retries failed item patches");
                 self.console.write("  repatch all          - reapplies all active item patches");
+                self.console.write("  find [category] <name|product id> - looks up items and their product IDs");
+                self.console.write("  spawn <product id> [paint 0-18]   - adds an item to the connected account inventory");
+                self.console.write("  swap <category> <item> > <replaced item> - swaps an item (close Rocket League first)");
+                self.console.write("  swaps                - lists active swaps");
+                self.console.write("  unswap <number|all>  - restores a swap from the swaps list");
+                self.console.write("  account              - shows the selected account and inventory connection");
+                self.console.write("  open <game|config|plugins|logs> - opens a Hebnix or game folder");
             }
             "repatch" => match parts.get(1).map(String::as_str) {
                 None => self.repatch_from_console(ctx, false),
                 Some(arg) if arg.eq_ignore_ascii_case("all") => self.repatch_from_console(ctx, true),
                 _ => self.console.write("[Console] Usage: repatch [all]"),
             },
+            "find" | "spawn" | "swap" | "swaps" | "unswap" | "account" | "open" => self.execute_item_command(&cmd, &parts, ctx),
             "restart" => {
                 let path = self.config.settings.rl_path.clone();
                 match crate::winutil::restart_rocket_league(
@@ -4606,7 +4623,119 @@ impl HebnixApp {
                 }
             }
             _ => {
-                self.console.write(format!("[Console] Command '{raw}' unrecognized. Options: help, info, plugins list, plugin, cvar, clear, quit, restart"));
+                self.console.write(format!("[Console] Command '{raw}' unrecognized. Options: help, info, plugins list, plugin, cvar, find, spawn, swap, swaps, unswap, account, open, clear, quit, restart"));
+            }
+        }
+    }
+
+
+    /// Console commands for finding, spawning and swapping items.
+    fn execute_item_command(&mut self, cmd: &str, parts: &[String], ctx: &egui::Context) {
+        let say = |app: &mut Self, text: String| app.console.write(format!("[Console] {text}"));
+        let rest = |from: usize| parts.get(from..).unwrap_or_default().join(" ");
+        match cmd {
+            "find" => {
+                if !self.catalogs_loaded { return say(self, "The item catalogue is still loading.".into()); }
+                let (category, from) = match parts.get(1).and_then(|p| crate::swapper::SwapperState::console_category(p)) {
+                    Some(category) => (Some(category), 2),
+                    None => (None, 1),
+                };
+                let query = rest(from);
+                if query.is_empty() { return say(self, "Usage: find [category] <name|product id>".into()); }
+                let found = self.swapper.console_find(category, &query);
+                for (cat, _, label, id) in found.iter().take(25) {
+                    let id = id.map_or("no id".to_string(), |id| id.to_string());
+                    say(self, format!("{:<10} {id:<8} {label}", cat.slug()));
+                }
+                say(self, format!("{} match(es){}", found.len(), if found.len() > 25 { ", showing 25" } else { "" }));
+            }
+            "spawn" => {
+                let Some(product) = parts.get(1).and_then(|p| p.parse::<i32>().ok()).filter(|p| *p > 0) else {
+                    return say(self, "Usage: spawn <product id> [paint 0-18]".into());
+                };
+                let paint = match parts.get(2) {
+                    None => 0,
+                    Some(p) => match p.parse::<u8>() { Ok(p) if p <= 18 => p, _ => return say(self, "Paint must be 0 to 18.".into()) },
+                };
+                if !self.config.settings.live_cosmetics_enabled { return say(self, "Install Live Cosmetics on the Dashboard first.".into()); }
+                let native = self.spoofer_mgr.native_inventory_status();
+                if !native.ready { return say(self, native.message); }
+                if self.owned_inventory.selected_account_scope().as_deref() != Some(native.scope.as_str()) {
+                    self.owned_inventory.select_scope(&native.scope);
+                }
+                let Some(save) = self.owned_inventory.selected_save().map(|s| s.to_path_buf()) else {
+                    return say(self, "No account save found for the connected account.".into());
+                };
+                let known = self.swapper.console_find(None, &product.to_string());
+                let label = known.first().map_or(format!("Product {product}"), |f| f.2.clone());
+                let finish = known.first().is_some_and(|f| f.0 == crate::swapper::SwapCategory::Finishes);
+                match self.spoofer_mgr.spawn_native_item(&save, product, paint, &label, finish) {
+                    Ok(_) => say(self, format!("Spawned {label} (product {product}, paint {paint}).")),
+                    Err(error) => say(self, format!("Spawn failed: {error}")),
+                }
+                self.owned_inventory.refresh_web(ctx, None);
+            }
+            "account" => {
+                let native = self.spoofer_mgr.native_inventory_status();
+                say(self, format!("Inventory connection: {}", if native.ready { "ready" } else { "not ready" }));
+                say(self, format!("Connected account: {}", if native.ready { native.scope.as_str() } else { "none" }));
+                say(self, format!("Selected account: {}", self.owned_inventory.selected_account_scope().unwrap_or_else(|| "none".into())));
+                if !native.ready { say(self, native.message); }
+            }
+            "open" => {
+                let target = match parts.get(1).map(|p| p.to_lowercase()).as_deref() {
+                    Some("game") => std::path::PathBuf::from(&self.config.settings.rl_path),
+                    Some("config") => self.base_dir.clone(),
+                    Some("plugins") => self.base_dir.join("plugins"),
+                    Some("logs") => self.base_dir.join("logs"),
+                    _ => return say(self, "Usage: open <game|config|plugins|logs>".into()),
+                };
+                match open::that(&target) {
+                    Ok(()) => say(self, format!("Opened {}", target.display())),
+                    Err(error) => say(self, format!("Cannot open {}: {error}", target.display())),
+                }
+            }
+            "swaps" => {
+                let cooked = self.swapper_cooked_path();
+                let active = self.swapper.console_active(&cooked);
+                if active.is_empty() { return say(self, "No active swaps.".into()); }
+                for (i, (_, source, target)) in active.iter().enumerate() {
+                    say(self, format!("{}. {source} replaces {target}", i + 1));
+                }
+            }
+            "unswap" => {
+                if hebnix_sdk::process::is_rocket_league_running() { return say(self, "Close Rocket League first.".into()); }
+                let cooked = self.swapper_cooked_path();
+                let active = self.swapper.console_active(&cooked);
+                let result = match parts.get(1).map(String::as_str) {
+                    Some("all") => self.swapper.restore_all_active(&cooked, &cooked.join("Backups"), &self.tx).map(|n| format!("Restored {n} swaps")),
+                    Some(n) => match n.parse::<usize>().ok().and_then(|n| n.checked_sub(1)).and_then(|i| active.get(i)) {
+                        Some((key, ..)) => self.swapper.restore_web_active(&cooked, key),
+                        None => Err("No swap with that number. Use swaps to list them.".into()),
+                    },
+                    None => Err("Usage: unswap <number|all>".into()),
+                };
+                say(self, result.unwrap_or_else(|e| format!("Unswap failed: {e}")));
+            }
+            _ => {
+                if hebnix_sdk::process::is_rocket_league_running() { return say(self, "Close Rocket League before swapping.".into()); }
+                if !self.catalogs_loaded || self.catalogs_loading { return say(self, "The item catalogue is still loading.".into()); }
+                let Some(category) = parts.get(1).and_then(|p| crate::swapper::SwapperState::console_category(p)) else {
+                    return say(self, "Usage: swap <category> <item> > <replaced item>".into());
+                };
+                let text = rest(2);
+                let Some((source, target)) = text.split_once('>') else {
+                    return say(self, "Usage: swap <category> <item> > <replaced item>".into());
+                };
+                let (source, target) = match (self.swapper.console_resolve(category, source), self.swapper.console_resolve(category, target)) {
+                    (Ok(a), Ok(b)) => (a, b),
+                    (Err(e), _) | (_, Err(e)) => return say(self, e),
+                };
+                let cooked = self.swapper_cooked_path();
+                self.swapper.speed_enabled = self.config.speed_patch.items_page;
+                let swap = crate::swapper::WebSwap { source: source.0, target: target.0, owned_only: false, match_car: false, paint: 0, custom_colour: [255, 255, 255], speed: 1.0 };
+                let result = self.swapper.apply_web_swap(ctx, category, &cooked, &self.owned_inventory.ids, swap);
+                say(self, result.unwrap_or_else(|e| format!("Swap failed: {e}")));
             }
         }
     }
@@ -8679,6 +8808,8 @@ impl eframe::App for HebnixApp {
         }
         self.owned_inventory.poll(ctx);
         self.owned_inventory.follow_game_account(ctx,self.last_rl_open);
+        self.run_onboarding_queue(ctx);
+        self.onboarding_test_shortcut(ctx);
         let _ = self.spoofer_mgr.native_inventory_status();
         if self.owned_inventory.in_header && let Some(id) = self.owned_inventory.selected_account_id() {
             self.profile_pictures.select_save_account(id);
@@ -8988,8 +9119,10 @@ impl eframe::App for HebnixApp {
         }
 
         if !self.hidden {
+            // the modern egui shell sets wry_ui too but still draws the swapper in egui
+            self.render_egui_spawn(ctx);
+            self.render_onboarding_status(ctx);
             if !wry_ui {
-                self.render_egui_spawn(ctx);
                 self.render_item_clear_prompt(ctx);
                 self.render_admin_prompt(ctx);
                 self.render_item_action_prompt(ctx);
@@ -9617,7 +9750,7 @@ impl HebnixApp {
                                 &self.tx,
                                 &mut self.owned_inventory,
                             );
-                            if let Some((category, source)) = self.swapper.take_spawn_request() { self.open_egui_spawn(category, source); }
+                            if let Some((category, source)) = self.swapper.take_spawn_request() { self.open_egui_spawn(category, source); ui.ctx().request_repaint(); }
                         }
                         PatcherSubTab::Thumbnail => {
                             self.swapper.render_owned_thumbnail_patcher(

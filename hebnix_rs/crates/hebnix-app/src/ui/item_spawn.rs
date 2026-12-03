@@ -29,13 +29,20 @@ impl HebnixApp {
 
     pub(super) fn render_egui_spawn(&mut self, ctx: &egui::Context) {
         let Some(mut picker) = self.egui_spawn_picker.take() else { return; };
+        let native = self.spoofer_mgr.native_inventory_status();
+        if native.ready && self.owned_inventory.selected_account_scope().as_deref() != Some(native.scope.as_str())
+            && self.owned_inventory.select_scope(&native.scope) {
+            picker.scope = native.scope.clone();
+        }
         if self.owned_inventory.selected_account_scope().as_deref().unwrap_or("") != picker.scope { return; }
         let Some((label, paintable)) = self.swapper.spawn_item_details(picker.category, &picker.source) else { return; };
         if !self.config.settings.live_cosmetics_enabled {
-            egui::Window::new("Spawn").show(ctx, |ui| { ui.label("Install Live Cosmetics on Dashboard before spawning items."); });
+            let mut open = true;
+            egui::Window::new("Spawn item").id(egui::Id::new("inventory_spawn_picker")).collapsible(false).resizable(false).open(&mut open)
+                .show(ctx, |ui| { ui.label("Install Live Cosmetics on Dashboard before spawning items."); });
+            if open { self.egui_spawn_picker = Some(picker); }
             return;
         }
-        let native = self.spoofer_mgr.native_inventory_status();
         let ready = native.ready && native.scope == picker.scope;
         let mut open = true;
         let mut confirm = false;

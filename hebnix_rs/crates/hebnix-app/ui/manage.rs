@@ -804,6 +804,52 @@ impl HebnixApp {
         None
     }
 
+    /// Installs the features picked in the intro, one per step. Waits for Rocket League to
+    /// close and for each install to finish; Live Cosmetics goes first because the game mods need it.
+    pub(super) fn run_onboarding_queue(&mut self, ctx: &egui::Context) {
+        if self.onboarding_queue.is_empty() && self.onboarding_picked.is_empty() { return; }
+        // the Installed Features card clears this, but only while it is on screen
+        if self.dashboard_feature_operation.as_ref().is_some_and(|(key, _)| !self.dashboard_feature_busy(key)) {
+            self.dashboard_feature_operation = None;
+        }
+        let busy = self.any_patch_busy() || crate::patcher::live_cosmetics::busy() || self.dashboard_feature_operation.is_some();
+        if self.onboarding_queue.is_empty() {
+            if busy { ctx.request_repaint_after(std::time::Duration::from_millis(500)); return; }
+            let picked = std::mem::take(&mut self.onboarding_picked);
+            self.onboarding_failed = picked.into_iter().filter(|id| !self.onboarding_feature_on(id)).collect();
+            return;
+        }
+        if hebnix_sdk::process::is_rocket_league_running() || busy {
+            ctx.request_repaint_after(std::time::Duration::from_millis(500));
+            return;
+        }
+        let id = self.onboarding_queue.remove(0);
+        match id {
+            "live_cosmetics" | "feature_profile" | "feature_workshop" | "feature_replays" => self.web_appearance_action(id, json!(true), ctx),
+            _ => self.web_game_mod(id, "enabled", json!(true), ctx),
+        }
+        ctx.request_repaint();
+    }
+
+    /// Whether a picked feature ended up on.
+    pub(super) fn onboarding_feature_on(&self, id: &str) -> bool {
+        let backups = self.swapper_cooked_path().join("Backups");
+        match id {
+            "live_cosmetics" => self.config.settings.live_cosmetics_enabled
+                && crate::patcher::live_cosmetics::status_snapshot(true)["label"] == "Installed",
+            "feature_profile" => self.profile_pictures.feature_enabled(),
+            "feature_workshop" => self.workshop.feature_enabled(),
+            "feature_replays" => self.replay_history_patch.enabled(),
+            "menu-access" => crate::patcher::menu_access::enabled(&backups),
+            "font-glyphs" => crate::patcher::font_glyphs::enabled(&backups),
+            "chat-export" => crate::patcher::chat_export::enabled(&backups),
+            "lan-commands" => crate::patcher::lan_commands::enabled(&backups),
+            "chat-paste" => crate::patcher::chat_paste::enabled(&backups),
+            // dormant mods flipped by a game flag: no state to read back here
+            _ => true,
+        }
+    }
+
     pub(super) fn web_appearance_action(&mut self, key: &str, value: Value, ctx: &egui::Context) {
         let boolean = value.as_bool();
         let number = value.as_f64().map(|n| n as f32).filter(|n| n.is_finite());

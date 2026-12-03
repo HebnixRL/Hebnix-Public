@@ -71,7 +71,7 @@ impl SwapCategory {
         }
     }
 
-    fn slug(self) -> &'static str {
+    pub(crate) fn slug(self) -> &'static str {
         match self {
             Self::Antennas => "antennas",
             Self::Anthems => "anthems",
@@ -89,7 +89,7 @@ impl SwapCategory {
         }
     }
 
-    fn from_slug(value: &str) -> Option<Self> {
+    pub(crate) fn from_slug(value: &str) -> Option<Self> {
         Self::ALL
             .into_iter()
             .find(|category| category.slug().eq_ignore_ascii_case(value))

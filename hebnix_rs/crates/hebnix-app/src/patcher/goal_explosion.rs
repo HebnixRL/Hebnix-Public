@@ -181,6 +181,15 @@ pub fn reapply(cooked: &Path, backups: &Path) -> Result<(), String> {
     }
 }
 
+/// `reapply`, but only when a TAGame.upk rewrite really dropped the patch.
+pub fn reapply_if_missing(cooked: &Path, backups: &Path) -> Result<(), String> {
+    if read_saved(backups).is_none() || hebnix_sdk::process::is_rocket_league_running() { return Ok(()); }
+    let upk = UpkPackage::load(&game_path::resolve(cooked, PACKAGE))?;
+    if is_patched(&upk, function_index(&upk)?)? { return Ok(()); }
+    drop(upk);
+    reapply(cooked, backups)
+}
+
 pub(super) fn recover_after_update(cooked: &Path, archive: &Path, scale: f32) -> Result<(), String> {
     let backups = cooked.join("Backups");
     let package = UpkPackage::load(&game_path::resolve(cooked, PACKAGE))?;
