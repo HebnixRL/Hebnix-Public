@@ -13,7 +13,7 @@ programs connected to the Stats API see them too.
 
 These calls are part of the Extended Plugin API, which only the full Hebnix
 has: `hebnix.queue`, `hebnix.party`, `hebnix.settings`, `hebnix.game`,
-`hebnix.screen`, and `hebnix.chat.msg`, `say` and `history`. Hebnix Lite won't
+and `hebnix.chat.msg`, `say` and `history`. Hebnix Lite won't
 turn on a plugin that uses them. It shows "Extended Plugin API is not available
 in Hebnix Lite" instead.
 

@@ -210,6 +210,7 @@ impl LiteApp {
 
         let (tx, rx) = crossbeam_channel::unbounded();
         let (control_tx, control_rx) = crossbeam_channel::unbounded();
+        crate::screen::init(tx.clone());
         crate::notifications::check_on_start(
             config.notification_id,
             tx.clone(),
