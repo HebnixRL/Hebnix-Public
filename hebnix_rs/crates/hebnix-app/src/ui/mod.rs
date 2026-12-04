@@ -2,6 +2,7 @@
 
 pub(crate) mod browser;
 pub mod console;
+pub mod dev_patches;
 pub mod loadouts;
 pub mod rlapi;
 pub mod toasts;

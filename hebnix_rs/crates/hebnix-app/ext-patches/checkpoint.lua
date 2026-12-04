@@ -1,10 +1,14 @@
 -- Freeplay checkpoint: rewind plus one quick checkpoint of car + ball.
--- A line-for-line port of E:\rl-checkpoint\checkpoint.py; read its docstring for
--- the design. The Python script stays the source of truth until the oracle test
--- (external_patch.rs, checkpoint_matches_python) passes.
-local SAVE_KEYS = { "XboxTypeS_DPad_Up", "F5" }
-local LOAD_KEYS = { "XboxTypeS_DPad_Down", "F7" }
-local REWIND_KEYS = { "XboxTypeS_RightThumbStick", "F3" }
+-- Ported from E:\rl-checkpoint\checkpoint.py; read its docstring for the design.
+-- Differs from it since the post-goal crash fix: rewind mode lives in InputIndex, not bRecording.
+-- Each action's key and controller button. The game reads the ones picked in Hebnix from the
+-- live settings (HbxLive.bind.freeplay-checkpoint.<action>.<key|pad>) while it runs; these apply
+-- without live features. Keep them in step with DEFAULTS in patcher/freeplay_checkpoint.rs.
+local BINDINGS = {
+  save = { key = "F5", pad = "XboxTypeS_DPad_Up" },
+  load = { key = "F7", pad = "XboxTypeS_DPad_Down" },
+  rewind = { key = "F3", pad = "XboxTypeS_RightThumbStick" },
+}
 local HISTORY = 3600 -- frames: 15 s at 240 fps, 30 s at 120
 local END = "\x04\x0b\x4c" -- return; Nothing; EndOfScript
 
@@ -29,6 +33,7 @@ local TRUE, FALSE = "\x27", "\x28"
 local INT_ADD, INT_SUB, INT_LT, INT_GT, INT_EQ = 0x92, 0x93, 0x96, 0x97, 0x9a
 local FLOAT_LT, FLOAT_GT, FLOAT_NE = 0xb0, 0xb1, 0xb5
 local NOT, AND, OR = 0x81, 0x82, 0x84
+local STR_EQ = 0xcc
 
 local function int_const(n) return E("\x1d", string.pack("<i", n)) end
 local function float_const(f) return E("\x1e", string.pack("<f", f)) end
@@ -98,19 +103,26 @@ local function start_record()
       var(ref("Engine.PlayerController.PlayerInput")), ref("Engine.PlayerController.PlayerInput")),
     var(ref("Engine.Input.PressedKeys")), ref("Engine.Input.PressedKeys"))
 
-  local function held(key)
-    local arg = E("\x21", name(key))
+  -- The key name the live setting holds, or the default while it is unset: "" without live
+  -- features, "0" before Hebnix first writes it. A cleared controller button holds None.
+  local function bound(action, kind)
+    local value = live("bind.freeplay-checkpoint." .. action .. "." .. kind)
+    local unset = logical(OR, native(STR_EQ, value, E("\x1f\x00")), native(STR_EQ, value, E("\x1f0\x00")))
+    local default, picked = E("\x21", name(BINDINGS[action][kind])), E("\x38\x60", value) -- StringToName
+    return E("\x45", unset, u16(mem(default)), default, u16(mem(picked)), picked)
+  end
+  local function held(action, kind)
+    local arg = bound(action, kind)
     local find = E("\x5e\x57\x04", pressed_keys, "\x00", u16(mem(arg) + 1), arg, "\x16")
     return native(0x9b, find, MINUS_ONE)
   end
-  local function any_held(keys)
-    local test = held(keys[1])
-    for i = 2, #keys do test = logical(OR, test, held(keys[i])) end
-    return test
-  end
+  local function any_held(action) return logical(OR, held(action, "key"), held(action, "pad")) end
 
   local inputs, shown = var(ref("InputRecorder_TA.Inputs")), var(ref("InputRecorder_TA.InputIndex"))
-  local rewinding = E("\x2d", var(ref("InputRecorder_TA.bRecording")))
+  -- Rewinding while InputIndex > 0 (the scrub keeps it in [1, Length-1]). Never set bRecording or
+  -- bPlaying: with either set, the recorder's native tick reads Controller(Owner).Pawn without a
+  -- none check, and crashes once the car is destroyed (the reset after a goal).
+  local rewinding = native(INT_GT, shown, ZERO)
   local vehicle_inputs, car_input = ref("_Types_TA.VehicleInputs"), ref("Vehicle_TA.Input")
 
   -- GetCar().Input.<name>, read the way Mutator_Freeplay_Base_TA.ShouldStartRound reads Car.Input
@@ -146,7 +158,7 @@ local function start_record()
     native(FLOAT_NE, car_input_field("Throttle"), float_const(0)),
     car_input_field("bJump", true)),
     car_input_field("bActivateBoost", true)),
-    any_held(LOAD_KEYS))
+    any_held("load"))
 
   local function scrub(label, test, op)
     return { { "jn", label, test }, { "stmt", let(shown, native(op, shown, ONE)) }, { "lbl", label } }
@@ -166,16 +178,15 @@ local function start_record()
     { "lbl", "ready" },
     -- Enter rewind at the newest frame.
     { "jn", "entered", native(NOT, rewinding) },
-    { "jn", "entered", any_held(REWIND_KEYS) },
+    { "jn", "entered", any_held("rewind") },
     { "jn", "entered", native(INT_GT, length(car_states), ONE) },
-    stmts(let_bool(var(ref("InputRecorder_TA.bRecording")), TRUE), let(shown, last), log("cpt: rewind")),
+    stmts(let(shown, last), log("cpt: rewind")),
     { "lbl", "entered" },
     { "jn", "record", rewinding },
     -- Rewinding. Driving input (or loading the checkpoint) resumes from the shown frame.
     { "jn", "scrub", drive_input },
-    stmts(let_bool(var(ref("InputRecorder_TA.bRecording")), FALSE),
-      let(length(car_states), shown_plus_one), let(length(ball_states), shown_plus_one),
-      let(length(inputs), shown_plus_one), log("cpt: resume")),
+    stmts(let(length(car_states), shown_plus_one), let(length(ball_states), shown_plus_one),
+      let(length(inputs), shown_plus_one), let(shown, ZERO), log("cpt: resume")),
     { "j", "pin" },
     { "lbl", "scrub" },
     scrub("back1", native(FLOAT_LT, steer, float_const(-0.05)), INT_SUB),
@@ -184,7 +195,7 @@ local function start_record()
     scrub("fwd2", native(FLOAT_GT, steer, float_const(0.6)), INT_ADD),
     { "jn", "low", native(INT_LT, shown, ONE) }, { "stmt", let(shown, ONE) }, { "lbl", "low" },
     { "jn", "high", native(INT_GT, shown, last) }, { "stmt", let(shown, last) }, { "lbl", "high" },
-    { "jn", "pin", any_held(SAVE_KEYS) },
+    { "jn", "pin", any_held("save") },
     stmts(let(element(car_states, ZERO), element(car_states, shown)),
       let(element(ball_states, ZERO), element(ball_states, shown)),
       let(boost_store, boost_of(shown))),
@@ -202,12 +213,12 @@ local function start_record()
     { "jn", "trimmed", native(INT_GT, length(car_states), int_const(HISTORY + 1)) },
     stmts(remove(car_states, ONE, ONE), remove(ball_states, ONE, ONE), remove(inputs, ONE, ONE)),
     { "lbl", "trimmed" },
-    { "jn", "load", any_held(SAVE_KEYS) },
+    { "jn", "load", any_held("save") },
     stmts(let(element(car_states, ZERO), car_now), let(element(ball_states, ZERO), ball_now),
       let(boost_store, boost_now)),
     -- Load the checkpoint, if one was saved.
     { "lbl", "load" },
-    { "jn", "end", logical(AND, native(FLOAT_GT, boost_store, float_const(-0.5)), any_held(LOAD_KEYS)) },
+    { "jn", "end", logical(AND, native(FLOAT_GT, boost_store, float_const(-0.5)), any_held("load")) },
     set_state("load_car", get_car, car_states, ZERO),
     set_state("load_ball", get_ball, ball_states, ZERO),
     { "stmt", set_boost(boost_store) },

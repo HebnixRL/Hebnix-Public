@@ -41,6 +41,7 @@ pub mod actions;
 pub mod dispatcher;
 pub mod celebration;
 pub mod bots_freeplay;
+pub mod freeplay_checkpoint;
 pub mod menu_access;
 pub mod font_glyphs;
 pub mod forfeit_command;

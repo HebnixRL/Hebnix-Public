@@ -301,6 +301,13 @@ pub struct GameModsCfg {
     pub instant_suite_map: String,
     pub instant_suite_private: bool,
     pub instant_suite_tournaments: bool,
+    /// Freeplay checkpoint keys and controller buttons, read live by the game.
+    pub checkpoint_save_key: String,
+    pub checkpoint_save_pad: String,
+    pub checkpoint_load_key: String,
+    pub checkpoint_load_pad: String,
+    pub checkpoint_rewind_key: String,
+    pub checkpoint_rewind_pad: String,
 }
 
 impl Default for GameModsCfg {
@@ -310,6 +317,9 @@ impl Default for GameModsCfg {
             forfeit_pad: String::new(), celebration_pad: String::new(), bots_freeplay_pad: String::new(),
             instant_suite_mode: "nothing".into(), instant_suite_map: String::new(),
             instant_suite_private: false, instant_suite_tournaments: false,
+            checkpoint_save_key: "F5".into(), checkpoint_save_pad: "DPad_Up".into(),
+            checkpoint_load_key: "F7".into(), checkpoint_load_pad: "DPad_Down".into(),
+            checkpoint_rewind_key: "F3".into(), checkpoint_rewind_pad: "RightThumbStick".into(),
         }
     }
 }

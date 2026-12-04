@@ -728,6 +728,22 @@ function replayLibrary() {
   if (model) rows.append(replayTrack(model, call));
 }
 
+// A key picker and a controller button binder for the binding `id` (a mod, or one of its actions).
+function bindingRows(card, id, label, keys, keyboard, padName, busy) {
+  const update = (key, value = null) => send({ type: "game_mod", id, key, value });
+  const line = element("label", "d-flex align-items-center gap-2 mb-2");
+  const select = loadoutSelect(label, keys.map(key => [key, key]), keyboard, key => update("keyboard", key));
+  select.disabled = busy;
+  line.append(element("span", "", label), select);
+  const pad = element("div", "d-flex flex-wrap align-items-center gap-2");
+  const waiting = state.capturing === id;
+  pad.append(element("strong", "", state.labels.pad),
+    element("span", "small text-body-secondary", waiting ? state.labels.press : padName || state.labels.none),
+    button(state.labels.bind, () => update("bind"), busy || !!state.capturing));
+  if (padName) pad.append(button(state.labels.clear, () => update("pad", ""), busy || waiting));
+  card.append(line, pad);
+}
+
 function gameMods() {
   for (const mod of state.rows) {
     const card = panel();
@@ -735,19 +751,12 @@ function gameMods() {
     card.append(toggle(mod.label, mod.enabled, value => update("enabled", value), mod.busy),
       element("p", "text-body-secondary small", mod.description));
     if (mod.output) card.append(element("p", "text-body-secondary small text-break", mod.output));
-    if (mod.keys) {
-      const line = element("label", "d-flex align-items-center gap-2 mb-2");
-      const select = loadoutSelect(mod.keyboardLabel, mod.keys.map(key => [key, key]), mod.keyboard,
-        key => update("keyboard", key));
-      select.disabled = mod.busy;
-      line.append(element("span", "", mod.keyboardLabel), select);
-      const pad = element("div", "d-flex flex-wrap align-items-center gap-2");
-      const waiting = state.capturing === mod.id;
-      pad.append(element("strong", "", state.labels.pad),
-        element("span", "small text-body-secondary", waiting ? state.labels.press : mod.pad || state.labels.none),
-        button(state.labels.bind, () => update("bind"), mod.busy || !!state.capturing));
-      if (mod.pad) pad.append(button(state.labels.clear, () => update("pad", ""), mod.busy || waiting));
-      card.append(line, pad);
+    if (mod.bindings) {
+      for (const binding of mod.bindings) {
+        bindingRows(card, binding.id, binding.label, mod.keys, binding.keyboard, binding.pad, mod.busy);
+      }
+    } else if (mod.keys) {
+      bindingRows(card, mod.id, mod.keyboardLabel, mod.keys, mod.keyboard, mod.pad, mod.busy);
     }
     if (mod.id === "instant-suite") {
       const options = element("div", "d-flex gap-3 flex-wrap");

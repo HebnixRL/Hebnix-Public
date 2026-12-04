@@ -16,6 +16,7 @@ const FEATURES: &[(&str, &str, &str, bool)] = &[
     ("font-glyphs", "All-language font", "Shows every language's characters in menus and chat.", true),
     ("lan-commands", "LAN chat commands", "Host a LAN match and use !map and !kick in chat.", true),
     ("chat-paste", "Chat paste", "Paste text into the match chat box with Ctrl+V.", true),
+    ("freeplay-checkpoint", "Freeplay checkpoint", "Save, load and rewind your car and the ball in offline freeplay. Change the keys in Game Mods > Freeplay.", true),
 ];
 /// Group title and the index of its first feature.
 const GROUPS: &[(&str, usize)] = &[("Core", 0), ("Plugins", 3), ("Quality of life", 6)];
@@ -25,7 +26,8 @@ const UPLOAD: &str = "onboarding_upload";
 
 /// Features that install without Live Cosmetics; the rest are game mods that need it.
 fn standalone(id: &str) -> bool {
-    matches!(id, "live_cosmetics" | "feature_profile" | "feature_workshop" | "feature_replays")
+    // freeplay-checkpoint falls back to its default keys without Live Cosmetics
+    matches!(id, "live_cosmetics" | "feature_profile" | "feature_workshop" | "feature_replays" | "freeplay-checkpoint")
 }
 
 impl HebnixApp {
@@ -366,6 +368,7 @@ fn feature_icon(id: &str) -> egui::ImageSource<'static> {
         "menu-access" => egui::include_image!("../../assets/onboarding/icons/log-in.svg"),
         "font-glyphs" => egui::include_image!("../../assets/onboarding/icons/languages.svg"),
         "lan-commands" => egui::include_image!("../../assets/onboarding/icons/wrench.svg"),
+        "freeplay-checkpoint" => egui::include_image!("../../assets/onboarding/icons/history.svg"),
         _ => egui::include_image!("../../assets/onboarding/icons/clipboard-paste.svg"),
     }
 }
