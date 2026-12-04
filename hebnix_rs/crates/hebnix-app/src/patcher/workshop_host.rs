@@ -707,6 +707,23 @@ pub fn join_lan(cooked: &Path, host: std::net::Ipv4Addr, password: &str) -> Resu
     Ok(hebnix_sdk::stats::WsCommand::new("HebnixRestartFreeplayV3"))
 }
 
+/// Travel to a map for a plugin: stock names like `Stadium_P` or the file path of a
+/// Workshop map. The Freeplay restart block runs the text of FREEPLAY_FILE, so the
+/// text is built here and only a checked target goes in. Returns the socket command.
+pub fn open_map(cooked: &Path, target: &str) -> Result<hebnix_sdk::stats::WsCommand, String> {
+    // UE3's console chains commands with '|' and splits options on '?'
+    if target.is_empty() || target.chars().any(|c| matches!(c, '?' | '|' | '"' | '\'' | ' ') || c.is_control()) {
+        return Err("the map name can't contain spaces, quotes, '?' or '|'".into());
+    }
+    if !cooked.join("Backups").join(FREEPLAY_ENABLED).is_file() {
+        return Err("Install Workshop Maps or enable the Freeplay patch to load maps from plugins".into());
+    }
+    let file = cooked.parent().unwrap_or(cooked).join(FREEPLAY_FILE);
+    std::fs::write(&file, format!("Open {target}?Game=TAGame.GameInfo_Soccar_TA?GameTags=Freeplay"))
+        .map_err(|e| format!("could not write {}: {e}", file.display()))?;
+    Ok(hebnix_sdk::stats::WsCommand::new("HebnixRestartFreeplayV3"))
+}
+
 /// Put an enabled Freeplay restart back when TAGame.upk lost it, e.g. after a verify.
 pub(crate) fn reapply_freeplay(cooked: &Path) -> Result<(), String> {
     if cooked.join("Backups").join(FREEPLAY_ENABLED).is_file() && !freeplay_patch_intact(cooked) {
