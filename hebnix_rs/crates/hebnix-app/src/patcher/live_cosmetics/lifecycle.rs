@@ -1,5 +1,6 @@
 use super::*;
 use super::super::title_patcher;
+use super::super::slot_ledger;
 use super::super::upk_package::UpkPackage;
 use sha2::{Digest, Sha256};
 use std::sync::{atomic::{AtomicBool, Ordering}, OnceLock};
@@ -80,6 +81,30 @@ fn migrate_journal(cooked: &Path, journal: &Path) -> Result<(), String> {
     Ok(())
 }
 fn receipt_path() -> PathBuf { journal().join("transaction.json") }
+
+/// Drop journal names whose slot holds neither its original nor our name: another
+/// patch renamed it. Returns whether any were dropped.
+fn drop_moved_names(names: &mut Vec<(usize, String, String)>, current: &[String]) -> bool {
+    let count = names.len();
+    names.retain(|(index, before, after)| current.get(*index).is_some_and(|name| name == before || name == after));
+    names.len() != count
+}
+
+/// Renamed names, imports and hooks (path, installed bytes) in this game's journal,
+/// wherever an older build left it. Only reads; the slot ledger seeds from it.
+pub(crate) fn legacy_claims(cooked: &Path) -> Result<Option<(Vec<(usize, String, String)>, Vec<(usize, Vec<u8>, Vec<u8>)>, Vec<(String, Vec<u8>)>)>, String> {
+    let own = directory();
+    for folder in [super::super::shared_state::folder(cooked, "live-cosmetics"), cooked.join("Backups/LiveCosmetics"), own.clone()] {
+        let Ok(bytes) = fs::read(folder.join("transaction.json")) else { continue };
+        let r: Receipt = serde_json::from_slice(&bytes).map_err(|e| format!("Live cosmetic recovery journal could not be read: {e}"))?;
+        // Hebnix's own folder is per OS and may hold another installation's journal.
+        // Beside the game, a different path only means the other OS wrote it.
+        if folder == own && r.cooked != cooked { continue; }
+        let hooks = r.functions.into_iter().filter(|f| f.after != f.before).map(|f| (f.path, f.after)).collect();
+        return Ok(Some((r.names, r.imports, hooks)));
+    }
+    Ok(None)
+}
 fn hash(bytes: &[u8]) -> String { format!("{:x}", Sha256::digest(bytes)) }
 fn blob(bytes: &[u8]) -> Result<String, String> {
     let digest = hash(bytes);
@@ -490,7 +515,7 @@ fn reconcile(cooked: &Path, install: bool, owner: u32) -> Result<(), String> {
     let mut upgrade = install && saved.as_ref().is_some_and(|r| other_os || r.runtime_revision < runtime::REVISION || FORCE.load(Ordering::Acquire));
     // Older receipts could take another patch's reserved name as a size donor.
     let mut release = install && saved.as_ref().is_some_and(|r| r.names.iter()
-        .any(|(_, before, after)| runtime::RESERVED_NAMES.contains(&before.as_str()) && after.starts_with("HbxLiveUnused")));
+        .any(|(_, before, after)| super::super::slot_ledger::is_hebnix_name(before) && after.starts_with("HbxLiveUnused")));
     if let Some(r) = saved.as_mut().filter(|_| !upgrade && !release) {
         if &current_hash == if install { &r.after_hash } else { &r.before_hash } { return reconcile_movies(r, install, owner); }
         let (expected, variant) = if install { (&r.before_hash, "enabled.upk") } else { (&r.after_hash, "disabled.upk") };
@@ -509,6 +534,7 @@ fn reconcile(cooked: &Path, install: bool, owner: u32) -> Result<(), String> {
     // Past every fast path: from here the package really is rewritten.
     progress(0.10, "reading game files");
     let mut package = UpkPackage::from_bytes(raw)?;
+    let mut ledger = slot_ledger::open(cooked, &package)?;
     // Verifying or reinstalling the game leaves none of our edits behind. The old
     // journal then describes a package that no longer exists, so install afresh.
     if install && saved.as_ref().is_some_and(|r| untouched(&package, r) || stale_names(&package, r)) {
@@ -530,7 +556,7 @@ fn reconcile(cooked: &Path, install: bool, owner: u32) -> Result<(), String> {
                 return Err("Restore Shift's live patches before installing Hebnix live cosmetics".into());
             }
         }
-        let mut names = runtime::prepare_names(&mut package)?;
+        let mut names = runtime::prepare_names(&mut package, &mut ledger)?;
         let imports = runtime::prepare_imports(&mut package)?;
         let (prepared, scoreboard, scoreboard_names) = super::super::profile_pictures::scoreboard::prepare_live(package)?;
         package = prepared;
@@ -550,7 +576,10 @@ fn reconcile(cooked: &Path, install: bool, owner: u32) -> Result<(), String> {
     }
     progress(0.40, "applying hooks");
     let mut r = saved.unwrap();
-    let mut changed = release && runtime::release_reserved_names(&mut package, &mut r.names)?;
+    let mut changed = release && runtime::release_reserved_names(&mut package, &ledger, &mut r.names)?;
+    // Another patch took one of our name slots while the hooks stayed in. The hooks
+    // call names by slot index, so plan the names again and rebuild the hooks.
+    if install && drop_moved_names(&mut r.names, &package.names) { upgrade = true; }
     if upgrade {
         for f in &r.functions {
             let (index, current) = payload(&package, &f.path)?;
@@ -586,7 +615,7 @@ fn reconcile(cooked: &Path, install: bool, owner: u32) -> Result<(), String> {
         }
     }
     if upgrade {
-        r.names.extend(runtime::prepare_names(&mut package)?);
+        r.names.extend(runtime::prepare_names(&mut package, &mut ledger)?);
         r.imports.extend(runtime::prepare_imports(&mut package)?);
         let (prepared, scoreboard, scoreboard_names) = super::super::profile_pictures::scoreboard::prepare_live(package)?;
         package = prepared;
@@ -625,7 +654,17 @@ fn reconcile(cooked: &Path, install: bool, owner: u32) -> Result<(), String> {
         package.replace_export_payload(index, wanted)?;
         changed = true;
     }
-    if !changed { return reconcile_movies(&mut r, install, owner); }
+    if install {
+        for f in r.functions.iter().filter(|f| f.after != f.before) { ledger.claim_export(&f.path, slot_ledger::LIVE_COSMETICS)?; }
+    } else {
+        ledger.release_owner(slot_ledger::LIVE_COSMETICS);
+    }
+    // Our names stay in the package after uninstalling, so they stay claimed.
+    ledger.record_names(&package.names, slot_ledger::LIVE_COSMETICS, &r.names);
+    if !changed {
+        ledger.save(cooked)?;
+        return reconcile_movies(&mut r, install, owner);
+    }
     progress(0.55, "packing the game package");
     let bytes = package.repacked_fast()?;
     let staged = journal().join("staged.upk");
@@ -648,6 +687,7 @@ fn reconcile(cooked: &Path, install: bool, owner: u32) -> Result<(), String> {
     super::super::upk_history::replace(&journal().join("disabled.upk"), disabled)?;
     super::super::upk_history::replace(&journal().join("enabled.upk"), enabled)?;
     save(&r)?; // Durable ownership before the only write to the live package.
+    ledger.save(cooked)?;
     allowed(owner)?;
     progress(0.90, "writing the game package");
     super::super::upk_history::replace(&live, &bytes)?;
@@ -763,6 +803,15 @@ mod installed_patch_tests {
         }
     }
     impl Drop for Install { fn drop(&mut self) { let _ = fs::remove_dir_all(&self.root); } }
+
+    #[test]
+    fn moved_journal_names_are_dropped() {
+        let current: Vec<String> = ["Ours", "Original", "SomeoneElse"].map(String::from).into();
+        let mut names = vec![(0, "Was0".into(), "Ours".into()), (1, "Original".into(), "Planned".into()), (2, "Was2".into(), "Gone".into())];
+        assert!(drop_moved_names(&mut names, &current));
+        assert_eq!(names.iter().map(|(i, ..)| *i).collect::<Vec<_>>(), [0, 1]);
+        assert!(!drop_moved_names(&mut names, &current), "nothing else moved");
+    }
 
     #[test]
     fn same_revision_checks_leave_installed_packages_and_receipt_unchanged() {

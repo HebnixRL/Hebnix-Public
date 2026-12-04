@@ -73,17 +73,75 @@ fn remove_entry(path: &Path) -> Result<(), String> {
     .map_err(|e| format!("Could not discard stale backup {}: {e}", path.display()))
 }
 
-/// Deletes the whole Backups folder. Patched files stay patched, but Hebnix can
-/// no longer restore them, so the game needs Verify game files to get clean ones.
+/// Deletes the whole Backups folder and every patch record kept outside it. Patched
+/// files stay patched, but Hebnix can no longer restore them, so the game needs
+/// Verify game files to get clean ones.
 pub fn delete_backups(cooked_pc: &Path) -> Result<(), String> {
     if hebnix_sdk::process::is_rocket_league_running() {
         return Err("Close Rocket League before deleting backups.".into());
     }
-    let root = cooked_pc.join("Backups");
-    match fs::remove_dir_all(&root) {
-        Ok(()) => Ok(()),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
-        Err(e) => Err(format!("Could not delete {}: {e}", root.display())),
+    delete_records(cooked_pc, &crate::config::base_dir())
+}
+
+/// A record left in any of these places describes the old files, and the next
+/// patch refuses to run ("changed outside Hebnix") or moves it back into use.
+fn delete_records(cooked: &Path, base: &Path) -> Result<(), String> {
+    let mut paths = vec![cooked.join("Backups")];
+    for feature in ["live-cosmetics", "title_upk", "rank_upk", "slot-ledger"] {
+        paths.push(super::shared_state::folder(cooked, feature));
+    }
+    // Older builds kept these in Hebnix's own folder and adopt them on launch.
+    paths.extend([base.join("title_upk"), base.join("rank_upk")]);
+    // runtime.ini and inventory/ in the old live-cosmetics folder are live state, not records.
+    let old_journal = base.join("state/live-cosmetics");
+    if let Ok(entries) = fs::read_dir(&old_journal) {
+        for entry in entries.flatten() {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if name == "transaction.json" || name.starts_with("payload-") || name.ends_with(".upk") {
+                paths.push(entry.path());
+            }
+        }
+    }
+    for path in paths {
+        let removed = if path.is_dir() { fs::remove_dir_all(&path) } else { fs::remove_file(&path) };
+        match removed {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(format!("Could not delete {}: {e}", path.display())),
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn delete_records_clears_every_journal_but_keeps_live_state() {
+        let root = std::env::temp_dir().join(format!("hebnix-delete-records-{:016x}", rand::random::<u64>()));
+        let cooked = root.join("rl/TAGame/CookedPCConsole");
+        let base = root.join("base");
+        let state = root.join("rl/TAGame/HebnixState");
+        for dir in [cooked.join("Backups/ProfilePictures"), state.join("live-cosmetics"), state.join("title_upk"), state.join("slot-ledger"),
+            base.join("rank_upk/abc"), base.join("state/live-cosmetics/inventory")] {
+            fs::create_dir_all(dir).unwrap();
+        }
+        for file in [cooked.join("Backups/ProfilePictures/receipt.json"), state.join("live-cosmetics/transaction.json"),
+            base.join("state/live-cosmetics/transaction.json"), base.join("state/live-cosmetics/payload-ab.bin"),
+            base.join("state/live-cosmetics/runtime.ini"), cooked.join("TAGame.upk")] {
+            fs::write(file, b"x").unwrap();
+        }
+        delete_records(&cooked, &base).unwrap();
+        assert!(!cooked.join("Backups").exists());
+        assert!(!state.join("live-cosmetics").exists() && !state.join("title_upk").exists() && !state.join("slot-ledger").exists());
+        assert!(!base.join("rank_upk").exists());
+        assert!(!base.join("state/live-cosmetics/transaction.json").exists());
+        assert!(!base.join("state/live-cosmetics/payload-ab.bin").exists());
+        assert!(base.join("state/live-cosmetics/runtime.ini").exists(), "live state stays");
+        assert!(base.join("state/live-cosmetics/inventory").exists(), "spawned items stay");
+        assert!(cooked.join("TAGame.upk").exists(), "game files are never touched");
+        fs::remove_dir_all(root).unwrap();
     }
 }
 

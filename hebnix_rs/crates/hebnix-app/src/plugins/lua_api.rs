@@ -1269,7 +1269,6 @@ fn send_multipart_req(
 //   screen.average(x, y, w, h)                  -> r, g, b
 //   screen.match_color(x, y, w, h, r, g, b, tol) -> 0..1 share of matching pixels
 //   screen.cursor()                             -> x, y of the mouse in window pixels
-#[cfg(not(feature = "lite"))]
 fn install_screen_api(lua: &Lua, hebnix: &Table) -> mlua::Result<()> {
     use crate::screen::service;
 
@@ -1860,7 +1859,6 @@ pub fn install_api(lua: &Lua, host: Rc<HostCtx>) -> mlua::Result<()> {
         settings.set("get", bridge("HebnixSettingGet", |id, _| Ok(serde_json::json!({ "Id": text(&id, "the setting id")? })))?)?;
         hebnix.set("settings", settings)?;
     }
-    #[cfg(not(feature = "lite"))]
     install_screen_api(lua, &hebnix)?;
     {
         let host = Rc::clone(&host);

@@ -8,6 +8,7 @@ pub mod anthem_patcher;
 pub mod backup_guard;
 pub mod game_update;
 pub mod shared_state;
+pub(crate) mod slot_ledger;
 pub mod delete_backups;
 pub mod game_path;
 pub mod ball;

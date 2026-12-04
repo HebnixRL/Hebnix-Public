@@ -50,7 +50,9 @@ impl BackgroundChangerState {
             .installed_donors
             .iter()
             .filter(|entry| arena_of(&entry.package).is_some() == full)
-            .map(|entry| json!({ "id": entry.package, "name": Self::message_name(&entry.package) }))
+            .map(|entry| {
+                json!({ "id": entry.package, "name": Self::message_name(&entry.package) })
+            })
             .collect();
         if !full {
             donors.insert(

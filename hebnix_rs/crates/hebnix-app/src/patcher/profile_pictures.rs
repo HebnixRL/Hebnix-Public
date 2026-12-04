@@ -1,6 +1,7 @@
 //! Native profile picture hooks. The built-in GFx callback host is created
 //! directly; no Workshop menu, map, package, JSON list or feature is required.
 use super::upk_package::UpkPackage as RawPackage;
+use super::slot_ledger::{Ledger, PROFILE_PICTURES};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{
@@ -146,6 +147,34 @@ fn matches(package: &UpkPackage, receipt: &Receipt, on: bool) -> bool {
                 .is_ok_and(|(_, b)| b == if on { &e.patched } else { &e.original })
         })
 }
+fn hooks_match(package: &UpkPackage, receipt: &Receipt, on: bool) -> bool {
+    receipt.exports.iter().all(|e| {
+        bytes(package, &e.path).is_ok_and(|(_, b)| b == if on { &e.patched } else { &e.original })
+    })
+}
+/// Whether a saved name slot now holds another patch's name, or another patch
+/// claims it: the saved hooks can no longer be put back as they are.
+fn slots_taken(package: &UpkPackage, ledger: &Ledger, receipt: &Receipt) -> bool {
+    receipt.names.iter().any(|n| {
+        let current = package.names.get(n.index);
+        (current != Some(&n.original) && current != Some(&n.patched))
+            || ledger.names.iter().any(|c| c.index == n.index && !c.owners.iter().any(|o| o == PROFILE_PICTURES))
+    })
+}
+/// Record what this patch holds once `package` is in its `on` or off state.
+fn claim(ledger: &mut Ledger, package: &UpkPackage, receipt: &Receipt, on: bool) -> Result<(), String> {
+    if !on {
+        ledger.release_names(PROFILE_PICTURES);
+        ledger.release_owner(PROFILE_PICTURES);
+        return Ok(());
+    }
+    let names: Vec<_> = receipt.names.iter().map(|n| (n.index, n.original.clone(), n.patched.clone())).collect();
+    ledger.record_names(&package.names, PROFILE_PICTURES, &names);
+    for e in &receipt.exports {
+        ledger.claim_export(&e.path, PROFILE_PICTURES)?;
+    }
+    Ok(())
+}
 /// Name what differs so a report shows which patch owns it.
 fn foreign_edit(package: &UpkPackage, receipt: &Receipt) -> String {
     let mut drift = Vec::new();
@@ -214,6 +243,17 @@ fn restored_workshop_variant(package: &UpkPackage, receipt: &Receipt) -> bool {
             normalized == export.original
         })
     })
+}
+/// Renamed names and hooks (path, patched bytes) in this game's receipt. Only reads;
+/// the slot ledger seeds from it.
+pub(crate) fn legacy_claims(cooked: &Path) -> Result<Option<(Vec<(usize, String, String)>, Vec<(String, Vec<u8>)>)>, String> {
+    let saved: Receipt = match fs::read(cooked.join("Backups/ProfilePictures/receipt.json")) {
+        Ok(bytes) => serde_json::from_slice(&bytes).map_err(|e| e.to_string())?,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e.to_string()),
+    };
+    let names = saved.names.into_iter().map(|n| (n.index, n.original, n.patched)).collect();
+    Ok(Some((names, saved.exports.into_iter().map(|e| (e.path, e.patched)).collect())))
 }
 fn read_receipt(game: &Path) -> Result<Receipt, String> {
     serde_json::from_slice(&fs::read(receipt_path(game)).map_err(|e| e.to_string())?)
@@ -289,6 +329,7 @@ fn restore_snapshot(package: &mut UpkPackage, saved: &Receipt) -> Result<(), Str
 }
 fn create_receipt(
     package: &mut UpkPackage,
+    ledger: &mut Ledger,
     build: String,
     source: String,
 ) -> Result<Receipt, String> {
@@ -299,7 +340,7 @@ fn create_receipt(
             Ok((index, payload.to_vec()))
         })
         .collect::<Result<HashMap<_, _>, String>>()?;
-    let changes = native::patch(package)?;
+    let changes = native::patch(package, ledger)?;
     let exports = changes
         .exports
         .iter()
@@ -413,6 +454,7 @@ fn edit_workshop_checked(
     let source = super::game_path::resolve(directory, "TAGame.upk");
     let source_digest = file_digest(&source)?;
     let (mut package, previous) = workshop_baseline(directory)?;
+    let mut ledger = super::slot_ledger::open(directory, &package)?;
     if let Some((saved, _)) = &previous {
         if saved.build != super::backup_guard::build_id(directory)? {
             return Err("Rocket League changed since the avatar snapshot was saved.".into());
@@ -449,10 +491,11 @@ fn edit_workshop_checked(
         return Ok(lan_error);
     }
     let mut updated = if let Some((saved, enabled)) = previous {
-        let receipt = create_receipt(&mut package, saved.build, saved.source)?;
+        let receipt = create_receipt(&mut package, &mut ledger, saved.build, saved.source)?;
         if !enabled {
             restore_snapshot(&mut package, &receipt)?;
         }
+        claim(&mut ledger, &package, &receipt, enabled)?;
         Some((receipt, enabled))
     } else {
         None
@@ -524,6 +567,7 @@ fn edit_workshop_checked(
         )
         .map_err(|e| e.to_string())?;
     }
+    ledger.save(directory)?;
     fs::rename(&temporary, &source).map_err(|e| e.to_string())?;
     let _ = fs::remove_file(temporary);
     if let Some(lan) = lan {
@@ -593,6 +637,7 @@ fn set_enabled_checked(
     }
     let mut package = UpkPackage::load(&source)?;
     timing("load and index", started);
+    let mut ledger = super::slot_ledger::open(&directory, &package)?;
     if let Some(saved) = &receipt {
         if matches(&package, saved, on) && !upgrading {
             return Ok(if on {
@@ -602,7 +647,11 @@ fn set_enabled_checked(
             }
             .into());
         }
-        if !matches(&package, saved, !on) && !(upgrading && matches(&package, saved, true)) {
+        if on && !upgrading && hooks_match(&package, saved, false) && slots_taken(&package, &ledger, saved) {
+            // Another patch took one of our name slots while we were off. Our hooks
+            // call names by slot index, so plan new slots and rebuild the hooks.
+            upgrading = true;
+        } else if !matches(&package, saved, !on) && !(upgrading && matches(&package, saved, true)) {
             if restored_workshop_variant(&package, saved) || live_restored_baseline(&package, saved) {
                 if !on {
                     return Ok("Native profile pictures are disabled.".into());
@@ -660,7 +709,7 @@ fn set_enabled_checked(
         }
         saved
     } else if on {
-        create_receipt(&mut package, build, source.to_string_lossy().into())?
+        create_receipt(&mut package, &mut ledger, build, source.to_string_lossy().into())?
     } else {
         let saved = receipt.ok_or("No profile picture snapshot exists")?;
         for item in &saved.exports {
@@ -676,6 +725,7 @@ fn set_enabled_checked(
         )?;
         saved
     };
+    claim(&mut ledger, &package, &saved, on)?;
     timing("prepare hooks", started);
     let temporary = source.with_extension("profile-pictures.tmp");
     package.save_fast(&temporary)?;
@@ -728,6 +778,7 @@ fn set_enabled_checked(
         let _ = fs::remove_file(&temporary);
         return Err("Another operation changed the game package while profile pictures were being prepared. Try again.".into());
     }
+    ledger.save(&directory)?;
     let path = receipt_path(game);
     fs::create_dir_all(path.parent().ok_or("Invalid receipt path")?).map_err(|e| e.to_string())?;
     super::upk_history::replace(&path, &serde_json::to_vec_pretty(&saved).map_err(|e| e.to_string())?)?;
@@ -1004,6 +1055,40 @@ fn name(package: &UpkPackage, value: &str) -> Result<Code, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The reported failure: disabling hands our slots back, Live Cosmetics takes
+    /// them, and re-enabling refused with "changed by another patch". It must plan
+    /// new slots and leave Live Cosmetics' names alone.
+    #[test]
+    #[ignore = "requires HEBNIX_UPK_TEST_SOURCE pointing to an unpatched TAGame.upk"]
+    fn reenable_after_live_cosmetics_took_slots() {
+        let root = std::env::temp_dir().join(format!("hebnix-native-avatar-{}-{}", std::process::id(), rand::random::<u64>()));
+        let directory = cooked(&root);
+        fs::create_dir_all(&directory).unwrap();
+        fs::create_dir_all(root.join("Binaries/Win64")).unwrap();
+        fs::write(root.join("Binaries/Win64/RocketLeague.exe"), b"test build fingerprint").unwrap();
+        let live = directory.join("TAGame.upk");
+        fs::copy(std::env::var_os("HEBNIX_UPK_TEST_SOURCE").expect("test package path"), &live).unwrap();
+        set_copy_enabled(&root, true).unwrap();
+        let first = read_receipt(&root).unwrap();
+        set_copy_enabled(&root, false).unwrap();
+        // Live Cosmetics installs its names while Profile Pictures is off.
+        let mut package = UpkPackage::load(&live).unwrap();
+        let mut ledger = super::super::slot_ledger::open(&directory, &package).unwrap();
+        let theirs = crate::patcher::live_cosmetics::prepare_names_for_test(&mut package, &mut ledger).unwrap();
+        assert!(theirs.iter().any(|(i, ..)| first.names.iter().any(|n| n.index == *i)), "the freed slots were taken, as reported");
+        ledger.save(&directory).unwrap();
+        package.save_fast(&live).unwrap();
+        drop(package);
+        set_copy_enabled(&root, true).unwrap();
+        let package = UpkPackage::load(&live).unwrap();
+        let again = read_receipt(&root).unwrap();
+        assert!(matches(&package, &again, true));
+        assert!(theirs.iter().all(|(i, _, name)| package.names[*i] == *name), "Live Cosmetics' names are untouched");
+        assert!(again.names.iter().all(|n| !theirs.iter().any(|(i, ..)| *i == n.index)));
+        drop(package);
+        fs::remove_dir_all(root).unwrap();
+    }
 
     #[test]
     #[ignore = "requires HEBNIX_AVATAR_TEST_PACKAGE pointing to an already patched TAGame.upk"]

@@ -3,11 +3,22 @@ mod runtime;
 mod lifecycle;
 mod game_mods;
 mod movies;
-pub(crate) use lifecycle::{start, cleanup_after_exit, reinstall_async, uninstall_async};
+pub(crate) use lifecycle::{start, cleanup_after_exit, reinstall_async, uninstall_async, legacy_claims};
 use serde::{Deserialize, Serialize};
 use std::{fs, path::{Path, PathBuf}, sync::Mutex};
 
 pub const FILE: &str = "HbxLiveCosmetics.ini";
+
+/// Every name the live hooks call, renamed or vanilla.
+pub(crate) fn hook_names() -> Vec<&'static str> {
+    runtime::wanted_names()
+}
+
+/// Live Cosmetics' name-slot choice, for tests in other patchers that share TAGame.upk.
+#[cfg(test)]
+pub(crate) fn prepare_names_for_test(p: &mut super::upk_package::UpkPackage, ledger: &mut super::slot_ledger::Ledger) -> Result<Vec<(usize, String, String)>, String> {
+    runtime::prepare_names(p, ledger)
+}
 static SETTINGS: Mutex<Option<Settings>> = Mutex::new(None);
 static STATUS: Mutex<String> = Mutex::new(String::new());
 
