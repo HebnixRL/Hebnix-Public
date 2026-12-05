@@ -118,6 +118,8 @@ impl PluginManager {
                 platform: String::new(),
                 suppress_plugin_logs: false,
                 rl_config_dir: PathBuf::new(),
+                #[cfg(not(feature = "lite"))]
+                cooked_pc: PathBuf::new(),
                 cvars: CvarRegistry::default(),
                 overlay_messages: Vec::new(),
             })),
@@ -379,7 +381,14 @@ impl PluginManager {
         self.shared.borrow_mut().suppress_plugin_logs = false;
     }
 
-    fn update_rl_config_dir(&self, _config: &Config) {
+    fn update_rl_config_dir(&self, config: &Config) {
+        #[cfg(not(feature = "lite"))]
+        {
+            self.shared.borrow_mut().cooked_pc =
+                PathBuf::from(&config.settings.rl_path).join("TAGame").join("CookedPCConsole");
+        }
+        #[cfg(feature = "lite")]
+        let _ = config;
         self.shared.borrow_mut().rl_config_dir =
             hebnix_sdk::utils::system_settings::find_system_settings()
                 .parent()

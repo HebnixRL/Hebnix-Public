@@ -411,6 +411,12 @@ pub fn reconcile_async() {
                         tracing::warn!("Freeplay restart reapply: {error}");
                     }
                     took("Freeplay restart");
+                    if let Err(error) = super::super::external_patch::reapply_all(&cooked) {
+                        tracing::warn!("External patches reapply: {error}");
+                    }
+                    if let Err(error) = super::super::freeplay_checkpoint::reapply(&cooked) {
+                        tracing::warn!("Freeplay checkpoint reapply: {error}");
+                    }
                     if installing { progress(0.98, "chat features"); }
                     // Always in, switched by the chat-test live flag.
                     if let Err(error) = super::super::chat_test::ensure(&cooked) {

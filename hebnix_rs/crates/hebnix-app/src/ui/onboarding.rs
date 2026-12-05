@@ -16,6 +16,7 @@ const FEATURES: &[(&str, &str, &str, bool)] = &[
     ("font-glyphs", "All-language font", "Shows every language's characters in menus and chat.", true),
     ("lan-commands", "LAN chat commands", "Host a LAN match and use !map and !kick in chat.", true),
     ("chat-paste", "Chat paste", "Paste text into the match chat box with Ctrl+V.", true),
+    ("freeplay-checkpoint", "Freeplay checkpoint", "Save, load and rewind your car and the ball in offline freeplay. Change the keys in Game Mods > Freeplay.", true),
 ];
 /// Group title and the index of its first feature.
 const GROUPS: &[(&str, usize)] = &[("Core", 0), ("Plugins", 3), ("Quality of life", 6)];
@@ -25,7 +26,8 @@ const UPLOAD: &str = "onboarding_upload";
 
 /// Features that install without Live Cosmetics; the rest are game mods that need it.
 fn standalone(id: &str) -> bool {
-    matches!(id, "live_cosmetics" | "feature_profile" | "feature_workshop" | "feature_replays")
+    // freeplay-checkpoint falls back to its default keys without Live Cosmetics
+    matches!(id, "live_cosmetics" | "feature_profile" | "feature_workshop" | "feature_replays" | "freeplay-checkpoint")
 }
 
 impl HebnixApp {
@@ -184,19 +186,31 @@ impl HebnixApp {
                             ui.strong(*title);
                             ui.add_space(4.0);
                             let col_w = (ui.available_width() - 10.0) / 2.0;
-                            egui::Grid::new(("onboarding_group", group)).num_columns(2).spacing([10.0, 10.0]).show(ui, |ui| {
-                                for index in *start..end {
-                                    let (id, name, about, _) = FEATURES[index];
-                                    let allowed = standalone(id) || picks[0];
-                                    let mut on = picks[index] && allowed;
-                                    if feature_card(ui, id, name, about, &mut on, allowed, col_w, feature_icon(id)) {
-                                        picks[index] = on;
+                            let indices: Vec<usize> = (*start..end).collect();
+                            for (row, pair) in indices.chunks(2).enumerate() {
+                                // both cards take the taller one's height, measured last frame
+                                let height_id = egui::Id::new(("onboarding_row", group, row));
+                                let height = ctx.data_mut(|d| d.get_temp::<f32>(height_id)).unwrap_or(0.0);
+                                let mut tallest = 0.0f32;
+                                ui.horizontal_top(|ui| {
+                                    ui.spacing_mut().item_spacing.x = 10.0;
+                                    for &index in pair {
+                                        let (id, name, about, _) = FEATURES[index];
+                                        let allowed = standalone(id) || picks[0];
+                                        let mut on = picks[index] && allowed;
+                                        let (toggled, natural) = feature_card(ui, id, name, about, &mut on, allowed, col_w, height, feature_icon(id));
+                                        if toggled {
+                                            picks[index] = on;
+                                        }
+                                        tallest = tallest.max(natural);
                                     }
-                                    if (index - *start) % 2 == 1 {
-                                        ui.end_row();
-                                    }
+                                });
+                                if tallest != height {
+                                    ctx.data_mut(|d| d.insert_temp(height_id, tallest));
+                                    ctx.request_repaint();
                                 }
-                            });
+                                ui.add_space(10.0);
+                            }
                             if (*start..end).any(|i| FEATURES[i].0 == "feature_replays") {
                                 ui.add_enabled_ui(picks[6], |ui| {
                                     ui.checkbox(&mut upload, "Also upload replays automatically (set the service in Settings)")
@@ -311,8 +325,9 @@ impl HebnixApp {
     }
 }
 
-/// A clickable card with a switch on the right. Returns true when it was toggled.
-fn feature_card(ui: &mut egui::Ui, id: &str, name: &str, about: &str, on: &mut bool, enabled: bool, width: f32, icon: egui::ImageSource<'static>) -> bool {
+/// A clickable card with a switch on the right, at least `height` tall. Returns whether it
+/// was toggled and the height its content needs.
+fn feature_card(ui: &mut egui::Ui, id: &str, name: &str, about: &str, on: &mut bool, enabled: bool, width: f32, height: f32, icon: egui::ImageSource<'static>) -> (bool, f32) {
     let visuals = ui.visuals().clone();
     let margin = 14.0;
     let frame = egui::Frame::new()
@@ -322,10 +337,14 @@ fn feature_card(ui: &mut egui::Ui, id: &str, name: &str, about: &str, on: &mut b
         .inner_margin(margin);
     let mut prepared = frame.begin(ui);
     prepared.content_ui.set_width(width - margin * 2.0);
-    prepared.content_ui.set_min_height(48.0);
+    prepared.content_ui.set_min_height((height - margin * 2.0).max(48.0));
     let text_w = width - margin * 2.0 - 52.0 - 48.0;
     let tint = |c: egui::Color32| if enabled { c } else { c.gamma_multiply(0.4) };
-    prepared.content_ui.horizontal(|ui| {
+    // centre the content in a card stretched to its row: pad by half the gap, measured last frame
+    let natural_id = egui::Id::new(("onboarding_card_height", id));
+    let last = ui.ctx().data_mut(|d| d.get_temp::<f32>(natural_id)).unwrap_or(height);
+    prepared.content_ui.add_space(((height - last) / 2.0).max(0.0));
+    let content = prepared.content_ui.horizontal(|ui| {
         let (tile, _) = ui.allocate_exact_size(egui::vec2(36.0, 36.0), egui::Sense::hover());
         ui.painter().rect_filled(tile, 6.0, tint(visuals.selection.bg_fill.gamma_multiply(0.35)));
         let glyph = egui::Rect::from_center_size(tile.center(), egui::vec2(20.0, 20.0));
@@ -341,6 +360,8 @@ fn feature_card(ui: &mut egui::Ui, id: &str, name: &str, about: &str, on: &mut b
         let x = if *on { rect.right() - 11.0 } else { rect.left() + 11.0 };
         ui.painter().circle_filled(egui::pos2(x, rect.center().y), 8.0, tint(egui::Color32::WHITE));
     });
+    let natural = content.response.rect.height().max(48.0) + margin * 2.0;
+    ui.ctx().data_mut(|d| d.insert_temp(natural_id, natural));
     let rect = prepared.content_ui.min_rect().expand(margin);
     if enabled && ui.rect_contains_pointer(rect) {
         prepared.frame.fill = visuals.faint_bg_color.lerp_to_gamma(visuals.widgets.hovered.bg_fill, 0.5);
@@ -351,7 +372,7 @@ fn feature_card(ui: &mut egui::Ui, id: &str, name: &str, about: &str, on: &mut b
     if toggled {
         *on = !*on;
     }
-    toggled
+    (toggled, natural)
 }
 
 fn feature_icon(id: &str) -> egui::ImageSource<'static> {
@@ -366,6 +387,7 @@ fn feature_icon(id: &str) -> egui::ImageSource<'static> {
         "menu-access" => egui::include_image!("../../assets/onboarding/icons/log-in.svg"),
         "font-glyphs" => egui::include_image!("../../assets/onboarding/icons/languages.svg"),
         "lan-commands" => egui::include_image!("../../assets/onboarding/icons/wrench.svg"),
+        "freeplay-checkpoint" => egui::include_image!("../../assets/onboarding/icons/history.svg"),
         _ => egui::include_image!("../../assets/onboarding/icons/clipboard-paste.svg"),
     }
 }

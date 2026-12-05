@@ -212,7 +212,15 @@ pub fn busy() -> bool { lifecycle::busy() }
 const MOD_IDS: &[&str] = &["forfeit", "celebration", "bots-freeplay", "chat-export", "lan-commands", "chat-paste", "instant-suite", "chat-test"];
 fn valid_binding(id: &str, binding: &str) -> bool {
     let Some((feature, kind)) = id.split_once('.') else { return false; };
-    if !["forfeit", "celebration", "bots-freeplay"].contains(&feature) { return false; }
+    let kind = match (feature, kind.split_once('.')) {
+        ("freeplay-checkpoint", Some((action, kind))) if super::freeplay_checkpoint::ACTIONS.contains(&action) => {
+            // the patch reads an unset binding as its default key, so "no key/button" is spelt None
+            if binding == "None" { return true; }
+            kind
+        }
+        ("forfeit" | "celebration" | "bots-freeplay", _) => kind,
+        _ => return false,
+    };
     match kind {
         "key" => super::forfeit_command::KEYS.contains(&binding),
         "pad" => binding.is_empty() || super::forfeit_command::PAD_BUTTONS.iter().any(|(name, _)| format!("XboxTypeS_{name}") == binding),
@@ -226,6 +234,10 @@ fn apply_game_options(s: &mut Settings, cfg: &crate::config::GameModsCfg) {
         ("bots-freeplay", &cfg.bots_freeplay_key, &cfg.bots_freeplay_pad, super::bots_freeplay::DEFAULT_KEY)] {
         s.bindings.insert(format!("{id}.key"), if key.is_empty() { default.to_owned() } else { key.clone() });
         s.bindings.insert(format!("{id}.pad"), if pad.is_empty() { String::new() } else { format!("XboxTypeS_{pad}") });
+    }
+    for (action, key, pad) in super::freeplay_checkpoint::bindings(cfg) {
+        s.bindings.insert(format!("freeplay-checkpoint.{action}.key"), key.to_owned());
+        s.bindings.insert(format!("freeplay-checkpoint.{action}.pad"), if pad.is_empty() { "None".into() } else { format!("XboxTypeS_{pad}") });
     }
     s.instant_mode = ["requeue", "freeplay", "menu", "workshop"].iter().position(|mode| *mode == cfg.instant_suite_mode).map_or(0, |i| i as u8 + 1);
     s.instant_private = cfg.instant_suite_private;
@@ -274,6 +286,8 @@ pub(super) fn local_title_payload(package: &super::upk_package::UpkPackage, orig
     runtime::local_title_payload(package, original)
 }
 pub(super) fn flag(package: &super::upk_package::UpkPackage, key: &str) -> Result<super::script_patch::Script, String> { runtime::flag(package, key) }
+/// The string HbxLive.<key> holds in the game: "" without live features, "0" when the file lacks it.
+pub(super) fn live_value(package: &super::upk_package::UpkPackage, key: &str) -> Result<super::script_patch::Script, String> { runtime::get(package, &format!("HbxLive.{key}")) }
 pub(super) fn save_value(package: &super::upk_package::UpkPackage, key: &str, value: super::script_patch::Script) -> Result<super::script_patch::Script, String> { runtime::set(package, key, value) }
 /// Appended to GFxModal_Info_TA.HandleButtonClicked at `base`: while a Hebnix
 /// notice with buttons is open (`id_key` saved), write "id|index" to `path`,

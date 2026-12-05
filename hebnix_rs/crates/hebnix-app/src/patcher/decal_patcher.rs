@@ -1,7 +1,5 @@
 // crates/hebnix-app/src/decal_patcher.rs
 use crate::i18n::{t, t_args};
-use aes::Aes256;
-use aes::cipher::{BlockDecrypt, BlockEncrypt, KeyInit, generic_array::GenericArray};
 use crossbeam_channel::Sender;
 use eframe::egui;
 use serde_json::Value;
@@ -15,10 +13,10 @@ use crate::config::{Config, PatchSource};
 use crate::messages::AppMsg;
 use crate::patch_core::upk;
 use crate::patcher::{catalog::PatchCatalog, patch_source_selector};
+use crate::patcher::upk_package::UpkPackage;
 
 // UPK magic constant
 const UPK_MAGIC: u32 = 0x9E2A83C1;
-const MAX_LOGICAL_PACKAGE_SIZE: usize = 512 * 1024 * 1024;
 const BLACK_DXT5_BLOCK: [u8; 16] = [255, 255, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 85, 85, 85, 85];
 
 /// Keep both scroll areas bounded by the viewport, even on narrow windows.
@@ -51,25 +49,12 @@ fn decal_pane_rects(rect: egui::Rect) -> (egui::Rect, egui::Rect) {
 #[derive(Clone, Debug)]
 struct PackageHeader {
     licensee_version: u16,
-    total_header_size: usize,
     name_count: usize,
     name_offset: usize,
     export_count: usize,
     export_offset: usize,
     import_count: usize,
     import_offset: usize,
-    generation_padding_size: usize,
-    compressed_chunk_info_offset: usize,
-}
-
-#[derive(Clone, Debug)]
-struct ChunkInfo {
-    uncompressed_offset: usize,
-    uncompressed_size: usize,
-    compressed_offset: usize,
-    physical_size: usize,
-    block_size: usize,
-    table_entry_offset: usize,
 }
 
 #[derive(Clone, Debug)]
@@ -107,17 +92,15 @@ struct TextureExport {
     parameters: Vec<String>,
 }
 
+/// Decal view of a package. Decryption, decompression and repacking are
+/// UpkPackage's, so header-only (AES-ECB) and chunk-encrypted (AES-CTR,
+/// flag 0x0800) packages both work.
 struct EncryptedPackage {
-    raw: Vec<u8>,
+    upk: UpkPackage,
     header: PackageHeader,
-    key: [u8; 32],
-    encrypted_header_size: usize,
-    decrypted_header: Vec<u8>,
-    chunks: Vec<ChunkInfo>,
     logical_data: Vec<u8>,
     names: Vec<String>,
     exports: Vec<ExportEntry>,
-    modified_chunks: HashSet<usize>,
 }
 
 // ============================================================================
@@ -208,15 +191,6 @@ impl<'a> ByteCursor<'a> {
             .map(|byte| char::from(*byte))
             .collect())
     }
-
-    fn skip_array(&mut self, element_size: usize) -> Result<(), String> {
-        let count = non_negative(self.i32()?, "UPK array count")?;
-        self.skip(
-            count
-                .checked_mul(element_size)
-                .ok_or("UPK array is too large")?,
-        )
-    }
 }
 
 fn non_negative(value: i32, field: &str) -> Result<usize, String> {
@@ -234,56 +208,9 @@ fn read_i32_at(data: &[u8], offset: usize) -> Result<i32, String> {
     Ok(i32::from_le_bytes(bytes.try_into().unwrap()))
 }
 
-fn read_i64_at(data: &[u8], offset: usize) -> Result<i64, String> {
-    let bytes = data
-        .get(offset..offset + 8)
-        .ok_or_else(|| format!("UPK field at {offset} is out of bounds"))?;
-    Ok(i64::from_le_bytes(bytes.try_into().unwrap()))
-}
-
-fn write_i32_at(data: &mut [u8], offset: usize, value: i32) -> Result<(), String> {
-    let target = data
-        .get_mut(offset..offset + 4)
-        .ok_or_else(|| format!("UPK field at {offset} is out of bounds"))?;
-    target.copy_from_slice(&value.to_le_bytes());
-    Ok(())
-}
-
-fn write_i64_at(data: &mut [u8], offset: usize, value: i64) -> Result<(), String> {
-    let target = data
-        .get_mut(offset..offset + 8)
-        .ok_or_else(|| format!("UPK field at {offset} is out of bounds"))?;
-    target.copy_from_slice(&value.to_le_bytes());
-    Ok(())
-}
-
 // ============================================================================
-// AES & KEY HELPERS - Matches boost_patcher.rs
+// KEY HELPERS
 // ============================================================================
-
-fn aes_decrypt_ecb(data: &[u8], key: &[u8; 32]) -> Result<Vec<u8>, String> {
-    if data.len() % 16 != 0 {
-        return Err("Encrypted UPK header is not AES block aligned".to_string());
-    }
-    let cipher = Aes256::new(GenericArray::from_slice(key));
-    let mut output = data.to_vec();
-    for block in output.chunks_exact_mut(16) {
-        cipher.decrypt_block(GenericArray::from_mut_slice(block));
-    }
-    Ok(output)
-}
-
-fn aes_encrypt_ecb(data: &[u8], key: &[u8; 32]) -> Result<Vec<u8>, String> {
-    if data.len() % 16 != 0 {
-        return Err("Decrypted UPK header is not AES block aligned".to_string());
-    }
-    let cipher = Aes256::new(GenericArray::from_slice(key));
-    let mut output = data.to_vec();
-    for block in output.chunks_exact_mut(16) {
-        cipher.encrypt_block(GenericArray::from_mut_slice(block));
-    }
-    Ok(output)
-}
 
 fn load_upk_keys(_base_dir: &Path) -> Result<Vec<(usize, [u8; 32])>, String> {
     crate::upk_keys::embedded()
@@ -300,267 +227,19 @@ fn read_package_header(raw: &[u8]) -> Result<PackageHeader, String> {
     }
     let _file_version = reader.u16()?;
     let licensee_version = reader.u16()?;
-    let total_header_size = non_negative(reader.i32()?, "total header size")?;
+    let _total_header_size = reader.i32()?;
     reader.skip_fstring()?;
     let _package_flags = reader.u32()?;
-    let name_count = non_negative(reader.i32()?, "name count")?;
-    let name_offset = non_negative(reader.i32()?, "name offset")?;
-    let export_count = non_negative(reader.i32()?, "export count")?;
-    let export_offset = non_negative(reader.i32()?, "export offset")?;
-    let import_count = non_negative(reader.i32()?, "import count")?;
-    let import_offset = non_negative(reader.i32()?, "import offset")?;
-    let _depends_offset = reader.i32()?;
-
-    // Skip remaining FPackageFileSummary fields
-    for _ in 0..4 {
-        reader.i32()?;
-    }
-    reader.skip(16)?;
-    reader.skip_array(12)?;
-    reader.u32()?;
-    reader.u32()?;
-    reader.u32()?;
-    reader.skip_array(16)?;
-    reader.i32()?;
-
-    let additional_string_count = non_negative(reader.i32()?, "summary string count")?;
-    if additional_string_count > 100_000 {
-        return Err("UPK summary contains too many strings".to_string());
-    }
-    for _ in 0..additional_string_count {
-        reader.skip_fstring()?;
-    }
-
-    let additional_entry_count = non_negative(reader.i32()?, "summary entry count")?;
-    if additional_entry_count > 100_000 {
-        return Err("UPK summary contains too many entries".to_string());
-    }
-    for _ in 0..additional_entry_count {
-        reader.skip(20)?;
-        reader.skip_array(4)?;
-    }
-
-    let generation_padding_size = non_negative(reader.i32()?, "header gap size")?;
-    let compressed_chunk_info_offset = non_negative(reader.i32()?, "compressed chunk info offset")?;
-    reader.i32()?;
-
-    if name_count == 0 || name_count > 1_000_000 {
-        return Err(format!("Implausible UPK name count: {name_count}"));
-    }
-    if export_count == 0 || export_count > 1_000_000 {
-        return Err(format!("Implausible UPK export count: {export_count}"));
-    }
-    if name_offset >= raw.len() || total_header_size > raw.len() {
-        return Err("UPK header offsets are outside the file".to_string());
-    }
-
+    // UpkPackage has already validated the rest of the summary.
     Ok(PackageHeader {
         licensee_version,
-        total_header_size,
-        name_count,
-        name_offset,
-        export_count,
-        export_offset,
-        import_count,
-        import_offset,
-        generation_padding_size,
-        compressed_chunk_info_offset,
+        name_count: non_negative(reader.i32()?, "name count")?,
+        name_offset: non_negative(reader.i32()?, "name offset")?,
+        export_count: non_negative(reader.i32()?, "export count")?,
+        export_offset: non_negative(reader.i32()?, "export offset")?,
+        import_count: non_negative(reader.i32()?, "import count")?,
+        import_offset: non_negative(reader.i32()?, "import offset")?,
     })
-}
-
-fn encrypted_header_size(header: &PackageHeader) -> Result<usize, String> {
-    let unpadded = header
-        .total_header_size
-        .checked_sub(header.generation_padding_size)
-        .and_then(|size| size.checked_sub(header.name_offset))
-        .ok_or("Invalid encrypted UPK header bounds")?;
-    let padded = unpadded
-        .checked_add(15)
-        .ok_or("Encrypted UPK header is too large")?
-        & !15;
-    if padded == 0 {
-        return Err("Encrypted UPK header is empty".to_string());
-    }
-    Ok(padded)
-}
-
-// ============================================================================
-// CHUNK TABLE PARSING - Matches boost_patcher.rs
-// ============================================================================
-
-fn validate_name_prefix(decrypted: &[u8], name_count: usize) -> bool {
-    let mut reader = ByteCursor::new(decrypted);
-    for _ in 0..name_count.min(5) {
-        let start = reader.pos;
-        let Ok(len) = reader.i32() else {
-            return false;
-        };
-        // A valid ANSI FString has a positive byte count including its NUL.
-        // Rejecting absurd lengths prevents a random AES key from looking valid.
-        if len <= 0 || len > 512 {
-            return false;
-        }
-        let Ok(len) = usize::try_from(len) else {
-            return false;
-        };
-        if reader
-            .pos
-            .checked_add(len + 8)
-            .is_none_or(|end| end > decrypted.len())
-        {
-            return false;
-        }
-        if decrypted[reader.pos + len - 1] != 0 {
-            return false;
-        }
-        reader.pos = start + 4 + len + 8;
-    }
-    true
-}
-
-fn read_chunk_offset(data: &[u8], offset: usize, use_i64: bool) -> Result<usize, String> {
-    if use_i64 {
-        non_negative_i64(read_i64_at(data, offset)?, "chunk offset")
-    } else {
-        non_negative(read_i32_at(data, offset)?, "chunk offset")
-    }
-}
-
-fn parse_chunk_table(
-    decrypted: &[u8],
-    header: &PackageHeader,
-    raw: &[u8],
-) -> Result<Vec<ChunkInfo>, String> {
-    let use_i64 = header.licensee_version >= 22;
-    let offset_size = if use_i64 { 8 } else { 4 };
-    let normal_stride = offset_size + 4 + offset_size + 4;
-    let count = non_negative(
-        read_i32_at(decrypted, header.compressed_chunk_info_offset)?,
-        "compressed chunk count",
-    )?;
-    if count == 0 || count >= 1_000 {
-        return Err(format!("Implausible compressed chunk count: {count}"));
-    }
-    let first_entry = header
-        .compressed_chunk_info_offset
-        .checked_add(4)
-        .ok_or("Compressed chunk table offset overflow")?;
-    let mut stride = normal_stride;
-
-    // Detect padded chunk rows (12 extra bytes after each row)
-    if count >= 2 {
-        let first_uncompressed = read_chunk_offset(decrypted, first_entry, use_i64)?;
-        let first_size = non_negative(
-            read_i32_at(decrypted, first_entry + offset_size)?,
-            "uncompressed chunk size",
-        )?;
-        let expected_second = first_uncompressed
-            .checked_add(first_size)
-            .ok_or("Uncompressed chunk offset overflow")?;
-        let padded_stride = normal_stride + 12;
-        if first_entry
-            .checked_add(padded_stride + offset_size)
-            .is_some_and(|end| end <= decrypted.len())
-            && read_chunk_offset(decrypted, first_entry + padded_stride, use_i64).ok()
-                == Some(expected_second)
-        {
-            stride = padded_stride;
-        }
-    }
-
-    let table_end = first_entry
-        .checked_add(
-            count
-                .checked_mul(stride)
-                .ok_or("Chunk table is too large")?,
-        )
-        .ok_or("Chunk table is too large")?;
-    if table_end > decrypted.len() {
-        return Err("Compressed chunk table extends beyond the decrypted header".to_string());
-    }
-
-    let mut chunks = Vec::with_capacity(count);
-    for index in 0..count {
-        let entry = first_entry + index * stride;
-        let uncompressed_offset = read_chunk_offset(decrypted, entry, use_i64)?;
-        let uncompressed_size = non_negative(
-            read_i32_at(decrypted, entry + offset_size)?,
-            "uncompressed chunk size",
-        )?;
-        let compressed_offset = read_chunk_offset(decrypted, entry + offset_size + 4, use_i64)?;
-        let compressed_size = non_negative(
-            read_i32_at(decrypted, entry + offset_size + 4 + offset_size)?,
-            "compressed chunk size",
-        )?;
-        if uncompressed_size == 0 || compressed_size == 0 {
-            return Err("UPK chunk table contains an empty chunk".to_string());
-        }
-        if compressed_offset
-            .checked_add(16)
-            .is_none_or(|end| end > raw.len())
-            || read_i32_at(raw, compressed_offset)
-                .map(|v| v as u32)
-                .unwrap_or(0)
-                != UPK_MAGIC
-        {
-            return Err(format!(
-                "UPK chunk {index} points to invalid compressed data at {compressed_offset}"
-            ));
-        }
-        if index > 0 {
-            let previous: &ChunkInfo = &chunks[index - 1];
-            if uncompressed_offset < previous.uncompressed_offset + previous.uncompressed_size
-                || compressed_offset < previous.compressed_offset
-            {
-                return Err("UPK chunk table is out of order".to_string());
-            }
-        }
-        chunks.push(ChunkInfo {
-            uncompressed_offset,
-            uncompressed_size,
-            compressed_offset,
-            physical_size: 0,
-            block_size: 0,
-            table_entry_offset: entry,
-        });
-    }
-    Ok(chunks)
-}
-
-// ============================================================================
-// FIND PACKAGE KEY - Matches boost_patcher.rs
-// ============================================================================
-
-fn find_package_key(
-    raw: &[u8],
-    header: &PackageHeader,
-    base_dir: &Path,
-) -> Result<([u8; 32], Vec<u8>, Vec<ChunkInfo>), String> {
-    let size = encrypted_header_size(header)?;
-    let encrypted = raw
-        .get(header.name_offset..header.name_offset + size)
-        .ok_or("File is too small for its encrypted UPK header")?;
-    let keys = load_upk_keys(base_dir)?;
-    for (_, key) in &keys {
-        let Ok(decrypted) = aes_decrypt_ecb(encrypted, key) else {
-            continue;
-        };
-        // Do not accept a key solely because the chunk-count happens to be
-        // plausible. Validate the decrypted name table prefix first, then the
-        // complete compressed-chunk table. This is the same stricter key
-        // selection approach used by boost_patcher.rs.
-        if !validate_name_prefix(&decrypted, header.name_count) {
-            continue;
-        }
-        let Ok(chunks) = parse_chunk_table(&decrypted, header, raw) else {
-            continue;
-        };
-        return Ok((*key, decrypted, chunks));
-    }
-    Err(format!(
-        "None of the {} valid keys can decrypt this UPK package",
-        keys.len()
-    ))
 }
 
 // ============================================================================
@@ -1065,7 +744,7 @@ fn parse_texture_exports(
         .enumerate()
         .filter(|(_, name)| is_tfc_name(name))
         .collect();
-    let bindings = material_texture_parameters(&package.raw);
+    let bindings = material_texture_parameters(&package.upk);
     let mut textures = Vec::new();
     for export in package
         .exports
@@ -1201,10 +880,7 @@ fn parse_texture_exports(
 
 /// (lowercase parameter, texture export) pairs from the package's material
 /// instances. Only textures exported by this package are listed.
-fn material_texture_parameters(raw: &[u8]) -> Vec<(String, String)> {
-    let Ok(package) = super::upk_package::UpkPackage::from_bytes(raw.to_vec()) else {
-        return Vec::new();
-    };
+fn material_texture_parameters(package: &UpkPackage) -> Vec<(String, String)> {
     let name = |index: i32| usize::try_from(index).ok().and_then(|i| package.names.get(i));
     let mut bindings = Vec::new();
     for export in &package.exports {
@@ -1253,264 +929,35 @@ fn material_texture_parameters(raw: &[u8]) -> Vec<(String, String)> {
 }
 
 impl EncryptedPackage {
-    fn load(raw: Vec<u8>, base_dir: &Path) -> Result<Self, String> {
-        let header = read_package_header(&raw)?;
-        let encrypted_header_size = encrypted_header_size(&header)?;
-        let (key, decrypted_header, mut chunks) = find_package_key(&raw, &header, base_dir)?;
-
-        let mut decompressed_chunks = Vec::with_capacity(chunks.len());
-        let mut logical_size = raw.len();
-        for (index, chunk) in chunks.iter_mut().enumerate() {
-            let (decompressed, block_size, physical_end) =
-                upk::decomp_chunk_at(&raw, chunk.compressed_offset).map_err(|error| {
-                    format!("Failed to decompress UPK chunk {index}: {error:?}")
-                })?;
-            chunk.physical_size = physical_end
-                .checked_sub(chunk.compressed_offset)
-                .ok_or("Compressed chunk boundary underflow")?;
-            chunk.block_size = usize::try_from(block_size)
-                .map_err(|_| "Compressed chunk block size is too large")?;
-            logical_size = logical_size.max(
-                chunk
-                    .uncompressed_offset
-                    .checked_add(decompressed.len())
-                    .ok_or("Logical UPK size overflow")?,
-            );
-            decompressed_chunks.push(decompressed);
-        }
-        if logical_size > MAX_LOGICAL_PACKAGE_SIZE {
-            return Err(format!(
-                "UPK expands to {logical_size} bytes, above the safety limit"
-            ));
-        }
-
-        let mut logical_data = vec![0u8; logical_size];
-        logical_data[..raw.len()].copy_from_slice(&raw);
-        logical_data[header.name_offset..header.name_offset + decrypted_header.len()]
-            .copy_from_slice(&decrypted_header);
-        for (chunk, decompressed) in chunks.iter().zip(decompressed_chunks) {
-            let end = chunk.uncompressed_offset + decompressed.len();
-            logical_data[chunk.uncompressed_offset..end].copy_from_slice(&decompressed);
-        }
-
-        let names = parse_names(&logical_data, &header)?;
-        let exports = parse_exports(&logical_data, &header)?;
+    fn load(raw: Vec<u8>) -> Result<Self, String> {
+        let upk = UpkPackage::from_bytes(raw)?;
+        let header = read_package_header(&upk.image)?;
+        let names = parse_names(&upk.image, &header)?;
+        let exports = parse_exports(&upk.image, &header)?;
         if exports
             .iter()
             .any(|export| export.object_name_index >= names.len())
         {
             return Err("Export table contains an invalid name index".to_string());
         }
-
         Ok(Self {
-            raw,
+            logical_data: upk.image.clone(),
+            upk,
             header,
-            key,
-            encrypted_header_size,
-            decrypted_header,
-            chunks,
-            logical_data,
             names,
             exports,
-            modified_chunks: HashSet::new(),
         })
     }
 
+    /// Commits an edit already made to `logical_data`.
     fn mark_modified_range(&mut self, start: usize, end: usize) -> Result<(), String> {
-        let (index, _) = self
-            .chunks
-            .iter()
-            .enumerate()
-            .find(|(_, chunk)| {
-                start >= chunk.uncompressed_offset
-                    && end <= chunk.uncompressed_offset + chunk.uncompressed_size
-            })
-            .ok_or("Texture data is not contained in a compressed UPK chunk")?;
-        self.modified_chunks.insert(index);
-        Ok(())
+        let bytes = self
+            .logical_data
+            .get(start..end)
+            .ok_or("Texture data is outside the UPK")?
+            .to_vec();
+        self.upk.patch(start, &bytes)
     }
-}
-
-// ============================================================================
-// COMPRESS & REPACK - Matches boost_patcher.rs
-// ============================================================================
-
-fn compress_into_chunk(payload: &[u8], block_size: usize) -> Result<Vec<u8>, String> {
-    if payload.is_empty() {
-        return Err("Cannot compress an empty UPK chunk".to_string());
-    }
-
-    let block_size = if block_size == 0 { 131_072 } else { block_size };
-
-    let mut blocks = Vec::new();
-    for block in payload.chunks(block_size) {
-        blocks.push(
-            upk::zlib_compress(block, 9)
-                .map_err(|e| format!("Failed to compress UPK chunk: {e:?}"))?,
-        );
-    }
-
-    let compressed_total: usize = blocks.iter().map(Vec::len).sum();
-    let header_len = 16usize
-        .checked_add(
-            blocks
-                .len()
-                .checked_mul(8)
-                .ok_or("Chunk header is too large")?,
-        )
-        .ok_or("Chunk header is too large")?;
-    let output_len = header_len
-        .checked_add(compressed_total)
-        .ok_or("Compressed chunk is too large")?;
-    let mut output = vec![0u8; output_len];
-
-    upk::write_u32(&mut output, 0, UPK_MAGIC);
-    upk::write_u32(
-        &mut output,
-        4,
-        u32::try_from(block_size).map_err(|_| "UPK chunk block size is too large")?,
-    );
-    upk::write_u32(
-        &mut output,
-        8,
-        u32::try_from(compressed_total).map_err(|_| "Compressed chunk is too large")?,
-    );
-    upk::write_u32(
-        &mut output,
-        12,
-        u32::try_from(payload.len()).map_err(|_| "Uncompressed chunk is too large")?,
-    );
-
-    let mut output_pos = header_len;
-    for (index, block) in blocks.iter().enumerate() {
-        let uncompressed_start = index * block_size;
-        let uncompressed_len = block_size.min(payload.len() - uncompressed_start);
-        upk::write_u32(
-            &mut output,
-            16 + index * 8,
-            u32::try_from(block.len()).map_err(|_| "Compressed block is too large")?,
-        );
-        upk::write_u32(
-            &mut output,
-            20 + index * 8,
-            u32::try_from(uncompressed_len).map_err(|_| "Uncompressed block is too large")?,
-        );
-        output[output_pos..output_pos + block.len()].copy_from_slice(block);
-        output_pos += block.len();
-    }
-
-    Ok(output)
-}
-
-fn repack_package(package: &EncryptedPackage) -> Result<Vec<u8>, String> {
-    if package.modified_chunks.is_empty() {
-        return Err("No UPK chunks were modified".to_string());
-    }
-
-    // Sort chunks by compressed offset
-    let mut sorted_indexes: Vec<usize> = (0..package.chunks.len()).collect();
-    sorted_indexes.sort_by_key(|index| package.chunks[*index].compressed_offset);
-
-    let mut output = Vec::with_capacity(package.raw.len() + 4096);
-    let mut old_cursor = 0usize;
-    let mut new_offsets = vec![0usize; package.chunks.len()];
-    let mut new_sizes = vec![0usize; package.chunks.len()];
-
-    for index in sorted_indexes {
-        let chunk = &package.chunks[index];
-        if chunk.compressed_offset < old_cursor {
-            return Err("Overlapping compressed UPK chunks; refusing to repack".to_string());
-        }
-        output.extend_from_slice(&package.raw[old_cursor..chunk.compressed_offset]);
-        new_offsets[index] = output.len();
-
-        if package.modified_chunks.contains(&index) {
-            let logical_span = package
-                .chunks
-                .get(index + 1)
-                .and_then(|next| {
-                    next.uncompressed_offset
-                        .checked_sub(chunk.uncompressed_offset)
-                })
-                .unwrap_or(chunk.uncompressed_size)
-                .max(chunk.uncompressed_size);
-            let logical_end = chunk
-                .uncompressed_offset
-                .checked_add(logical_span)
-                .ok_or("Logical UPK chunk size overflow")?;
-            let payload = package
-                .logical_data
-                .get(chunk.uncompressed_offset..logical_end)
-                .ok_or("Logical UPK chunk extends beyond package data")?;
-            let compressed = compress_into_chunk(payload, chunk.block_size)?;
-            new_sizes[index] = compressed.len();
-            output.extend_from_slice(&compressed);
-        } else {
-            let old_end = chunk
-                .compressed_offset
-                .checked_add(chunk.physical_size)
-                .ok_or("Compressed UPK chunk size overflow")?;
-            output.extend_from_slice(
-                package
-                    .raw
-                    .get(chunk.compressed_offset..old_end)
-                    .ok_or("Compressed UPK chunk extends beyond the source file")?,
-            );
-            new_sizes[index] = chunk.physical_size;
-        }
-        old_cursor = chunk.compressed_offset + chunk.physical_size;
-    }
-    output.extend_from_slice(
-        package
-            .raw
-            .get(old_cursor..)
-            .ok_or("Invalid final compressed chunk boundary")?,
-    );
-
-    // Update chunk table in decrypted header
-    let use_i64 = package.header.licensee_version >= 22;
-    let offset_size = if use_i64 { 8 } else { 4 };
-    let mut decrypted_header = package.decrypted_header.clone();
-
-    for (index, chunk) in package.chunks.iter().enumerate() {
-        let compressed_offset_field = chunk.table_entry_offset + offset_size + 4;
-        if use_i64 {
-            write_i64_at(
-                &mut decrypted_header,
-                compressed_offset_field,
-                i64::try_from(new_offsets[index]).map_err(|_| "Repacked UPK is too large")?,
-            )?;
-            write_i32_at(
-                &mut decrypted_header,
-                compressed_offset_field + 8,
-                i32::try_from(new_sizes[index]).map_err(|_| "Repacked UPK is too large")?,
-            )?;
-        } else {
-            write_i32_at(
-                &mut decrypted_header,
-                compressed_offset_field,
-                i32::try_from(new_offsets[index]).map_err(|_| "Repacked UPK is too large")?,
-            )?;
-            write_i32_at(
-                &mut decrypted_header,
-                compressed_offset_field + 4,
-                i32::try_from(new_sizes[index]).map_err(|_| "Repacked UPK is too large")?,
-            )?;
-        }
-    }
-
-    // Re-encrypt and write header
-    let encrypted_header = aes_encrypt_ecb(&decrypted_header, &package.key)?;
-    if encrypted_header.len() != package.encrypted_header_size {
-        return Err("Re-encrypted UPK header size changed; refusing to write".to_string());
-    }
-    let encrypted_end = package.header.name_offset + package.encrypted_header_size;
-    if encrypted_end > output.len() {
-        return Err("Re-encrypted UPK header no longer fits the package".to_string());
-    }
-    output[package.header.name_offset..encrypted_end].copy_from_slice(&encrypted_header);
-
-    Ok(output)
 }
 
 // ============================================================================
@@ -1788,7 +1235,7 @@ fn restore_package_texture_regions(
     package_name: &str,
     game_dir: &Path,
     backup_dir: &Path,
-    base_dir: &Path,
+    _base_dir: &Path,
 ) -> Result<(), String> {
     let package_backup = backup_dir.join(format!("{package_name}.bak"));
     if !package_backup.is_file() {
@@ -1796,7 +1243,7 @@ fn restore_package_texture_regions(
     }
     let raw = fs::read(&package_backup)
         .map_err(|error| format!("Failed to read {}: {error}", package_backup.display()))?;
-    let package = EncryptedPackage::load(raw, base_dir)?;
+    let package = EncryptedPackage::load(raw)?;
     let textures = parse_texture_exports(&package, game_dir)?;
     for texture in textures {
         let Some(tfc_name) = texture.tfc_name else {
@@ -1939,12 +1386,12 @@ fn package_supports_decal_fields(
     body_id: i32,
     package_path: &Path,
     game_dir: &Path,
-    base_dir: &Path,
+    _base_dir: &Path,
     fields: &HashMap<String, Vec<u8>>,
 ) -> Result<bool, String> {
     let raw = fs::read(package_path)
         .map_err(|error| format!("Failed to read {}: {error}", package_path.display()))?;
-    let package = EncryptedPackage::load(raw, base_dir)?;
+    let package = EncryptedPackage::load(raw)?;
     let textures = parse_texture_exports(&package, game_dir)?;
     let effective = fields
         .keys()
@@ -2073,7 +1520,7 @@ fn patch_decal_on_skin(
                 continue;
             }
         };
-        let package = match EncryptedPackage::load(raw, base_dir) {
+        let package = match EncryptedPackage::load(raw) {
             Ok(package) => package,
             Err(error) => {
                 failures.push(format!("{candidate}: {error}"));
@@ -2401,11 +1848,7 @@ fn patch_decal_on_skin(
         }
     }
 
-    let final_out = if package.modified_chunks.is_empty() {
-        package.raw.clone()
-    } else {
-        repack_package(&package)?
-    };
+    let final_out = package.upk.repacked()?;
     progress(0.9, &t("patch-decal-on-skin-encrypting-patched-upk"));
     super::upk_history::install_linked(game_dir, &upk_path, &final_out, "Custom decal")?;
     progress(1.0, &t("patch-decal-on-skin-decal-patch-complete"));
@@ -5235,6 +4678,21 @@ impl DecalPatcherState {
 mod decal_matching_tests {
     use super::*;
 
+    /// needs a chunk-encrypted (flag 0x0800) package, e.g. skin_grain_benchriver02_SF.upk:
+    /// HEBNIX_CTR_UPK points at it inside CookedPCConsole. The file is only read.
+    #[test]
+    #[ignore]
+    fn chunk_encrypted_package_patches_and_repacks() {
+        let path = PathBuf::from(std::env::var("HEBNIX_CTR_UPK").expect("set HEBNIX_CTR_UPK"));
+        let mut package = EncryptedPackage::load(fs::read(&path).unwrap()).unwrap();
+        let textures = parse_texture_exports(&package, path.parent().unwrap()).unwrap();
+        let field = textures.first().expect("no decal textures").mips[0].memory_size_field;
+        package.logical_data[field..field + 4].copy_from_slice(&123i32.to_le_bytes());
+        package.mark_modified_range(field, field + 4).unwrap();
+        let reloaded = EncryptedPackage::load(package.upk.repacked().unwrap()).unwrap();
+        assert_eq!(reloaded.logical_data[field..field + 4], 123i32.to_le_bytes());
+    }
+
     fn texture(name: &str) -> TextureExport {
         TextureExport {
             export_name: name.into(),
@@ -5714,7 +5172,7 @@ mod shared_variant_texture_tests {
         )
         .unwrap();
         let mut package =
-            EncryptedPackage::load(fs::read(out.join(&carrier)).unwrap(), &out).unwrap();
+            EncryptedPackage::load(fs::read(out.join(&carrier)).unwrap()).unwrap();
         let textures = parse_texture_exports(&package, &root).unwrap();
         let mut original_regions = Vec::new();
         // Compact test caches contain only the carrier's original mip regions.
@@ -5753,7 +5211,7 @@ mod shared_variant_texture_tests {
                 original_regions.push((filename.clone(), compact_offset, bytes));
             }
         }
-        fs::write(out.join(&carrier), repack_package(&package).unwrap()).unwrap();
+        fs::write(out.join(&carrier), package.upk.repacked().unwrap()).unwrap();
         let image = image::DynamicImage::ImageRgba8(image::RgbaImage::from_pixel(
             16,
             16,

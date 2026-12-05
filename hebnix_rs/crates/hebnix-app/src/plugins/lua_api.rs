@@ -43,6 +43,9 @@ pub struct HostShared {
     /// Directory containing DefaultStatsAPI.ini and the game configuration
     /// files exposed through the deliberately small Lua config API.
     pub rl_config_dir: PathBuf,
+    /// The game's CookedPCConsole folder, where the map loading files go.
+    #[cfg(not(feature = "lite"))]
+    pub cooked_pc: PathBuf,
     /// Process-local values registered by enabled plugins. Any plugin may read
     /// or write them; ownership is used to clean them up when a plugin unloads.
     pub cvars: CvarRegistry,
@@ -1791,6 +1794,51 @@ pub fn install_api(lua: &Lua, host: Rc<HostCtx>) -> mlua::Result<()> {
                 .and_then(|id| Ok(LuaValue::String(lua.create_string(&id)?)))
         })?)?;
         hebnix.set("game", game)?;
+    }
+    // hebnix.map.load(name)       travel to a stock map, e.g. "Stadium_P", in freeplay
+    // hebnix.workshop.list()      -> { {id, title, author, path}, ... } installed Workshop maps
+    // hebnix.workshop.load(id)    travel to one of them
+    // Need the Freeplay patch (Workshop Maps). Allowed online, as in BakkesMod; load a map
+    // while connected to a match and you leave it.
+    #[cfg(not(feature = "lite"))]
+    {
+        let send = |host: &Rc<HostCtx>, target: String| -> mlua::Result<bool> {
+            let shared = host.shared.borrow();
+            let socket = shared.local_chat_socket.as_ref().filter(|s| s.connected()).ok_or_else(|| {
+                mlua::Error::RuntimeError("Rocket League StatsAPI is disconnected.".into())
+            })?;
+            let command = crate::patcher::workshop_host::open_map(&shared.cooked_pc, &target)
+                .map_err(mlua::Error::RuntimeError)?;
+            socket.send_command(command).map_err(|e| mlua::Error::RuntimeError(e.to_string()))?;
+            Ok(true)
+        };
+        let map = lua.create_table()?;
+        let h = Rc::clone(&host);
+        map.set("load", lua.create_function(move |_, name: String| send(&h, name))?)?;
+        hebnix.set("map", map)?;
+        let workshop = lua.create_table()?;
+        let h = Rc::clone(&host);
+        workshop.set("list", lua.create_function(move |lua, ()| {
+            let cooked = h.shared.borrow().cooked_pc.clone();
+            let maps: Vec<serde_json::Value> = crate::ui::workshop::ingame_menu::all_maps(&cooked)
+                .iter()
+                .map(|m| serde_json::json!({
+                    "id": m.id.to_string(), "title": m.title, "author": m.author,
+                    "path": m.path.to_string_lossy(),
+                }))
+                .collect();
+            to_lua(lua, &maps)
+        })?)?;
+        let h = Rc::clone(&host);
+        workshop.set("load", lua.create_function(move |_, id: String| {
+            let cooked = h.shared.borrow().cooked_pc.clone();
+            let map = crate::ui::workshop::ingame_menu::all_maps(&cooked)
+                .into_iter()
+                .find(|m| m.id.to_string() == id)
+                .ok_or_else(|| mlua::Error::RuntimeError(format!("no installed Workshop map has id {id}")))?;
+            send(&h, map.path.to_string_lossy().into_owned())
+        })?)?;
+        hebnix.set("workshop", workshop)?;
     }
     // Matchmaking, party and settings through the game's own menus. They need
     // Chat functions and Extended plugins on. Answers come back as on_game_event:

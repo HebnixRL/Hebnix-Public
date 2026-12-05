@@ -513,6 +513,7 @@ impl HebnixApp {
             self.instant_suite.web_snapshot(&cooked, cfg),
             self.celebration.web_snapshot(ctx, &backups, &cfg.celebration_key, &cfg.celebration_pad),
             self.bots_freeplay.web_snapshot(ctx, &backups, &cfg.bots_freeplay_key, &cfg.bots_freeplay_pad),
+            self.freeplay_checkpoint.web_snapshot(ctx, &cooked, cfg, self.config.settings.live_cosmetics_enabled),
             self.menu_access.web_snapshot(ctx, &backups),
             self.font_glyphs.web_snapshot(ctx, &backups),
         ];
@@ -562,6 +563,7 @@ impl HebnixApp {
                 "lan-commands" => { self.lan_commands.set_enabled(&cooked, &backups, enabled); return; }
                 "menu-access" => { self.menu_access.set_enabled(&cooked, &backups, enabled); return; }
                 "font-glyphs" => { self.font_glyphs.set_enabled(&cooked, &backups, enabled); return; }
+                "freeplay-checkpoint" => { self.freeplay_checkpoint.set_enabled(&cooked, enabled); return; }
                 "chat-paste" => {
                     let rules = self.title_rules();
                     self.chat_paste.set_enabled(&cooked, &backups, enabled, rules);
@@ -569,6 +571,17 @@ impl HebnixApp {
                 }
                 _ => {}
             }
+        }
+        if let Some(action) = id.strip_prefix("freeplay-checkpoint.") {
+            if key == "bind" { forfeit_command::web_capture_start(id, ctx); return; }
+            let kind = if key == "keyboard" { "key" } else { key };
+            if value.as_str().is_some_and(|value| crate::patcher::freeplay_checkpoint::set_binding(&mut self.config.game_mods, action, kind, value)) {
+                self.save_config();
+                if let Err(error) = crate::patcher::live_cosmetics::sync_game_options(&cooked, &self.config.game_mods) {
+                    self.console.write(format!("[Live Game Mods] {error}"));
+                }
+            }
+            return;
         }
         let cfg = &mut self.config.game_mods;
         let (keyboard, pad, default, on, busy) = match id {
@@ -845,6 +858,7 @@ impl HebnixApp {
             "chat-export" => crate::patcher::chat_export::enabled(&backups),
             "lan-commands" => crate::patcher::lan_commands::enabled(&backups),
             "chat-paste" => crate::patcher::chat_paste::enabled(&backups),
+            "freeplay-checkpoint" => crate::patcher::freeplay_checkpoint::enabled(&self.swapper_cooked_path()),
             // dormant mods flipped by a game flag: no state to read back here
             _ => true,
         }
@@ -2965,19 +2979,28 @@ impl HebnixApp {
                 if let Some(output) = module["output"].as_str().filter(|text| !text.is_empty()) {
                     web_muted(ui, output);
                 }
-                if module["keys"].is_array() {
-                    let keyboard_label = module["keyboardLabel"].as_str().unwrap_or_default();
+                // A key picker and controller binder per binding: the mod's own, or one per action.
+                let single = [module.clone()];
+                let bindings = match module["bindings"].as_array() {
+                    Some(rows) => rows.as_slice(),
+                    None if module["keys"].is_array() => &single[..],
+                    None => &[],
+                };
+                for binding in bindings {
+                    let binding_id = binding["id"].as_str().unwrap_or_default();
+                    let update = |key: &str, value: Value| json!({ "type": "game_mod", "id": binding_id, "key": key, "value": value });
+                    let keyboard_label = binding["keyboardLabel"].as_str().or(binding["label"].as_str()).unwrap_or_default();
                     ui.horizontal(|ui| {
                         ui.label(keyboard_label);
                         let keys = web_pairs(&module["keys"]);
-                        if let Some(key) = web_select(ui, ("game_mod_key", &id), module["keyboard"].as_str().unwrap_or_default(), &keys, !busy) {
+                        if let Some(key) = web_select(ui, ("game_mod_key", binding_id), binding["keyboard"].as_str().unwrap_or_default(), &keys, !busy) {
                             actions.push(update("keyboard", json!(key)));
                         }
                     });
                     ui.horizontal_wrapped(|ui| {
-                        let waiting = capturing.as_deref() == Some(id.as_str());
+                        let waiting = capturing.as_deref() == Some(binding_id);
                         ui.label(egui::RichText::new(labels["pad"].as_str().unwrap_or_default()).strong());
-                        let pad = module["pad"].as_str().unwrap_or_default();
+                        let pad = binding["pad"].as_str().unwrap_or_default();
                         let text = if waiting {
                             labels["press"].as_str().unwrap_or_default()
                         } else if pad.is_empty() {

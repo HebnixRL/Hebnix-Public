@@ -399,9 +399,6 @@ impl ColoursState {
                     ui.weak(t("render-only-you-see-these-colours-disable"));
                 });
 
-                // Custom car colours remain in saved settings for preset compatibility, but
-                // are no longer exposed on the Game Colours page.
-                if false {
                 ui.add_space(10.0);
                 egui::Frame::group(ui.style()).show(ui, |ui| {
                     ui.set_width(ui.available_width());
@@ -428,7 +425,6 @@ impl ColoursState {
                         }
                     });
                 });
-                }
 
                 ui.add_space(10.0);
                 egui::Frame::group(ui.style()).show(ui, |ui| {

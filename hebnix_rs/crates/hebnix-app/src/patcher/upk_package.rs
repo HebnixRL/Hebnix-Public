@@ -914,6 +914,11 @@ impl UpkPackage {
     }
 
     pub fn find_object(&self, path: &str) -> Option<i32> {
+        self.find_objects(path).into_iter().next()
+    }
+
+    /// Every object whose path is `path`: exports first, then imports.
+    pub fn find_objects(&self, path: &str) -> Vec<i32> {
         let last = path.rsplit('.').next().unwrap_or(path).to_ascii_lowercase();
         let shape = (self.names.len(), self.exports.len(), self.imports.len());
         let hinted = {
@@ -931,13 +936,15 @@ impl UpkPackage {
             }
             lookup.as_ref().and_then(|l| l.by_last_part.get(&last).cloned()).unwrap_or_default()
         };
-        if let Some(found) = hinted.into_iter().find(|index| self.path_is(*index, path)) {
-            return Some(found);
+        let found: Vec<i32> = hinted.into_iter().filter(|index| self.path_is(*index, path)).collect();
+        if !found.is_empty() {
+            return found;
         }
         // renamed since the index was built, or not in the package
         (1..=self.exports.len() as i32)
             .chain((1..=self.imports.len() as i32).map(|i| -i))
-            .find(|index| self.path_is(*index, path))
+            .filter(|index| self.path_is(*index, path))
+            .collect()
     }
 
     /// `asset_path(index).eq_ignore_ascii_case(path)`, without building the path:

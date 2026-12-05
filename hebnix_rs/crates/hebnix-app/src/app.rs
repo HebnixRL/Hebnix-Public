@@ -749,6 +749,7 @@ pub struct HebnixApp {
     replay_timeline: crate::replay_timeline::ReplayTimeline,
     speed_patch: crate::speed_patch::State,
     console: ConsoleState,
+    dev_patches: crate::ui::dev_patches::DevPatches,
     workshop: WorkshopState,
     freeplay: crate::ui::workshop::freeplay::State,
     rlapi_panel: crate::ui::rlapi::RlApiPanel,
@@ -885,6 +886,7 @@ pub struct HebnixApp {
     forfeit_command: crate::patcher::forfeit_command::State,
     celebration: crate::patcher::celebration::State,
     bots_freeplay: crate::patcher::bots_freeplay::State,
+    freeplay_checkpoint: crate::patcher::freeplay_checkpoint::State,
     menu_access: crate::patcher::menu_access::State,
     font_glyphs: crate::patcher::font_glyphs::State,
     delete_backups: crate::patcher::delete_backups::State,
@@ -1416,6 +1418,7 @@ impl HebnixApp {
             replay_timeline: crate::replay_timeline::ReplayTimeline::new(&base_dir, &cc.egui_ctx),
             speed_patch: crate::speed_patch::State::default(),
             console: ConsoleState::default(),
+            dev_patches: Default::default(),
             workshop,
             freeplay: Default::default(),
             rlapi_panel: crate::ui::rlapi::RlApiPanel::default(),
@@ -1540,6 +1543,7 @@ impl HebnixApp {
             forfeit_command: Default::default(),
             celebration: Default::default(),
             bots_freeplay: Default::default(),
+            freeplay_checkpoint: Default::default(),
             menu_access: Default::default(),
             font_glyphs: Default::default(),
             delete_backups: Default::default(),
@@ -1736,7 +1740,7 @@ impl HebnixApp {
         || self.patcher_boost.processing_target.is_some()
         || self.patcher_decal.processing_target.is_some()
         || self.patcher_anthem.busy() || self.colours.busy()
-        || self.wheel_alignment.busy() || self.speed_patch.busy() || self.goal_explosion.busy() || self.goal_explosion_volume.busy() || self.forfeit_command.busy() || self.celebration.busy() || self.bots_freeplay.busy() || self.menu_access.busy() || self.font_glyphs.busy() || self.chat_export.busy() || self.chat_test.busy() || self.lan_commands.busy() || self.chat_paste.busy() || self.instant_suite.busy()
+        || self.wheel_alignment.busy() || self.speed_patch.busy() || self.goal_explosion.busy() || self.goal_explosion_volume.busy() || self.forfeit_command.busy() || self.celebration.busy() || self.bots_freeplay.busy() || self.freeplay_checkpoint.busy() || self.menu_access.busy() || self.font_glyphs.busy() || self.chat_export.busy() || self.chat_test.busy() || self.lan_commands.busy() || self.chat_paste.busy() || self.instant_suite.busy()
         || self.title_patcher.busy() || self.rank_patch.busy() || self.swapper.busy()
         || self.scoreboard.busy()
         || self.workshop.maintenance_busy()
@@ -1755,9 +1759,11 @@ impl HebnixApp {
     }
 
     fn game_mod_visible(&self, id: &str) -> bool {
+        // a mod's own bindings are "<mod>.<action>"
+        let id = id.split_once('.').map_or(id, |(module, _)| module);
         match self.tab {
             Tab::Freeplay if self.freeplay_page == FreeplayPage::BotsAndPodium => {
-                matches!(id, "bots-freeplay" | "celebration")
+                matches!(id, "bots-freeplay" | "freeplay-checkpoint" | "celebration")
             }
             Tab::GameMods => match self.match_tools_page {
                 MatchToolsPage::MatchSetup => matches!(id, "forfeit" | "instant-suite" | "menu-access" | "font-glyphs"),
@@ -1839,6 +1845,19 @@ impl HebnixApp {
                         ui.add_enabled_ui(!locked || self.bots_freeplay.busy(), |ui| {
                             if self.bots_freeplay.render(ui, &cooked_pc, &backups_dir, &mut self.config.game_mods.bots_freeplay_key, &mut self.config.game_mods.bots_freeplay_pad) {
                                 self.save_config();
+                            }
+                        });
+                    });
+                    ui.add_space(8.0);
+                }
+                if self.game_mod_visible("freeplay-checkpoint") {
+                    crate::i18n::layout::bordered_panel(ui, |ui| {
+                        ui.add_enabled_ui(!locked || self.freeplay_checkpoint.busy(), |ui| {
+                            if self.freeplay_checkpoint.render(ui, &cooked_pc, &mut self.config.game_mods, self.config.settings.live_cosmetics_enabled) {
+                                self.save_config();
+                                if let Err(error) = crate::patcher::live_cosmetics::sync_game_options(&cooked_pc, &self.config.game_mods) {
+                                    self.console.write(format!("[Live Game Mods] {error}"));
+                                }
                             }
                         });
                     });
@@ -9139,6 +9158,11 @@ impl eframe::App for HebnixApp {
                 self.render_rl_launch_setup(ctx);
             }
             self.render_black_infinium_prompt(ctx);
+            // outside the egui-only block: the code and the window work in the modern shell too
+            {
+                let cooked = PathBuf::from(&self.config.settings.rl_path).join("TAGame").join("CookedPCConsole");
+                self.dev_patches.render(ctx, &cooked);
+            }
             #[cfg(target_os = "linux")]
             self.render_appimage_banner(ctx);
             #[cfg(target_os = "linux")]
