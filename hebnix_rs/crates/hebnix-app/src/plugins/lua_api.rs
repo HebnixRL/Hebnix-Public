@@ -49,12 +49,27 @@ pub struct HostShared {
     /// Process-local values registered by enabled plugins. Any plugin may read
     /// or write them; ownership is used to clean them up when a plugin unloads.
     pub cvars: CvarRegistry,
+    /// The plugin that last turned on `hebnix.ball.show_path`.
+    #[cfg(not(feature = "lite"))]
+    pub ball_path_owner: Option<String>,
+    /// The StatsAPI socket was connected when last checked.
+    #[cfg(not(feature = "lite"))]
+    pub stats_socket_up: bool,
     /// Produced only by UI-thread Lua callbacks and drained every UI logic pass.
     /// Keep bulky browser payloads out of the background game-event queue.
     pub overlay_messages: Vec<(String, serde_json::Value)>,
 }
 
-const RL_CONFIG_FILES: [(&str, &str); 2] = [
+#[cfg(not(feature = "lite"))]
+pub(crate) const BALL_SHOW: &str = "HebnixBallShow";
+
+/// `HebnixBallShow`'s data that hides the drawn ball path.
+#[cfg(not(feature = "lite"))]
+pub(crate) fn ball_path_hidden() -> serde_json::Value {
+    serde_json::json!({ "Time": "", "R": "0", "G": "0", "B": "0", "Marks": "" })
+}
+
+const RL_CONFIG_FILES:[(&str, &str); 2] = [
     ("TASystemSettings", "TASystemSettings.ini"),
     ("TAInput", "TAInput.ini"),
 ];
@@ -1850,6 +1865,9 @@ pub fn install_api(lua: &Lua, host: Rc<HostCtx>) -> mlua::Result<()> {
     //   hebnix.party.kick(n) / join(n)    n is the member's place in that list, from 1
     //   hebnix.settings.set(id, value)    a user setting by its id, e.g. "CameraFOV"
     //   hebnix.settings.get(id)           -> "Setting" {id, value}
+    //   hebnix.ball.predict(seconds)      -> "BallPrediction" {time, x, y, z, vx, vy, vz}, the ball that far ahead, 0 to 10
+    //   hebnix.ball.path(seconds)         -> "BallPath" {step, points = {{x, y, z, vx, vy, vz}, ...}}, one point a step, 0.05 to 6
+    //   hebnix.ball.show_path{seconds=, color="#rrggbb", marks=true}  the path drawn in game; show_path(false) hides it
     // Car events, only for your car: "Supersonic" {on} and "Landed".
     #[cfg(not(feature = "lite"))]
     {
@@ -1906,6 +1924,58 @@ pub fn install_api(lua: &Lua, host: Rc<HostCtx>) -> mlua::Result<()> {
         })?)?;
         settings.set("get", bridge("HebnixSettingGet", |id, _| Ok(serde_json::json!({ "Id": text(&id, "the setting id")? })))?)?;
         hebnix.set("settings", settings)?;
+        let ball = lua.create_table()?;
+        ball.set("predict", bridge("HebnixBallPredict", |seconds, _| match seconds {
+            LuaValue::Integer(_) | LuaValue::Number(_) => {
+                let seconds = match seconds { LuaValue::Integer(n) => n as f64, LuaValue::Number(n) => n, _ => 0.0 };
+                if !(0.0..=10.0).contains(&seconds) {
+                    return Err(mlua::Error::runtime("ball.predict takes seconds from 0 to 10"));
+                }
+                Ok(serde_json::json!({ "Time": format!("{seconds:.3}") }))
+            }
+            _ => Err(mlua::Error::runtime("ball.predict takes seconds from 0 to 10")),
+        })?)?;
+        fn path_seconds(value: &LuaValue, what: &str) -> mlua::Result<f64> {
+            let seconds = match value { LuaValue::Integer(n) => *n as f64, LuaValue::Number(n) => *n, _ => -1.0 };
+            if !(0.05..=6.0).contains(&seconds) {
+                return Err(mlua::Error::runtime(format!("{what} takes seconds from 0.05 to 6")));
+            }
+            Ok(seconds)
+        }
+        ball.set("path", bridge("HebnixBallPath", |seconds, _| {
+            Ok(serde_json::json!({ "Time": format!("{:.3}", path_seconds(&seconds, "ball.path")?) }))
+        })?)?;
+        // show_path{seconds=3, color="#rrggbb", marks=true}, or show_path(false) to hide it
+        let show = bridge(BALL_SHOW, |options, _| {
+            let LuaValue::Table(options) = options else {
+                return Ok(ball_path_hidden());
+            };
+            let seconds = path_seconds(&options.get::<LuaValue>("seconds")?, "ball.show_path")?;
+            let color = options.get::<Option<String>>("color")?.unwrap_or_else(|| "#32a0ff".into());
+            let hex = color.trim_start_matches('#');
+            let rgb = (hex.len() == 6).then(|| u32::from_str_radix(hex, 16).ok()).flatten()
+                .ok_or_else(|| mlua::Error::runtime("ball.show_path's color is \"#rrggbb\""))?;
+            let marks = options.get::<Option<bool>>("marks")?.unwrap_or(true);
+            Ok(serde_json::json!({
+                "Time": format!("{seconds:.3}"),
+                "R": (rgb >> 16 & 0xff).to_string(), "G": (rgb >> 8 & 0xff).to_string(), "B": (rgb & 0xff).to_string(),
+                "Marks": if marks { "1" } else { "" },
+            }))
+        })?;
+        let host = Rc::clone(&host);
+        ball.set("show_path", lua.create_function(move |_, (options, b): (LuaValue, LuaValue)| {
+            let on = matches!(options, LuaValue::Table(_));
+            let sent = show.call::<bool>((options, b))?;
+            // the game keeps the path in its saved values, so the host takes it off when this plugin unloads
+            let mut shared = host.shared.borrow_mut();
+            if on {
+                shared.ball_path_owner = Some(host.slug.clone());
+            } else if shared.ball_path_owner.as_deref() == Some(host.slug.as_str()) {
+                shared.ball_path_owner = None;
+            }
+            Ok(sent)
+        })?)?;
+        hebnix.set("ball", ball)?;
     }
     install_screen_api(lua, &hebnix)?;
     {

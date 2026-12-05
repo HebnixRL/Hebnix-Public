@@ -378,6 +378,7 @@ pub(super) fn live_value(package: &super::upk_package::UpkPackage, key: &str) ->
 /// `class'<class>'.default.<property>`
 pub(super) fn default_value(package: &super::upk_package::UpkPackage, class: &str, property: &str) -> Result<super::script_patch::Script, String> { runtime::default_value(package, class, property) }
 pub(super) fn save_value(package: &super::upk_package::UpkPackage, key: &str, value: super::script_patch::Script) -> Result<super::script_patch::Script, String> { runtime::set(package, key, value) }
+pub(super) fn saved_value(package: &super::upk_package::UpkPackage, key: &str) -> Result<super::script_patch::Script, String> { runtime::get(package, key) }
 /// Appended to GFxModal_Info_TA.HandleButtonClicked at `base`: while a Hebnix
 /// notice with buttons is open (`id_key` saved), write "id|index" to `path`,
 /// forget the id and close the notice.

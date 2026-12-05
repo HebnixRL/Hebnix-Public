@@ -13,7 +13,7 @@ programs connected to the Stats API see them too.
 
 These calls are part of the Extended Plugin API, which only the full Hebnix
 has: `hebnix.queue`, `hebnix.party`, `hebnix.settings`, `hebnix.game`,
-`hebnix.map`, `hebnix.workshop`,
+`hebnix.map`, `hebnix.workshop`, `hebnix.ball`,
 and `hebnix.chat.msg`, `say` and `history`. Hebnix Lite won't
 turn on a plugin that uses them. It shows "Extended Plugin API is not available
 in Hebnix Lite" instead.
@@ -80,6 +80,22 @@ have seen `get` return.
 
 These need the Freeplay patch (Workshop Maps). Loading a map while connected to
 an online match leaves that match.
+
+## Ball
+
+| Call | What it does |
+| --- | --- |
+| `hebnix.ball.predict(seconds)` | Answers with `"BallPrediction"`, `{time, x, y, z, vx, vy, vz}`: where the ball will be that many seconds ahead (0 to 10) and how fast it moves. |
+| `hebnix.ball.path(seconds)` | Answers with `"BallPath"`, `{step, points}`: the whole path up to that many seconds ahead (0.05 to 6), one `{x, y, z, vx, vy, vz}` point every `step` seconds (0.05). |
+| `hebnix.ball.show_path{seconds=3, color="#32a0ff", marks=true}` | Draws the path in the game itself, every frame. It turns red when the ball ends up in a goal, and `marks` puts a box where it bounces. `show_path(false)` hides it. |
+
+The answers come from the game's own physics prediction, so they ignore cars.
+They need a match with a ball (freeplay, a LAN or an online match) and work
+whether or not Chat functions' other commands are on.
+
+The drawn path is part of the HUD, so it hides with the HUD. Hebnix turns it
+off when your plugin unloads and each time Rocket League connects, so call
+`show_path` again after a reconnect, or every few seconds while it should show.
 
 ## Car events
 

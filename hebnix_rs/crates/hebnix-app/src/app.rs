@@ -4118,6 +4118,14 @@ impl HebnixApp {
         }
 
         self.plugin_mgr.shared.borrow_mut().rl_connected = self.currently_connected;
+        {
+            // a path left on from before is cleared; a plugin still showing it sends it again
+            let mut shared = self.plugin_mgr.shared.borrow_mut();
+            let up = shared.local_chat_socket.as_ref().is_some_and(|s| s.connected());
+            if std::mem::replace(&mut shared.stats_socket_up, up) != up && up {
+                PluginManager::hide_ball_path(&mut shared);
+            }
+        }
         if !self.in_match && !self.match_ended {
             self.discord_presence
                 .set_idle(&self.config.settings, rl_open);

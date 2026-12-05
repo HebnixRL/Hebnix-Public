@@ -121,6 +121,10 @@ impl PluginManager {
                 #[cfg(not(feature = "lite"))]
                 cooked_pc: PathBuf::new(),
                 cvars: CvarRegistry::default(),
+                #[cfg(not(feature = "lite"))]
+                ball_path_owner: None,
+                #[cfg(not(feature = "lite"))]
+                stats_socket_up: false,
                 overlay_messages: Vec::new(),
             })),
             last_pos_flush: std::time::Instant::now(),
@@ -481,6 +485,23 @@ impl PluginManager {
                 .borrow_mut()
                 .cvars
                 .unregister_owner(&plugin.slug);
+            #[cfg(not(feature = "lite"))]
+            {
+                let mut shared = runtime.host.shared.borrow_mut();
+                if shared.ball_path_owner.as_deref() == Some(plugin.slug.as_str()) {
+                    Self::hide_ball_path(&mut shared);
+                }
+            }
+        }
+    }
+
+    /// Take the drawn ball path off. The game keeps it in its saved values, so nothing else does
+    /// once the plugin that turned it on is gone.
+    #[cfg(not(feature = "lite"))]
+    pub fn hide_ball_path(shared: &mut HostShared) {
+        shared.ball_path_owner = None;
+        if let Some(socket) = &shared.local_chat_socket {
+            let _ = crate::patcher::chat_test::send_bridge(socket, lua_api::BALL_SHOW, lua_api::ball_path_hidden());
         }
     }
 
