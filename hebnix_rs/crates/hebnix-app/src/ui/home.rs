@@ -638,6 +638,16 @@ impl HebnixApp {
             });
             ui.separator();
         }
+        if self.home.tab == HomeTab::Dashboard {
+            // the dashboard's cards run past short windows; Live match and Tracker scroll their own lists
+            egui::ScrollArea::vertical().id_salt("home_dashboard").auto_shrink([false, false])
+                .show(ui, |ui| self.home_page(ui, modern_navigation, connected));
+        } else {
+            self.home_page(ui, modern_navigation, connected);
+        }
+    }
+
+    fn home_page(&mut self, ui: &mut egui::Ui, modern_navigation: bool, connected: bool) {
         match self.home.tab {
             HomeTab::Dashboard if modern_navigation => self.modern_dashboard(ui, connected),
             HomeTab::Dashboard => {
