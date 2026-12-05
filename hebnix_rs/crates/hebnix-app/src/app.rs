@@ -500,12 +500,14 @@ impl MatchToolsPage {
 enum FreeplayPage {
     Practice,
     BotsAndPodium,
+    Checkpoint,
 }
 
 impl FreeplayPage {
-    const PAGES: [(Self, &'static str); 2] = [
+    const PAGES: [(Self, &'static str); 3] = [
         (Self::Practice, "nav-practice"),
         (Self::BotsAndPodium, "nav-bots-and-podium"),
+        (Self::Checkpoint, "nav-freeplay-checkpoint"),
     ];
 }
 
@@ -1763,8 +1765,9 @@ impl HebnixApp {
         let id = id.split_once('.').map_or(id, |(module, _)| module);
         match self.tab {
             Tab::Freeplay if self.freeplay_page == FreeplayPage::BotsAndPodium => {
-                matches!(id, "bots-freeplay" | "freeplay-checkpoint" | "celebration")
+                matches!(id, "bots-freeplay" | "celebration")
             }
+            Tab::Freeplay if self.freeplay_page == FreeplayPage::Checkpoint => id == "freeplay-checkpoint",
             Tab::GameMods => match self.match_tools_page {
                 MatchToolsPage::MatchSetup => matches!(id, "forfeit" | "instant-suite" | "menu-access" | "font-glyphs"),
                 MatchToolsPage::Chat => matches!(id, "chat-export" | "chat-paste" | "chat-test"),

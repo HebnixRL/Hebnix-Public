@@ -91,6 +91,7 @@ nav-match-chat = Chat
 nav-lan-hosting = LAN Hosting
 nav-practice = Practice
 nav-bots-and-podium = Bots & Podium
+nav-freeplay-checkpoint = Checkpoint
 nav-live-editor = Live Editor
 nav-active-spawned = Spawned
 nav-active-swapped = Swapped
