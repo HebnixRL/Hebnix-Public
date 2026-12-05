@@ -160,10 +160,10 @@ pub const EXTENDED_IN_LITE: &str =
 
 /// The Extended Plugin API: the calls only the full Hebnix has, because they
 /// drive Rocket League through its patches (lua_api.rs, `not(feature = "lite")`).
-const EXTENDED_CALLS: [&str; 10] = [
+const EXTENDED_CALLS: [&str; 9] = [
     "hebnix.queue", "hebnix.party", "hebnix.settings", "hebnix.game",
     "hebnix.chat.msg", "hebnix.chat.say", "hebnix.chat.history",
-    "hebnix.map", "hebnix.workshop", "hebnix.ball",
+    "hebnix.map", "hebnix.workshop",
 ];
 
 /// Whether a plugin uses the Extended Plugin API: it says `extended = true` in
