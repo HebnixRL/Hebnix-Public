@@ -308,6 +308,10 @@ pub struct GameModsCfg {
     pub checkpoint_load_pad: String,
     pub checkpoint_rewind_key: String,
     pub checkpoint_rewind_pad: String,
+    pub checkpoint_freeze_ball_key: String,
+    pub checkpoint_freeze_ball_pad: String,
+    pub checkpoint_mirror_key: String,
+    pub checkpoint_mirror_pad: String,
 }
 
 impl Default for GameModsCfg {
@@ -320,6 +324,8 @@ impl Default for GameModsCfg {
             checkpoint_save_key: "None".into(), checkpoint_save_pad: String::new(),
             checkpoint_load_key: "None".into(), checkpoint_load_pad: String::new(),
             checkpoint_rewind_key: "F3".into(), checkpoint_rewind_pad: "RightThumbStick".into(),
+            checkpoint_freeze_ball_key: "None".into(), checkpoint_freeze_ball_pad: String::new(),
+            checkpoint_mirror_key: "None".into(), checkpoint_mirror_pad: String::new(),
         }
     }
 }

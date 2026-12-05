@@ -11,32 +11,39 @@ use std::path::Path;
 
 const ID: &str = "freeplay-checkpoint";
 const SOURCE: &str = include_str!("../../ext-patches/checkpoint.lua");
-pub(crate) const ACTIONS: [&str; 3] = ["save", "load", "rewind"];
+pub(crate) const ACTIONS: [&str; 5] = ["save", "load", "rewind", "freeze_ball", "mirror"];
 /// Must match the BINDINGS defaults in checkpoint.lua: (action, key, controller button).
-/// "None" is no key; save and load start unbound.
-const DEFAULTS: [(&str, &str, &str); 3] = [("save", "None", ""), ("load", "None", ""), ("rewind", "F3", "RightThumbStick")];
+/// "None" is no key; only rewind starts bound.
+const DEFAULTS: [(&str, &str, &str); 5] = [
+    ("save", "None", ""), ("load", "None", ""), ("rewind", "F3", "RightThumbStick"),
+    ("freeze_ball", "None", ""), ("mirror", "None", ""),
+];
 
 /// The key picker's choices: no key, then the bindable keys.
 fn key_choices() -> impl Iterator<Item = &'static str> {
     std::iter::once("None").chain(KEYS)
 }
 
-fn slots(cfg: &mut GameModsCfg) -> [(&'static str, &mut String, &mut String); 3] {
+fn slots(cfg: &mut GameModsCfg) -> [(&'static str, &mut String, &mut String); 5] {
     [
         ("save", &mut cfg.checkpoint_save_key, &mut cfg.checkpoint_save_pad),
         ("load", &mut cfg.checkpoint_load_key, &mut cfg.checkpoint_load_pad),
         ("rewind", &mut cfg.checkpoint_rewind_key, &mut cfg.checkpoint_rewind_pad),
+        ("freeze_ball", &mut cfg.checkpoint_freeze_ball_key, &mut cfg.checkpoint_freeze_ball_pad),
+        ("mirror", &mut cfg.checkpoint_mirror_key, &mut cfg.checkpoint_mirror_pad),
     ]
 }
 
 /// (action, key, controller button without the XboxTypeS_ prefix, empty for none).
-pub(crate) fn bindings(cfg: &GameModsCfg) -> [(&'static str, &str, &str); 3] {
+pub(crate) fn bindings(cfg: &GameModsCfg) -> [(&'static str, &str, &str); 5] {
     // an empty key would fail the live settings check and stop every live setting from saving
     fn pick(value: &str, action: usize) -> &str { if value.is_empty() { DEFAULTS[action].1 } else { value } }
     [
         ("save", pick(&cfg.checkpoint_save_key, 0), cfg.checkpoint_save_pad.as_str()),
         ("load", pick(&cfg.checkpoint_load_key, 1), cfg.checkpoint_load_pad.as_str()),
         ("rewind", pick(&cfg.checkpoint_rewind_key, 2), cfg.checkpoint_rewind_pad.as_str()),
+        ("freeze_ball", pick(&cfg.checkpoint_freeze_ball_key, 3), cfg.checkpoint_freeze_ball_pad.as_str()),
+        ("mirror", pick(&cfg.checkpoint_mirror_key, 4), cfg.checkpoint_mirror_pad.as_str()),
     ]
 }
 
