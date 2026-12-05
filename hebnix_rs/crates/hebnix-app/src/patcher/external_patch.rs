@@ -493,6 +493,20 @@ mod tests {
         assert!(assemble(&[Item::Jump("nowhere".into())], 0).is_err());
     }
 
+    /// Runs checkpoint.lua (or HEBNIX_PATCH_FILE) against a clean package in memory: every ref and
+    /// name resolves and the functions it writes fit. Needs no game files and works while RL runs.
+    #[test]
+    #[ignore = "requires HEBNIX_UPK_TEST_SOURCE"]
+    fn patch_applies_in_memory() {
+        let mut upk = UpkPackage::load(Path::new(&std::env::var("HEBNIX_UPK_TEST_SOURCE").unwrap())).unwrap();
+        let text = std::env::var("HEBNIX_PATCH_FILE").ok().filter(|p| !p.is_empty()).map(|p| std::fs::read_to_string(p).unwrap())
+            .unwrap_or_else(|| include_str!("../../ext-patches/checkpoint.lua").to_owned());
+        let ops = run(&upk, &text).unwrap();
+        assert_eq!(ops.len(), 2);
+        apply(&mut upk, &ops).unwrap();
+        UpkPackage::from_bytes(upk.repacked_fast().unwrap()).unwrap();
+    }
+
     /// Installs checkpoint.lua into a temporary copy of a clean package, then removes it again.
     #[test]
     #[ignore = "requires HEBNIX_UPK_TEST_SOURCE; works on a temporary copy"]
@@ -507,7 +521,9 @@ mod tests {
         let bin = root.join("Binaries").join("Win64");
         std::fs::create_dir_all(&bin).unwrap();
         std::fs::write(bin.join("RocketLeague.exe"), b"test build").unwrap();
-        let text = include_str!("../../ext-patches/checkpoint.lua");
+        // HEBNIX_PATCH_FILE tries another copy, such as the one in the Dev patches folder
+        let text = &std::env::var("HEBNIX_PATCH_FILE").ok().filter(|p| !p.is_empty()).map(|p| std::fs::read_to_string(p).unwrap())
+            .unwrap_or_else(|| include_str!("../../ext-patches/checkpoint.lua").to_owned());
         let stock = std::fs::read(cooked.join(PACKAGE)).unwrap();
         let line = install(&cooked, "checkpoint", text).unwrap();
         assert!(line.contains("2 function"), "{line}");

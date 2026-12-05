@@ -24,6 +24,33 @@ const LIVE_FLAG: &str = "mods.chat-test";
 /// Info modal, whose click handler writes "id|index" to CLICK_FILE.
 const BUTTONS_PREFIX: &str = "{\"Command\":\"HebnixNotice1\",\"Data\":";
 const MAX_BUTTONS: usize = 4;
+/// `HebnixBallPredict` {Time} answers with a "BallPrediction" event. PredictPosition
+/// writes a BallPredictionInfo through an out argument, and the game only has function
+/// locals of that type. PredictFirstPlayerToBall has one and does nothing when nobody
+/// is aerial, so the command calls it on the camera's default object and a hook at
+/// its end does the prediction.
+const PREDICT: &str = "HebnixBallPredict";
+const PREDICT_PREFIX: &str = "{\"Command\":\"HebnixBallPredict\",\"Data\":";
+const PREDICT_FUNCTION: &str = "CameraState_ReplayAutoCam_TA.PredictFirstPlayerToBall";
+const PREDICT_CAMERA: &str = "CameraState_ReplayAutoCam_TA";
+const PREDICT_DEFAULT: &str = "TAGame.Default__CameraState_ReplayAutoCam_TA";
+const PREDICT_INFO: &str = "_Types_TA.BallPredictionInfo";
+/// The requested seconds, handed to the hook through the saved values.
+const PREDICT_TIME: &str = "HbxBallPredict.time";
+/// `HebnixBallPath` {Time} answers with one "BallPath" event holding every point the
+/// game predicts up to then. PredictPosition keeps them in Ball_TA.PredictedPositions,
+/// one per PredictionTimestep, so the hook calls it once and reads them out.
+const PATH: &str = "HebnixBallPath";
+const PATH_PREFIX: &str = "{\"Command\":\"HebnixBallPath\",\"Data\":";
+const PATH_TIME: &str = "HbxBallPath.time";
+/// `HebnixBallShow` {Time, R, G, B, Marks} draws the path every frame from the HUD,
+/// in the game's own frame. An empty Time turns it off.
+const SHOW: &str = "HebnixBallShow";
+const SHOW_PREFIX: &str = "{\"Command\":\"HebnixBallShow\",\"Data\":";
+const SHOW_KEYS: [(&str, &str); 5] = [("Time", "HbxBallShow.time"), ("R", "HbxBallShow.r"), ("G", "HbxBallShow.g"), ("B", "HbxBallShow.b"), ("Marks", "HbxBallShow.marks")];
+const DRAW_FUNCTION: &str = "HUDBase_TA.DrawHUD";
+/// The bridge commands that only read or draw, so they answer whenever installed.
+const OPEN_PREFIXES: [&str; 3] = [PREDICT_PREFIX, PATH_PREFIX, SHOW_PREFIX];
 /// Player chat commands, by channel, and the chat box function each calls.
 const SAY: [(&str, &str); 3] = [
     ("HebnixSayAll", "SendGlobalChatMessage"),
@@ -433,7 +460,9 @@ enum Bridge {
     Log,
     /// CreateObject, answers sent with SendDataToSockets(<concatenation>), which crashed the game.
     BareSend,
-    /// CreateObject, answers sent from CommandJson.
+    /// CreateObject, answers sent from CommandJson, no ball prediction.
+    Answers,
+    /// Answers, and HebnixBallPredict.
     Current,
 }
 
@@ -525,7 +554,7 @@ fn bridge_blocks(upk: &UpkPackage, bridge: Bridge) -> Result<Vec<(&'static str, 
     } else {
         (event_log("QueueEta", vec![eta]), event_log("Setting", vec![id, value]))
     };
-    Ok(vec![
+    let mut blocks = vec![
         (QUEUE, data_call(upk, MATCHMAKING, "StartMatchmaking", &[data_value(upk, "GetIntValue", "Id")?], true, create)?),
         ("HebnixQueueCancel", data_call(upk, MATCHMAKING, "CancelSearch", &[], false, create)?),
         ("HebnixQueueEta", eta),
@@ -537,7 +566,359 @@ fn bridge_blocks(upk: &UpkPackage, bridge: Bridge) -> Result<Vec<(&'static str, 
         ("HebnixSettingSet", context(upk, user_setting(upk)?,
             call(upk, "GFxData_UserSetting_TA.SetValue", &[data_string(upk, "Value")?, native_nothing()])?, None)?),
         ("HebnixSettingGet", setting),
-    ])
+    ];
+    if bridge == Bridge::Current {
+        blocks.push((PREDICT, predict_command(upk)?));
+        if with_path() {
+            let mut path = super::live_cosmetics::save_value(upk, PATH_TIME, data_string(upk, "Time")?)?;
+            path.append(&camera_call(upk, token(&[0x0b]))?);
+            let mut show = Script::new();
+            for (key, saved) in SHOW_KEYS {
+                show.append(&super::live_cosmetics::save_value(upk, saved, data_string(upk, key)?)?);
+            }
+            blocks.push((PATH, path));
+            blocks.push((SHOW, show));
+        }
+    }
+    Ok(blocks)
+}
+
+/// `FindObject(path, class'<class>')` cast to the class.
+fn found(upk: &UpkPackage, class: &str, path: &str) -> Result<Script, String> {
+    let find = call(upk, "Core.Object.FindObject", &[string(path), field(upk, 0x20, class)?])?;
+    let mut out = field(upk, 0x2e, class)?;
+    out.append(&find);
+    Ok(out)
+}
+
+/// Which shape the bridge builds: 0 is the seventh group, ball prediction only,
+/// 1 the current one with the ball path.
+static VARIANT: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(1);
+fn with_path() -> bool { VARIANT.load(std::sync::atomic::Ordering::SeqCst) > 0 }
+fn as_variant<T>(variant: u8, build: impl FnOnce() -> T) -> T {
+    let before = VARIANT.swap(variant, std::sync::atomic::Ordering::SeqCst);
+    let out = build();
+    VARIANT.store(before, std::sync::atomic::Ordering::SeqCst);
+    out
+}
+
+/// `GameEvent_Soccar_TA(exporter.CurrentGameEvent).GameBalls`: its length and first ball.
+fn game_ball(upk: &UpkPackage) -> Result<(Script, Script), String> {
+    let exporter_event = read(upk, exporter(upk)?, "MatchStatsExporter_TA.CurrentGameEvent")?;
+    let mut event = field(upk, 0x2e, "GameEvent_Soccar_TA")?;
+    event.append(&exporter_event);
+    let balls = read(upk, event, "GameEvent_Soccar_TA.GameBalls")?;
+    let mut count = token(&[0x57, 1]);
+    count.append(&balls);
+    let mut first = token(&[0x57, 0, 0]);
+    first.append(&token(&[0x1d, 0, 0, 0, 0])).append(&balls);
+    let mut ball = field(upk, 0x2e, "Ball_TA")?;
+    ball.append(&first);
+    Ok((count, ball))
+}
+
+/// `HbxBallPredict.time = Data.Time; new CameraState_ReplayAutoCam_TA.PredictFirstPlayerToBall()`.
+/// The default object doesn't run its script, so a fresh camera state makes the call.
+fn predict_command(upk: &UpkPackage) -> Result<Script, String> {
+    let mut body = super::live_cosmetics::save_value(upk, PREDICT_TIME, data_string(upk, "Time")?)?;
+    body.append(&camera_call(upk, token(&[0x0b]))?);
+    Ok(body)
+}
+
+/// `new(outer) CameraState_ReplayAutoCam_TA.PredictFirstPlayerToBall()`, which runs the hook.
+fn camera_call(upk: &UpkPackage, outer: Script) -> Result<Script, String> {
+    let result = format!("{PREDICT_FUNCTION}.ReturnValue");
+    let property = upk.find_object(&result).filter(|i| *i > 0).map(|_| result.as_str());
+    let mut camera = field(upk, 0x2e, PREDICT_CAMERA)?;
+    camera.append(&token(&[0x11])).append(&outer).append(&token(&[0x0b, 0x0b])).append(&field(upk, 0x20, PREDICT_CAMERA)?).append(&token(&[0x0b]));
+    context(upk, camera, call(upk, PREDICT_FUNCTION, &[])?, property)
+}
+
+/// Bytecode with jumps to labels, their targets counted from the function start.
+struct Asm {
+    out: Script,
+    base: usize,
+    labels: Vec<Option<usize>>,
+    fixups: Vec<(usize, usize)>,
+}
+
+impl Asm {
+    fn new(base: usize) -> Self {
+        Self { out: Script::new(), base, labels: Vec::new(), fixups: Vec::new() }
+    }
+    fn label(&mut self) -> usize {
+        self.labels.push(None);
+        self.labels.len() - 1
+    }
+    fn here(&mut self, label: usize) {
+        self.labels[label] = Some(self.base + self.out.mem_size());
+    }
+    fn add(&mut self, code: &Script) {
+        self.out.append(code);
+    }
+    fn target(&mut self, label: usize) {
+        self.fixups.push((self.out.len(), label));
+        self.out.raw(&[0, 0]);
+    }
+    fn jump(&mut self, label: usize) {
+        self.out.raw(&[0x06]);
+        self.target(label);
+    }
+    fn jump_unless(&mut self, label: usize, condition: &Script) {
+        self.out.raw(&[0x07]);
+        self.target(label);
+        self.out.append(condition);
+    }
+    fn finish(mut self) -> Result<Script, String> {
+        for (at, label) in self.fixups {
+            let target = self.labels[label].ok_or("Unplaced label")?;
+            self.out.set_word(at, u16::try_from(target).map_err(|_| "Jump past the script limit".to_string())?);
+        }
+        Ok(self.out)
+    }
+}
+
+fn float(value: f32) -> Script {
+    let mut s = token(&[0x1e]);
+    s.raw(&value.to_le_bytes());
+    s
+}
+
+fn assign(target: Script, value: Script) -> Script {
+    let mut s = token(&[0x0f]);
+    s.append(&target).append(&value);
+    s
+}
+
+/// `owner.<name>` of a struct value, as `Struct.Member` paths name them.
+fn member(upk: &UpkPackage, owner: Script, structure: &str, name: &str) -> Result<Script, String> {
+    let mut s = token(&[0x35]);
+    s.object(object(upk, &format!("{structure}.{name}"))?).object(object(upk, structure)?).raw(&[0, 0]).append(&owner);
+    Ok(s)
+}
+
+/// What the path and draw sections share, all on the hooked camera state.
+struct PathParts {
+    seconds: Script,
+    info: Script,
+    /// float locals the loops count with
+    index: Script,
+    step: Script,
+    ball: Script,
+    positions: Script,
+}
+
+impl PathParts {
+    fn new(upk: &UpkPackage) -> Result<Self, String> {
+        let local = |name: &str| field(upk, 0x2b, &format!("{PREDICT_FUNCTION}.{name}"));
+        let ball = field(upk, 0x01, &format!("{PREDICT_CAMERA}.Ball"))?;
+        Ok(Self {
+            seconds: local("TimeToBall")?,
+            info: local("BallPrediction")?,
+            index: local("ClosestTimeToBall")?,
+            step: local("PredictedDot")?,
+            positions: read(upk, ball.clone(), "Ball_TA.PredictedPositions")?,
+            ball,
+        })
+    }
+    /// `int(i) < Ball.PredictedPositions.Length`
+    fn more(&self) -> Script {
+        let mut length = token(&[0x57, 1]);
+        length.append(&self.positions);
+        native(0x96, &[runtime_cast(0x44, self.index.clone()), length])
+    }
+    /// `Ball.PredictedPositions[int(i + offset)].<name>`
+    fn point(&self, upk: &UpkPackage, offset: f32, name: &str) -> Result<Script, String> {
+        let at = if offset == 0.0 { self.index.clone() } else { native(0xae, &[self.index.clone(), float(offset)]) };
+        let mut element = token(&[0x57, 0, 0]);
+        element.append(&runtime_cast(0x44, at)).append(&self.positions);
+        member(upk, element, "Ball_TA.PredictedPosition", name)
+    }
+    /// The guards, `Ball = GameBalls[0]`, then `Ball.PredictPosition(seconds, info)`.
+    fn predict(&self, upk: &UpkPackage, asm: &mut Asm, skip: usize) -> Result<(), String> {
+        let (count, first) = game_ball(upk)?;
+        asm.jump_unless(skip, &native(0x97, &[count, token(&[0x1d, 0, 0, 0, 0])]));
+        asm.add(&assign(self.ball.clone(), first));
+        asm.jump_unless(skip, &native(0xce, &[self.ball.clone(), token(&[0x2a])]));
+        asm.add(&context(upk, self.ball.clone(), call(upk, "Ball_TA.PredictPosition", &[self.seconds.clone(), self.info.clone()])?, None)?);
+        Ok(())
+    }
+}
+
+/// When HbxBallPath.time is set, send
+/// `{"Event":"BallPath","Data":{"step":0.05,"points":[[x,y,z,vx,vy,vz],..]}}`.
+/// The JSON grows in the exporter's scratch string (see `send_event_from`).
+fn path_section(upk: &UpkPackage, base: usize) -> Result<Script, String> {
+    let parts = PathParts::new(upk)?;
+    let requested = super::live_cosmetics::saved_value(upk, PATH_TIME)?;
+    let scratch = || context(upk, exporter(upk)?, field(upk, 0x01, SCRATCH)?, Some(SCRATCH));
+    let mut asm = Asm::new(base);
+    let (skip, top, done) = (asm.label(), asm.label(), asm.label());
+    asm.jump_unless(skip, &native(0xc0, &[requested.clone(), string("")]));
+    asm.add(&assign(parts.seconds.clone(), runtime_cast(0x4c, requested)));
+    asm.add(&super::live_cosmetics::save_value(upk, PATH_TIME, string(""))?);
+    parts.predict(upk, &mut asm, skip)?;
+    let timestep = runtime_cast(0x55, read(upk, parts.ball.clone(), "Ball_TA.PredictionTimestep")?);
+    asm.add(&assign(scratch()?, concat(vec![string("{\"Event\":\"BallPath\",\"Data\":{\"step\":"), timestep, string(",\"points\":[")])));
+    asm.add(&assign(parts.index.clone(), float(0.0)));
+    asm.here(top);
+    asm.jump_unless(done, &parts.more());
+    // the HUD's path can have predicted further into the same array: stop at the seconds asked for
+    let timestep = read(upk, parts.ball.clone(), "Ball_TA.PredictionTimestep")?;
+    let wanted = native(0xaf, &[native(0xac, &[parts.seconds.clone(), timestep]), float(0.5)]);
+    asm.jump_unless(done, &native(0xb0, &[parts.index.clone(), wanted]));
+    let mut row = vec![scratch()?, choice(native(0xb1, &[parts.index.clone(), float(0.5)]), string(","), string(""))?, string("[")];
+    for (n, (name, axis)) in [("Location", "X"), ("Location", "Y"), ("Location", "Z"), ("Velocity", "X"), ("Velocity", "Y"), ("Velocity", "Z")].into_iter().enumerate() {
+        if n > 0 {
+            row.push(string(","));
+        }
+        row.push(runtime_cast(0x55, member(upk, parts.point(upk, 0.0, name)?, "Core.Object.Vector", axis)?));
+    }
+    row.push(string("]"));
+    asm.add(&assign(scratch()?, concat(row)));
+    asm.add(&native(0xb8, &[parts.index.clone(), float(1.0)]));
+    asm.jump(top);
+    asm.here(done);
+    asm.add(&assign(scratch()?, concat(vec![scratch()?, string("]}}")])));
+    asm.add(&context(upk, exporter(upk)?, call(upk, SEND, &[scratch()?])?, None)?);
+    asm.add(&assign(scratch()?, string("CrossbarHit")));
+    asm.here(skip);
+    asm.finish()
+}
+
+/// When the HUD made this camera state (`new(HUD)` from DrawHUD), draw the path on the
+/// HUD's canvas: 3px dots, 8 from each predicted point to the next, as TAGame imports
+/// no Canvas line function. The path turns red when it ends in a goal, and with Marks
+/// a box shows each bounce.
+fn draw_section(upk: &UpkPackage, base: usize) -> Result<Script, String> {
+    const DOTS: f32 = 8.0;
+    let parts = PathParts::new(upk)?;
+    let saved = |key: &str| super::live_cosmetics::saved_value(upk, SHOW_KEYS.iter().find(|(k, _)| *k == key).map_or("", |(_, saved)| *saved));
+    let mut hud = field(upk, 0x2e, "Engine.HUD")?;
+    hud.append(&field(upk, 0x01, "Core.Object.Outer")?);
+    let canvas = read(upk, hud.clone(), "Engine.HUD.Canvas")?;
+    let on_canvas = |function: &str, args: &[Script]| context(upk, canvas.clone(), call(upk, &format!("Engine.Canvas.{function}"), args)?, None);
+    let project = |at: Script| context(upk, canvas.clone(), call(upk, "Engine.Canvas.Project", &[at])?, Some("Engine.Canvas.Project.ReturnValue"));
+    let byte = |value: u8| token(&[0x24, value]);
+    let vector = |name: &str| field(upk, 0x01, &format!("{PREDICT_CAMERA}.{name}"));
+    // the projected point, the one before it, and a dot between them
+    let (here, last, dot) = (vector("LastFocusLocation")?, vector("LastDesiredLocation")?, vector("BallFloorLocation")?);
+    let axis = |v: &Script, a: &str| member(upk, v.clone(), "Core.Object.Vector", a);
+    let location = || parts.point(upk, 0.0, "Location");
+    let mut asm = Asm::new(base);
+    let skip = asm.label();
+    asm.jump_unless(skip, &native(0xce, &[hud, token(&[0x2a])]));
+    asm.add(&assign(parts.seconds.clone(), runtime_cast(0x4c, saved("Time")?)));
+    parts.predict(upk, &mut asm, skip)?;
+    asm.add(&on_canvas("SetDrawColor", &[runtime_cast(0x49, saved("R")?), runtime_cast(0x49, saved("G")?), runtime_cast(0x49, saved("B")?), byte(255)])?);
+    let red = on_canvas("SetDrawColor", &[byte(255), byte(40), byte(40), byte(255)])?;
+    // in a goal: |Y| past the goal line by the ball's radius, |X| inside the posts
+    let (top, done, next) = (asm.label(), asm.label(), asm.label());
+    asm.add(&assign(parts.index.clone(), float(0.0)));
+    asm.here(top);
+    asm.jump_unless(done, &parts.more());
+    asm.jump_unless(next, &native(0xb1, &[native(0xba, &[axis(&location()?, "Y")?]), float(5213.0)]));
+    asm.jump_unless(next, &native(0xb0, &[native(0xba, &[axis(&location()?, "X")?]), float(893.0)]));
+    asm.add(&red);
+    asm.here(next);
+    asm.add(&native(0xb8, &[parts.index.clone(), float(1.0)]));
+    asm.jump(top);
+    asm.here(done);
+    // the line: each point projected, dots from the last one while both are in front
+    let (top, done, next, dots) = (asm.label(), asm.label(), asm.label(), asm.label());
+    asm.add(&assign(parts.index.clone(), float(0.0)));
+    asm.here(top);
+    asm.jump_unless(done, &parts.more());
+    asm.add(&assign(here.clone(), project(location()?)?));
+    asm.jump_unless(next, &native(0xb1, &[parts.index.clone(), float(0.5)]));
+    asm.jump_unless(next, &native(0xb1, &[axis(&here, "Z")?, float(0.0)]));
+    asm.jump_unless(next, &native(0xb1, &[axis(&last, "Z")?, float(0.0)]));
+    asm.add(&assign(parts.step.clone(), float(0.0)));
+    asm.here(dots);
+    asm.jump_unless(next, &native(0xb0, &[parts.step.clone(), float(DOTS)]));
+    // last + (here - last) * (step / DOTS)
+    let between = native(0xd7, &[last.clone(), native(0xd4, &[native(0xd8, &[here.clone(), last.clone()]), native(0xac, &[parts.step.clone(), float(DOTS)])])]);
+    asm.add(&assign(dot.clone(), between));
+    asm.add(&on_canvas("SetPos", &[native(0xaf, &[axis(&dot, "X")?, float(1.5)]), native(0xaf, &[axis(&dot, "Y")?, float(1.5)]), native_nothing()])?);
+    asm.add(&on_canvas("DrawRect", &[float(3.0), float(3.0), native_nothing()])?);
+    asm.add(&native(0xb8, &[parts.step.clone(), float(1.0)]));
+    asm.jump(dots);
+    asm.here(next);
+    asm.add(&assign(last.clone(), here.clone()));
+    asm.add(&native(0xb8, &[parts.index.clone(), float(1.0)]));
+    asm.jump(top);
+    asm.here(done);
+    // bounces: the velocity turns by more than gravity turns it in one step
+    asm.jump_unless(skip, &native(0xcc, &[saved("Marks")?, string("1")]));
+    asm.add(&red);
+    let (top, next) = (asm.label(), asm.label());
+    asm.add(&assign(parts.index.clone(), float(1.0)));
+    asm.here(top);
+    asm.jump_unless(skip, &parts.more());
+    let turn = native(0xd8, &[parts.point(upk, 0.0, "Velocity")?, parts.point(upk, -1.0, "Velocity")?]);
+    asm.jump_unless(next, &native(0xb1, &[native(0xe1, &[turn]), float(150.0)]));
+    asm.add(&assign(here.clone(), project(location()?)?));
+    asm.jump_unless(next, &native(0xb1, &[axis(&here, "Z")?, float(0.0)]));
+    asm.add(&on_canvas("SetPos", &[native(0xaf, &[axis(&here, "X")?, float(5.0)]), native(0xaf, &[axis(&here, "Y")?, float(5.0)]), native_nothing()])?);
+    asm.add(&on_canvas("DrawRect", &[float(10.0), float(10.0), native_nothing()])?);
+    asm.here(next);
+    asm.add(&native(0xb8, &[parts.index.clone(), float(1.0)]));
+    asm.jump(top);
+    asm.here(skip);
+    asm.finish()
+}
+
+/// Appended to HUDBase_TA.DrawHUD: `if (HbxBallShow.time != "") new(self) CameraState.PredictFirstPlayerToBall();`
+fn draw_hook(upk: &UpkPackage, base: usize) -> Result<Script, String> {
+    let mut asm = Asm::new(base);
+    let skip = asm.label();
+    asm.jump_unless(skip, &native(0xc0, &[super::live_cosmetics::saved_value(upk, SHOW_KEYS[0].1)?, string("")]));
+    asm.add(&camera_call(upk, token(&[0x17]))?);
+    asm.here(skip);
+    asm.finish()
+}
+
+/// The end of PredictFirstPlayerToBall: when the command left a time, predict the
+/// ball that far ahead into the function's own BallPredictionInfo and send it:
+/// `{"Event":"BallPrediction","Data":{"time":..,"x":..,"y":..,"z":..,"vx":..,"vy":..,"vz":..}}`
+fn predict_hook(upk: &UpkPackage, base: usize) -> Result<Script, String> {
+    let local = |name: &str| field(upk, 0x2b, &format!("{PREDICT_FUNCTION}.{name}"));
+    let (seconds, info) = (local("TimeToBall")?, local("BallPrediction")?);
+    let requested = super::live_cosmetics::saved_value(upk, PREDICT_TIME)?;
+    let (count, ball) = game_ball(upk)?;
+    // Location.X, Velocity.Z ... of the BallPredictionInfo
+    let axis = |vector: &str, axis: &str| {
+        let mut inner = token(&[0x35]);
+        inner.object(object(upk, &format!("{PREDICT_INFO}.{vector}"))?).object(object(upk, PREDICT_INFO)?).raw(&[0, 0]).append(&info);
+        let mut s = token(&[0x35]);
+        s.object(object(upk, &format!("Core.Object.Vector.{axis}"))?).object(object(upk, "Core.Object.Vector")?).raw(&[0, 0]).append(&inner);
+        Ok::<_, String>(runtime_cast(0x55, s))
+    };
+    let mut data = vec![string("\"time\":"), runtime_cast(0x55, seconds.clone())];
+    for (key, vector, name) in [("x", "Location", "X"), ("y", "Location", "Y"), ("z", "Location", "Z"), ("vx", "Velocity", "X"), ("vy", "Velocity", "Y"), ("vz", "Velocity", "Z")] {
+        data.push(string(&format!(",\"{key}\":")));
+        data.push(axis(vector, name)?);
+    }
+    let predict = {
+        let mut s = context(upk, ball.clone(), call(upk, "Ball_TA.PredictPosition", &[seconds.clone(), info.clone()])?, None)?;
+        s.append(&send_event_from(upk, stats_event("BallPrediction", data))?);
+        s
+    };
+    let have_ball = native(0xce, &[ball, token(&[0x2a])]);
+    let have_balls = native(0x97, &[count, token(&[0x1d, 0, 0, 0, 0])]);
+    let wanted = native(0xc0, &[requested.clone(), string("")]);
+    let mut take = token(&[0x0f]);
+    take.append(&seconds).append(&runtime_cast(0x4c, requested));
+    take.append(&super::live_cosmetics::save_value(upk, PREDICT_TIME, string(""))?);
+    // the three guards all end where the last body does
+    let end = base + 3 + wanted.mem_size() + take.mem_size() + 3 + have_balls.mem_size() + 3 + have_ball.mem_size() + predict.mem_size();
+    let mut out = jump(end, &wanted)?;
+    out.append(&take).append(&jump(end, &have_balls)?).append(&jump(end, &have_ball)?).append(&predict);
+    if with_path() {
+        out.append(&path_section(upk, base + out.mem_size())?);
+        out.append(&draw_section(upk, base + out.mem_size())?);
+    }
+    Ok(out)
 }
 
 /// Send a bridge command (see `bridge_blocks`) on the local StatsAPI connection.
@@ -560,6 +941,20 @@ fn say_body(upk: &UpkPackage, function: &str) -> Result<Script, String> {
 /// the live Game Mod flag, so Chat Functions turn on and off in a running game.
 fn live_group(upk: &UpkPackage, base: usize) -> Result<Script, String> {
     gated(upk, base, live_blocks(upk, true, Some(Bridge::Current))?)
+}
+
+/// The seventh live group and its hook: ball prediction, no ball path. Kept so they come off.
+fn live_group_v7(upk: &UpkPackage, base: usize) -> Result<Script, String> {
+    as_variant(0, || live_blocks(upk, true, Some(Bridge::Current)).and_then(|blocks| gated(upk, base, blocks)))
+}
+
+fn predict_hook_v7(upk: &UpkPackage, base: usize) -> Result<Script, String> {
+    as_variant(0, || predict_hook(upk, base))
+}
+
+/// The sixth live group: the bridge without ball prediction. Kept so it comes off.
+fn live_group_v6(upk: &UpkPackage, base: usize) -> Result<Script, String> {
+    gated(upk, base, live_blocks(upk, true, Some(Bridge::Answers))?)
 }
 
 /// The fifth live group: the bridge whose answers crashed the game. Kept so it comes off.
@@ -619,8 +1014,9 @@ fn gated(upk: &UpkPackage, base: usize, blocks: Vec<(String, Script)>) -> Result
     let mut out = Script::new();
     for (prefix, body) in blocks {
         let prefix = prefix.as_str();
-        let gate = super::live_cosmetics::flag(upk, LIVE_FLAG)?;
-        let block = message_block(upk, base + out.mem_size(), prefix, body, Some(gate))?;
+        // read-only, so it answers whenever installed instead of waiting on the flag
+        let gate = if OPEN_PREFIXES.contains(&prefix) { None } else { Some(super::live_cosmetics::flag(upk, LIVE_FLAG)?) };
+        let block = message_block(upk, base + out.mem_size(), prefix, body, gate)?;
         out.append(&block);
     }
     Ok(out)
@@ -662,50 +1058,86 @@ pub(crate) fn remove_popups_at_tail(upk: &mut UpkPackage) -> Result<bool, String
 }
 
 pub(crate) fn remove_live_at_tail(upk: &mut UpkPackage) -> Result<bool, String> {
-    Ok(remove_at_tail(upk, live_group)? || remove_at_tail(upk, live_group_v5)? || remove_at_tail(upk, live_group_v4)? || remove_at_tail(upk, live_group_v3)? || remove_at_tail(upk, live_group_v2)?
+    Ok(remove_at_tail(upk, live_group)? || remove_at_tail(upk, live_group_v7)? || remove_at_tail(upk, live_group_v6)? || remove_at_tail(upk, live_group_v5)? || remove_at_tail(upk, live_group_v4)? || remove_at_tail(upk, live_group_v3)? || remove_at_tail(upk, live_group_v2)?
         || remove_at_tail(upk, live_group_v1)?)
 }
 
-fn click_script(upk: &UpkPackage) -> Result<Script, String> {
-    let index = upk.find_object(CLICK_HANDLER).filter(|i| *i > 0).ok_or_else(|| format!("Missing {CLICK_HANDLER}"))? as usize - 1;
+fn function_script(upk: &UpkPackage, path: &str) -> Result<Script, String> {
+    let index = upk.find_object(path).filter(|i| *i > 0).ok_or_else(|| format!("Missing {path}"))? as usize - 1;
     let export = &upk.exports[index];
     Script::of_function(&upk.image[export.serial_offset..export.serial_offset + export.serial_size])
+}
+
+fn click_script(upk: &UpkPackage) -> Result<Script, String> {
+    function_script(upk, CLICK_HANDLER)
 }
 
 fn click_hook(upk: &UpkPackage, base: usize) -> Result<Script, String> {
     super::live_cosmetics::notice_click(upk, base, NOTICE_ID, CLICK_PATH)
 }
 
-/// Where the click hook sits in the handler, right before its end, if it's there.
-fn click_hook_at(upk: &UpkPackage, script: &Script) -> Result<Option<(usize, Script)>, String> {
-    let probe = click_hook(upk, 0)?;
+type Hook = fn(&UpkPackage, usize) -> Result<Script, String>;
+
+/// The functions Chat Test hooks besides the exporter's, and what each hook is.
+const HOOKS: [(&str, Hook); 3] = [(CLICK_HANDLER, click_hook), (PREDICT_FUNCTION, predict_hook), (DRAW_FUNCTION, draw_hook)];
+
+/// The end of a function: `return;` or `return <ReturnValue>;` with its end marker.
+/// Returns its size in the file and in memory.
+fn tail_of(script: &Script) -> Option<(usize, usize)> {
+    let bytes = script.bytes();
+    if bytes.ends_with(END) {
+        return Some((END.len(), END.len()));
+    }
+    // `return <local>; return ReturnValue;`: the stock `if` jumps to the first return, so the hook goes before it
+    let start = bytes.len().checked_sub(13)?;
+    (bytes[start] == 0x04 && bytes[start + 1] == 0x2b && bytes[start + 6] == 0x04 && bytes[start + 7] == 0x3a && bytes[bytes.len() - 1] == 0x4c).then_some((13, 21))
+}
+
+/// Where `build`'s hook sits in `script`, right before its end, if it's there.
+fn hook_at(upk: &UpkPackage, script: &Script, build: Hook) -> Result<Option<(usize, Script)>, String> {
+    let Some((tail, tail_mem)) = tail_of(script) else { return Ok(None) };
+    let probe = build(upk, 0)?;
     let (Some(start), Some(base)) = (
-        script.len().checked_sub(END.len() + probe.len()),
-        script.mem_size().checked_sub(END.len() + probe.mem_size()),
+        script.len().checked_sub(tail + probe.len()),
+        script.mem_size().checked_sub(tail_mem + probe.mem_size()),
     ) else {
         return Ok(None);
     };
-    let hook = click_hook(upk, base)?;
+    let hook = build(upk, base)?;
     Ok((script.bytes().get(start..start + hook.len()) == Some(hook.bytes())).then_some((start, hook)))
 }
 
-fn edit_click(upk: &mut UpkPackage, on: bool) -> Result<bool, String> {
-    let mut script = click_script(upk)?;
-    if !script.bytes().ends_with(END) {
-        return Err(format!("{CLICK_HANDLER} changed layout in this Rocket League version."));
-    }
-    match (click_hook_at(upk, &script)?, on) {
-        (Some(_), true) | (None, false) => return Ok(false),
-        (Some((start, hook)), false) => {
-            script.cut(start, hook.len(), hook.refs());
+fn edit_hooks(upk: &mut UpkPackage, on: bool) -> Result<bool, String> {
+    let mut changed = false;
+    for (path, build) in HOOKS {
+        let mut script = function_script(upk, path)?;
+        // older prediction hooks come off first
+        if path == PREDICT_FUNCTION && hook_at(upk, &script, build)?.is_none() {
+            for old in [predict_hook_v7 as Hook] {
+                if let Some((start, hook)) = hook_at(upk, &script, old)? {
+                    script.cut(start, hook.len(), hook.refs());
+                    replace_script(upk, path, &script)?;
+                    changed = true;
+                }
+            }
         }
-        (None, true) => {
-            let hook = click_hook(upk, script.mem_size() - END.len())?;
-            script.insert_before_tail(END.len(), &hook);
+        let Some((tail, tail_mem)) = tail_of(&script) else {
+            return Err(format!("{path} changed layout in this Rocket League version."));
+        };
+        match (hook_at(upk, &script, build)?, on) {
+            (Some(_), true) | (None, false) => continue,
+            (Some((start, hook)), false) => {
+                script.cut(start, hook.len(), hook.refs());
+            }
+            (None, true) => {
+                let hook = build(upk, script.mem_size() - tail_mem)?;
+                script.insert_before_tail(tail, &hook);
+            }
         }
+        replace_script(upk, path, &script)?;
+        changed = true;
     }
-    replace_script(upk, CLICK_HANDLER, &script)?;
-    Ok(true)
+    Ok(changed)
 }
 
 /// Whether the package has the current live group and click hook.
@@ -713,15 +1145,28 @@ fn current(upk: &UpkPackage) -> Result<bool, String> {
     let (_, script) = payload(upk)?;
     let has = |needle: &[u8]| script.bytes().windows(needle.len()).any(|part| part == needle);
     Ok(live_present(&script) && !has(OLD_LABEL) && has(BUTTONS_PREFIX.as_bytes()) && has(SAY[0].0.as_bytes()) && bridge_markers(upk)?.iter().all(|marker| has(marker))
-        && click_hook_at(upk, &click_script(upk)?)?.is_some())
+        && has(PREDICT_PREFIX.as_bytes()) && all_hooks(upk, true)?)
+}
+
+/// Whether every hook is in its function (`present`) or none is.
+fn all_hooks(upk: &UpkPackage, present: bool) -> Result<bool, String> {
+    for (path, build) in HOOKS {
+        if hook_at(upk, &function_script(upk, path)?, build)?.is_some() != present {
+            return Ok(false);
+        }
+    }
+    Ok(true)
 }
 
 /// Whether nothing of Chat Test is left in the package.
 fn absent(upk: &UpkPackage) -> Result<bool, String> {
-    Ok(!any_present(&payload(upk)?.1) && click_hook_at(upk, &click_script(upk)?)?.is_none())
+    Ok(!any_present(&payload(upk)?.1) && all_hooks(upk, false)?)
 }
 
 pub(crate) fn attach_live(upk: &mut UpkPackage) -> Result<(), String> {
+    // the live patch can be the only thing that rewrites the package, and the group needs its hooks
+    // shortcut: a layout change in a new Rocket League version skips the hooks here, `edit` reports it
+    let _ = edit_hooks(upk, true);
     let (_, mut script) = payload(upk)?;
     if !script.bytes().ends_with(END) {
         return Err(format!("{COMMAND} changed layout in this Rocket League version."));
@@ -741,7 +1186,7 @@ fn edit(upk: &mut UpkPackage, on: bool) -> Result<bool, String> {
     if done {
         return Ok(false);
     }
-    edit_click(upk, on)?;
+    edit_hooks(upk, on)?;
     // every block at the end of the function comes off, then the others go
     // back and the live group goes last
     use super::workshop_host::{attach_tail_blocks, detach_tail_blocks, TailBlock};
@@ -1150,15 +1595,41 @@ mod tests {
         migrates_from(live_group_v5);
     }
 
+    /// The same from the bridge that answered but couldn't predict the ball.
+    #[test]
+    #[ignore = "requires HEBNIX_UPK_TEST_SOURCE pointing to TAGame.upk"]
+    fn bridge_migrates_from_v6() {
+        migrates_from(live_group_v6);
+    }
+
+    /// The same from ball prediction without the ball path, its hook included.
+    #[test]
+    #[ignore = "requires HEBNIX_UPK_TEST_SOURCE pointing to TAGame.upk"]
+    fn bridge_migrates_from_v7() {
+        migrates_with(live_group_v7, Some(predict_hook_v7));
+    }
+
     fn migrates_from(old: fn(&UpkPackage, usize) -> Result<Script, String>) {
+        migrates_with(old, None);
+    }
+
+    fn migrates_with(old: fn(&UpkPackage, usize) -> Result<Script, String>, hook: Option<Hook>) {
         let source = std::env::var_os("HEBNIX_UPK_TEST_SOURCE").unwrap();
         let mut package = UpkPackage::load(Path::new(&source)).unwrap();
         edit(&mut package, false).unwrap();
         let before = payload(&package).unwrap().1;
+        let predict_before = function_script(&package, PREDICT_FUNCTION).unwrap();
         let (_, mut script) = payload(&package).unwrap();
         let group = old(&package, script.mem_size() - END.len()).unwrap();
         script.insert_before_tail(END.len(), &group);
         replace_script(&mut package, COMMAND, &script).unwrap();
+        if let Some(hook) = hook {
+            let mut function = predict_before.clone();
+            let (tail, tail_mem) = tail_of(&function).unwrap();
+            let old_hook = hook(&package, function.mem_size() - tail_mem).unwrap();
+            function.insert_before_tail(tail, &old_hook);
+            replace_script(&mut package, PREDICT_FUNCTION, &function).unwrap();
+        }
         assert!(!current(&package).unwrap());
         assert!(edit(&mut package, true).unwrap());
         let packed = package.repacked_fast().unwrap();
@@ -1171,7 +1642,15 @@ mod tests {
         let script = payload(&reloaded).unwrap().1;
         assert_eq!(script.bytes().windows(queue.len()).filter(|part| *part == queue.as_bytes()).count(), 1);
         assert_eq!(script.bytes().windows(PREFIX.len()).filter(|part| *part == PREFIX.as_bytes()).count(), 1);
+        let hooked = function_script(&reloaded, PREDICT_FUNCTION).unwrap();
+        assert_eq!(hooked.len(), predict_before.len() + hook_len(&reloaded));
+        assert!(hooked.mem_size() < 65536 && payload(&reloaded).unwrap().1.mem_size() < 65536);
         assert!(edit(&mut reloaded, false).unwrap());
         assert_eq!(payload(&reloaded).unwrap().1.bytes(), before.bytes());
+        assert_eq!(function_script(&reloaded, PREDICT_FUNCTION).unwrap().bytes(), predict_before.bytes());
+    }
+
+    fn hook_len(upk: &UpkPackage) -> usize {
+        predict_hook(upk, 0).unwrap().len()
     }
 }

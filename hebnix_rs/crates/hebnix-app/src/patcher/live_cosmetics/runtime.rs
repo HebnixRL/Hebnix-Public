@@ -142,7 +142,7 @@ fn path_text(value: &std::path::Path) -> Script {
     script
 }
 pub(super) fn int(value: i32) -> Script { let mut s = raw(&[0x1d]); s.raw(&value.to_le_bytes()); s }
-fn float(value: f32) -> Script { let mut s = raw(&[0x1e]); s.raw(&value.to_le_bytes()); s }
+pub(super) fn float(value: f32) -> Script { let mut s = raw(&[0x1e]); s.raw(&value.to_le_bytes()); s }
 pub(super) fn native(op: u8, args: &[Script]) -> Script { let mut s = raw(&[op]); for a in args { s.append(a); } s.raw(&[0x16]); s }
 // Core metadata: EqualEqual_ObjectObject = 0xcf; 0xcd is GotoState.
 pub(super) fn object_eq(args: &[Script]) -> Script { native(0xcf, args) }
@@ -174,7 +174,7 @@ pub(super) fn guard(base: usize, condition: Script, body: Script) -> R<Script> {
     let end = u16::try_from(base + 3 + condition.mem_size() + body.mem_size()).map_err(|_| format!("Runtime branch overflow at {base} (condition {}, body {})", condition.mem_size(), body.mem_size()))?;
     let mut s = raw(&[0x07]); s.raw(&end.to_le_bytes()).append(&condition).append(&body); Ok(s)
 }
-fn member(p: &UpkPackage, structure: &str, name: &str, target: Script, write: bool) -> R<Script> {
+pub(super) fn member(p: &UpkPackage, structure: &str, name: &str, target: Script, write: bool) -> R<Script> {
     let mut s = raw(&[0x35]); s.object(obj(p, &format!("{structure}.{name}"))?).object(obj(p, structure)?).raw(&[0, u8::from(write)]).append(&target); Ok(s)
 }
 pub(super) fn element(index: i32, array: Script) -> Script { let mut s = raw(&[0x57, 0, 0]); s.append(&int(index)).append(&array); s }

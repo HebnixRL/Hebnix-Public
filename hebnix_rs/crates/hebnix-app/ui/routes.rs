@@ -101,6 +101,7 @@ pub(super) fn subtabs(tab: Tab) -> &'static [(Subtab, &'static str)] {
         Tab::Freeplay => &[
             (Freeplay(FreeplayPage::PAGES[0].0), FreeplayPage::PAGES[0].1),
             (Freeplay(FreeplayPage::PAGES[1].0), FreeplayPage::PAGES[1].1),
+            (Freeplay(FreeplayPage::PAGES[2].0), FreeplayPage::PAGES[2].1),
         ],
         Tab::LiveEditor => &[
             (LiveEditor(LiveEditorPage::PAGES[0].0), LiveEditorPage::PAGES[0].1),

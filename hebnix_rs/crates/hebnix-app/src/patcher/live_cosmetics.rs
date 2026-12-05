@@ -297,6 +297,9 @@ const MOD_IDS: &[&str] = &["forfeit", "celebration", "bots-freeplay", "chat-expo
 fn valid_binding(id: &str, binding: &str) -> bool {
     let Some((feature, kind)) = id.split_once('.') else { return false; };
     let kind = match (feature, kind.split_once('.')) {
+        ("freeplay-checkpoint", Some(("rewind", "hold"))) => {
+            return binding.parse::<f32>().is_ok_and(|seconds| super::freeplay_checkpoint::HOLD_RANGE.contains(&seconds) || seconds == 0.0);
+        }
         ("freeplay-checkpoint", Some((action, kind))) if super::freeplay_checkpoint::ACTIONS.contains(&action) => {
             // the patch reads an unset binding as its default key, so "no key/button" is spelt None
             if binding == "None" { return true; }
@@ -323,6 +326,7 @@ fn apply_game_options(s: &mut Settings, cfg: &crate::config::GameModsCfg) {
         s.bindings.insert(format!("freeplay-checkpoint.{action}.key"), key.to_owned());
         s.bindings.insert(format!("freeplay-checkpoint.{action}.pad"), if pad.is_empty() { "None".into() } else { format!("XboxTypeS_{pad}") });
     }
+    s.bindings.insert("freeplay-checkpoint.rewind.hold".into(), super::freeplay_checkpoint::hold_value(cfg));
     s.instant_mode = ["requeue", "freeplay", "menu", "workshop"].iter().position(|mode| *mode == cfg.instant_suite_mode).map_or(0, |i| i as u8 + 1);
     s.instant_private = cfg.instant_suite_private;
     s.instant_tournaments = cfg.instant_suite_tournaments;
@@ -377,6 +381,7 @@ pub(super) fn flag(package: &super::upk_package::UpkPackage, key: &str) -> Resul
 /// The string HbxLive.<key> holds in the game: "" without live features, "0" when the file lacks it.
 pub(super) fn live_value(package: &super::upk_package::UpkPackage, key: &str) -> Result<super::script_patch::Script, String> { runtime::get(package, &format!("HbxLive.{key}")) }
 pub(super) fn save_value(package: &super::upk_package::UpkPackage, key: &str, value: super::script_patch::Script) -> Result<super::script_patch::Script, String> { runtime::set(package, key, value) }
+pub(super) fn saved_value(package: &super::upk_package::UpkPackage, key: &str) -> Result<super::script_patch::Script, String> { runtime::get(package, key) }
 /// Appended to GFxModal_Info_TA.HandleButtonClicked at `base`: while a Hebnix
 /// notice with buttons is open (`id_key` saved), write "id|index" to `path`,
 /// forget the id and close the notice.
