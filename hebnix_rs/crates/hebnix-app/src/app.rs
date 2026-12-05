@@ -248,14 +248,13 @@ fn valid_catalog(name: &str, root: &Value) -> bool {
     }
 }
 
-/// Linux keeps the last downloaded catalogs in the data folder (`<name>.json`,
-/// the same files 2.2.x wrote), so the patcher tabs still work when
-/// api.hebnix.com can't be reached.
-#[cfg(target_os = "linux")]
-fn cached_catalogs(base_dir: &std::path::Path, names: &[&str]) -> Option<HashMap<String, Value>> {
+/// The last downloaded catalogs, kept in `cache/catalogs`: they show at once on the next
+/// start while new ones download, and the patcher tabs still work when api.hebnix.com
+/// can't be reached.
+fn cached_catalogs(dir: &std::path::Path, names: &[&str]) -> Option<HashMap<String, Value>> {
     let mut catalogs = HashMap::new();
     for &name in names {
-        let bytes = std::fs::read(base_dir.join(format!("{name}.json"))).ok()?;
+        let bytes = std::fs::read(dir.join(format!("{name}.json"))).ok()?;
         let root: Value = serde_json::from_slice(&bytes).ok()?;
         if !valid_catalog(name, &root) {
             return None;
@@ -266,11 +265,15 @@ fn cached_catalogs(base_dir: &std::path::Path, names: &[&str]) -> Option<HashMap
 }
 
 pub(crate) fn fetch_catalogs(tx: Sender<AppMsg>, ctx: egui::Context, names: &'static [&str]) {
-    #[cfg(target_os = "linux")]
-    let base_dir = crate::config::base_dir();
+    let dir = crate::config::base_dir().join("cache").join("catalogs");
     std::thread::Builder::new()
         .name("catalog-fetcher".into())
         .spawn(move || {
+            let cached = cached_catalogs(&dir, names);
+            if let Some(cached) = &cached {
+                let _ = tx.send(AppMsg::CatalogsFetched { result: Ok(cached.clone()) });
+                ctx.request_repaint();
+            }
             let result = (|| {
                 let mut catalogs = HashMap::new();
                 for &name in names {
@@ -287,23 +290,23 @@ pub(crate) fn fetch_catalogs(tx: Sender<AppMsg>, ctx: egui::Context, names: &'st
                 }
                 Ok(catalogs)
             })();
-            #[cfg(target_os = "linux")]
             let result = match result {
+                // the cached copies are already showing
+                Ok(catalogs) if cached.as_ref() == Some(&catalogs) => return,
+                Err(error) if cached.is_some() => {
+                    tracing::warn!(%error, "catalog download failed, using the cached copies");
+                    return;
+                }
                 Ok(catalogs) => {
+                    let _ = std::fs::create_dir_all(&dir);
                     for (name, root) in &catalogs {
                         if let Ok(bytes) = serde_json::to_vec(root) {
-                            let _ = std::fs::write(base_dir.join(format!("{name}.json")), bytes);
+                            let _ = std::fs::write(dir.join(format!("{name}.json")), bytes);
                         }
                     }
                     Ok(catalogs)
                 }
-                Err(error) => match cached_catalogs(&base_dir, names) {
-                    Some(cached) => {
-                        tracing::warn!(%error, "catalog download failed, using the cached copies");
-                        Ok(cached)
-                    }
-                    None => Err(error),
-                },
+                Err(error) => Err(error),
             };
             let _ = tx.send(AppMsg::CatalogsFetched { result });
             ctx.request_repaint();
