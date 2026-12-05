@@ -380,6 +380,7 @@ owned-proxy-prompt-the-hebnix-proxy-certificate-will-also = The Hebnix proxy cer
 owned-proxy-prompt-enable-proxy = Enable Proxy
 fullscreen-notice-rocket-league-is-set-to-fullscreen = Rocket League is set to Fullscreen, so the overlay won't draw over it.
     Switch the game's video settings to Borderless or Windowed.
+fullscreen-notice-compat-mode = To keep Fullscreen, turn on Fullscreen compatibility mode in Plugins > Installed. The game then draws plugin overlays itself, more simply.
 fullscreen-notice-never-show-again = Never show again
 rl-launch-setup-how-do-you-actually-launch-rocket = How do you actually launch Rocket League? This decides how the Restart Rocket League button and Workshop LAN's Host/Join work. Auto-detect (the default) works for real Steam and Epic Games Launcher installs already - only pick something else here if you launch it through a non-Steam shortcut.
 rl-launch-setup-auto-detect-steam-or-epic-games = Auto-detect (Steam or Epic Games Launcher)
@@ -485,6 +486,8 @@ install-modal-install-from-hebnix = ☁
     
     Install from Hebnix
 install-modal-install-from-zip = 📁 Install from .ZIP
+plugins-fullscreen-compat = Fullscreen compatibility mode
+plugins-fullscreen-compat-hover = When Rocket League is in exclusive Fullscreen, the game draws plugin overlays itself (shapes, text and images). It looks simpler than the normal overlay. Needs Chat functions and Extended plugins.
 hebnix-install-no-plugins-found = No plugins found.
 hebnix-install-enable = Enable
 hebnix-install-installing = Installing...

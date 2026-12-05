@@ -5253,6 +5253,13 @@ impl HebnixApp {
                     }
                 }
             }
+            if ui
+                .checkbox(&mut self.config.settings.fullscreen_compat, t("plugins-fullscreen-compat"))
+                .on_hover_text(t("plugins-fullscreen-compat-hover"))
+                .changed()
+            {
+                self.save_config();
+            }
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 if ui
                     .add(
@@ -7545,6 +7552,8 @@ impl HebnixApp {
             .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
             .show(ctx, |ui| {
                 ui.label(t("fullscreen-notice-rocket-league-is-set-to-fullscreen"));
+                ui.add_space(4.0);
+                ui.label(t("fullscreen-notice-compat-mode"));
                 ui.add_space(8.0);
                 ui.horizontal(|ui| {
                     if ui
@@ -8453,7 +8462,9 @@ impl HebnixApp {
             native::game_list_forget();
             return;
         }
-        let fullscreen = self.last_rl_open && self.window_mode == Some(WindowMode::Fullscreen);
+        let fullscreen = self.config.settings.fullscreen_compat
+            && self.last_rl_open
+            && self.window_mode == Some(WindowMode::Fullscreen);
         let Some(list) = native::game_list_due(fullscreen) else { return };
         match crate::patcher::chat_test::send_bridge(&self.ws_stats, crate::patcher::chat_test::DRAW_NAME, serde_json::json!({ "List": list })) {
             Ok(()) => native::game_list_sent(list),

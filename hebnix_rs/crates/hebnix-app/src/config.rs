@@ -114,6 +114,8 @@ pub struct SettingsCfg {
     pub statsapi_path: String,
     pub suppress_left_alerts: bool,
     pub suppress_fullscreen_warning: bool,
+    /// in exclusive fullscreen the game draws plugin overlays itself (Plugins > Installed)
+    pub fullscreen_compat: bool,
     pub suppress_statsapi_rate_warning: bool,
     pub allow_draw_on_hebnix_focus: bool,
     pub toast_position: crate::toast::ToastPos,
@@ -191,6 +193,7 @@ impl Default for SettingsCfg {
             statsapi_path: default_statsapi_path(),
             suppress_left_alerts: false,
             suppress_fullscreen_warning: false,
+            fullscreen_compat: false,
             suppress_statsapi_rate_warning: false,
             allow_draw_on_hebnix_focus: true,
             toast_position: Default::default(),
