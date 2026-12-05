@@ -86,19 +86,35 @@ an online match leaves that match.
 | Call | What it does |
 | --- | --- |
 | `hebnix.ball.predict(seconds)` | Answers with `"BallPrediction"`, `{time, x, y, z, vx, vy, vz}`: where the ball will be that many seconds ahead (0 to 10) and how fast it moves. |
+| `hebnix.ball.path(seconds)` | Answers with `"BallPath"`, `{step, points}`: the whole path up to that many seconds ahead (0.05 to 6), one `{x, y, z, vx, vy, vz}` point every `step` seconds (0.05). |
+| `hebnix.ball.show_path{seconds=3, color="#32a0ff", marks=true}` | Draws the path in the game itself, every frame. It turns red when the ball ends up in a goal, and `marks` puts a box where it bounces. `show_path(false)` hides it. |
 
-The answer comes from the game's own physics prediction, so it ignores cars. It
-needs a match with a ball (freeplay, a LAN or an online match) and works
+The answers come from the game's own physics prediction, so they ignore cars.
+They need a match with a ball (freeplay, a LAN or an online match) and work
 whether or not Chat functions' other commands are on.
+
+The drawn path is part of the HUD, so it hides with the HUD. It stays on until
+`show_path(false)`, even after your plugin unloads, so turn it off in
+`plugin.on_unload()`.
 
 ## Car events
 
 Only your own car reports these. Bots and other players don't.
 
+Every event has `frame`, the car's physics frame. It counts 120 a second of game
+time, so slower freeplay game speed slows it too. Events reach plugins a little
+after they happen, so time inputs by `frame`, not by when the event arrives:
+`(b.frame - a.frame) * 1000 / 120` is the milliseconds between two of them.
+
 | Event | Data |
 | --- | --- |
-| `"Supersonic"` | `{on}`: true when you reach supersonic, false when you drop out. |
-| `"Landed"` | `{}`: your wheels touched down. |
+| `"Supersonic"` | `{frame, on}`: `on` is true when you reach supersonic, false when you drop out. |
+| `"Landed"` | `{frame}`: your wheels touched down. |
+| `"Jump"` | `{frame}`: your first jump started. |
+| `"JumpReleased"` | `{frame}`: you let go of jump, after any jump. |
+| `"DoubleJump"` | `{frame}`: your second jump started, without a dodge. |
+| `"Dodge"` | `{frame, x, y}`: you dodged. `x, y` is the direction, length 1: `x` forward, `y` right. `math.deg(math.atan(y, x))` is its angle, negative to the left. |
+| `"FlipCancel"` | `{frame}`: pitch went past 0.8 (stick pulled back) during a dodge. Speedflip Trainer times flip cancels this way. |
 
 ```lua
 return {
