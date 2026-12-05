@@ -779,10 +779,11 @@ fn image_section(p: &Paint, asm: &mut Asm, next: usize) -> Result<(), String> {
     asm.add(&p.canvas("DrawRect", &[p.value('c')?, p.value('d')?, texture()?])?);
     asm.jump(next);
     asm.here(make);
-    // GetSingleton(class'WebImageCache_X').SyncImageURL(url, new(, name(key)) DynamicLogosConfig_TA.HandleLogoSynced)
+    // GetSingleton(class'WebImageCache_X').SyncImageURL(url, new(, key) DynamicLogosConfig_TA.HandleLogoSynced)
+    // (new() takes its name as a string: an FName there crashes the game)
     let url = native(0xd0, &[draw_list(upk)?, cast(0x44, native(0xae, &[start()?, float(IMAGE_KEY as f32)])), cast(0x44, p.number(46)?)]);
     let mut made = field(upk, 0x2e, IMAGE_HOLDER)?;
-    made.append(&token(&[0x11, 0x0b])).append(&cast(0x60, key()?)).append(&token(&[0x0b])).append(&field(upk, 0x20, IMAGE_HOLDER)?).append(&token(&[0x0b]));
+    made.append(&token(&[0x11, 0x0b])).append(&key()?).append(&token(&[0x0b])).append(&field(upk, 0x20, IMAGE_HOLDER)?).append(&token(&[0x0b]));
     // an instance delegate: the function's name, then an object the game leaves empty
     let mut callback = token(&[0x43]);
     callback.name(super::celebration::name(upk, "HandleLogoSynced")?).object(0);
