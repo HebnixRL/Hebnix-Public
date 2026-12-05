@@ -317,8 +317,8 @@ impl Default for GameModsCfg {
             forfeit_pad: String::new(), celebration_pad: String::new(), bots_freeplay_pad: String::new(),
             instant_suite_mode: "nothing".into(), instant_suite_map: String::new(),
             instant_suite_private: false, instant_suite_tournaments: false,
-            checkpoint_save_key: "F5".into(), checkpoint_save_pad: "DPad_Up".into(),
-            checkpoint_load_key: "F7".into(), checkpoint_load_pad: "DPad_Down".into(),
+            checkpoint_save_key: "None".into(), checkpoint_save_pad: String::new(),
+            checkpoint_load_key: "None".into(), checkpoint_load_pad: String::new(),
             checkpoint_rewind_key: "F3".into(), checkpoint_rewind_pad: "RightThumbStick".into(),
         }
     }

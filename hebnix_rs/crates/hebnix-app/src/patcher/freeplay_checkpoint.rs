@@ -13,7 +13,13 @@ const ID: &str = "freeplay-checkpoint";
 const SOURCE: &str = include_str!("../../ext-patches/checkpoint.lua");
 pub(crate) const ACTIONS: [&str; 3] = ["save", "load", "rewind"];
 /// Must match the BINDINGS defaults in checkpoint.lua: (action, key, controller button).
-const DEFAULTS: [(&str, &str, &str); 3] = [("save", "F5", "DPad_Up"), ("load", "F7", "DPad_Down"), ("rewind", "F3", "RightThumbStick")];
+/// "None" is no key; save and load start unbound.
+const DEFAULTS: [(&str, &str, &str); 3] = [("save", "None", ""), ("load", "None", ""), ("rewind", "F3", "RightThumbStick")];
+
+/// The key picker's choices: no key, then the bindable keys.
+fn key_choices() -> impl Iterator<Item = &'static str> {
+    std::iter::once("None").chain(KEYS)
+}
 
 fn slots(cfg: &mut GameModsCfg) -> [(&'static str, &mut String, &mut String); 3] {
     [
@@ -38,7 +44,7 @@ pub(crate) fn bindings(cfg: &GameModsCfg) -> [(&'static str, &str, &str); 3] {
 /// Returns whether it changed.
 pub(crate) fn set_binding(cfg: &mut GameModsCfg, action: &str, kind: &str, value: &str) -> bool {
     let valid = match kind {
-        "key" => KEYS.contains(&value),
+        "key" => key_choices().any(|key| key == value),
         "pad" => value.is_empty() || PAD_BUTTONS.iter().any(|(name, _)| *name == value),
         _ => false,
     };
@@ -127,7 +133,7 @@ impl State {
         });
         // "keys" without "bindings" would draw the page's single-binding picker, which has nothing to set here
         if live {
-            row["keys"] = serde_json::json!(KEYS.as_slice());
+            row["keys"] = serde_json::json!(key_choices().collect::<Vec<_>>());
             row["bindings"] = serde_json::json!(rows);
         } else {
             row["output"] = serde_json::json!(t("game-mod-freeplay-checkpoint-needs-live"));
@@ -155,7 +161,7 @@ impl State {
                     ui.horizontal(|ui| {
                         ui.label(t(&format!("game-mod-freeplay-checkpoint-{action}")));
                         egui::ComboBox::from_id_salt(format!("checkpoint_{action}_key")).selected_text(key.as_str()).show_ui(ui, |ui| {
-                            for option in KEYS {
+                            for option in key_choices() {
                                 changed |= ui.selectable_value(key, option.to_string(), option).changed();
                             }
                         });

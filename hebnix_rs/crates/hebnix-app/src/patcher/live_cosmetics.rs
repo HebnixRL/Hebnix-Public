@@ -214,8 +214,8 @@ fn valid_binding(id: &str, binding: &str) -> bool {
     let Some((feature, kind)) = id.split_once('.') else { return false; };
     let kind = match (feature, kind.split_once('.')) {
         ("freeplay-checkpoint", Some((action, kind))) if super::freeplay_checkpoint::ACTIONS.contains(&action) => {
-            // the patch reads an unset binding as its default key, so "no button" is spelt None
-            if kind == "pad" && binding == "None" { return true; }
+            // the patch reads an unset binding as its default key, so "no key/button" is spelt None
+            if binding == "None" { return true; }
             kind
         }
         ("forfeit" | "celebration" | "bots-freeplay", _) => kind,

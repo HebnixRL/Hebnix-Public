@@ -1,7 +1,7 @@
 //! External patches: a Lua file that builds function bodies for a package, so a
 //! patch can change without rebuilding Hebnix. The file is a macro language over
-//! `Script`, the same pieces the Rust patchers use, in the shape of
-//! E:\rl-checkpoint\checkpoint.py (see `patches/checkpoint.lua`).
+//! `Script`, the same pieces the Rust patchers use. Guide: docs/external-patches.md;
+//! example: ext-patches/checkpoint.lua.
 //!
 //!   ref(path)                 object reference; exactly one object may match
 //!   name(text)                the 8 bytes of a name (lowest index), as a string

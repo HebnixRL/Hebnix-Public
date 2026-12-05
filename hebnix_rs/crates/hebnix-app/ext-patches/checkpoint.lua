@@ -5,8 +5,8 @@
 -- live settings (HbxLive.bind.freeplay-checkpoint.<action>.<key|pad>) while it runs; these apply
 -- without live features. Keep them in step with DEFAULTS in patcher/freeplay_checkpoint.rs.
 local BINDINGS = {
-  save = { key = "F5", pad = "XboxTypeS_DPad_Up" },
-  load = { key = "F7", pad = "XboxTypeS_DPad_Down" },
+  save = { key = "None", pad = "None" }, -- None: never in PressedKeys, so unbound
+  load = { key = "None", pad = "None" },
   rewind = { key = "F3", pad = "XboxTypeS_RightThumbStick" },
 }
 local HISTORY = 3600 -- frames: 15 s at 240 fps, 30 s at 120
