@@ -13,6 +13,7 @@ programs connected to the Stats API see them too.
 
 These calls are part of the Extended Plugin API, which only the full Hebnix
 has: `hebnix.queue`, `hebnix.party`, `hebnix.settings`, `hebnix.game`,
+`hebnix.map`, `hebnix.workshop`, `hebnix.ball`,
 and `hebnix.chat.msg`, `say` and `history`. Hebnix Lite won't
 turn on a plugin that uses them. It shows "Extended Plugin API is not available
 in Hebnix Lite" instead.
@@ -68,6 +69,27 @@ value and `set` does nothing.
 **Lists:** a value that isn't one of the list's values sets the list to its
 first entry. Read the current value with `get` first and set only values you
 have seen `get` return.
+
+## Maps
+
+| Call | What it does |
+| --- | --- |
+| `hebnix.map.load(name)` | Travel to a stock map by its package name, such as `"Stadium_P"`, in freeplay. |
+| `hebnix.workshop.list()` | Returns the installed Workshop maps as `{ {id, title, author, path}, ... }`. |
+| `hebnix.workshop.load(id)` | Travel to one of them. |
+
+These need the Freeplay patch (Workshop Maps). Loading a map while connected to
+an online match leaves that match.
+
+## Ball
+
+| Call | What it does |
+| --- | --- |
+| `hebnix.ball.predict(seconds)` | Answers with `"BallPrediction"`, `{time, x, y, z, vx, vy, vz}`: where the ball will be that many seconds ahead (0 to 10) and how fast it moves. |
+
+The answer comes from the game's own physics prediction, so it ignores cars. It
+needs a match with a ball (freeplay, a LAN or an online match) and works
+whether or not Chat functions' other commands are on.
 
 ## Car events
 

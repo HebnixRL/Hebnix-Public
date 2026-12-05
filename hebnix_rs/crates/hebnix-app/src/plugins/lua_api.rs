@@ -1850,6 +1850,7 @@ pub fn install_api(lua: &Lua, host: Rc<HostCtx>) -> mlua::Result<()> {
     //   hebnix.party.kick(n) / join(n)    n is the member's place in that list, from 1
     //   hebnix.settings.set(id, value)    a user setting by its id, e.g. "CameraFOV"
     //   hebnix.settings.get(id)           -> "Setting" {id, value}
+    //   hebnix.ball.predict(seconds)      -> "BallPrediction" {time, x, y, z, vx, vy, vz}, the ball that far ahead, 0 to 10
     // Car events, only for your car: "Supersonic" {on} and "Landed".
     #[cfg(not(feature = "lite"))]
     {
@@ -1906,6 +1907,18 @@ pub fn install_api(lua: &Lua, host: Rc<HostCtx>) -> mlua::Result<()> {
         })?)?;
         settings.set("get", bridge("HebnixSettingGet", |id, _| Ok(serde_json::json!({ "Id": text(&id, "the setting id")? })))?)?;
         hebnix.set("settings", settings)?;
+        let ball = lua.create_table()?;
+        ball.set("predict", bridge("HebnixBallPredict", |seconds, _| match seconds {
+            LuaValue::Integer(_) | LuaValue::Number(_) => {
+                let seconds = match seconds { LuaValue::Integer(n) => n as f64, LuaValue::Number(n) => n, _ => 0.0 };
+                if !(0.0..=10.0).contains(&seconds) {
+                    return Err(mlua::Error::runtime("ball.predict takes seconds from 0 to 10"));
+                }
+                Ok(serde_json::json!({ "Time": format!("{seconds:.3}") }))
+            }
+            _ => Err(mlua::Error::runtime("ball.predict takes seconds from 0 to 10")),
+        })?)?;
+        hebnix.set("ball", ball)?;
     }
     install_screen_api(lua, &hebnix)?;
     {

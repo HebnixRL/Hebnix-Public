@@ -24,6 +24,19 @@ const LIVE_FLAG: &str = "mods.chat-test";
 /// Info modal, whose click handler writes "id|index" to CLICK_FILE.
 const BUTTONS_PREFIX: &str = "{\"Command\":\"HebnixNotice1\",\"Data\":";
 const MAX_BUTTONS: usize = 4;
+/// `HebnixBallPredict` {Time} answers with a "BallPrediction" event. PredictPosition
+/// writes a BallPredictionInfo through an out argument, and the game only has function
+/// locals of that type. PredictFirstPlayerToBall has one and does nothing when nobody
+/// is aerial, so the command calls it on the camera's default object and a hook at
+/// its end does the prediction.
+const PREDICT: &str = "HebnixBallPredict";
+const PREDICT_PREFIX: &str = "{\"Command\":\"HebnixBallPredict\",\"Data\":";
+const PREDICT_FUNCTION: &str = "CameraState_ReplayAutoCam_TA.PredictFirstPlayerToBall";
+const PREDICT_CAMERA: &str = "CameraState_ReplayAutoCam_TA";
+const PREDICT_DEFAULT: &str = "TAGame.Default__CameraState_ReplayAutoCam_TA";
+const PREDICT_INFO: &str = "_Types_TA.BallPredictionInfo";
+/// The requested seconds, handed to the hook through the saved values.
+const PREDICT_TIME: &str = "HbxBallPredict.time";
 /// Player chat commands, by channel, and the chat box function each calls.
 const SAY: [(&str, &str); 3] = [
     ("HebnixSayAll", "SendGlobalChatMessage"),
@@ -433,7 +446,9 @@ enum Bridge {
     Log,
     /// CreateObject, answers sent with SendDataToSockets(<concatenation>), which crashed the game.
     BareSend,
-    /// CreateObject, answers sent from CommandJson.
+    /// CreateObject, answers sent from CommandJson, no ball prediction.
+    Answers,
+    /// Answers, and HebnixBallPredict.
     Current,
 }
 
@@ -525,7 +540,7 @@ fn bridge_blocks(upk: &UpkPackage, bridge: Bridge) -> Result<Vec<(&'static str, 
     } else {
         (event_log("QueueEta", vec![eta]), event_log("Setting", vec![id, value]))
     };
-    Ok(vec![
+    let mut blocks = vec![
         (QUEUE, data_call(upk, MATCHMAKING, "StartMatchmaking", &[data_value(upk, "GetIntValue", "Id")?], true, create)?),
         ("HebnixQueueCancel", data_call(upk, MATCHMAKING, "CancelSearch", &[], false, create)?),
         ("HebnixQueueEta", eta),
@@ -537,7 +552,102 @@ fn bridge_blocks(upk: &UpkPackage, bridge: Bridge) -> Result<Vec<(&'static str, 
         ("HebnixSettingSet", context(upk, user_setting(upk)?,
             call(upk, "GFxData_UserSetting_TA.SetValue", &[data_string(upk, "Value")?, native_nothing()])?, None)?),
         ("HebnixSettingGet", setting),
-    ])
+    ];
+    if bridge == Bridge::Current {
+        blocks.push((PREDICT, predict_command(upk)?));
+    }
+    Ok(blocks)
+}
+
+/// `FindObject(path, class'<class>')` cast to the class.
+fn found(upk: &UpkPackage, class: &str, path: &str) -> Result<Script, String> {
+    let find = call(upk, "Core.Object.FindObject", &[string(path), field(upk, 0x20, class)?])?;
+    let mut out = field(upk, 0x2e, class)?;
+    out.append(&find);
+    Ok(out)
+}
+
+/// TEMP: set while building the debug shape this machine's package still has, so it comes off.
+static LEGACY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+fn legacy() -> bool { LEGACY.load(std::sync::atomic::Ordering::SeqCst) }
+
+/// `HbxBallPredict.time = Data.Time; new CameraState_ReplayAutoCam_TA.PredictFirstPlayerToBall()`.
+/// The default object doesn't run its script, so a fresh camera state makes the call.
+
+fn predict_command(upk: &UpkPackage) -> Result<Script, String> {
+    let mut body = super::live_cosmetics::save_value(upk, PREDICT_TIME, data_string(upk, "Time")?)?;
+    let result = format!("{PREDICT_FUNCTION}.ReturnValue");
+    let property = upk.find_object(&result).filter(|i| *i > 0).map(|_| result.as_str());
+    if legacy() {
+        body.append(&send_event_from(upk, stats_event("PredictStage", vec![string("\"stage\":1")]))?);
+        body.append(&send_event_from(upk, stats_event("PredictStage", vec![string("\"stage\":11")]))?);
+    }
+    let mut camera = field(upk, 0x2e, PREDICT_CAMERA)?;
+    camera.append(&token(&[0x11, 0x0b, 0x0b, 0x0b])).append(&field(upk, 0x20, PREDICT_CAMERA)?).append(&token(&[0x0b]));
+    if legacy() {
+        let parts = vec![string("\"stage\":4,\"object\":\""), runtime_cast(0x56, camera.clone()), string("\"")];
+        body.append(&send_event_from(upk, stats_event("PredictStage", parts))?);
+    }
+    body.append(&context(upk, camera, call(upk, PREDICT_FUNCTION, &[])?, property)?);
+    if legacy() {
+        body.append(&send_event_from(upk, stats_event("PredictStage", vec![string("\"stage\":5")]))?);
+    }
+    Ok(body)
+}
+
+/// The end of PredictFirstPlayerToBall: when the command left a time, predict the
+/// ball that far ahead into the function's own BallPredictionInfo and send it:
+/// `{"Event":"BallPrediction","Data":{"time":..,"x":..,"y":..,"z":..,"vx":..,"vy":..,"vz":..}}`
+fn predict_hook(upk: &UpkPackage, base: usize) -> Result<Script, String> {
+    let local = |name: &str| field(upk, 0x2b, &format!("{PREDICT_FUNCTION}.{name}"));
+    let (seconds, info) = (local("TimeToBall")?, local("BallPrediction")?);
+    let requested = super::live_cosmetics::saved_value(upk, PREDICT_TIME)?;
+    let exporter_event = read(upk, exporter(upk)?, "MatchStatsExporter_TA.CurrentGameEvent")?;
+    let mut event = field(upk, 0x2e, "GameEvent_Soccar_TA")?;
+    event.append(&exporter_event);
+    let balls = read(upk, event, "GameEvent_Soccar_TA.GameBalls")?;
+    let mut count = token(&[0x57, 1]);
+    count.append(&balls);
+    let mut first = token(&[0x57, 0, 0]);
+    first.append(&token(&[0x1d, 0, 0, 0, 0])).append(&balls);
+    let mut ball = field(upk, 0x2e, "Ball_TA")?;
+    ball.append(&first);
+    // Location.X, Velocity.Z ... of the BallPredictionInfo
+    let axis = |vector: &str, axis: &str| {
+        let mut inner = token(&[0x35]);
+        inner.object(object(upk, &format!("{PREDICT_INFO}.{vector}"))?).object(object(upk, PREDICT_INFO)?).raw(&[0, 0]).append(&info);
+        let mut s = token(&[0x35]);
+        s.object(object(upk, &format!("Core.Object.Vector.{axis}"))?).object(object(upk, "Core.Object.Vector")?).raw(&[0, 0]).append(&inner);
+        Ok::<_, String>(runtime_cast(0x55, s))
+    };
+    let mut data = vec![string("\"time\":"), runtime_cast(0x55, seconds.clone())];
+    for (key, vector, name) in [("x", "Location", "X"), ("y", "Location", "Y"), ("z", "Location", "Z"), ("vx", "Velocity", "X"), ("vy", "Velocity", "Y"), ("vz", "Velocity", "Z")] {
+        data.push(string(&format!(",\"{key}\":")));
+        data.push(axis(vector, name)?);
+    }
+    let stage = |n: u8| -> Result<Script, String> { send_event_from(upk, stats_event("PredictStage", vec![string(&format!("\"stage\":{n}"))])) };
+    let entry = if legacy() { stage(2)? } else { Script::new() };
+    let predict = {
+        let mut s = if legacy() { stage(4)? } else { Script::new() };
+        s.append(&context(upk, ball.clone(), call(upk, "Ball_TA.PredictPosition", &[seconds.clone(), info.clone()])?, None)?);
+        s.append(&send_event_from(upk, stats_event("BallPrediction", data))?);
+        s
+    };
+    let have_ball = native(0xce, &[ball, token(&[0x2a])]);
+    let have_balls = native(0x97, &[count, token(&[0x1d, 0, 0, 0, 0])]);
+    let wanted = native(0xc0, &[requested.clone(), string("")]);
+    let mut take = token(&[0x0f]);
+    take.append(&seconds).append(&runtime_cast(0x4c, requested));
+    take.append(&super::live_cosmetics::save_value(upk, PREDICT_TIME, string(""))?);
+    if legacy() {
+        take.append(&stage(3)?);
+    }
+    // the three guards all end where the last body does
+    let end = base + entry.mem_size() + 3 + wanted.mem_size() + take.mem_size() + 3 + have_balls.mem_size() + 3 + have_ball.mem_size() + predict.mem_size();
+    let mut out = entry;
+    out.append(&jump(end, &wanted)?);
+    out.append(&take).append(&jump(end, &have_balls)?).append(&jump(end, &have_ball)?).append(&predict);
+    Ok(out)
 }
 
 /// Send a bridge command (see `bridge_blocks`) on the local StatsAPI connection.
@@ -560,6 +670,27 @@ fn say_body(upk: &UpkPackage, function: &str) -> Result<Script, String> {
 /// the live Game Mod flag, so Chat Functions turn on and off in a running game.
 fn live_group(upk: &UpkPackage, base: usize) -> Result<Script, String> {
     gated(upk, base, live_blocks(upk, true, Some(Bridge::Current))?)
+}
+
+/// TEMP: the debug group this machine's package has.
+fn live_group_debug(upk: &UpkPackage, base: usize) -> Result<Script, String> {
+    LEGACY.store(true, std::sync::atomic::Ordering::SeqCst);
+    let out = live_blocks(upk, true, Some(Bridge::Current)).and_then(|blocks| gated(upk, base, blocks));
+    LEGACY.store(false, std::sync::atomic::Ordering::SeqCst);
+    out
+}
+
+/// TEMP: the debug prediction hook.
+fn predict_hook_debug(upk: &UpkPackage, base: usize) -> Result<Script, String> {
+    LEGACY.store(true, std::sync::atomic::Ordering::SeqCst);
+    let out = predict_hook(upk, base);
+    LEGACY.store(false, std::sync::atomic::Ordering::SeqCst);
+    out
+}
+
+/// The sixth live group: the bridge without ball prediction. Kept so it comes off.
+fn live_group_v6(upk: &UpkPackage, base: usize) -> Result<Script, String> {
+    gated(upk, base, live_blocks(upk, true, Some(Bridge::Answers))?)
 }
 
 /// The fifth live group: the bridge whose answers crashed the game. Kept so it comes off.
@@ -619,8 +750,9 @@ fn gated(upk: &UpkPackage, base: usize, blocks: Vec<(String, Script)>) -> Result
     let mut out = Script::new();
     for (prefix, body) in blocks {
         let prefix = prefix.as_str();
-        let gate = super::live_cosmetics::flag(upk, LIVE_FLAG)?;
-        let block = message_block(upk, base + out.mem_size(), prefix, body, Some(gate))?;
+        // read-only, so it answers whenever installed instead of waiting on the flag
+        let gate = if prefix == PREDICT_PREFIX { None } else { Some(super::live_cosmetics::flag(upk, LIVE_FLAG)?) };
+        let block = message_block(upk, base + out.mem_size(), prefix, body, gate)?;
         out.append(&block);
     }
     Ok(out)
@@ -662,50 +794,84 @@ pub(crate) fn remove_popups_at_tail(upk: &mut UpkPackage) -> Result<bool, String
 }
 
 pub(crate) fn remove_live_at_tail(upk: &mut UpkPackage) -> Result<bool, String> {
-    Ok(remove_at_tail(upk, live_group)? || remove_at_tail(upk, live_group_v5)? || remove_at_tail(upk, live_group_v4)? || remove_at_tail(upk, live_group_v3)? || remove_at_tail(upk, live_group_v2)?
+    Ok(remove_at_tail(upk, live_group)? || remove_at_tail(upk, live_group_debug)? || remove_at_tail(upk, live_group_v6)? || remove_at_tail(upk, live_group_v5)? || remove_at_tail(upk, live_group_v4)? || remove_at_tail(upk, live_group_v3)? || remove_at_tail(upk, live_group_v2)?
         || remove_at_tail(upk, live_group_v1)?)
 }
 
-fn click_script(upk: &UpkPackage) -> Result<Script, String> {
-    let index = upk.find_object(CLICK_HANDLER).filter(|i| *i > 0).ok_or_else(|| format!("Missing {CLICK_HANDLER}"))? as usize - 1;
+fn function_script(upk: &UpkPackage, path: &str) -> Result<Script, String> {
+    let index = upk.find_object(path).filter(|i| *i > 0).ok_or_else(|| format!("Missing {path}"))? as usize - 1;
     let export = &upk.exports[index];
     Script::of_function(&upk.image[export.serial_offset..export.serial_offset + export.serial_size])
+}
+
+fn click_script(upk: &UpkPackage) -> Result<Script, String> {
+    function_script(upk, CLICK_HANDLER)
 }
 
 fn click_hook(upk: &UpkPackage, base: usize) -> Result<Script, String> {
     super::live_cosmetics::notice_click(upk, base, NOTICE_ID, CLICK_PATH)
 }
 
-/// Where the click hook sits in the handler, right before its end, if it's there.
-fn click_hook_at(upk: &UpkPackage, script: &Script) -> Result<Option<(usize, Script)>, String> {
-    let probe = click_hook(upk, 0)?;
+type Hook = fn(&UpkPackage, usize) -> Result<Script, String>;
+
+/// The functions Chat Test hooks besides the exporter's, and what each hook is.
+const HOOKS: [(&str, Hook); 2] = [(CLICK_HANDLER, click_hook), (PREDICT_FUNCTION, predict_hook)];
+
+/// The end of a function: `return;` or `return <ReturnValue>;` with its end marker.
+/// Returns its size in the file and in memory.
+fn tail_of(script: &Script) -> Option<(usize, usize)> {
+    let bytes = script.bytes();
+    if bytes.ends_with(END) {
+        return Some((END.len(), END.len()));
+    }
+    // `return <local>; return ReturnValue;`: the stock `if` jumps to the first return, so the hook goes before it
+    let start = bytes.len().checked_sub(13)?;
+    (bytes[start] == 0x04 && bytes[start + 1] == 0x2b && bytes[start + 6] == 0x04 && bytes[start + 7] == 0x3a && bytes[bytes.len() - 1] == 0x4c).then_some((13, 21))
+}
+
+/// Where `build`'s hook sits in `script`, right before its end, if it's there.
+fn hook_at(upk: &UpkPackage, script: &Script, build: Hook) -> Result<Option<(usize, Script)>, String> {
+    let Some((tail, tail_mem)) = tail_of(script) else { return Ok(None) };
+    let probe = build(upk, 0)?;
     let (Some(start), Some(base)) = (
-        script.len().checked_sub(END.len() + probe.len()),
-        script.mem_size().checked_sub(END.len() + probe.mem_size()),
+        script.len().checked_sub(tail + probe.len()),
+        script.mem_size().checked_sub(tail_mem + probe.mem_size()),
     ) else {
         return Ok(None);
     };
-    let hook = click_hook(upk, base)?;
+    let hook = build(upk, base)?;
     Ok((script.bytes().get(start..start + hook.len()) == Some(hook.bytes())).then_some((start, hook)))
 }
 
-fn edit_click(upk: &mut UpkPackage, on: bool) -> Result<bool, String> {
-    let mut script = click_script(upk)?;
-    if !script.bytes().ends_with(END) {
-        return Err(format!("{CLICK_HANDLER} changed layout in this Rocket League version."));
-    }
-    match (click_hook_at(upk, &script)?, on) {
-        (Some(_), true) | (None, false) => return Ok(false),
-        (Some((start, hook)), false) => {
-            script.cut(start, hook.len(), hook.refs());
+fn edit_hooks(upk: &mut UpkPackage, on: bool) -> Result<bool, String> {
+    let mut changed = false;
+    for (path, build) in HOOKS {
+        let mut script = function_script(upk, path)?;
+        // TEMP: the debug hook this machine's package has
+        if path == PREDICT_FUNCTION {
+            if let Some((start, hook)) = hook_at(upk, &script, predict_hook_debug)? {
+                script.cut(start, hook.len(), hook.refs());
+                replace_script(upk, path, &script)?;
+                changed = true;
+            }
         }
-        (None, true) => {
-            let hook = click_hook(upk, script.mem_size() - END.len())?;
-            script.insert_before_tail(END.len(), &hook);
+        let Some((tail, tail_mem)) = tail_of(&script) else {
+            return Err(format!("{path} changed layout in this Rocket League version."));
+        };
+        match (hook_at(upk, &script, build)?, on) {
+            (Some(_), true) | (None, false) => continue,
+            (Some((start, hook)), false) => {
+                script.cut(start, hook.len(), hook.refs());
+            }
+            (None, true) => {
+                let hook = build(upk, script.mem_size() - tail_mem)?;
+                script.insert_before_tail(tail, &hook);
+            }
         }
+        replace_script(upk, path, &script)?;
+        changed = true;
     }
-    replace_script(upk, CLICK_HANDLER, &script)?;
-    Ok(true)
+    Ok(changed)
 }
 
 /// Whether the package has the current live group and click hook.
@@ -713,15 +879,28 @@ fn current(upk: &UpkPackage) -> Result<bool, String> {
     let (_, script) = payload(upk)?;
     let has = |needle: &[u8]| script.bytes().windows(needle.len()).any(|part| part == needle);
     Ok(live_present(&script) && !has(OLD_LABEL) && has(BUTTONS_PREFIX.as_bytes()) && has(SAY[0].0.as_bytes()) && bridge_markers(upk)?.iter().all(|marker| has(marker))
-        && click_hook_at(upk, &click_script(upk)?)?.is_some())
+        && has(PREDICT_PREFIX.as_bytes()) && all_hooks(upk, true)?)
+}
+
+/// Whether every hook is in its function (`present`) or none is.
+fn all_hooks(upk: &UpkPackage, present: bool) -> Result<bool, String> {
+    for (path, build) in HOOKS {
+        if hook_at(upk, &function_script(upk, path)?, build)?.is_some() != present {
+            return Ok(false);
+        }
+    }
+    Ok(true)
 }
 
 /// Whether nothing of Chat Test is left in the package.
 fn absent(upk: &UpkPackage) -> Result<bool, String> {
-    Ok(!any_present(&payload(upk)?.1) && click_hook_at(upk, &click_script(upk)?)?.is_none())
+    Ok(!any_present(&payload(upk)?.1) && all_hooks(upk, false)?)
 }
 
 pub(crate) fn attach_live(upk: &mut UpkPackage) -> Result<(), String> {
+    // the live patch can be the only thing that rewrites the package, and the group needs its hooks
+    // shortcut: a layout change in a new Rocket League version skips the hooks here, `edit` reports it
+    let _ = edit_hooks(upk, true);
     let (_, mut script) = payload(upk)?;
     if !script.bytes().ends_with(END) {
         return Err(format!("{COMMAND} changed layout in this Rocket League version."));
@@ -741,7 +920,7 @@ fn edit(upk: &mut UpkPackage, on: bool) -> Result<bool, String> {
     if done {
         return Ok(false);
     }
-    edit_click(upk, on)?;
+    edit_hooks(upk, on)?;
     // every block at the end of the function comes off, then the others go
     // back and the live group goes last
     use super::workshop_host::{attach_tail_blocks, detach_tail_blocks, TailBlock};
@@ -1150,11 +1329,19 @@ mod tests {
         migrates_from(live_group_v5);
     }
 
+    /// The same from the bridge that answered but couldn't predict the ball.
+    #[test]
+    #[ignore = "requires HEBNIX_UPK_TEST_SOURCE pointing to TAGame.upk"]
+    fn bridge_migrates_from_v6() {
+        migrates_from(live_group_v6);
+    }
+
     fn migrates_from(old: fn(&UpkPackage, usize) -> Result<Script, String>) {
         let source = std::env::var_os("HEBNIX_UPK_TEST_SOURCE").unwrap();
         let mut package = UpkPackage::load(Path::new(&source)).unwrap();
         edit(&mut package, false).unwrap();
         let before = payload(&package).unwrap().1;
+        let predict_before = function_script(&package, PREDICT_FUNCTION).unwrap();
         let (_, mut script) = payload(&package).unwrap();
         let group = old(&package, script.mem_size() - END.len()).unwrap();
         script.insert_before_tail(END.len(), &group);
@@ -1171,7 +1358,15 @@ mod tests {
         let script = payload(&reloaded).unwrap().1;
         assert_eq!(script.bytes().windows(queue.len()).filter(|part| *part == queue.as_bytes()).count(), 1);
         assert_eq!(script.bytes().windows(PREFIX.len()).filter(|part| *part == PREFIX.as_bytes()).count(), 1);
+        let hooked = function_script(&reloaded, PREDICT_FUNCTION).unwrap();
+        assert_eq!(hooked.len(), predict_before.len() + hook_len(&reloaded));
+        assert!(hooked.mem_size() < 65536 && payload(&reloaded).unwrap().1.mem_size() < 65536);
         assert!(edit(&mut reloaded, false).unwrap());
         assert_eq!(payload(&reloaded).unwrap().1.bytes(), before.bytes());
+        assert_eq!(function_script(&reloaded, PREDICT_FUNCTION).unwrap().bytes(), predict_before.bytes());
+    }
+
+    fn hook_len(upk: &UpkPackage) -> usize {
+        predict_hook(upk, 0).unwrap().len()
     }
 }
