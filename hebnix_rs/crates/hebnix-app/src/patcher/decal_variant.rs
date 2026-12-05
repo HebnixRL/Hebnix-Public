@@ -33,6 +33,8 @@ fn retire_carriers(
     game_dir: &Path,
     backups: &Path,
 ) {
+    // A loaded revision can still stream mips after the product is replaced.
+    if hebnix_sdk::process::is_rocket_league_running() { return; }
     let mut used = HashSet::new();
     for export in &package.exports {
         if strip(&package.class_of(export)) != "ProductAsset_Skin_TA" {

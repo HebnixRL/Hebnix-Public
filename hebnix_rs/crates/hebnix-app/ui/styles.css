@@ -669,18 +669,33 @@
 .studio-decal-panes {
   display: grid;
   grid-template-columns: minmax(0, 3fr) minmax(14rem, 1fr);
-  align-items: start;
+  align-items: stretch;
   gap: 1rem;
+  flex: 1;
+  min-height: 0;
+  grid-template-rows: minmax(0, 1fr);
+  overflow: hidden;
 }
-
-.studio-decal-active {
-  max-height: min(65vh, 48rem);
-  overflow: auto;
+.decal-studio-page { height: 100vh; overflow: hidden; }
+.decal-studio-page main.tracker-page { height: 100%; min-height: 0; display: flex; flex-direction: column; animation: none; }
+.decal-studio-page #rows { flex: 1; min-height: 0; display: flex !important; flex-direction: column; overflow: hidden; }
+.studio-decal-page { flex: 1; min-height: 0; display: flex !important; flex-direction: column; overflow: hidden; }
+.studio-decal-page > :not(.studio-decal-panes) { flex-shrink: 0; }
+.studio-decal-library, .studio-decal-active {
+  min-height: 0;
+  max-height: none;
+  overflow-y: auto;
+  overflow-x: hidden;
+  overscroll-behavior: contain;
+  scrollbar-gutter: stable;
+  overflow-anchor: none;
+  align-content: start;
 }
 
 @media (max-width: 670px) {
   .studio-decal-panes {
     grid-template-columns: minmax(0, 1fr);
+    grid-template-rows: minmax(0, 1fr) minmax(7rem, .4fr);
   }
 }
 .global-dialog-surface {
@@ -762,11 +777,15 @@
 
 .studio-asset-actions { display: grid; grid-template-columns: minmax(0, 1fr); gap: .5rem; }
 .studio-asset-actions > .btn { display: flex; align-items: center; justify-content: center; height: 2.25rem; min-height: 2.25rem; padding: .25rem .5rem; white-space: nowrap; }
-.hebnix-colour-picker { position: fixed; z-index: 2147483647; width: min(19rem, calc(100vw - 16px)); padding: .85rem; border: 1px solid var(--theme-border, #39516e); border-radius: .75rem; background: var(--theme-surface, #111e30); color: var(--theme-text, #e8f0fd); box-shadow: 0 .6rem 2rem #0009; animation: popup-open 130ms ease-out; }
-.hebnix-colour-preview { height: 2rem; border: 1px solid #ffffff40; border-radius: .35rem; margin-bottom: .6rem; }
-.hebnix-colour-channel { display: grid; grid-template-columns: 3rem minmax(0, 1fr) 3ch; align-items: center; gap: .65rem; padding: .35rem 0; }
-.hebnix-colour-channel .form-range { width: 100%; min-width: 0; margin: 0; }
-.hebnix-colour-channel output { text-align: right; font-variant-numeric: tabular-nums; }
+/* Borderless HSV popup shared by the Wry colour controls. */
+.hebnix-colour-picker { position: fixed; z-index: 2147483647; box-sizing: border-box; width: min(15rem, calc(100vw - 16px)); padding: .75rem; border: 0; border-radius: .75rem; background: var(--theme-surface, #19232f); color: var(--theme-text, #e8f0fd); box-shadow: 0 .6rem 2rem #0006; animation: popup-open 130ms ease-out; }
+.hebnix-colour-square { position: relative; height: 9.75rem; border-radius: .25rem; background: linear-gradient(to top, #000, transparent), linear-gradient(to right, #fff, transparent), var(--picker-hue); touch-action: none; cursor: crosshair; }
+.hebnix-colour-marker { position: absolute; width: .8rem; height: .8rem; border: 2px solid #fff; border-radius: 50%; box-shadow: 0 0 2px 1px #0009; transform: translate(-50%, -50%); pointer-events: none; }
+.hebnix-colour-hue { display: block; appearance: none; -webkit-appearance: none; width: 100%; height: .5rem; margin: 1.2rem 0 .65rem; padding: 0; border: 0; border-radius: 1rem; background: linear-gradient(to right, #f00, #ff0, #0f0, #0ff, #00f, #f0f, #f00); cursor: pointer; }
+.hebnix-colour-hue::-webkit-slider-thumb { appearance: none; -webkit-appearance: none; width: 1rem; height: 1rem; border: 2px solid #c78cff; border-radius: 50%; background: #eee; box-shadow: 0 0 2px #0006; }
+.hebnix-colour-hue::-moz-range-thumb { width: .8rem; height: .8rem; border: 2px solid #c78cff; border-radius: 50%; background: #eee; box-shadow: 0 0 2px #0006; }
+.hebnix-colour-hue:focus-visible { outline: 2px solid var(--theme-accent, #8caeff); outline-offset: .4rem; }
+.hebnix-colour-picker:has(.visually-hidden:focus-visible) .hebnix-colour-square { outline: 2px solid var(--theme-accent, #8caeff); outline-offset: 3px; }
 
 /* Preserve the saved solid colour while rainbow mode owns this channel. */
 .live-cosmetics input[type="color"]:disabled { opacity: .4; filter: grayscale(1); cursor: not-allowed; }

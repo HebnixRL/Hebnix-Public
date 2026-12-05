@@ -18,6 +18,19 @@ use crate::patcher::upk_package::UpkPackage;
 // UPK magic constant
 const UPK_MAGIC: u32 = 0x9E2A83C1;
 const BLACK_DXT5_BLOCK: [u8; 16] = [255, 255, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 85, 85, 85, 85];
+fn decal_refresh_acknowledged(log: &str, revision: &str) -> bool {
+    log.lines().any(|line| line.split_once("HEBNIX_DECAL_REFRESH: ")
+        .is_some_and(|(_, applied)| applied.trim().eq_ignore_ascii_case(revision)))
+}
+
+#[cfg(test)]
+#[test]
+fn live_decal_confirmation_requires_the_game_success_marker_and_exact_revision() {
+    let revision = "hbx_decal004.hbx_decal004.skin_quantize";
+    assert!(!decal_refresh_acknowledged(&format!("Warning: Failed to load {revision}"), revision));
+    assert!(!decal_refresh_acknowledged("HEBNIX_DECAL_REFRESH: hbx_decal003.hbx_decal003.skin_quantize", revision));
+    assert!(decal_refresh_acknowledged(&format!("[0042.00] ScriptLog: HEBNIX_DECAL_REFRESH: {revision}\r\n"), revision));
+}
 
 /// Keep both scroll areas bounded by the viewport, even on narrow windows.
 fn decal_pane_rects(rect: egui::Rect) -> (egui::Rect, egui::Rect) {
@@ -74,6 +87,7 @@ enum TextureFormat {
 
 #[derive(Clone, Debug)]
 struct TextureMip {
+    inline_data: bool,
     tfc_offset: usize,
     disk_size: usize,
     memory_size: usize,
@@ -576,303 +590,321 @@ fn match_texture_export<'a>(
         .or_else(|| candidates.first().copied())
 }
 
-fn is_tfc_name(name: &str) -> bool {
-    name.strip_prefix("Textures")
-        .is_some_and(|suffix| suffix.chars().all(|c| c.is_ascii_digit()))
-}
-
-fn read_texture_format(
-    data: &[u8],
-    names: &[String],
-    serial_offset: usize,
-    serial_size: usize,
-) -> Option<TextureFormat> {
-    let format_index = names.iter().position(|name| name == "Format")?;
-    let byte_property_index = names.iter().position(|name| name == "ByteProperty")?;
-    let end = serial_offset.checked_add(serial_size)?.min(data.len());
-    for pos in (serial_offset..end.saturating_sub(40)).step_by(4) {
-        if read_i32_at(data, pos).ok()? != format_index as i32
-            || read_i32_at(data, pos + 4).ok()? != 0
-            || read_i32_at(data, pos + 8).ok()? != byte_property_index as i32
-            || read_i32_at(data, pos + 12).ok()? != 0
-            || read_i32_at(data, pos + 16).ok()? != 8
-            || read_i32_at(data, pos + 20).ok()? != 0
-        {
-            continue;
+/// Give a never-loaded carrier its own compact caches. UE3 may keep an open
+/// archive (including its old file length) for a stock TFC, so a new UObject name
+/// alone is insufficient when its new mips were appended to that old file.
+fn isolate_live_decal_caches(carrier: &Path, cooked: &Path) -> Result<(), String> {
+    let output = carrier.parent().ok_or("Missing live decal carrier directory")?;
+    let mut package = EncryptedPackage::load(fs::read(carrier).map_err(|e| e.to_string())?)?;
+    let mut records = Vec::new();
+    for (index, export) in package.upk.exports.iter().enumerate() {
+        if super::upk_package::strip(&package.upk.class_of(export)) != "Texture2D" { continue; }
+        for record in super::cosmetic_upk::texture_bulk_records(&package.upk, index)? {
+            if record.flags & 1 == 0 || record.flags & 32 != 0 || record.size == 0 { continue; }
+            let cache = texture_cache_name(&package.upk, index)?.ok_or("External texture has no cache name")?;
+            records.push((cache, record));
         }
-        let value_index = usize::try_from(read_i32_at(data, pos + 32).ok()?).ok()?;
-        return match names.get(value_index).map(String::as_str) {
-            Some("PF_DXT1") => Some(TextureFormat::Dxt1),
-            Some("PF_DXT5") => Some(TextureFormat::Dxt5),
-            Some("PF_A8R8G8B8") => Some(TextureFormat::Bgra8),
-            _ => None,
-        };
     }
-    None
-}
-
-fn sanitize_mips(mips: Vec<TextureMip>) -> Vec<TextureMip> {
-    let mut result: Vec<TextureMip> = Vec::new();
-    for mip in mips {
-        if let Some(previous) = result.last() {
-            if mip.format != result[0].format
-                || mip.memory_size >= previous.memory_size
-                || mip.disk_size >= previous.disk_size
-            {
-                break;
+    let caches: HashSet<_> = records.iter().map(|(cache, _)| cache.clone()).collect();
+    let mut created = Vec::new();
+    let result = (|| {
+        for old in caches {
+            let name_index = package.names.iter().position(|n| n == &old).ok_or("Missing carrier cache name")?;
+            let mut source = fs::File::open(crate::patcher::game_path::resolve(cooked, format!("{old}.tfc"))).map_err(|e| e.to_string())?;
+            let (new, mut target) = loop {
+                let random = format!("{:032x}", rand::random::<u128>());
+                let new = format!("Hbx{}", &random[..old.len().checked_sub(3).filter(|len| *len <= 32).ok_or("Unsupported TFC name length")?]);
+                let path = output.join(format!("{new}.tfc"));
+                match fs::OpenOptions::new().write(true).create_new(true).open(&path) {
+                    Ok(file) => { created.push(path); break (new, file); }
+                    Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                    Err(e) => return Err(e.to_string()),
+                }
+            };
+            let mut header = vec![0; 65_552];
+            source.read_exact(&mut header[..16]).map_err(|e| e.to_string())?;
+            target.write_all(&header).map_err(|e| e.to_string())?;
+            let mut offset = header.len();
+            for (_, record) in records.iter().filter(|(cache, _)| cache == &old) {
+                if record.size > 64 * 1024 * 1024 { return Err("Live decal mip is too large".into()); }
+                let mut bytes = vec![0; record.size];
+                source.seek(SeekFrom::Start(record.offset.ok_or("External mip has no offset")? as u64)).map_err(|e| e.to_string())?;
+                source.read_exact(&mut bytes).map_err(|e| e.to_string())?;
+                target.write_all(&bytes).map_err(|e| e.to_string())?;
+                let field = record.offset_field.ok_or("External mip has no offset field")?;
+                package.logical_data[field..field + 8].copy_from_slice(&(offset as i64).to_le_bytes());
+                package.mark_modified_range(field, field + 8)?;
+                offset += bytes.len();
             }
+            target.sync_all().map_err(|e| e.to_string())?;
+            package.upk.rename_name(name_index, &new)?;
         }
-        result.push(mip);
-    }
+        let bytes = package.upk.repacked()?;
+        // The caller has not published or linked this unique carrier yet.
+        if output == cooked {
+            super::upk_history::install_linked(output, carrier, &bytes, "Live decal texture cache")
+        } else {
+            // A read-only game source can also build a snapshot in staging.
+            fs::write(carrier, bytes).map_err(|e| e.to_string())
+        }
+    })();
+    if result.is_err() { for path in created { let _ = fs::remove_file(path); } }
     result
 }
 
-fn find_bytes(haystack: &[u8], needle: &[u8]) -> Option<usize> {
-    haystack
-        .windows(needle.len())
-        .position(|window| window == needle)
+fn publish_live_decal_revision(cooked: &Path, base: &Path, source: &Path, source_asset: &str) -> Result<String, String> {
+    let slot = super::live_cosmetics::reserve_decal_slot(cooked)?;
+    let asset = format!("{slot}.{}", source_asset.rsplit('.').next().ok_or("Missing decal export name")?);
+    let staging = base.join("live-decal-staging").join(format!("{:016x}", rand::random::<u64>()));
+    fs::create_dir_all(&staging).map_err(|e| e.to_string())?;
+    // Keep the donor's seek-free group distinct while rebuilding. Only the
+    // pre-indexed bare slot file is installed into CookedPCConsole.
+    let staged = staging.join(format!("{slot}_SF.upk"));
+    let result = (|| {
+        super::cosmetic_upk::create_decal_carrier(source, &staged, base, source_asset, &asset)?;
+        isolate_live_decal_caches(&staged, cooked)?;
+        let checked = UpkPackage::load(&staged)?;
+        let export = checked.find_object(&asset).filter(|i| *i > 0).ok_or("Live decal slot does not export its requested asset")?;
+        if super::upk_package::strip(&checked.class_of(&checked.exports[export as usize - 1])) != "ProductAsset_Skin_TA" {
+            return Err("Live decal slot has the wrong asset class".into());
+        }
+        for entry in fs::read_dir(&staging).map_err(|e| e.to_string())? {
+            let path = entry.map_err(|e| e.to_string())?.path();
+            if path.extension().is_some_and(|e| e == "tfc") {
+                let mut from = fs::File::open(&path).map_err(|e| e.to_string())?;
+                let mut to = fs::OpenOptions::new().write(true).create_new(true)
+                    .open(cooked.join(path.file_name().ok_or("Missing cache filename")?)).map_err(|e| e.to_string())?;
+                std::io::copy(&mut from, &mut to).and_then(|_| to.sync_all()).map_err(|e| e.to_string())?;
+            }
+        }
+        // Replace only an unused, pre-indexed slot after all its caches exist.
+        super::upk_history::install_linked(cooked, &cooked.join(format!("{slot}.upk")), &fs::read(&staged).map_err(|e| e.to_string())?, "Live decal revision")?;
+        // The slot file is the runtime outer package; the cooked asset path
+        // starts with an exported group of the same name. Both are required.
+        Ok(super::live_cosmetics::qualified_decal_path(&asset))
+    })();
+    // This directory is created above with a random leaf and contains only our
+    // staging files. Never remove a caller-provided or computed game directory.
+    for entry in fs::read_dir(&staging).into_iter().flatten().flatten() { let _ = fs::remove_file(entry.path()); }
+    let _ = fs::remove_dir(staging);
+    result
 }
 
-fn scan_legacy_tfc_mips(
-    data: &[u8],
-    serial_offset: usize,
-    serial_size: usize,
-    tfc_path: &Path,
-    format_hint: Option<TextureFormat>,
-) -> Vec<TextureMip> {
-    // Match C# ScanLegacyTfcMips: do not load the whole multi-gigabyte TFC
-    // into memory for every Texture2D export. Seek to candidate offsets and
-    // read only the 16-byte TFC chunk header.
-    let Ok(mut tfc) = fs::File::open(tfc_path) else {
-        return Vec::new();
-    };
-    let Ok(tfc_len) = tfc.metadata().map(|metadata| metadata.len()) else {
-        return Vec::new();
-    };
-    let Some(serial) =
-        data.get(serial_offset..serial_offset.saturating_add(serial_size).min(data.len()))
-    else {
-        return Vec::new();
-    };
-    let mut offsets = HashSet::new();
-    let mut mips = Vec::new();
-    for relative in 0..serial.len().saturating_sub(8) {
-        let Ok(memory_size) = usize::try_from(i32::from_le_bytes(
-            serial[relative..relative + 4].try_into().unwrap(),
-        )) else {
-            continue;
-        };
-        let tfc_offset =
-            u32::from_le_bytes(serial[relative + 4..relative + 8].try_into().unwrap()) as usize;
-        if memory_size == 0
-            || memory_size > 50_000_000
-            || tfc_offset <= 65_536
-            || (tfc_offset as u64)
-                .checked_add(16)
-                .is_none_or(|end| end > tfc_len)
-            || !offsets.insert(tfc_offset)
-        {
-            continue;
-        }
-        if tfc.seek(SeekFrom::Start(tfc_offset as u64)).is_err() {
-            continue;
-        }
-        let mut header = [0u8; 16];
-        if tfc.read_exact(&mut header).is_err() {
-            continue;
-        }
-        if u32::from_le_bytes(header[0..4].try_into().unwrap()) != UPK_MAGIC {
-            continue;
-        }
-        let disk_size = u32::from_le_bytes(header[12..16].try_into().unwrap()) as usize;
-        let inferred = if disk_size % 4 == 0 {
-            let side = ((disk_size / 4) as f64).sqrt() as usize;
-            (side * side * 4 == disk_size).then_some(TextureFormat::Bgra8)
-        } else {
-            None
-        }
-        .or_else(|| {
-            let side = (disk_size as f64).sqrt() as usize;
-            (side * side == disk_size).then_some(TextureFormat::Dxt5)
-        })
-        .or_else(|| {
-            let side = ((disk_size * 2) as f64).sqrt() as usize;
-            (side * side == disk_size * 2).then_some(TextureFormat::Dxt1)
-        });
-        if let Some(format) = format_hint.or(inferred) {
-            mips.push(TextureMip {
-                tfc_offset,
-                disk_size,
-                memory_size,
-                format,
-                offset_field: serial_offset + relative + 4,
-                memory_size_field: serial_offset + relative,
-                legacy_offset: true,
-            });
-        }
+fn restore_live_decal_files(cooked: &Path, backup: &Path, base: &Path, skin: &SkinInfo, original: &str) -> Result<String, String> {
+    let revision = publish_live_decal_revision(cooked, base, backup, original)?;
+    let live = crate::patcher::game_path::resolve(cooked, &skin.upk_path);
+    if skin.shared_package {
+        super::decal_variant::restore_product(&live, backup, original)?;
+    } else {
+        super::upk_history::install_linked(cooked, &live, &fs::read(backup).map_err(|e| e.to_string())?, "Live decal removal")?;
     }
-    sanitize_mips(mips)
+    Ok(revision)
 }
 
-fn parse_texture_exports(
-    package: &EncryptedPackage,
-    game_dir: &Path,
-) -> Result<Vec<TextureExport>, String> {
-    let data = &package.logical_data;
-    let header = &package.header;
-    let mut texture_class_index = None;
-    for import_index in 0..header.import_count {
-        let row = header
-            .import_offset
-            .checked_add(
-                import_index
-                    .checked_mul(28)
-                    .ok_or("Import table is too large")?,
-            )
-            .ok_or("Import table offset overflow")?;
-        let object_name_index = non_negative(read_i32_at(data, row + 20)?, "import name index")?;
-        if package.names.get(object_name_index).map(String::as_str) == Some("Texture2D") {
-            texture_class_index = Some(-((import_index as i32) + 1));
-            break;
+#[cfg(test)]
+#[test]
+#[ignore = "requires HEBNIX_VARIANT_GAME_DIR; reads game data and writes only target/ fixtures"]
+fn live_decal_revision_caches_preserve_all_mip_bytes() {
+    let root = PathBuf::from(std::env::var_os("HEBNIX_VARIANT_GAME_DIR").unwrap());
+    let fixture = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join(format!("../../target/live-decal-cache-{:016x}", rand::random::<u64>()));
+    let output = fixture.join("TAGame/CookedPCConsole");
+    fs::create_dir_all(&output).unwrap();
+    fs::create_dir_all(fixture.join("Binaries/Win64")).unwrap();
+    fs::write(fixture.join("Binaries/Win64/RocketLeague.exe"), b"test build").unwrap();
+    super::backup_guard::check_install(&output, &output.join("Backups")).unwrap();
+    let carrier = output.join("hbx_decal001_SF.upk");
+    let asset = "hbx_decal001.skin_octane_g2_esports";
+    super::cosmetic_upk::create_decal_carrier(
+        &root.join("skin_octane_g2_esports_SF.upk"), &carrier, &output,
+        "skin_octane_g2_esports.v3.skin_octane_g2_esports", asset,
+    ).unwrap();
+    let before = EncryptedPackage::load(fs::read(&carrier).unwrap()).unwrap();
+    let textures = parse_texture_exports(&before, &root).unwrap();
+    assert!(!textures.is_empty());
+    isolate_live_decal_caches(&carrier, &root).unwrap();
+    let after = EncryptedPackage::load(fs::read(&carrier).unwrap()).unwrap();
+    assert!(after.upk.find_object(asset).is_some_and(|i| i > 0));
+    let snapshots = parse_texture_exports(&after, &output).unwrap();
+    assert_eq!(textures.len(), snapshots.len());
+    for texture in &textures {
+        let copied = snapshots.iter().find(|t| t.export_name == texture.export_name).unwrap();
+        assert_eq!(texture.mips.len(), copied.mips.len());
+        for (original, snapshot) in texture.mips.iter().zip(&copied.mips).filter(|(m, _)| m.inline_data) {
+            assert_eq!(&before.logical_data[original.offset_field..original.offset_field + original.disk_size],
+                &after.logical_data[snapshot.offset_field..snapshot.offset_field + snapshot.disk_size]);
+        }
+        if texture.mips.iter().all(|m| m.inline_data) { continue; }
+        let source_name = texture.tfc_name.as_ref().unwrap();
+        let copied_name = copied.tfc_name.as_ref().unwrap();
+        assert_ne!(source_name, copied_name);
+        assert!(copied_name.starts_with("Hbx"));
+        let mut source = fs::File::open(root.join(format!("{source_name}.tfc"))).unwrap();
+        let mut target = fs::File::open(output.join(format!("{copied_name}.tfc"))).unwrap();
+        for (original, snapshot) in texture.mips.iter().zip(&copied.mips) {
+            if original.inline_data { continue; }
+            assert_eq!(original.memory_size, snapshot.memory_size);
+            let mut expected = vec![0; original.memory_size];
+            source.seek(SeekFrom::Start(original.tfc_offset as u64)).unwrap();
+            source.read_exact(&mut expected).unwrap();
+            let mut actual = vec![0; snapshot.memory_size];
+            target.seek(SeekFrom::Start(snapshot.tfc_offset as u64)).unwrap();
+            target.read_exact(&mut actual).unwrap();
+            assert_eq!(expected, actual, "{} mip changed", texture.export_name);
         }
     }
-    let texture_class_index =
-        texture_class_index.ok_or("Texture2D class not found in UPK import table")?;
-    let tfc_names: Vec<(usize, &String)> = package
-        .names
-        .iter()
-        .enumerate()
-        .filter(|(_, name)| is_tfc_name(name))
-        .collect();
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        let names: HashSet<_> = snapshots.iter().filter_map(|t| t.tfc_name.as_deref()).collect();
+        let locked: Vec<_> = names.into_iter().map(|name| {
+            let path = output.join(format!("{name}.tfc"));
+            let bytes = fs::read(&path).unwrap();
+            // FILE_SHARE_READ permits the snapshot reads but reproduces the
+            // game's denial of write access to an already-open cache.
+            let handle = fs::OpenOptions::new().read(true).share_mode(1).open(&path).unwrap();
+            assert_eq!(fs::OpenOptions::new().write(true).open(&path).unwrap_err().raw_os_error(), Some(32));
+            (path, bytes, handle)
+        }).collect();
+        let mut png = std::io::Cursor::new(Vec::new());
+        image::DynamicImage::ImageRgba8(image::RgbaImage::from_pixel(8, 8, image::Rgba([210, 40, 160, 255])))
+            .write_to(&mut png, image::ImageFormat::Png).unwrap();
+        let fields = HashMap::from([("Diffuse".into(), png.into_inner())]);
+        patch_decal_on_skin(23, &[("hbx_decal001_SF.upk".into(), true)], &output,
+            &output.join("Backups"), &fixture, &fields, &HashMap::new(), true, true, &|_, _| {}).unwrap();
+        let patched = EncryptedPackage::load(fs::read(&carrier).unwrap()).unwrap();
+        let patched_textures = parse_texture_exports(&patched, &output).unwrap();
+        let diffuse = match_texture_export(23, "diffuse", &patched_textures, None, true).unwrap();
+        let inline = diffuse.mips.iter().find(|m| m.inline_data).expect("G2 diffuse artwork is stored inline");
+        assert_eq!(inline.format, TextureFormat::Dxt5);
+        let mut decoded = [0u8; 64];
+        bcdec_rs::bc3(&patched.logical_data[inline.offset_field..inline.offset_field + 16], &mut decoded, 16);
+        for (actual, expected) in decoded[..4].iter().zip([210u8, 40, 160, 255]) {
+            assert!(actual.abs_diff(expected) <= 8, "inline decal colour did not update: {:?}", &decoded[..4]);
+        }
+        // Exercise the exact next step that previously reported a negative
+        // bulk size: rename/rebase the patched package into a refresh slot.
+        let delivered = output.join("hbx_decal002_SF.upk");
+        super::cosmetic_upk::create_decal_carrier(&carrier, &delivered, &fixture,
+            asset, "hbx_decal002.skin_octane_g2_esports").unwrap();
+        // A displayed custom decal needs another immutable identity on removal:
+        // loading the original name would return the cached custom UObject.
+        let owned: Vec<_> = (1..=128).map(|i| format!("hbx_decal{i:03}")).collect();
+        for slot in &owned { fs::write(output.join(format!("{slot}.upk")), b"placeholder").unwrap(); }
+        let pool = super::shared_state::folder(&output, "live-decal-slots");
+        fs::create_dir_all(&pool).unwrap();
+        fs::write(pool.join("pool.json"), serde_json::to_vec(&serde_json::json!({"owned": owned, "used": ["hbx_decal001", "hbx_decal002"]})).unwrap()).unwrap();
+        let backup = output.join("Backups/hbx_decal001_SF.upk.bak");
+        let skin = SkinInfo { id: "test".into(), name: "Test".into(), upk_path: "hbx_decal001_SF.upk".into(), asset_path: Some(asset.into()), shared_package: false };
+        let restored = restore_live_decal_files(&output, &backup, &fixture, &skin, asset).unwrap();
+        assert_eq!(restored, "hbx_decal003.hbx_decal003.skin_octane_g2_esports");
+        assert_eq!(fs::read(&carrier).unwrap(), fs::read(&backup).unwrap());
+        let clean = EncryptedPackage::load(fs::read(output.join("hbx_decal003.upk")).unwrap()).unwrap();
+        let clean_textures = parse_texture_exports(&clean, &output).unwrap();
+        let original = match_texture_export(23, "diffuse", &textures, None, true).unwrap().mips.iter().find(|m| m.inline_data).unwrap();
+        let restored_mip = match_texture_export(23, "diffuse", &clean_textures, None, true).unwrap().mips.iter().find(|m| m.inline_data).unwrap();
+        assert_eq!(&before.logical_data[original.offset_field..original.offset_field + 16],
+            &clean.logical_data[restored_mip.offset_field..restored_mip.offset_field + 16]);
+        for (path, expected, _handle) in &locked {
+            assert_eq!(fs::read(path).unwrap(), *expected, "patch changed a locked source cache");
+            assert!(!patched_textures.iter().any(|t| t.tfc_name.as_deref() == path.file_stem().and_then(|s| s.to_str())));
+        }
+    }
+}
+
+#[cfg(test)]
+#[test]
+#[ignore = "requires HEBNIX_VARIANT_GAME_DIR; copies game textures into target/ fixtures"]
+fn live_decal_structured_snapshots_preserve_all_texture_layouts() {
+    let root = PathBuf::from(std::env::var_os("HEBNIX_VARIANT_GAME_DIR").unwrap());
+    for file in ["skin_autostreettiger_SF.upk", "skin_quantize_SF.upk", "Backups/Skin_bartees_SF.upk.bak"] {
+        let source = root.join(file);
+        let output = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join(format!("../../target/live-decal-layout-{:016x}", rand::random::<u64>()));
+        fs::create_dir_all(&output).unwrap();
+        let carrier = output.join("snapshot.upk");
+        fs::copy(&source, &carrier).unwrap();
+        let before = UpkPackage::load(&carrier).unwrap();
+        isolate_live_decal_caches(&carrier, &root).unwrap();
+        let after = UpkPackage::load(&carrier).unwrap();
+        let mut external = 0;
+        for (index, export) in before.exports.iter().enumerate() {
+            if super::upk_package::strip(&before.class_of(export)) != "Texture2D" { continue; }
+            let old = super::cosmetic_upk::texture_bulk_records(&before, index).unwrap();
+            let new = super::cosmetic_upk::texture_bulk_records(&after, index).unwrap();
+            assert_eq!(old.len(), new.len());
+            for (old, new) in old.iter().zip(&new) {
+                assert_eq!((old.flags, old.count, old.size, old.dimensions), (new.flags, new.count, new.size, new.dimensions));
+                if old.flags & 32 != 0 || old.size == 0 { continue; }
+                if old.flags & 1 != 0 {
+                    external += 1;
+                    let a = texture_cache_name(&before, index).unwrap().unwrap();
+                    let b = texture_cache_name(&after, index).unwrap().unwrap();
+                    assert_ne!(a, b);
+                    let mut from = fs::File::open(root.join(format!("{a}.tfc"))).unwrap();
+                    let mut to = fs::File::open(output.join(format!("{b}.tfc"))).unwrap();
+                    from.seek(SeekFrom::Start(old.offset.unwrap() as u64)).unwrap();
+                    to.seek(SeekFrom::Start(new.offset.unwrap() as u64)).unwrap();
+                    let mut original = vec![0; old.size]; let mut snapshot = vec![0; new.size];
+                    from.read_exact(&mut original).unwrap(); to.read_exact(&mut snapshot).unwrap();
+                    assert_eq!(original, snapshot, "{file}: external mip bytes changed");
+                } else {
+                    let a = old.offset_field.map_or(old.size_field + 4, |field| field + 8);
+                    let b = new.offset_field.map_or(new.size_field + 4, |field| field + 8);
+                    assert_eq!(&before.image[a..a + old.size], &after.image[b..b + new.size], "{file}: inline pixels changed");
+                }
+            }
+        }
+        assert!(external > 0, "{file}: no external records were exercised");
+    }
+}
+
+fn texture_cache_name(package: &UpkPackage, index: usize) -> Result<Option<String>, String> {
+    let export = &package.exports[index];
+    let (properties, _) = package.serialized_props(export)?;
+    let Some(property) = properties.iter().find(|p| p.name == "TextureFileCacheName") else { return Ok(None); };
+    let index = package.read_int(export.serial_offset + property.value_offset)?;
+    Ok(usize::try_from(index).ok().and_then(|i| package.names.get(i)).filter(|n| n.as_str() != "None").cloned())
+}
+
+fn parse_texture_exports(package: &EncryptedPackage, _game_dir: &Path) -> Result<Vec<TextureExport>, String> {
     let bindings = material_texture_parameters(&package.upk);
     let mut textures = Vec::new();
-    for export in package
-        .exports
-        .iter()
-        .filter(|export| export.class_index == texture_class_index)
-    {
-        let Some(export_name) = package.names.get(export.object_name_index) else {
-            continue;
-        };
-        if export.serial_offset == 0
-            || export.serial_size == 0
-            || export.serial_offset >= data.len()
-        {
-            continue;
-        }
-        let serial_end = export
-            .serial_offset
-            .saturating_add(export.serial_size)
-            .min(data.len());
-        let serial = &data[export.serial_offset..serial_end];
-        let mut tfc_match: Option<(usize, String)> = None;
-        for (name_index, name) in &tfc_names {
-            let mut needle = Vec::with_capacity(8);
-            needle.extend_from_slice(&(*name_index as i32).to_le_bytes());
-            needle.extend_from_slice(&0i32.to_le_bytes());
-            if let Some(relative) = find_bytes(serial, &needle) {
-                if tfc_match.as_ref().is_none_or(|(best, _)| relative < *best) {
-                    tfc_match = Some((relative, (*name).clone()));
-                }
+    for (index, export) in package.upk.exports.iter().enumerate() {
+        if super::upk_package::strip(&package.upk.class_of(export)) != "Texture2D" { continue; }
+        let export_name = package.upk.names[export.object_name.name_index].clone();
+        let (props, _) = package.upk.serialized_props(export)?;
+        let format = props.iter().find(|p| p.name == "Format").and_then(|p| {
+            let index = package.upk.read_int(export.serial_offset + p.value_offset).ok()?;
+            match package.upk.names.get(usize::try_from(index).ok()?)?.as_str() {
+                "PF_DXT1" => Some(TextureFormat::Dxt1), "PF_DXT5" => Some(TextureFormat::Dxt5),
+                "PF_A8R8G8B8" => Some(TextureFormat::Bgra8), _ => None,
             }
-        }
-        let tfc_name = tfc_match.map(|(_, name)| name);
-        let format_hint = read_texture_format(
-            data,
-            &package.names,
-            export.serial_offset,
-            export.serial_size,
-        );
-        let mut seen_offsets = HashSet::new();
+        });
+        let records = super::cosmetic_upk::texture_bulk_records(&package.upk, index)?;
         let mut mips = Vec::new();
-        for relative in (16..serial.len().saturating_sub(8)).step_by(4) {
-            let tfc_offset_i64 =
-                i64::from_le_bytes(serial[relative..relative + 8].try_into().unwrap());
-            let Ok(tfc_offset) = usize::try_from(tfc_offset_i64) else {
-                continue;
-            };
-            if tfc_offset <= 4096
-                || tfc_offset >= u32::MAX as usize
-                || !seen_offsets.insert(tfc_offset)
-            {
-                continue;
-            }
-            let Ok(disk_size) = usize::try_from(i32::from_le_bytes(
-                serial[relative - 8..relative - 4].try_into().unwrap(),
-            )) else {
-                continue;
-            };
-            let Ok(memory_size) = usize::try_from(i32::from_le_bytes(
-                serial[relative - 4..relative].try_into().unwrap(),
-            )) else {
-                continue;
-            };
-            if disk_size == 0 || memory_size == 0 || memory_size >= 50_000_000 {
-                continue;
-            }
-            let format = match format_hint {
-                Some(TextureFormat::Bgra8)
-                    if {
-                        let side = ((disk_size / 4) as f64).sqrt() as usize;
-                        side * side * 4 == disk_size
-                    } =>
-                {
-                    TextureFormat::Bgra8
-                }
-                Some(TextureFormat::Dxt1) => TextureFormat::Dxt1,
-                _ if {
-                    let side = (disk_size as f64).sqrt() as usize;
-                    side * side == disk_size
-                } =>
-                {
-                    TextureFormat::Dxt5
-                }
-                _ if {
-                    let side = ((disk_size * 2) as f64).sqrt() as usize;
-                    side * side == disk_size * 2
-                } =>
-                {
-                    TextureFormat::Dxt1
-                }
-                _ => continue,
-            };
-            let block_count = disk_size.div_ceil(131_072);
-            if memory_size < 16 + block_count * 8 {
-                continue;
-            }
-            mips.push(TextureMip {
-                tfc_offset,
-                disk_size,
-                memory_size,
-                format,
-                offset_field: export.serial_offset + relative,
-                memory_size_field: export.serial_offset + relative - 4,
-                legacy_offset: false,
-            });
-        }
-        let mut mips = sanitize_mips(mips);
-        if mips.is_empty() {
-            if let Some(name) = &tfc_name {
-                mips = scan_legacy_tfc_mips(
-                    data,
-                    export.serial_offset,
-                    export.serial_size,
-                    &crate::patcher::game_path::resolve(&game_dir, format!("{name}.tfc")),
-                    format_hint,
-                );
-            }
+        for record in records {
+            if record.flags & 32 != 0 || record.size == 0 { continue; }
+            let Some((width, height)) = record.dimensions else { continue; };
+            // Encoding supports square DXT1/DXT5/BGRA mips. The snapshot
+            // walker independently preserves other formats and dimensions.
+            if width != height { continue; }
+            let Some(format) = format else { continue; };
+            let pixels = width.checked_mul(height).ok_or("Texture dimensions overflow")?;
+            let expected = match format { TextureFormat::Dxt1 => pixels.div_ceil(2).max(8), TextureFormat::Dxt5 => pixels.max(16), TextureFormat::Bgra8 => pixels * 4 };
+            if record.count != expected { continue; }
+            let inline_data = record.flags & 1 == 0;
+            // Raw inline mips are patched in the UPK at their actual data
+            // range. Never interpret their pixel bytes as TFC headers.
+            if inline_data && (record.size != record.count || record.flags & 2 != 0) { continue; }
+            let field = if inline_data { record.offset_field.map_or(record.size_field + 4, |field| field + 8) }
+                else { record.offset_field.ok_or("External mip has no offset field")? };
+            mips.push(TextureMip { inline_data, tfc_offset: record.offset.unwrap_or(0), disk_size: record.count,
+                memory_size: record.size, format, offset_field: field,
+                memory_size_field: record.size_field, legacy_offset: false });
         }
         if !mips.is_empty() {
-            textures.push(TextureExport {
-                parameters: bindings
-                    .iter()
-                    .filter(|(_, texture)| texture.eq_ignore_ascii_case(export_name))
-                    .map(|(parameter, _)| parameter.clone())
-                    .collect(),
-                export_name: export_name.clone(),
-                tfc_name,
-                mips,
-            });
+            textures.push(TextureExport { parameters: bindings.iter().filter(|(_, texture)| texture.eq_ignore_ascii_case(&export_name))
+                .map(|(parameter, _)| parameter.clone()).collect(), export_name,
+                tfc_name: texture_cache_name(&package.upk, index)?, mips });
         }
     }
     Ok(textures)
@@ -1251,6 +1283,7 @@ fn restore_package_texture_regions(
         };
         let tfc_path = crate::patcher::game_path::resolve(&game_dir, format!("{tfc_name}.tfc"));
         for mip in texture.mips {
+            if mip.inline_data { continue; }
             let region = tfc_region_backup_path(backup_dir, &tfc_path, mip.tfc_offset);
             if !region.is_file() {
                 continue;
@@ -1355,9 +1388,16 @@ pub struct DecalPatcherState {
     skins_catalog: Option<Value>,
     local_tx: crossbeam_channel::Sender<DecalOp>,
     local_rx: crossbeam_channel::Receiver<DecalOp>,
+    web_preview_urls: HashMap<String, (Arc<[u8]>, String)>,
+    web_targets: HashMap<String, Vec<(String, String, bool)>>,
+    web_targets_signature: u64,
+    pending_refreshes: Vec<(String, std::time::Instant)>,
+    refresh_checked_at: Option<std::time::Instant>,
 }
 
 enum DecalOp {
+    RefreshQueued(String),
+    RefreshFailed(String),
     Applied {
         name: String,
         active_key: String,
@@ -1566,7 +1606,7 @@ fn patch_decal_on_skin(
                 .join(", ")
         ));
     }
-    let Some((target_upk, upk_path, backup_upk, mut package, textures, skin_specific)) = selected
+    let Some((target_upk, upk_path, backup_upk, mut package, mut textures, skin_specific)) = selected
     else {
         return Err(format!(
             "No compatible decal texture package was found. {}",
@@ -1577,6 +1617,15 @@ fn patch_decal_on_skin(
     if !backup_upk.exists() {
         fs::copy(&upk_path, &backup_upk)
             .map_err(|e| format!("Failed to backup {}: {}", target_upk, e))?;
+    }
+    if force_append {
+        // Appending still requests write access and fails on a TFC held open
+        // by Rocket League. Detach BEFORE encoding/writing, not only when the
+        // finished patch is published to its runtime slot. Every append below
+        // now targets a new private cache, including blank/mask cleanup mips.
+        isolate_live_decal_caches(&upk_path, game_dir)?;
+        package = EncryptedPackage::load(fs::read(&upk_path).map_err(|e| e.to_string())?)?;
+        textures = parse_texture_exports(&package, game_dir)?;
     }
     progress(0.42, &format!("Using {target_upk}..."));
     progress(0.42, &t("patch-decal-on-skin-finding-decal-textures"));
@@ -1611,19 +1660,9 @@ fn patch_decal_on_skin(
             texture.export_name,
             texture.mips.first().map(|mip| mip.format)
         );
-        let tfc_name = texture.tfc_name.as_ref().ok_or_else(|| {
-            format!(
-                "'{}' matched '{}' but its TFC name could not be resolved",
-                label, texture.export_name
-            )
-        })?;
-        let tfc_path = crate::patcher::game_path::resolve(&game_dir, format!("{tfc_name}.tfc"));
-        if !tfc_path.exists() {
-            return Err(format!(
-                "{} was not found for texture '{}'",
-                tfc_path.display(),
-                texture.export_name
-            ));
+        let tfc_path = texture.tfc_name.as_ref().map(|name| crate::patcher::game_path::resolve(game_dir, format!("{name}.tfc")));
+        if texture.mips.iter().any(|m| !m.inline_data) && !tfc_path.as_ref().is_some_and(|p| p.is_file()) {
+            return Err(format!("Missing external texture cache for {}", texture.export_name));
         }
         let source = image::load_from_memory(png_bytes)
             .map_err(|error| format!("Failed to load '{}': {error}", label))?
@@ -1663,6 +1702,11 @@ fn patch_decal_on_skin(
                     mip.disk_size
                 ));
             }
+            if mip.inline_data {
+                package.logical_data[mip.offset_field..mip.offset_field + encoded.len()].copy_from_slice(&encoded);
+                package.mark_modified_range(mip.offset_field, mip.offset_field + encoded.len())?;
+            } else {
+                let tfc_path = tfc_path.as_ref().ok_or("Missing external texture cache")?;
             let block_count = mip.disk_size.div_ceil(131_072);
             let available_compressed = mip
                 .memory_size
@@ -1702,6 +1746,7 @@ fn patch_decal_on_skin(
                     package
                         .mark_modified_range(mip.memory_size_field, mip.memory_size_field + 4)?;
                 }
+            }
             }
             patched_mips += 1;
             if skin_specific && effective_key.contains("diffuse") {
@@ -1788,10 +1833,7 @@ fn patch_decal_on_skin(
             }
             for blank in cleanup_textures {
                 progress(0.82, &t("patch-decal-on-skin-patching-blankskin"));
-                let tfc_name = blank.tfc_name.as_ref().ok_or_else(|| {
-                    format!("BlankSkin export '{}' has no TFC name", blank.export_name)
-                })?;
-                let tfc_path = crate::patcher::game_path::resolve(&game_dir, format!("{tfc_name}.tfc"));
+                let tfc_path = blank.tfc_name.as_ref().map(|name| crate::patcher::game_path::resolve(game_dir, format!("{name}.tfc")));
                 for mip_index in diffuse_patched_mips.iter().copied() {
                     let Some(mip) = blank.mips.get(mip_index) else {
                         continue;
@@ -1811,6 +1853,12 @@ fn patch_decal_on_skin(
                             block.copy_from_slice(&BLACK_DXT5_BLOCK);
                         }
                     }
+                    if mip.inline_data {
+                        package.logical_data[mip.offset_field..mip.offset_field + black.len()].copy_from_slice(&black);
+                        package.mark_modified_range(mip.offset_field, mip.offset_field + black.len())?;
+                        continue;
+                    }
+                    let tfc_path = tfc_path.as_ref().ok_or("BlankSkin has no external texture cache")?;
                     if force_append {
                         let chunk = build_tfc_chunk(&black, None)?;
                         let new_offset = append_tfc_chunk(&tfc_path, backup_dir, &chunk)?;
@@ -2102,6 +2150,11 @@ impl DecalPatcherState {
             skin_dropdown_filter: String::new(),
             local_tx,
             local_rx,
+            web_preview_urls: HashMap::new(),
+            web_targets: HashMap::new(),
+            web_targets_signature: 0,
+            pending_refreshes: Vec::new(),
+            refresh_checked_at: None,
         };
 
         state
@@ -2155,6 +2208,7 @@ impl DecalPatcherState {
     pub fn set_catalogs(&mut self, skins: Value, bodies: Value) -> Result<(), String> {
         self.skins_catalog = Some(skins);
         self.bodies_catalog = Some(bodies);
+        self.web_targets.clear();
         self.load_car_skins();
         if let Some(error) = self.catalog_error.clone() {
             return Err(error);
@@ -2472,8 +2526,8 @@ impl DecalPatcherState {
             .map(str::to_string)
     }
 
-    fn load_bodies_catalog(&self) -> Option<Value> {
-        self.bodies_catalog.clone()
+    fn load_bodies_catalog(&self) -> Option<&Value> {
+        self.bodies_catalog.as_ref()
     }
 
     fn validate_key_file(&self) -> Result<(), String> {
@@ -2535,9 +2589,11 @@ impl DecalPatcherState {
         tx: &Sender<AppMsg>,
         ctx: &egui::Context,
     ) -> Result<(), String> {
-        if crate::messages::block_item_action_if_game_running(tx) {
-            return Ok(());
+        let live_apply = hebnix_sdk::process::is_rocket_league_running();
+        if live_apply && !super::live_cosmetics::managed() {
+            return Err("Install Live Cosmetics with Rocket League closed before patching decals live".into());
         }
+        if self.processing_target.is_some() { return Err("Wait for the current decal operation to finish".into()); }
         crate::patcher::backup_guard::check_install(cooked_pc, backups_dir)?;
         self.validate_key_file()?;
 
@@ -2547,7 +2603,7 @@ impl DecalPatcherState {
 
         let skin_info = self.find_skin(car_key, skin_id)?;
         let active_key = format!("{car_key}|{skin_id}");
-        let legacy_package = skin_info.shared_package
+        let legacy_package = !live_apply && skin_info.shared_package
             && super::decal_variant::legacy_shared_package(
                 &crate::patcher::game_path::resolve(&cooked_pc, &skin_info.upk_path),
                 &backups_dir.join(format!("{}.bak", skin_info.upk_path)),
@@ -2651,6 +2707,24 @@ impl DecalPatcherState {
         let replaced_keys_clone = replaced_keys;
 
         std::thread::spawn(move || {
+            let mut live_revision = None;
+            // Receipt verification hashes/reads large packages. Never run it
+            // on the UI thread when Apply is clicked.
+            if live_apply {
+                let ready = super::live_cosmetics::require_live_decals(&cooked_clone).and_then(|()| {
+                    if shared_package && super::decal_variant::legacy_shared_package(
+                        &crate::patcher::game_path::resolve(&cooked_clone, &selected_skin_upk),
+                        &backups_clone.join(format!("{selected_skin_upk}.bak")))? {
+                        return Err("Restore this legacy shared decal with Rocket League closed before patching it live".into());
+                    }
+                    Ok(())
+                });
+                if let Err(error) = ready {
+                    let _ = local_tx.send(DecalOp::Error(error));
+                    ctx_clone.request_repaint();
+                    return;
+                }
+            }
             let progress_tx = local_tx.clone();
             let snapshot =
                 fs::read(crate::patcher::game_path::resolve(&cooked_clone, &selected_skin_upk)).map_err(|error| error.to_string());
@@ -2708,13 +2782,14 @@ impl DecalPatcherState {
                         crate::speed_patch::apply(&cooked_clone.join(&carrier), None, speed)?;
                     }
                     super::decal_variant::link_product(
-                        &cooked_clone.join(carrier),
+                        &cooked_clone.join(&carrier),
                         &carrier_asset,
                         &crate::patcher::game_path::resolve(&cooked_clone, &selected_skin_upk),
                         &backups_clone.join(format!("{selected_skin_upk}.bak")),
                         target_asset,
                         &base_dir_clone,
                     )?;
+                    live_revision = Some((carrier, carrier_asset));
                     Ok((selected_skin_upk.clone(), fields))
                 })()
             } else {
@@ -2723,6 +2798,18 @@ impl DecalPatcherState {
                     .map_err(Clone::clone)
                     .map(|_| ())
                     .and_then(|()| {
+                        // Loaded textures can still stream the old chunks.
+                        if hebnix_sdk::process::is_rocket_league_running() {
+                            // Repair the UPK without restoring or truncating
+                            // TFCs that the game may still be streaming.
+                            let backup = backups_clone.join(format!("{selected_skin_upk}.bak"));
+                            if backup.is_file() {
+                                super::upk_history::install_linked(&cooked_clone,
+                                    &crate::patcher::game_path::resolve(&cooked_clone, &selected_skin_upk),
+                                    &fs::read(backup).map_err(|e| e.to_string())?, "Live decal clean baseline")?;
+                            }
+                            return Ok(());
+                        }
                         restore_package_texture_regions(
                             &selected_skin_upk,
                             &cooked_clone,
@@ -2799,12 +2886,35 @@ impl DecalPatcherState {
                             Err(error) => tracing::warn!("[Speed] {target_upk}: {error}"),
                         }
                     }
+                    let refresh = (|| {
+                        if !super::live_cosmetics::managed() { return Ok(None); }
+                        let path = crate::patcher::game_path::resolve(&cooked_clone, &target_upk);
+                        let package = super::upk_package::UpkPackage::load(&path)?;
+                        let original = selected_skin_asset.clone().or_else(|| {
+                            let mut assets = package.exports.iter().filter(|e|
+                                super::upk_package::strip(&package.class_of(e)) == "ProductAsset_Skin_TA");
+                            let first = assets.next()?;
+                            assets.next().is_none().then(|| package.asset_path(first.table_index as i32 + 1))
+                        }).ok_or("Cannot uniquely identify the decal asset for live refresh")?;
+                        let (source, source_asset) = match live_revision {
+                            Some((file, asset)) => (cooked_clone.join(file), asset),
+                            None => (path, original.clone()),
+                        };
+                        let revision = publish_live_decal_revision(&cooked_clone, &base_dir_clone, &source, &source_asset)?;
+                        super::live_cosmetics::refresh_decal(&cooked_clone, &original, &revision, &skin_id_clone)?;
+                        Ok(Some(revision))
+                    })();
                     let _ = local_tx.send(DecalOp::Applied {
                         name: decal_name_clone,
                         active_key: format!("{}|{}", car_key_clone, skin_id_clone),
                         target_upk,
                         replaced_keys: replaced_keys_clone,
                     });
+                    match refresh {
+                        Err(error) => { let _ = local_tx.send(DecalOp::RefreshFailed(error)); }
+                        Ok(Some(revision)) if hebnix_sdk::process::is_rocket_league_running() => { let _ = local_tx.send(DecalOp::RefreshQueued(revision)); }
+                        _ => {}
+                    }
                 }
                 Err(e) => {
                     let _ = local_tx.send(DecalOp::Error(e));
@@ -2816,17 +2926,59 @@ impl DecalPatcherState {
         Ok(())
     }
 
+    fn restore_live_targets(&mut self, targets: Vec<(String, String, SkinInfo)>, cooked: &Path, backups: &Path, ctx: &egui::Context) -> Result<(), String> {
+        if self.processing_target.is_some() { return Err("Wait for the current decal operation to finish".into()); }
+        if targets.is_empty() { return Err("No active decals to restore".into()); }
+        self.processing_target = Some("Restoring live decals".into());
+        self.progress_label = "Restoring original decal materials…".into();
+        let cooked = cooked.to_path_buf(); let backups = backups.to_path_buf(); let base = self.base_dir.clone();
+        let tx = self.local_tx.clone(); let ctx = ctx.clone();
+        std::thread::spawn(move || {
+            let mut restored = Vec::new();
+            let result = (|| {
+                super::live_cosmetics::require_live_decals(&cooked)?;
+                super::backup_guard::check_install(&cooked, &backups)?;
+                for (key, name, skin) in targets {
+                    let backup = backups.join(format!("{}.bak", skin.upk_path));
+                    let clean = UpkPackage::load(&backup)?;
+                    let original = skin.asset_path.clone().or_else(|| {
+                        let mut assets = clean.exports.iter().filter(|e| super::upk_package::strip(&clean.class_of(e)) == "ProductAsset_Skin_TA");
+                        let first = assets.next()?;
+                        assets.next().is_none().then(|| clean.asset_path(first.table_index as i32 + 1))
+                    }).ok_or("Cannot identify the original decal asset")?;
+                    if !super::live_cosmetics::has_live_decal(&original) {
+                        return Err(format!("{name} was patched by an older method. Close Rocket League once to restore its shared texture data"));
+                    }
+                    // The original UObject may already contain custom materials.
+                    // Deliver clean backup data under an unused slot identity.
+                    let revision = restore_live_decal_files(&cooked, &backup, &base, &skin, &original)?;
+                    super::live_cosmetics::refresh_decal(&cooked, &original, &revision, &skin.id)?;
+                    restored.push((key, name));
+                }
+                Ok::<_, String>(())
+            })();
+            // Publish UI changes only after this worker has finished, including
+            // partial success if a later legacy target cannot be restored live.
+            for (active_key, name) in restored { let _ = tx.send(DecalOp::Restored { active_key, name }); }
+            if let Err(error) = result { let _ = tx.send(DecalOp::Error(error)); }
+            ctx.request_repaint();
+        });
+        Ok(())
+    }
+
     pub fn restore_decal_from_skin(
         &mut self,
         car_key: &str,
         skin_id: &str,
         cooked_pc: &Path,
         backups_dir: &Path,
-        tx: &Sender<AppMsg>,
+        _tx: &Sender<AppMsg>,
         ctx: &egui::Context,
     ) -> Result<(), String> {
-        if crate::messages::block_item_action_if_game_running(tx) {
-            return Ok(());
+        if hebnix_sdk::process::is_rocket_league_running() {
+            let key = format!("{car_key}|{skin_id}");
+            let name = self.active_decals.get(&key).cloned().ok_or("No decal applied to this skin")?;
+            return self.restore_live_targets(vec![(key, name, self.find_skin(car_key, skin_id)?)], cooked_pc, backups_dir, ctx);
         }
         if let Err(error) = crate::patcher::backup_guard::check_install(cooked_pc, backups_dir) {
             self.active_decals.clear();
@@ -2917,11 +3069,15 @@ impl DecalPatcherState {
         &mut self,
         cooked_pc: &Path,
         backups_dir: &Path,
-        tx: &Sender<AppMsg>,
+        _tx: &Sender<AppMsg>,
         ctx: &egui::Context,
     ) -> Result<(), String> {
-        if crate::messages::block_item_action_if_game_running(tx) {
-            return Ok(());
+        if hebnix_sdk::process::is_rocket_league_running() {
+            let targets = self.active_decals.iter().map(|(key, name)| {
+                let (car, skin) = key.split_once('|').ok_or("Invalid active decal target")?;
+                Ok((key.clone(), name.clone(), self.find_skin(car, skin)?))
+            }).collect::<Result<Vec<_>, String>>()?;
+            return self.restore_live_targets(targets, cooked_pc, backups_dir, ctx);
         }
         if let Err(error) = crate::patcher::backup_guard::check_install(cooked_pc, backups_dir) {
             self.active_decals.clear();
@@ -3132,6 +3288,13 @@ impl DecalPatcherState {
         let mut active_changed = false;
         while let Ok(op) = self.local_rx.try_recv() {
             match op {
+                DecalOp::RefreshQueued(revision) => {
+                    self.pending_refreshes.push((revision, std::time::Instant::now()));
+                    let _ = tx.send(AppMsg::Log("[Decals] Live refresh queued for the matching local car and garage preview".into()));
+                }
+                DecalOp::RefreshFailed(error) => {
+                    let _ = tx.send(AppMsg::Log(format!("[Decals] Disk patch applied, but live refresh failed: {error}")));
+                }
                 DecalOp::Applied {
                     name,
                     active_key,
@@ -3157,6 +3320,23 @@ impl DecalPatcherState {
                     self.progress = None;
                     self.progress_label.clear();
                     self.active_decals.remove(&active_key);
+                    if let Some((car, skin)) = active_key.split_once('|') {
+                        if let Ok(skin) = self.find_skin(car, skin) {
+                            let cooked = Path::new(&config.settings.rl_path).join("TAGame/CookedPCConsole");
+                            // Catalogs normally include the asset path. Older
+                            // single-product catalogs can derive it from disk.
+                            let asset = skin.asset_path.or_else(|| {
+                                let p = super::upk_package::UpkPackage::load(&crate::patcher::game_path::resolve(&cooked, &skin.upk_path)).ok()?;
+                                let e = p.exports.iter().find(|e| super::upk_package::strip(&p.class_of(e)) == "ProductAsset_Skin_TA")?;
+                                Some(p.asset_path(e.table_index as i32 + 1))
+                            });
+                            if let Some(asset) = asset {
+                                if let Err(error) = super::live_cosmetics::forget_decal(&cooked, Some(&asset)) {
+                                    let _ = tx.send(AppMsg::Log(format!("[Decals] Could not clear live refresh: {error}")));
+                                }
+                            }
+                        }
+                    }
                     active_changed = true;
                     let _ = tx.send(AppMsg::Log(format!(
                         "[Decals] Restored '{}' successfully!",
@@ -3168,6 +3348,10 @@ impl DecalPatcherState {
                     self.progress = None;
                     self.progress_label.clear();
                     self.active_decals.clear();
+                    let cooked = Path::new(&config.settings.rl_path).join("TAGame/CookedPCConsole");
+                    if let Err(error) = super::live_cosmetics::forget_decal(&cooked, None) {
+                        let _ = tx.send(AppMsg::Log(format!("[Decals] Could not clear live refresh: {error}")));
+                    }
                     active_changed = true;
                     let _ = tx.send(AppMsg::Log(format!("[Decals] Restored {} file(s)", count)));
                 }
@@ -3183,10 +3367,35 @@ impl DecalPatcherState {
                 }
             }
         }
+        self.poll_refresh_confirmation(tx);
         if active_changed {
             config.patcher.active_decals = self.active_decals.clone();
             let _ = config.save(&self.base_dir);
         }
+    }
+
+    fn poll_refresh_confirmation(&mut self, tx: &Sender<AppMsg>) {
+        if self.pending_refreshes.is_empty() || self.refresh_checked_at.is_some_and(|at| at.elapsed().as_millis() < 1000) { return; }
+        self.refresh_checked_at = Some(std::time::Instant::now());
+        let log = (|| {
+            let path = dirs::document_dir()?.join("My Games/Rocket League/TAGame/Logs/Launch.log");
+            let mut file = fs::File::open(path).ok()?;
+            let size = file.metadata().ok()?.len();
+            file.seek(SeekFrom::Start(size.saturating_sub(65_536))).ok()?;
+            let mut bytes = Vec::new(); file.read_to_end(&mut bytes).ok()?;
+            Some(String::from_utf8_lossy(&bytes).into_owned())
+        })().unwrap_or_default();
+        let observed = log.lines().rev().find_map(|line| line.split_once("HEBNIX_DECAL_SEEN: ").map(|(_, path)| path.trim()))
+            .unwrap_or("no preview mesh reported");
+        self.pending_refreshes.retain(|(revision, queued)| {
+            if decal_refresh_acknowledged(&log, revision) {
+                let _ = tx.send(AppMsg::Log(format!("[Decals] Live refresh confirmed by Rocket League: {revision}")));
+                false
+            } else if queued.elapsed().as_secs() >= 12 {
+                let _ = tx.send(AppMsg::Log(format!("[Decals] Live refresh unconfirmed: Rocket League has not reported applying {revision}. Last observed asset: {observed}. The disk patch is still applied.")));
+                false
+            } else { true }
+        });
     }
 
     /// One row per patched target, independent of the library's filter and page.
@@ -3199,9 +3408,41 @@ impl DecalPatcherState {
             model
         } else { Value::Null };
         let key_ok = self.validate_key_file();
+        // Preview bytes are immutable Arcs; encode once per import rather than
+        // rebuilding multi-megabyte data URLs on every UI frame.
+        let active_names: HashSet<_> = self.active_decals.values().map(String::as_str).collect();
+        self.web_preview_urls.retain(|name, _| visible.contains(name) || active_names.contains(name.as_str()));
+        for decal in &self.decals {
+            if !visible.contains(&decal.name) && !self.active_decals.values().any(|name| name == &decal.name) { continue; }
+            if let Some(bytes) = &decal.preview_image {
+                if self.web_preview_urls.get(&decal.name).is_some_and(|(cached, _)| Arc::ptr_eq(cached, bytes)) { continue; }
+                if let Some(url) = crate::ui::browser::image_url(bytes) { self.web_preview_urls.insert(decal.name.clone(), (bytes.clone(), url)); }
+            } else { self.web_preview_urls.remove(&decal.name); }
+        }
+        let patched_packages: HashSet<_> = self.active_decals.keys().filter_map(|key| {
+            let (car, skin) = key.split_once('|')?; self.find_skin(car, skin).ok().map(|skin| skin.upk_path.to_ascii_lowercase())
+        }).collect();
+        use std::hash::{Hash, Hasher};
+        let mut signature = std::collections::hash_map::DefaultHasher::new();
+        config.patcher.decal_only_owned.hash(&mut signature);
+        if config.patcher.decal_only_owned {
+            let mut ids: Vec<_> = owned.iter().collect(); ids.sort_unstable(); ids.hash(&mut signature);
+        }
+        let mut active_keys: Vec<_> = self.active_decals.keys().collect(); active_keys.sort_unstable(); active_keys.hash(&mut signature);
+        let signature = signature.finish();
+        if self.web_targets_signature != signature { self.web_targets.clear(); self.web_targets_signature = signature; }
+        let bodies_needed: HashSet<_> = self.decals.iter().filter(|d| visible.contains(&d.name))
+            .filter_map(|d| self.car_key_for_body_id(d.body_id).or_else(|| self.body_by_decal.get(&d.name).cloned())).collect();
+        for body in bodies_needed {
+            if self.web_targets.contains_key(&body) { continue; }
+            let targets = self.visible_decal_targets_for_body(&body, owned, config.patcher.decal_only_owned).into_iter().map(|(car, skin)| {
+                let patched = patched_packages.contains(&skin.upk_path.to_ascii_lowercase());
+                (format!("{car}|{}", skin.id), skin.name, patched)
+            }).collect();
+            self.web_targets.insert(body, targets);
+        }
         let active = self.active_decals.iter().map(|(key, name)| {
-            let image = self.decals.iter().find(|decal| &decal.name == name)
-                .and_then(|decal| decal.preview_image.as_deref()).and_then(crate::ui::browser::image_url);
+            let image = self.web_preview_urls.get(name).map(|(_, url)| url);
             json!({"id": key, "name": name, "target": self.target_display_name(key), "image": image})
         }).collect::<Vec<_>>();
         let mut active = active;
@@ -3210,16 +3451,12 @@ impl DecalPatcherState {
             let visible = visible.contains(&decal.name);
             let body = self.car_key_for_body_id(decal.body_id).or_else(|| self.body_by_decal.get(&decal.name).cloned());
             let targets = if visible {
-                body.as_ref().map(|body| self.visible_decal_targets_for_body(body, owned, config.patcher.decal_only_owned)
-                    .into_iter().map(|(car, skin)| {
-                        let patched = self.target_is_patched(&car, &skin);
-                        (format!("{car}|{}", skin.id), skin.name, patched)
-                    }).collect::<Vec<_>>()).unwrap_or_default()
+                body.as_ref().and_then(|body| self.web_targets.get(body)).cloned().unwrap_or_default()
             } else { Vec::new() };
             let patched = self.active_decals.values().any(|name| name == &decal.name);
             json!({
                 "id": decal.name, "name": decal.name, "body": body, "subtitle": self.lookup_body_name(decal.body_id),
-                "images": if visible { decal.preview_image.as_deref().and_then(crate::ui::browser::image_url).into_iter().collect::<Vec<_>>() } else { Vec::new() },
+                "images": if visible { self.web_preview_urls.get(&decal.name).map(|(_, url)| url).into_iter().collect::<Vec<_>>() } else { Vec::new() },
                 "targets": targets, "target": self.target_by_decal.get(&decal.name), "active": patched, "delete": !patched,
                 "chassis": decal.fields.keys().any(|key| key.to_ascii_lowercase().starts_with("chassis.")),
                 "speed": self.speed_by_decal.get(&decal.name).copied().unwrap_or(1.0),
@@ -3325,7 +3562,7 @@ impl DecalPatcherState {
                         let Some((car, skin)) = target.and_then(|target| target.split_once('|')) else { return };
                         let Some(body) = body.or_else(|| self.body_by_decal.get(id).cloned()) else { return };
                         if !self.visible_decal_targets_for_body(&body, owned, config.patcher.decal_only_owned).iter()
-                            .any(|(owner, row)| owner == car && row.id == skin && !self.target_is_patched(owner, row)) { return; }
+                            .any(|(owner, row)| owner == car && row.id == skin) { return; }
                         if key == "target" {
                             self.target_by_decal.insert(id.into(), format!("{car}|{skin}"));
                             Ok(())
@@ -3823,7 +4060,7 @@ impl DecalPatcherState {
                                                                     .target_is_patched(
                                                                         car_key, skin,
                                                                     );
-                                                                ui.add_enabled_ui(!patched, |ui| {
+                                                                ui.scope(|ui| {
                                                                     let label = if patched {
                                                                         format!(
                                                                             "{} (patched)",
@@ -3863,9 +4100,7 @@ impl DecalPatcherState {
                                                     .and_then(|(car_key, skin_id)| {
                                                         target_options.iter().find(|(owner, skin)| owner == car_key && skin.id == skin_id)
                                                     })
-                                                    .is_some_and(|(car_key, skin)| {
-                                                        !self.target_is_patched(car_key, skin)
-                                                    });
+                                                    .is_some();
                                                 let can_apply = target_available && !busy && key_ok;
                                                 if config.speed_patch.items_page {
                                                     let speed = self
@@ -5077,6 +5312,36 @@ mod decal_import_tests {
 mod shared_variant_catalog_tests {
     use super::*;
     #[test]
+    fn live_decal_picker_reuses_targets_and_invalidates_owned_and_patch_status() {
+        let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join(format!("../../target/decal-picker-cache-{:016x}", rand::random::<u64>()));
+        let mut config = Config::default(); config.patcher.decal_only_owned = true;
+        let mut state = DecalPatcherState::new(&root, &config); state.source = PatchSource::Custom;
+        state.bodies_catalog = Some(serde_json::json!({"bodies": [{"id":23,"name":"Octane"}]}));
+        state.car_skins = vec![CarSkinInfo { car_key: "OCTANE".into(), car_name: "Octane".into(), skins: (1..=2).map(|id| SkinInfo {
+            id: id.to_string(), name: format!("Decal {id}"), upk_path: format!("skin_{id}_SF.upk"), asset_path: Some(format!("skin_{id}.Decal")), shared_package: false,
+        }).collect() }];
+        state.decals.push(DecalItem { name:"Pack".into(), json_path:root.join("Pack.json"), body_id:23, fields:HashMap::new(),
+            preview_image:Some(Arc::from(&b"\x89PNG\r\n\x1a\nart"[..])) });
+        let ctx = egui::Context::default(); let (tx, _) = crossbeam_channel::unbounded();
+        let visible = vec!["Pack".into()]; let mut owned = HashSet::from([1]);
+        let first = state.web_snapshot(&mut config, &tx, &owned, &visible, &ctx);
+        assert_eq!(first["rows"][0]["targets"].as_array().unwrap().len(), 1);
+        let targets = state.web_targets["OCTANE"].as_ptr();
+        let image = state.web_preview_urls["Pack"].1.as_ptr();
+        state.web_snapshot(&mut config, &tx, &owned, &visible, &ctx);
+        assert_eq!(targets, state.web_targets["OCTANE"].as_ptr());
+        assert_eq!(image, state.web_preview_urls["Pack"].1.as_ptr());
+        owned.insert(2);
+        let second = state.web_snapshot(&mut config, &tx, &owned, &visible, &ctx);
+        assert_eq!(second["rows"][0]["targets"].as_array().unwrap().len(), 2);
+        state.active_decals.insert("OCTANE|1".into(), "Pack".into());
+        let patched = state.web_snapshot(&mut config, &tx, &owned, &visible, &ctx);
+        assert!(patched["rows"][0]["targets"].as_array().unwrap().iter().any(|row| row[0] == "OCTANE|1" && row[2] == true));
+        state.active_decals.clear();
+        state.web_snapshot(&mut config, &tx, &owned, &[], &ctx);
+        assert!(state.web_preview_urls.is_empty(), "offscreen previews must not accumulate in the URL cache");
+    }
+    #[test]
     fn custom_patch_picker_keeps_all_rank_products_and_independent_status() {
         let base =
             std::env::temp_dir().join(format!("hebnix-variant-catalog-{}", rand::random::<u64>()));
@@ -5191,6 +5456,7 @@ mod shared_variant_texture_tests {
                 .open(out.join(&filename))
                 .unwrap();
             for mip in &texture.mips {
+                if mip.inline_data { continue; }
                 let mut bytes = vec![0; mip.disk_size];
                 source.seek(SeekFrom::Start(mip.tfc_offset as u64)).unwrap();
                 source.read_exact(&mut bytes).unwrap();

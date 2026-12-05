@@ -1,15 +1,38 @@
 //! Account/session-bound native inbox. Delivery acknowledgement is independent of saving.
 use super::{Cleaner, store};
 use serde_json::{Value, json};
-use std::{collections::{BTreeMap, BTreeSet}, fs, path::{Path, PathBuf}, sync::Mutex,
+use std::{collections::{BTreeMap, BTreeSet}, fs, path::{Path, PathBuf}, sync::{Mutex, atomic::{AtomicBool, Ordering}},
     time::{Duration, Instant, SystemTime}};
 
 const MAGIC: &str = "HBXI2";
+#[path = "live_removal.rs"]
+mod removal;
+pub(super) fn cancel_removal(base: &Path) -> Result<(), String> { removal::cancel(base) }
 const MAX_FRAME: usize = 8192;
 // The game-thread poll pauses during loading and synchronization. Keep the
 // PID/session/account checks, but tolerate brief stalls in its half-second poll.
 const HEARTBEAT_TIMEOUT: Duration = Duration::from_secs(15);
 static STATE: Mutex<Option<Session>> = Mutex::new(None);
+static ENABLED: AtomicBool = AtomicBool::new(false);
+
+/// The app supplies its current setting, including unsaved UI changes. Startup
+/// restoration uses the native reward inbox only while Live Cosmetics is on.
+pub(crate) fn set_enabled(enabled: bool) {
+    if ENABLED.swap(enabled, Ordering::AcqRel) && !enabled {
+        if let Ok(mut state) = STATE.lock() {
+            if let Some(session) = state.as_ref() {
+                if let Err(error) = cancel_retention(&session.base) { tracing::warn!("{error}"); }
+                if let Err(error) = cancel_removal(&session.base) { tracing::warn!("{error}"); }
+                match fs::remove_file(folder(&session.base).join("command.ini")) {
+                    Ok(()) => {},
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => {},
+                    Err(error) => tracing::warn!("Cannot cancel disabled inventory delivery: {error}"),
+                }
+            }
+            *state = None;
+        }
+    }
+}
 
 #[derive(Clone, serde::Serialize)]
 pub struct Status {
@@ -31,6 +54,35 @@ struct Session {
 
 pub fn folder(base: &Path) -> PathBuf { base.join("state/live-cosmetics/inventory") }
 
+fn cancel_retention(base: &Path) -> Result<(), String> {
+    match fs::remove_file(folder(base).join("retained.ini")) {
+        Ok(()) => Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(format!("Cannot release retained inventory: {e}")),
+    }
+}
+
+/// Only acknowledged instances from the current account may survive a refresh.
+fn publish_retained(base: &Path, session: &Session, registry: &store::ItemStore) -> Result<(), String> {
+    // The suffix changes while inventory sync is running. Retention must
+    // survive that refresh; delivery acknowledgements still use the full token.
+    let game_session = session.token.split_once('#').map_or(session.token.as_str(), |(game, _)| game);
+    let mut frame = format!("HBXR1\n{game_session}\n{}\n", session.scope);
+    for (id, item) in &registry.active {
+        if item.scope == session.scope && !registry.tombstones.contains(id)
+            && !(registry.pending_clear && registry.pending_instances.as_ref().is_none_or(|selected| selected.contains(id)))
+            && item.product["DeliveryPending"] != true && item.product.get("DeliveryError").is_none() {
+            frame.push_str(&id.to_ascii_uppercase()); frame.push('\n');
+        }
+    }
+    let path = folder(base).join("retained.ini");
+    if fs::read(&path).ok().as_deref() == Some(frame.as_bytes()) { return Ok(()); }
+    let staged = folder(base).join(format!("retained-{:032x}.pending", rand::random::<u128>()));
+    let result = fs::write(&staged, frame).map_err(|e| e.to_string()).and_then(|_| store::replace(&staged, &path));
+    let _ = fs::remove_file(staged);
+    result
+}
+
 /// Stop replay before waiting for the game to close for save cleanup.
 /// An already consumed command is handled by the subsequent closed-game scrub.
 pub(super) fn cancel_queued(base: &Path) -> Result<(), String> {
@@ -42,9 +94,17 @@ pub(super) fn cancel_queued(base: &Path) -> Result<(), String> {
         Err(error) => return Err(format!("Cannot cancel inventory command {}: {error}", command.display())),
     }
     if let Some(session) = state.as_mut().filter(|session| session.base == base) {
-        session.pending = None;
+        let refreshed = store::load(base).and_then(|registry| publish_retained(base, session, &registry));
+        if let Err(error) = refreshed { cancel_retention(base)?; return Err(error); }
+        if let Some(pending) = session.pending.take() {
+            // A consumed reward can finish while removal waits for the native
+            // task. Keep its ACK correlation, especially for an unselected item.
+            if !pending.probe { session.late.insert(pending.request, pending.instance); }
+        }
         session.error = None;
         session.status = Status::unavailable("Finish or cancel the pending item removal first");
+    } else {
+        cancel_retention(base)?;
     }
     Ok(())
 }
@@ -171,6 +231,9 @@ impl Cleaner {
     }
     /// Called from the app heartbeat, including when the Items page is hidden.
     pub fn native_inventory_status(&self) -> Status {
+        if !ENABLED.load(Ordering::Acquire) {
+            return Status::unavailable("Enable Live Cosmetics to restore local inventory items");
+        }
         let Some(base) = self.bases.first() else { return Status::unavailable("No inventory store configured"); };
         if let Ok(state) = STATE.lock() {
             if let Some(session) = state.as_ref().filter(|s| s.base == *base && s.checked.elapsed() < Duration::from_millis(250)) {
@@ -225,11 +288,14 @@ impl Cleaner {
             session.delivered.clear(); session.failed.clear(); session.late.clear(); session.pending = None; session.error = None; session.probed = false;
         }
         if session.connected.elapsed() < Duration::from_secs(2) { return Err("Waiting for inventory synchronization to settle".into()); }
+        if let Some(message) = self.poll_live_removal(base, session)? { return Err(message); }
         let mut locked = self.acquire()?;
         if locked.stores.iter().any(|(_, store)| store.pending_clear || store.clear_committed) {
+            cancel_retention(base)?;
             return Err("Finish or cancel the pending item removal first".into());
         }
         let (registry_path, registry) = locked.stores.first_mut().ok_or("No primary inventory store")?;
+        publish_retained(base, session, registry)?;
         let probe_product = json!({"InstanceID": "00000000000000000000000000000000", "ProductID": 0,
             "SeriesID": 0, "Attributes": [], "AddedTimestamp": 0, "UpdatedTimestamp": 0, "TradeHold": 0});
         if let Ok(frame) = read_frame(&directory.join("ack.ini")) {
@@ -302,6 +368,33 @@ impl Cleaner {
 mod delivery_tests {
     use super::*;
     #[test]
+    fn retained_snapshot_excludes_pending_removed_failed_and_other_accounts() {
+        let base = std::env::temp_dir().join(format!("hebnix-retention-{:032x}", rand::random::<u128>()));
+        fs::create_dir_all(folder(&base)).unwrap();
+        let mut session = Session { base: base.clone(), pid: 1, observed: SystemTime::now(), token: "session#epoch".into(),
+            scope: "Steam|123|0".into(), delivered: BTreeSet::new(), failed: BTreeSet::new(), late: BTreeMap::new(),
+            pending: None, error: None, probed: true, checked: Instant::now(), connected: Instant::now(), status: Status::unavailable("test") };
+        let mut registry = store::ItemStore::default();
+        for n in 1..=5 {
+            registry.active.insert(format!("{n:032x}"), store::SyntheticItem {
+                provenance: "Hebnix.local.synthetic".into(), created_at: 0,
+                scope: if n == 5 { "Steam|999|0" } else { "Steam|123|0" }.into(),
+                product: if n == 2 { json!({"DeliveryPending": true}) } else if n == 3 { json!({"DeliveryError": "failed"}) } else { json!({"DeliveryPending": false}) },
+            });
+        }
+        registry.tombstones.insert(format!("{:032x}", 4));
+        publish_retained(&base, &session, &registry).unwrap();
+        let snapshot = folder(&base).join("retained.ini");
+        assert_eq!(fs::read_to_string(&snapshot).unwrap(), format!("HBXR1\nsession\nSteam|123|0\n{:032X}\n", 1));
+        let stamp = fs::metadata(&snapshot).unwrap().modified().unwrap();
+        session.token = "session#another-sync".into();
+        publish_retained(&base, &session, &registry).unwrap();
+        assert_eq!(fs::metadata(&snapshot).unwrap().modified().unwrap(), stamp);
+        cancel_retention(&base).unwrap();
+        assert!(!snapshot.exists());
+        fs::remove_dir_all(base).unwrap();
+    }
+    #[test]
     fn failed_reward_releases_queue_without_marking_item_delivered() {
         let directory = std::env::temp_dir().join(format!("hebnix-delivery-{:032x}", rand::random::<u128>()));
         let path = directory.join("synthetic_items.json");
@@ -328,6 +421,15 @@ mod delivery_tests {
     }
     #[test]
     fn two_rewards_drain_without_waiting_for_a_save_checkpoint() {
+        drain_rewards(true);
+    }
+
+    #[test]
+    fn startup_replays_previously_delivered_items_and_disable_cancels_replay() {
+        drain_rewards(false);
+    }
+
+    fn drain_rewards(delivery_pending: bool) {
         let directory = std::env::temp_dir().join(format!("hebnix-reward-queue-{:032x}", rand::random::<u128>()));
         let control = folder(&directory);
         std::fs::create_dir_all(&control).unwrap();
@@ -340,7 +442,7 @@ mod delivery_tests {
                 provenance: "Hebnix.local.synthetic".into(), created_at: 1, scope: "Steam|123|0".into(),
                 product: json!({"InstanceID": id, "ProductID": 3036, "SeriesID": 0,
                     "Attributes": [{"Key": "TitleId", "Value": id}], "AddedTimestamp": 1,
-                    "UpdatedTimestamp": 1, "TradeHold": 0, "DeliveryPending": true}),
+                    "UpdatedTimestamp": 1, "TradeHold": 0, "DeliveryPending": delivery_pending}),
             });
         }
         store::atomic_save(&path, &registry).unwrap();
@@ -350,6 +452,11 @@ mod delivery_tests {
             status: Status::unavailable("test") };
         std::fs::write(control.join("heartbeat.ini"), "HBXI2\ntest-session\nSteam|123|0\nREADY\n").unwrap();
         let cleaner = Cleaner::new(&directory);
+        // Authentication/storage synchronization must settle before replay.
+        session.connected = Instant::now();
+        assert!(cleaner.poll_inventory(&directory, &mut session).unwrap_err().contains("synchronization"));
+        assert!(!control.join("command.ini").exists());
+        session.connected = Instant::now() - Duration::from_secs(3);
         cleaner.poll_inventory(&directory, &mut session).unwrap();
         assert_eq!(session.pending.as_ref().unwrap().instance, first);
         for (instance, next) in [(first, Some(second)), (second, None)] {
@@ -360,6 +467,17 @@ mod delivery_tests {
             assert_eq!(session.pending.as_ref().map(|pending| pending.instance.as_str()), next);
         }
         assert_eq!(session.delivered.len(), 2);
+        if !delivery_pending {
+            set_enabled(true);
+            *STATE.lock().unwrap() = Some(session);
+            assert!(control.join("command.ini").exists());
+            set_enabled(false);
+            assert!(!control.join("command.ini").exists());
+            assert!(STATE.lock().unwrap().is_none());
+            let status = cleaner.native_inventory_status();
+            assert!(!status.ready);
+            assert!(status.message.contains("Enable Live Cosmetics"));
+        }
         std::fs::remove_dir_all(directory).unwrap();
     }
 

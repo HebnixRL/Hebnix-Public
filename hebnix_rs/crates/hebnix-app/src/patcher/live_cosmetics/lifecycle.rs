@@ -35,6 +35,25 @@ struct Receipt {
     #[serde(default)]
     attachments: Vec<Attachment>,
 }
+
+/// The shared runtime already implements GetSCT. Only trust its recorded,
+/// byte-for-byte installed function, including the Instant Suite setting gate.
+pub(super) fn owns_instant_bridge(cooked: &Path, package: &UpkPackage) -> Result<bool, String> {
+    let journal = super::super::shared_state::folder(cooked, "live-cosmetics").join("transaction.json");
+    let bytes = match fs::read(journal) {
+        Ok(bytes) => bytes,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(error) => return Err(format!("Could not verify the shared Instant Suite bridge: {error}")),
+    };
+    let receipt: Receipt = serde_json::from_slice(&bytes).map_err(|e| format!("Invalid live bridge receipt: {e}"))?;
+    let path = "GFxShell_TA.GetKeyForAction";
+    let Some(function) = receipt.functions.iter().find(|f| f.path == path) else { return Ok(false); };
+    let Some(index) = package.find_object(path).and_then(|i| i.checked_sub(1)) else { return Ok(false); };
+    let Some(export) = package.exports.get(index as usize) else { return Ok(false); };
+    Ok(package.image.get(export.serial_offset..export.serial_offset + export.serial_size) == Some(function.after.as_slice())
+        && [b"GetSCT".as_slice(), b"mods.instant-suite".as_slice()].iter()
+            .all(|marker| function.after.windows(marker.len()).any(|bytes| bytes == *marker)))
+}
 fn directory() -> PathBuf {
     crate::config::base_dir().join("state/live-cosmetics")
 }
@@ -211,6 +230,9 @@ fn installed_now(cooked: &Path) -> Result<bool, String> {
     let Some(r) = receipt()? else { return Err("no receipt".into()); };
     verify_installed_receipt(cooked, &r)?;
     Ok(true)
+}
+pub(super) fn require_installed(cooked: &Path) -> Result<(), String> {
+    installed_now(cooked).map(|_| ()).map_err(|e| format!("Live decal hook unavailable: {e}. Close Rocket League and reinstall Live Cosmetics, then launch it again."))
 }
 
 fn verify_installed_receipt(cooked: &Path, r: &Receipt) -> Result<(), String> {
@@ -496,7 +518,10 @@ fn reconcile(cooked: &Path, install: bool, owner: u32) -> Result<(), String> {
     let _movie_lock = super::super::title_patcher::UI_PATCH_LOCK.lock().map_err(|e| e.to_string())?;
     let _package_lock = super::super::profile_pictures::PACKAGE_EDIT.lock().map_err(|e| e.to_string())?;
     allowed(owner)?;
-    if install { runtime::verify_dependencies(cooked)?; }
+    if install {
+        runtime::verify_dependencies(cooked)?;
+        super::decal_slots::prepare(cooked)?;
+    }
     // Retire the old literal-scale patch before this function enters the live journal.
     // This is idempotent: an interrupted migration resumes from its existing backup.
     if install && super::super::goal_explosion::current(&cooked.join("Backups")).is_some() {

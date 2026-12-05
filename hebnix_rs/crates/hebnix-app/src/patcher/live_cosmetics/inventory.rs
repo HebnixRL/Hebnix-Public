@@ -33,6 +33,11 @@ fn root(p: &UpkPackage) -> R<Script> {
 }
 fn references(p: &UpkPackage) -> R<Script> { field(p, root(p)?, "Engine.ObjectReferencer.ReferencedObjects") }
 fn slot(p: &UpkPackage, index: i32) -> R<Script> { Ok(element(index, references(p)?)) }
+#[path = "inventory_retention.rs"]
+mod retained;
+#[path = "inventory_removal.rs"]
+mod removal;
+pub(super) use retained::loadout_prefix;
 fn save_data(p: &UpkPackage) -> R<Script> {
     // Match the stock LocalPlayer getter (SaveGameManager.SaveData). SaveData
     // itself is not one of the objects registered in SaveObjectProvider.
@@ -40,6 +45,29 @@ fn save_data(p: &UpkPackage) -> R<Script> {
         Some("LocalPlayer_TA.GetSaveData.ReturnValue"))
 }
 fn products_config(p: &UpkPackage) -> R<Script> { field(p, save_data(p)?, "SaveData_TA.ProductsConfig") }
+pub(super) fn title_attributes(p: &UpkPackage, base: usize) -> R<Script> {
+    // Rocket Swap also permits TitleId during online product duplication.
+    // Without it, native reconciliation can discard the spawned title identity.
+    let attributes = field(p, products_config(p)?, "ProductsConfig_TA.AllowedAttributeNamesForOnlineDuplication")?;
+    let cursor = field(p, dynamic(p, "ProductPaint_TA", slot(p, 2)?)?, "ProductPaint_TA.Label")?;
+    let index = cast(0x44, cast(STRING_TO_FLOAT, cursor.clone()));
+    let mut length = raw(&[0x57, 1]); length.append(&attributes);
+    let mut code = assign(cursor.clone(), text("0"));
+    let start = base + code.mem_size();
+    let in_bounds = native(0x96, &[index.clone(), length.clone()]);
+    let different = native(0xc0, &[cast(0x57, element_script(index.clone(), attributes.clone())), text("TitleId")]);
+    let condition = items::choose(in_bounds.clone(), different, raw(&[0x28]))?;
+    let mut advance = assign(cursor, cast(INT_TO_STRING, native(0x92, &[index.clone(), int(1)])));
+    advance.raw(&[0x06]).raw(&u16::try_from(start).map_err(|_| "Title attribute loop overflow")?.to_le_bytes());
+    code.append(&guard(start, condition, advance)?);
+    let mut append = assign(length.clone(), native(0x92, &[length, int(1)]));
+    append.append(&assign(element_script(index, attributes), cast(0x60, text("TitleId"))));
+    code.append(&guard(base + code.mem_size(), native(0x81, &[in_bounds]), append)?);
+    Ok(code)
+}
+fn element_script(index: Script, array: Script) -> Script {
+    let mut value = raw(&[0x57, 0, 0]); value.append(&index).append(&array); value
+}
 fn retention(p: &UpkPackage, base: usize) -> R<Script> {
     let config = products_config(p)?;
     let rules = field(p, config.clone(), "ProductsConfig_TA.ProhibitedProducts")?;
@@ -112,6 +140,7 @@ pub(super) fn body(p: &UpkPackage, base: usize, directory: &std::path::Path) -> 
         ("SaveData_TA.ProductsConfig", "ObjectProperty"), ("SaveData_TA.StorageSyncManager", "ObjectProperty"),
         ("SaveData_TA.SyncOnlineStorageTask", "ObjectProperty"), ("OnlineStorageSyncManager_TA.bSyncInProgress", "BoolProperty"),
         ("ProductsConfig_TA.ProhibitedProducts", "ArrayProperty"),
+        ("ProductsConfig_TA.AllowedAttributeNamesForOnlineDuplication", "ArrayProperty"),
         ("ProductsConfig_TA.ReplacementProduct.bShowForOwningClient", "BoolProperty"),
         ("ProductsConfig_TA.ReplacementProduct.ProhibitedID", "IntProperty"),
         ("ProductsConfig_TA.ReplacementProduct.Replacement", "StructProperty"),
@@ -154,12 +183,14 @@ pub(super) fn body(p: &UpkPackage, base: usize, directory: &std::path::Path) -> 
         let mut last = raw(&[0x57, 0, 0]); last.append(&native(0x93, &[count, int(1)])).append(&engine_roots);
         create.append(&assign(last, object(p, "Engine.ObjectReferencer", "HbxInventoryReferences")?));
         let mut length = raw(&[0x57, 1]); length.append(&references(p)?);
-        create.append(&assign(length, int(5)));
+        create.append(&assign(length, int(7)));
         create.append(&assign(slot(p, 0)?, object(p, "ProjectX.PsyNetMessage_X", "HbxInventoryMessage")?));
         create.append(&assign(slot(p, 1)?, raw(&[0x2a])));
         create.append(&assign(slot(p, 2)?, object(p, "ProductPaint_TA", "HbxInventoryRetention")?));
         create.append(&assign(slot(p, 3)?, object(p, "ProductPaint_TA", "HbxInventoryEpoch")?));
         create.append(&assign(slot(p, 4)?, sync_task.clone()));
+        create.append(&assign(slot(p, 5)?, object(p, "Engine.ObjectReferencer", "HbxInventoryRetainedProducts")?));
+        create.append(&assign(slot(p, 6)?, object(p, "ProductPaint_TA", "HbxInventoryRetainedFrame")?));
         let epoch = field(p, dynamic(p, "ProductPaint_TA", slot(p, 3)?)?, "ProductPaint_TA.Label")?;
         let timestamp = static_call(p, "Core.Object", call(p, "Core.Object.TimeStamp", &[])?, Some("Core.Object.TimeStamp.ReturnValue"))?;
         create.append(&assign(epoch.clone(), timestamp.clone()));
@@ -178,6 +209,7 @@ pub(super) fn body(p: &UpkPackage, base: usize, directory: &std::path::Path) -> 
             let prefix = native(0xf8, &[native(0xf8, &[native(0xf8, &[text("HBXI2\n"), session]), text("\n")]),
                 native(0xf8, &[scope, text("\n")])]);
             let mut code = save(p, &directory.join("heartbeat.ini"), native(0xf8, &[prefix.clone(), text("READY\n")]))?;
+            code.append(&retained::capture(p, at + code.mem_size(), directory)?);
             let complete = items::choose(nonnull(task.clone()), bool_field(p, task.clone(), "Core.AsyncTask.bComplete")?, raw(&[0x28]))?;
             let delivery_ok = native(0x81, &[nonnull(field(p, task.clone(), "Core.AsyncTask.Error")?)]);
             let real_product = native(0x97, &[cast(0x44, cast(STRING_TO_FLOAT, get(p, "HbxInventoryProduct")?)), int(0)]);
@@ -202,6 +234,9 @@ pub(super) fn body(p: &UpkPackage, base: usize, directory: &std::path::Path) -> 
             code.append(&guard(at + code.mem_size(), acknowledged.clone(), ack)?);
             // Accept the next reward as soon as this native task completes.
             let available = items::choose(nonnull(task), complete, raw(&[0x27]))?;
+            let remove_at = at + code.mem_size();
+            let remove = removal::body(p, remove_at + 3 + available.mem_size(), directory, prefix.clone())?;
+            code.append(&guard(remove_at, available.clone(), remove)?);
             let at = at + code.mem_size();
             let mut receive = Script::new();
             let output = var(p, 0x2b, "GFxShell_TA.GetKeyForAction.ReturnValue")?;
@@ -225,6 +260,7 @@ pub(super) fn body(p: &UpkPackage, base: usize, directory: &std::path::Path) -> 
                     let body = virtual_call(p, "Mid", &[fields, native(0x92, &[native(0xef, &[fallback.clone()]), int(1)]), int(8192)])?;
                     let mut send = set(p, "HbxInventoryProduct", product)?;
                     send.append(&set(p, "HbxInventoryFallback", fallback)?);
+                    send.append(&title_attributes(p, at + send.mem_size())?);
                     let retain = native(0x97, &[cast(0x44, cast(STRING_TO_FLOAT, get(p, "HbxInventoryProduct")?)), int(0)]);
                     let retain_base = at + send.mem_size();
                     let retention = retention(p, retain_base + 3 + retain.mem_size())?;

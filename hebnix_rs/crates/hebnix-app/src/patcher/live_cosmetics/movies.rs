@@ -62,8 +62,7 @@ pub fn rebase_owned(
         let live_movie = descriptor.movie(package)?;
         package.replace_export_payload(index, &current)?;
         let current_movie = descriptor.movie(package)?;
-        let disabled = movie::apply_template(&current_movie, &live_movie, &stock_movie)?.unwrap_or_else(|| current_movie.clone());
-        let enabled = movie::apply_template(&current_movie, &stock_movie, &live_movie)?.unwrap_or(current_movie);
+        let (disabled, enabled) = rebase_movies(file, &current_movie, &stock_movie, &live_movie)?;
         let mut exports = Vec::new();
         for desired in [disabled, enabled] {
             package.replace_export_payload(index, &current)?;
@@ -78,14 +77,71 @@ pub fn rebase_owned(
     result
 }
 
+fn rebase_movies(file: &str, current: &[u8], before: &[u8], after: &[u8]) -> R<(Vec<u8>, Vec<u8>)> {
+    let normal = (|| {
+        let disabled = movie::apply_template(current, after, before)?.unwrap_or_else(|| current.to_vec());
+        let enabled = movie::apply_template(current, before, after)?.unwrap_or_else(|| current.to_vec());
+        Ok((disabled, enabled))
+    })();
+    if normal.is_ok() || file != FILES[0].0 { return normal; }
+    // Older Chat Paste/boost repairs can put the standalone HUD hook back over
+    // the journal's live-gated hook. It is a known third state, not a conflicting
+    // user edit. Match its target ABC exactly before replacing that block; the
+    // movie merger still preserves unrelated tags and rejects changed HUD code.
+    let standalone = include_bytes!("../../../assets/chat-paste/chat_paste_ui.swf");
+    let disabled = movie::apply_template(current, standalone, before)?
+        .unwrap_or_else(|| current.to_vec());
+    let enabled = movie::apply_template(current, standalone, after)?
+        .unwrap_or_else(|| current.to_vec());
+    Ok((disabled, enabled))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     #[test]
-    fn shared_hud_recovery_preserves_an_independent_movie_tag() {
+    #[ignore = "requires HEBNIX_LIVE_MOVIE_COOKED; read-only installed movie recovery"]
+    fn installed_hud_journal_rebases_without_writing_game_files() {
+        let cooked = std::path::PathBuf::from(std::env::var_os("HEBNIX_LIVE_MOVIE_COOKED").unwrap());
+        let journal = crate::patcher::shared_state::folder(&cooked, "live-cosmetics");
+        let receipt: serde_json::Value = serde_json::from_slice(&std::fs::read(journal.join("transaction.json")).unwrap()).unwrap();
+        let attachment = receipt["attachments"].as_array().unwrap().iter().find(|a| a["file"] == FILES[0].0).unwrap();
+        let read = |key: &str| std::fs::read(journal.join(format!("payload-{}.bin", attachment[key].as_str().unwrap()))).unwrap();
+        let mut package = UpkPackage::load(&game_path::resolve(&cooked, FILES[0].0)).unwrap();
+        let slot = package.find_object(FILES[0].1).unwrap() as usize - 1;
+        if let Some(bottom) = title_patcher::ui_layers(&cooked, FILES[0].0, &package, slot).unwrap().last() {
+            package.replace_export_payload(slot, &bottom.original).unwrap();
+        }
+        let (disabled, enabled) = rebase_owned(&mut package, FILES[0].0, &read("before"), &read("after")).unwrap();
+        assert_ne!(disabled, enabled);
+    }
+    #[test]
+    fn standalone_chat_hook_is_a_known_intermediate_recovery_state() {
+        let standalone = include_bytes!("../../../assets/chat-paste/chat_paste_ui.swf");
+        let (after, _) = movie::rewrite(standalone, &abc::live_chat_paste).unwrap().unwrap();
+        // A distinct recorded baseline: this forces recovery through the third
+        // known movie rather than either exact journal endpoint.
+        let (before, _) = movie::rewrite(&after, &|data| {
+            let marker = b"HEBNIX_LIVE_CHAT_PASTE";
+            let Some(at) = data.windows(marker.len()).position(|w| w == marker) else { return Ok(None); };
+            let mut data = data.to_vec(); data[at..at + marker.len()].fill(b'_');
+            Ok(Some((data, 1)))
+        }).unwrap().unwrap();
+        let current = with_independent_tag(standalone);
+        assert!(movie::apply_template(&current, &after, &before).is_err());
+        let (disabled, enabled) = rebase_movies(FILES[0].0, &current, &before, &after).unwrap();
+        assert_eq!(disabled, with_independent_tag(&before));
+        assert_eq!(enabled, with_independent_tag(&after));
+        let (conflict, _) = movie::rewrite(&current, &|data| {
+            let Some(at) = data.windows(8).position(|w| w == b"hbxPaste") else { return Ok(None); };
+            let mut data = data.to_vec(); data[at..at + 8].copy_from_slice(b"ownPaste");
+            Ok(Some((data, 1)))
+        }).unwrap().unwrap();
+        assert!(rebase_movies(FILES[0].0, &conflict, &before, &after).is_err());
+    }
+
+    fn with_independent_tag(after: &[u8]) -> Vec<u8> {
         use std::io::Read;
-        let before = include_bytes!("../../../assets/chat-paste/chat_paste_ui.swf");
-        let (after, _) = movie::rewrite(before, &abc::live_chat_paste).unwrap().unwrap();
         let mut current = after[..8].to_vec();
         if matches!(&after[..3], b"CFX" | b"CWS") {
             flate2::read::ZlibDecoder::new(&after[8..]).read_to_end(&mut current).unwrap();
@@ -108,6 +164,14 @@ mod tests {
             at += size;
         }
         let length = current.len() as u32; current[4..8].copy_from_slice(&length.to_le_bytes());
+        current
+    }
+
+    #[test]
+    fn shared_hud_recovery_preserves_an_independent_movie_tag() {
+        let before = include_bytes!("../../../assets/chat-paste/chat_paste_ui.swf");
+        let (after, _) = movie::rewrite(before, &abc::live_chat_paste).unwrap().unwrap();
+        let current = with_independent_tag(&after);
         let disabled = movie::apply_template(&current, &after, before).unwrap().unwrap();
         assert!(disabled.windows(b"independent-hud-edit".len()).any(|w| w == b"independent-hud-edit"));
         let enabled = movie::apply_template(&disabled, before, &after).unwrap().unwrap();

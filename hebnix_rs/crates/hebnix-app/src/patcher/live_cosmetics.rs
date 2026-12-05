@@ -3,6 +3,7 @@ mod runtime;
 mod lifecycle;
 mod game_mods;
 mod movies;
+mod decal_slots;
 pub(crate) use lifecycle::{start, cleanup_after_exit, reinstall_async, uninstall_async, legacy_claims};
 use serde::{Deserialize, Serialize};
 use std::{fs, path::{Path, PathBuf}, sync::Mutex};
@@ -48,6 +49,11 @@ impl Default for TeamColours {
 #[derive(Clone, Default, Debug, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Settings {
+    /// Original catalog asset -> immutable cooked revision used by the live hook.
+    pub decal_assets: std::collections::BTreeMap<String, String>,
+    /// Runtime PathName -> catalog identity, including the previous live slot.
+    pub decal_aliases: std::collections::BTreeMap<String, String>,
+    pub decal_product_ids: std::collections::BTreeMap<String, String>,
     pub player_name: String,
     pub alignment: Alignment,
     /// Zero means leave the game's original scale untouched.
@@ -96,6 +102,30 @@ impl Settings {
         // UI camber/track-width directions oppose the game's wheel-bone axes.
         // Translate on write so existing installed hooks get the correction live.
         let mut text = format!("\nHbxLive.version=1\nHbxLive.camber={}\nHbxLive.vertical={}\nHbxLive.lateral={}\n", -self.alignment.camber, self.alignment.vertical, -self.alignment.lateral);
+        let mut lookups = std::collections::BTreeMap::new();
+        for (original, revision) in &self.decal_assets {
+            if !valid_decal_path(original) || !valid_decal_path(revision) {
+                return Err("Invalid live decal asset path".into());
+            }
+            for alias in decal_lookup_paths(original) { lookups.insert(alias.to_ascii_uppercase(), revision); }
+            lookups.insert(qualified_decal_path(revision).to_ascii_uppercase(), revision);
+        }
+        for (alias, original) in &self.decal_aliases {
+            if !valid_decal_path(alias) || !valid_decal_path(original) { return Err("Invalid live decal alias".into()); }
+            if let Some((_, revision)) = self.decal_assets.iter().find(|(key, _)| key.eq_ignore_ascii_case(original)) {
+                lookups.insert(alias.to_ascii_uppercase(), revision);
+            }
+        }
+        for (id, original) in &self.decal_product_ids {
+            if id.parse::<u32>().ok().filter(|id| *id > 0).is_none() { return Err("Invalid live decal product ID".into()); }
+            if let Some((_, revision)) = self.decal_assets.iter().find(|(key, _)| key.eq_ignore_ascii_case(original)) {
+                lookups.insert(format!("PRODUCT_{id}"), revision);
+            }
+        }
+        for (alias, revision) in lookups {
+            text.push_str(&format!("HbxLive.decal-asset.{alias}={revision}\n"));
+        }
+        text.push_str(&format!("HbxLive.decal-assets.enabled={}\n", u8::from(!self.decal_assets.is_empty())));
         text.push_str(&format!("HbxLive.player-name={}\n", self.player_name));
         text.push_str(&format!("HbxLive.goal-explosion.enabled={}\nHbxLive.goal-explosion.scale={}\n", u8::from(self.goal_explosion_scale != 0.), self.goal_explosion_scale));
         for (key, paint) in [("primary", &self.primary), ("secondary", &self.secondary), ("heatseeker", &self.heatseeker), ("trim", &self.trim), ("wheels", &self.wheels), ("boost", &self.boost), ("decal", &self.decal), ("antenna", &self.antenna), ("topper", &self.topper), ("trail", &self.trail), ("goal_explosion", &self.goal_explosion), ("banner", &self.banner), ("avatar_border", &self.avatar_border)] {
@@ -149,6 +179,7 @@ fn preferences() -> PathBuf { crate::config::base_dir().join("live-cosmetics.jso
 fn values() -> Settings {
     let mut slot = SETTINGS.lock().unwrap_or_else(|e| e.into_inner());
     let settings = slot.get_or_insert_with(|| fs::read(preferences()).ok().and_then(|b| serde_json::from_slice::<Settings>(&b).ok()).filter(|s| s.validate().is_ok()).unwrap_or_default());
+    for path in settings.decal_assets.values_mut() { *path = qualified_decal_path(path); }
     settings.goal_explosion.rainbow = false;
     settings.boost.rainbow = false;
     settings.trail.rainbow = false;
@@ -208,6 +239,59 @@ fn status(value: impl Into<String>) {
 }
 pub fn unavailable(message: &str) { status(message); }
 pub fn managed() -> bool { lifecycle::managed() }
+fn valid_decal_path(path: &str) -> bool {
+    !path.is_empty() && path.len() <= 240 && path.contains('.')
+        && path.bytes().all(|c| c.is_ascii_alphanumeric() || matches!(c, b'_' | b'.'))
+}
+pub(crate) fn qualified_decal_path(path: &str) -> String {
+    let Some((root, tail)) = path.split_once('.') else { return path.into(); };
+    let slot = root.strip_prefix("hbx_decal").filter(|s| s.len() == 3).and_then(|s| s.parse::<usize>().ok());
+    if slot.is_some_and(|s| (1..=128).contains(&s)) && !tail.starts_with(&format!("{root}.")) {
+        format!("{root}.{path}")
+    } else { path.into() }
+}
+fn decal_lookup_paths(original: &str) -> Vec<String> {
+    let Some((root, _)) = original.split_once('.') else { return vec![original.into()]; };
+    vec![original.into(), format!("{root}.{original}"), format!("{root}_SF.{original}")]
+}
+/// A running game needs the new hook installed before it was launched.
+pub(crate) fn require_live_decals(cooked: &Path) -> Result<(), String> {
+    if !managed() || busy() { return Err("Install Live Cosmetics with Rocket League closed before patching decals live".into()); }
+    lifecycle::require_installed(cooked)?;
+    decal_slots::require(cooked)
+}
+pub(crate) fn reserve_decal_slot(cooked: &Path) -> Result<String, String> { decal_slots::reserve(cooked) }
+/// Publish only after the cooked revision is complete. The existing file poll
+/// delivers this callback to both menu and match PlayerTick hooks.
+pub(crate) fn refresh_decal(cooked: &Path, original: &str, revision: &str, product_id: &str) -> Result<(), String> {
+    if !valid_decal_path(original) || !valid_decal_path(revision) { return Err("Invalid live decal asset path".into()); }
+    let mut settings = values();
+    if product_id.parse::<u32>().ok().is_some_and(|id| id > 0) {
+        settings.decal_product_ids.insert(product_id.into(), original.into());
+    }
+    let previous = settings.decal_assets.iter().find(|(key, _)| key.eq_ignore_ascii_case(original)).map(|(_, value)| qualified_decal_path(value));
+    // Bound alias growth to the previous and current revision of each target.
+    settings.decal_aliases.retain(|_, target| !target.eq_ignore_ascii_case(original));
+    for alias in previous.into_iter().chain([qualified_decal_path(revision)]) {
+        settings.decal_aliases.insert(alias, original.into());
+    }
+    settings.decal_assets.retain(|key, _| !key.eq_ignore_ascii_case(original));
+    settings.decal_assets.insert(original.into(), revision.into());
+    update(cooked, settings)
+}
+pub(crate) fn forget_decal(cooked: &Path, original: Option<&str>) -> Result<(), String> {
+    // Live removal publishes a fresh clean revision. Keep that redirect until
+    // the current process has replaced its already-loaded custom asset.
+    if hebnix_sdk::process::is_rocket_league_running() { return Ok(()); }
+    let mut settings = values();
+    let before = settings.decal_assets.len();
+    settings.decal_assets.retain(|key, _| original.is_some_and(|path| !key.eq_ignore_ascii_case(path)));
+    if settings.decal_assets.len() == before { return Ok(()); }
+    update(cooked, settings)
+}
+pub(crate) fn has_live_decal(original: &str) -> bool {
+    values().decal_assets.keys().any(|key| key.eq_ignore_ascii_case(original))
+}
 pub fn busy() -> bool { lifecycle::busy() }
 const MOD_IDS: &[&str] = &["forfeit", "celebration", "bots-freeplay", "chat-export", "lan-commands", "chat-paste", "instant-suite", "chat-test"];
 fn valid_binding(id: &str, binding: &str) -> bool {
@@ -282,6 +366,10 @@ pub fn set_player_name(game: &Path, name: &str) -> Result<(), String> {
     settings.player_name = name;
     update(&cooked, settings)
 }
+pub(super) fn owns_instant_bridge(cooked: &Path, package: &super::upk_package::UpkPackage) -> Result<bool, String> {
+    lifecycle::owns_instant_bridge(cooked, package)
+}
+
 pub(super) fn local_title_payload(package: &super::upk_package::UpkPackage, original: &[u8]) -> Result<Vec<u8>, String> {
     runtime::local_title_payload(package, original)
 }
@@ -395,4 +483,48 @@ pub fn render_goal_explosion(ui: &mut eframe::egui::Ui, cooked: &Path) {
     }
     ui.label("Default preserves the game's original scale. Changes apply to the next goal explosion.");
     if changed { if let Err(error) = update(cooked, settings) { status(error); } }
+}
+
+#[cfg(test)]
+mod live_decal_tests {
+    use super::*;
+    #[test]
+    fn live_decal_lookup_matches_seekfree_runtime_and_previous_equipped_revision() {
+        let mut settings = Settings::default();
+        let original = "skin_quantize.skin_quantize";
+        let next = "hbx_decal006.hbx_decal006.skin_quantize";
+        settings.decal_assets.insert(original.into(), next.into());
+        settings.decal_product_ids.insert("1684".into(), original.into());
+        settings.decal_aliases.insert("hbx_decal004.hbx_decal004.skin_quantize".into(), original.into());
+        let encoded = settings.encode().unwrap();
+        for key in ["SKIN_QUANTIZE.SKIN_QUANTIZE", "SKIN_QUANTIZE.SKIN_QUANTIZE.SKIN_QUANTIZE", "SKIN_QUANTIZE_SF.SKIN_QUANTIZE.SKIN_QUANTIZE", "HBX_DECAL004.HBX_DECAL004.SKIN_QUANTIZE", "PRODUCT_1684"] {
+            assert!(encoded.contains(&format!("\nHbxLive.decal-asset.{key}={next}\n")), "missing runtime lookup {key}");
+        }
+    }
+    #[test]
+    fn live_decal_runtime_paths_include_file_outer_and_preserve_qualified_paths() {
+        let full = "hbx_decal002.hbx_decal002.Skin_bartees";
+        assert_eq!(qualified_decal_path("hbx_decal002.Skin_bartees"), full);
+        assert_eq!(qualified_decal_path(full), full);
+        assert_eq!(qualified_decal_path("skin_bartees.Skin_bartees"), "skin_bartees.Skin_bartees");
+    }
+    #[test]
+    fn live_decal_settings_encode_paths_and_reject_ini_injection() {
+        let mut settings = Settings::default();
+        settings.decal_assets.insert("Skin_Example.Decal".into(), "hebnix_skin_123_456.Decal".into());
+        let encoded = settings.encode().unwrap();
+        assert!(encoded.contains("\nHbxLive.decal-asset.SKIN_EXAMPLE.DECAL=hebnix_skin_123_456.Decal\n"));
+        assert!(encoded.contains("\nHbxLive.decal-assets.enabled=1\n"));
+        settings.decal_assets.insert("bad\nHbxLive.primary.enabled=1".into(), "x.y".into());
+        assert!(settings.encode().is_err());
+    }
+    #[test]
+    fn live_decal_settings_accept_old_preferences() {
+        let settings: Settings = serde_json::from_str("{}").unwrap();
+        assert!(settings.decal_assets.is_empty());
+        assert!(settings.encode().unwrap().contains("HbxLive.decal-assets.enabled=0\n"));
+        assert!(!valid_decal_path("../other.file"));
+        assert!(!valid_decal_path("a.b=c"));
+        assert!(!valid_decal_path(&format!("{}.asset", "x".repeat(240))));
+    }
 }

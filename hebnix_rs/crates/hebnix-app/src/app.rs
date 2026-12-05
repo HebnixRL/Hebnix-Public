@@ -8829,6 +8829,7 @@ impl eframe::App for HebnixApp {
         self.owned_inventory.follow_game_account(ctx,self.last_rl_open);
         self.run_onboarding_queue(ctx);
         self.onboarding_test_shortcut(ctx);
+        crate::item_cleanup::delivery::set_enabled(self.config.settings.live_cosmetics_enabled);
         let _ = self.spoofer_mgr.native_inventory_status();
         if self.owned_inventory.in_header && let Some(id) = self.owned_inventory.selected_account_id() {
             self.profile_pictures.select_save_account(id);

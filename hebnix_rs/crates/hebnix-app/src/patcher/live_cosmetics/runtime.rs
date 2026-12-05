@@ -2,7 +2,7 @@
 use super::super::{script_patch::{Script, function_payload}, upk_package::UpkPackage};
 use super::super::slot_ledger::{LIVE_COSMETICS, Ledger, is_hebnix_name, referenced_names};
 // Bump whenever generated hooks or their Game Mods/scoreboard dependencies change.
-pub const REVISION: u32 = 64;
+pub const REVISION: u32 = 72;
 #[path = "inventory.rs"]
 mod inventory;
 #[path = "animation.rs"]
@@ -11,6 +11,8 @@ mod animation;
 mod boost;
 #[path = "items.rs"]
 mod items;
+#[path = "decals.rs"]
+mod decals;
 // ECastToken values, distinct from the game's remapped expression tokens.
 const STRING_TO_FLOAT: u8 = 0x4c;
 const FLOAT_TO_STRING: u8 = 0x55;
@@ -40,6 +42,8 @@ pub const TARGETS: &[&str] = &[
     "CarMeshComponentBase_TA.ApplyColorsToCar",
     "CarMeshComponentBase_TA.GetPhysicsAsset",
     "CarMeshComponentBase_TA.AddCarInheritedObject",
+    "SaveData_TA.ValidateLoadouts",
+    "CarPreviewActor_TA.Tick",
 ];
 type R<T> = Result<T, String>;
 /// Import records are just names: assembling a valid reference does not prove
@@ -51,6 +55,7 @@ pub(super) fn verify_dependencies(cooked: &std::path::Path) -> R<()> {
             ("ObjectProvider.Get.ReturnValue", "ObjectProperty"), ("Object.FindObject", "Function"),
             ("Object.PathName", "Function"), ("Object.IsPendingKill", "Function"),
             ("Object.TimeStamp", "Function"), ("Object.TimeStamp.ReturnValue", "StrProperty"),
+            ("Object.DynamicLoadObject", "Function"),
             ("FileSystem.SaveStringToFile", "Function"), ("Object.Color.R", "ByteProperty"),
             ("Object.Color.G", "ByteProperty"), ("Object.Color.B", "ByteProperty"), ("Object.Color.A", "ByteProperty")][..]),
         ("Engine.upk", &[("ObjectReferencer", "Class"), ("ObjectReferencer.ReferencedObjects", "ArrayProperty"),
@@ -282,6 +287,13 @@ fn getter(p: &UpkPackage, settings_path: &std::path::Path, control_path: &std::p
     let mut update = refresh_wheel_colours(p, at + 3 + wheels.mem_size())?;
     update.append(&ret(text("")));
     s.append(&guard(at, wheels, update)?);
+    // Keep the shared name update out of both PlayerTick functions. Absolute
+    // UnrealScript branch targets must fit in 16 bits, even on 64-bit builds.
+    let player_name = native(0xcc, &[key.clone(), text("HbxPlayerName.refresh")]);
+    let at = s.mem_size();
+    let mut update = apply_player_name(p, at + 3 + player_name.mem_size())?;
+    update.append(&ret(text("")));
+    s.append(&guard(at, player_name, update)?);
     let output = var(p, 0x2b, "UISavedValues_TA.Get.ReturnValue")?;
     let index = var(p, 0x2b, "UISavedValues_TA.Get.Idx")?;
     let mut refresh = assign(output.clone(), text(""));
@@ -327,9 +339,11 @@ fn getter(p: &UpkPackage, settings_path: &std::path::Path, control_path: &std::p
     parse.append(&guard(body_base + parse.mem_size(), native(0x9a, &[index.clone(), int(-1)]), ret(text("0")))?);
     // Include the newline after a maximum-length player name. Reading only 32
     // characters lost that delimiter and Left(..., -1) discarded the value.
-    parse.append(&assign(output.clone(), virtual_call(p, "Mid", &[output.clone(), native(0x92, &[index, native(0xef, &[needle])]), int(128)])?));
+    parse.append(&assign(output.clone(), virtual_call(p, "Mid", &[output.clone(), native(0x92, &[index, native(0xef, &[needle])]), int(256)])?));
     parse.append(&assign(output.clone(), virtual_call(p, "Left", &[output.clone(), virtual_call(p, "InStr", &[output.clone(), text("\n")])?])?));
     let key_name = cast(0x57, var(p, 0x2b, "UISavedValues_TA.Get.Key")?);
+    let decal = native(0xcc, &[virtual_call(p, "Left", &[key_name.clone(), int(20)])?, text("HbxLive.decal-asset.")]);
+    parse.append(&guard(body_base + parse.mem_size(), decal, ret(output.clone()))?);
     let player_name = native(0xcc, &[key_name.clone(), text("HbxLive.player-name")]);
     let bounded_name = virtual_call(p, "Left", &[output.clone(), int(crate::spoofer::MAX_NAME_LENGTH as i32)])?;
     parse.append(&guard(body_base + parse.mem_size(), player_name, ret(bounded_name))?);
@@ -367,13 +381,15 @@ fn checked_jumps(script: &Script, base: usize) -> R<Vec<(usize, usize)>> {
             if depth > 96 { return Err("Live bytecode nesting limit exceeded".into()); }
             let at = self.at;
             match self.take(1)?[0] {
-                0x01 | 0x20 | 0x2b | 0x3a | 0x46 => self.reference()?,
+                // EX_DefaultVariable (02), used by the stock preview tick for
+                // PhysicsConfig defaults, has the same property operand.
+                0x01 | 0x02 | 0x20 | 0x2b | 0x3a | 0x46 => self.reference()?,
                 0x04 | 0x5e => self.expr(depth + 1)?,
                 0x2d => {
                     // BoolVariable's operand is a variable selector, not a
                     // general expression. A Context here makes the VM treat
                     // bytecode bytes as a UBoolProperty pointer and crash.
-                    if !matches!(self.b.get(self.at), Some(0x01 | 0x2b | 0x35 | 0x46)) {
+                    if !matches!(self.b.get(self.at), Some(0x01 | 0x02 | 0x2b | 0x35 | 0x46)) {
                         return Err(format!("Invalid boolean variable operand at {at}"));
                     }
                     self.expr(depth + 1)?;
@@ -398,6 +414,7 @@ fn checked_jumps(script: &Script, base: usize) -> R<Vec<(usize, usize)>> {
                 0x1c => { self.reference()?; self.params(depth + 1)?; },
                 0x1d | 0x1e => { self.take(4)?; },
                 0x21 => { self.take(8)?; },
+                0x43 => { self.take(8)?; self.reference()?; }, // delegate name and property
                 0x1f => while self.take(1)?[0] != 0 {},
                 0x34 => while self.take(2)? != [0, 0] {},
                 0x24 | 0x2c => { self.take(1)?; },
@@ -429,6 +446,14 @@ fn checked_jumps(script: &Script, base: usize) -> R<Vec<(usize, usize)>> {
                             let start = self.position(); self.expr(depth + 1)?; self.expr(depth + 1)?;
                             if self.take(1)? != [0x16] || self.position() - start != skip {
                                 return Err("Native struct lookup memory size mismatch".into());
+                            }
+                        },
+                        0x29 => { // native array Filter(delegate), as used by ValidateLoadouts
+                            self.expr(depth + 1)?;
+                            let skip = u16::from_le_bytes(self.take(2)?.try_into().unwrap()) as usize;
+                            let start = self.position(); self.expr(depth + 1)?;
+                            if self.take(1)? != [0x16] || self.position() - start != skip {
+                                return Err("Native array filter memory size mismatch".into());
                             }
                         },
                         _ => return Err("Unexpected array expression".into()),
@@ -786,8 +811,13 @@ fn tick_ready(p: &UpkPackage, base: usize, menu: bool, _report: &std::path::Path
     let mut initialize = raw(&[0x0e]);
     initialize.object(obj(p, "UISavedValues_TA.Get.ReturnValue")?).append(&get(p, "HbxControl.init")?);
     poll.append(&guard(poll_base + poll.mem_size(), uninitialized, initialize)?);
-    poll.append(&apply_player_name(p, poll_base + poll.mem_size())?);
+    let mut update_name = raw(&[0x0e]);
+    update_name.object(obj(p, "UISavedValues_TA.Get.ReturnValue")?).append(&get(p, "HbxPlayerName.refresh")?);
+    poll.append(&update_name);
     poll.append(&inventory::trigger(p)?);
+    if menu {
+        poll.append(&decals::garage(p, poll_base + poll.mem_size())?);
+    }
     if menu {
         // Refresh once per file change or menu-world change, including disable
         // and malformed-file fallback. Do not disturb match team instances.
@@ -850,6 +880,10 @@ fn tick_ready(p: &UpkPackage, base: usize, menu: bool, _report: &std::path::Path
     // the in-match subclass suppressed the entire live render pass in menus.
     let mesh = dynamic(p, "CarMeshComponentBase_TA", mesh)?;
     let render_condition = items::choose(native(0xce, &[mesh.clone(), raw(&[0x2a])]), render_condition, raw(&[0x28]))?;
+    if !menu {
+        let decal_base = base + body.mem_size() + 3 + render_condition.mem_size() + render.mem_size();
+        render.append(&decals::refresh(p, decal_base, mesh.clone())?);
+    }
     let boost_base = base + body.mem_size() + 3 + render_condition.mem_size() + render.mem_size();
     render.append(&boost::refresh(p, boost_base, mesh.clone(), menu)?);
     let alignment_key = native(0xf8, &[text("HbxAlignmentRefresh."), cast(0x56, mesh.clone())]);
@@ -1023,10 +1057,13 @@ pub fn generate_with_paths(p: &UpkPackage, settings: &std::path::Path, report: &
     let mut out = vec![(TARGETS[0].to_string(), getter(p, settings, &control)?)];
     out.push((TARGETS[1].into(), append_original(p, TARGETS[1], |base| tick(p, base, false, report))?));
     out.push((TARGETS[2].into(), append_original(p, TARGETS[2], |base| tick(p, base, true, report))?));
+    out.push(("CarPreviewActor_TA.Tick".into(), append_original(p, "CarPreviewActor_TA.Tick", |base| decals::preview_tick(p, base))?));
     out.push((TARGETS[3].into(), append_original(p, TARGETS[3], |base| wheel(p, base))?));
     out.push((TARGETS[4].into(), append_original(p, TARGETS[4], |base| materials(p, base))?));
     out.push((TARGETS[5].into(), update_team_colours(p)?));
     out.push((TARGETS[6].into(), shell_bridge(p, &report.parent().ok_or("Missing inventory runtime directory")?.join("inventory"))?));
+    let inventory_directory = report.parent().ok_or("Missing inventory runtime directory")?.join("inventory");
+    out.push(("SaveData_TA.ValidateLoadouts".into(), prefix_original(p, "SaveData_TA.ValidateLoadouts", inventory::loadout_prefix(p, &inventory_directory)?)?));
     out.push((TARGETS[7].into(), heatseeker_getter(p, TARGETS[7], false)?));
     out.push((TARGETS[8].into(), heatseeker_getter(p, TARGETS[8], true)?));
     let retired = &p.exports[obj(p, TARGETS[9])? as usize - 1];
@@ -1097,7 +1134,7 @@ pub(super) fn release_reserved_names(p: &mut UpkPackage, ledger: &Ledger, names:
 /// Every name the live hooks call.
 pub(crate) fn wanted_names() -> Vec<&'static str> {
     let wanted = ["GetVectorParameterValue", "SetVectorParameterValue", "VectorParameterValues", "ScalarParameterValues", "TextureParameterValues", "FontParameterValues", "GameEngine", "ObjectReferencers", "SaveStringToFile", "AttachmentActor", "ObjectReferencer", "ReferencedObjects", "IsPendingKill", "FindObject", "PathName", "ParticleSysParam", "ParamType", "InstanceParameters", "FXAttachment", "CreationTime", "ColorParams", "VectorParams", "ColorParamPair", "VectorParamPair", "Value", "Key", "Parameters", "SetLinearColorParameter", "SetVectorParameter", "Caps", "LoadFileToString", "InStr", "Left", "Mid", "FClamp", "SetBind", "GetBind", "GetPrimaryPlayer", "SetPlayerName", "bApplyRotation", "bAddRotation", "bApplyTranslation", "bAddTranslation", "BoneRotationSpace", "BoneTranslationSpace", "BoneRotation", "BoneTranslation"];
-    wanted.into_iter().chain(inventory::IMPORTS.iter().map(|(_, _, name)| *name)).collect()
+    wanted.into_iter().chain(["DynamicLoadObject"]).chain(inventory::IMPORTS.iter().map(|(_, _, name)| *name)).collect()
 }
 
 pub fn prepare_names(p: &mut UpkPackage, ledger: &mut Ledger) -> R<Vec<(usize, String, String)>> {
@@ -1148,6 +1185,13 @@ pub fn prepare_imports(p: &mut UpkPackage) -> R<Vec<(usize, Vec<u8>, Vec<u8>)>> 
     }
     edits.extend(boost::prepare_imports(p)?);
     edits.extend(items::prepare_imports(p)?);
+    for (parent, kind, name) in [("Core.Object", "Function", "DynamicLoadObject")] {
+        if p.find_object(&format!("{parent}.{name}")).is_some() { continue; }
+        let outer = p.find_object(parent).ok_or("Missing live decal loader owner")?;
+        let slot = p.empty_import_slots().into_iter().next().ok_or("No live decal loader import slot")?;
+        let (before, after) = p.bind_native_field(slot, outer, kind, name)?;
+        edits.push((slot, before, after));
+    }
     Ok(edits)
 }
 
@@ -1156,6 +1200,31 @@ mod native_title_delivery_tests {
     use super::*;
     use crate::patcher::slot_ledger::PROFILE_PICTURES;
     #[test]
+    fn native_array_filter_rejects_an_incorrect_delegate_span() {
+        let mut delegate = raw(&[0x43]); delegate.name(1).object(0);
+        let mut valid = raw(&[0x57, 0x29, 0x01]); valid.object(1);
+        let skip_at = valid.len();
+        valid.raw(&((delegate.mem_size() + 1) as u16).to_le_bytes()).append(&delegate).raw(&[0x16]);
+        validate(&valid, 0).unwrap();
+        valid.set_word(skip_at, delegate.mem_size() as u16);
+        assert!(validate(&valid, 0).unwrap_err().contains("filter memory size"));
+    }
+    #[test]
+    #[ignore = "requires HEBNIX_SCOREBOARD_TEST_PACKAGE; read-only runtime generation"]
+    fn player_tick_hooks_fit_branch_addresses() {
+        let mut p = UpkPackage::load(std::path::Path::new(&std::env::var("HEBNIX_SCOREBOARD_TEST_PACKAGE").unwrap())).unwrap();
+        prepare_names(&mut p, &mut Ledger::default()).unwrap();
+        prepare_imports(&mut p).unwrap();
+        let generated = generate(&p).unwrap();
+        for path in [TARGETS[0], TARGETS[1], TARGETS[2]] {
+            let (_, payload) = generated.iter().find(|(name, _)| name == path).unwrap();
+            let script = Script::of_function(payload).unwrap();
+            validate(&script, 0).unwrap();
+            assert!(script.mem_size() <= u16::MAX as usize, "{path}: {} bytes", script.mem_size());
+            eprintln!("{path}: {} memory bytes", script.mem_size());
+        }
+    }
+    #[test]
     #[ignore = "requires HEBNIX_SCOREBOARD_TEST_PACKAGE; read-only native inbox generation"]
     fn native_title_delivery_ack_does_not_wait_for_async_save() {
         let mut p = UpkPackage::load(std::path::Path::new(&std::env::var("HEBNIX_SCOREBOARD_TEST_PACKAGE").unwrap())).unwrap();
@@ -1163,10 +1232,17 @@ mod native_title_delivery_tests {
         prepare_imports(&mut p).unwrap();
         let body = inventory::body(&p, 0, std::path::Path::new(r"C:\test\inventory")).unwrap();
         validate(&body, 0).unwrap();
-        for path in ["Core.AsyncTask.bComplete", "Core.AsyncTask.Error", "SaveData_TA.Save"] {
+        for path in ["Core.AsyncTask.bComplete", "Core.AsyncTask.Error", "SaveData_TA.Save",
+            "ProductsConfig_TA.AllowedAttributeNamesForOnlineDuplication"] {
             let index = p.find_object(path).unwrap();
             assert!(body.bytes().windows(4).any(|bytes| bytes == index.to_le_bytes()), "Missing native delivery dependency: {path}");
         }
+        let attributes = inventory::title_attributes(&p, 0).unwrap();
+        // Repeated rewards must scan before appending, and every branch in the
+        // loop must resolve to a real instruction boundary.
+        let branches = checked_jumps(&attributes, 0).unwrap();
+        assert!(branches.iter().any(|(from, to)| to < from));
+        assert!(attributes.bytes().windows(8).any(|bytes| bytes == b"TitleId\0"));
         for path in ["SaveObjectManager_TA.IsSaving", "SaveGameManager_TA.DataSaveError"] {
             let index = p.find_object(path).unwrap();
             assert!(!body.bytes().windows(4).any(|bytes| bytes == index.to_le_bytes()), "Save state still gates native delivery: {path}");

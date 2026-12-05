@@ -57,7 +57,7 @@ impl Cleaner {
                     active.extend(store.active.keys().cloned());
                     legacy.extend(store.legacy_ids);
                     clearing |= store.pending_clear;
-                    can_cancel &= !store.clear_committed;
+                    can_cancel &= !store.clear_committed && !store.active.values().any(|item| item.product["RemovalIssued"] == true);
                 }
                 Err(error) => text = format!("Cannot read tracked items: {error}"),
             }
@@ -125,7 +125,8 @@ impl Cleaner {
             store.pending_clear = true;
             atomic_save(path, store)?;
         }
-        *self.message.lock().unwrap() = "Close Rocket League, then finish the selected item removal.".into();
+        drop(slot);
+        *self.message.lock().unwrap() = "Removal queued. Waiting for Rocket League to acknowledge it.".into();
         for base in &self.bases { delivery::cancel_queued(base)?; }
         Ok(())
     }
@@ -181,7 +182,8 @@ use std::os::windows::fs::OpenOptionsExt;
             store.pending_clear = true;
             atomic_save(path, store)?;
         }
-        *self.message.lock().unwrap() = "Close Rocket League to remove tracked items.".into();
+        drop(slot);
+        *self.message.lock().unwrap() = "Removal queued. Waiting for Rocket League to acknowledge it.".into();
         for base in &self.bases { delivery::cancel_queued(base)?; }
         Ok(())
     }
@@ -195,12 +197,13 @@ use std::os::windows::fs::OpenOptionsExt;
             .unwrap()
             .stores
             .iter()
-            .any(|(_, s)| s.clear_committed)
+            .any(|(_, s)| s.clear_committed || s.active.values().any(|item| item.product["RemovalIssued"] == true))
         {
             return Err(
-                "Items already removed from the store; Check Again to finish save cleanup.".into(),
+                "Removal has already been committed. Finish it before starting another inventory operation.".into(),
             );
         }
+        for base in &self.bases { delivery::cancel_removal(base)?; }
         for (path, store) in &mut slot.as_mut().unwrap().stores {
             store.pending_clear = false;
             store.pending_instances = None;
@@ -237,6 +240,7 @@ use std::os::windows::fs::OpenOptionsExt;
         if !closed()? {
             return Ok(false);
         }
+        for base in &self.bases { delivery::cancel_removal(base)?; }
         let mut targets = BTreeSet::new();
         let mut generation = 0;
         for (path, store) in &mut session.stores {
@@ -281,7 +285,8 @@ use std::os::windows::fs::OpenOptionsExt;
             }
         }
         *slot = None;
-        *self.message.lock().unwrap() = format!("Tracked items removed. {summary}");
+        tracing::info!(%summary, "Spawned-item save cleanup completed");
+        self.message.lock().unwrap().clear();
         Ok(true)
     }
 }

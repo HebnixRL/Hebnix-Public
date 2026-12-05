@@ -735,6 +735,7 @@ impl Navigation {
                 r#"document.addEventListener("pointerdown", () => window.ipc.postMessage('{"type":"dismiss_header"}'));"#
             })
             .with_initialization_script(include_str!("controller.js"))
+            .with_initialization_script(include_str!("colour-picker.js"))
             .with_https_scheme(true)
             .with_custom_protocol(SCHEME.into(), {
                 let font_ctx = ctx.clone();

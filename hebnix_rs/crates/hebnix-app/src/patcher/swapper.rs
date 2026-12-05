@@ -120,6 +120,14 @@ struct SwapItem {
     shared_package: bool,
 }
 
+impl SwapItem {
+    fn spawn_paintable(&self, category: SwapCategory) -> bool {
+        // Official painted variants are catalogue metadata. Local decal
+        // spawns may still carry a native Painted attribute without that flag.
+        self.paintable || category == SwapCategory::Skins
+    }
+}
+
 #[derive(Clone, Serialize, Deserialize)]
 pub(super) struct ActiveSwap {
     category: String,

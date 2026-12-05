@@ -23,7 +23,7 @@ function openSpawnPicker() {
   spawnPaint = 0;
   field("spawn-item-name").textContent = item.label;
   field("spawn-colour-name").textContent = "None";
-  const paints = item.paintable ? (state.paint_swatches || []) : [];
+  const paints = item.spawn_paintable ? (state.paint_swatches || []) : [];
   const none = { index: 0, label: "None", rgb: null };
   field("spawn-palette").replaceChildren(...[none, ...paints.filter(paint => paint.index > 1)].map(paint => {
     const tile = document.createElement("button");

@@ -163,6 +163,13 @@ pub(super) fn edit_bridge(upk: &mut UpkPackage, enabled: bool) -> Result<bool, S
     Ok(true)
 }
 
+fn edit_install_bridge(cooked: &Path, upk: &mut UpkPackage, enabled: bool) -> Result<bool, String> {
+    // Live Cosmetics owns this function as a shared dispatcher. Its GetSCT
+    // branch reads the suite setting, so toggling the movie must leave it intact.
+    if super::live_cosmetics::owns_instant_bridge(cooked, upk)? { return Ok(false); }
+    edit_bridge(upk, enabled)
+}
+
 pub(super) fn install_bridge(cooked: &Path, enabled: bool) -> Result<bool, String> {
     let _guard = super::profile_pictures::PACKAGE_EDIT.lock().map_err(|error| error.to_string())?;
     let live = game_path::resolve(cooked, "TAGame.upk");
@@ -171,11 +178,11 @@ pub(super) fn install_bridge(cooked: &Path, enabled: bool) -> Result<bool, Strin
     }
     let before = std::fs::read(&live).map_err(|error| error.to_string())?;
     let mut upk = UpkPackage::from_bytes(before.clone())?;
-    if !edit_bridge(&mut upk, enabled)? {
+    if !edit_install_bridge(cooked, &mut upk, enabled)? {
         return Ok(false);
     }
     let after = upk.repacked_fast()?;
-    if edit_bridge(&mut UpkPackage::from_bytes(after.clone())?, enabled)? {
+    if edit_install_bridge(cooked, &mut UpkPackage::from_bytes(after.clone())?, enabled)? {
         return Err("Staged Instant Suite bridge did not validate".into());
     }
     ensure_closed()?;
@@ -649,6 +656,30 @@ impl State {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    #[ignore = "requires an installed Live Cosmetics runtime; leaves game files unchanged"]
+    fn instant_suite_reuses_verified_live_shell_bridge() {
+        let cooked = std::path::PathBuf::from(std::env::var_os("HEBNIX_INSTANT_LIVE_COOKED").unwrap());
+        let live = cooked.join("TAGame.upk");
+        let before = std::fs::read(&live).unwrap();
+        let mut package = UpkPackage::from_bytes(before.clone()).unwrap();
+        let index = package.find_object(BRIDGE).unwrap() as usize - 1;
+        let receipt: serde_json::Value = serde_json::from_slice(&std::fs::read(
+            super::super::shared_state::folder(&cooked, "live-cosmetics").join("transaction.json")).unwrap()).unwrap();
+        let function = receipt["functions"].as_array().unwrap().iter().find(|f| f["path"] == BRIDGE).unwrap();
+        let bridge: Vec<u8> = serde_json::from_value(function["after"].clone()).unwrap();
+        package.replace_export_payload(index, &bridge).unwrap();
+        assert!(edit_bridge(&mut package, true).is_err()); // regression: legacy installer rejects the shared runtime
+        assert!(super::super::live_cosmetics::owns_instant_bridge(&cooked, &package).unwrap());
+        assert!(!edit_install_bridge(&cooked, &mut package, true).unwrap());
+        assert!(!edit_install_bridge(&cooked, &mut package, false).unwrap());
+        assert_eq!(payload(&package, index), bridge);
+        assert_eq!(std::fs::read(&live).unwrap(), before);
+        let at = package.exports[index].serial_offset + 48;
+        package.image[at] ^= 1;
+        assert!(!super::super::live_cosmetics::owns_instant_bridge(&cooked, &package).unwrap());
+    }
 
     #[test]
     fn command_expires_and_encodes_only_valid_actions() {

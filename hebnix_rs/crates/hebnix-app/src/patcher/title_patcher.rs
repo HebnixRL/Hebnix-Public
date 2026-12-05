@@ -1,4 +1,25 @@
 //! Local title and rank display patches for embedded Scaleform movies.
+#[cfg(test)]
+#[test]
+#[ignore = "read-only inspection of an installed game's title UI patches"]
+fn inspect_installed_match_title_overrides() {
+    let cooked = PathBuf::from(std::env::var_os("HEBNIX_TITLE_INSPECT_COOKED").unwrap());
+    for file in ["GFX_Hud_SF.upk", "GFX_HudMatchInfo_SF.upk", "GFxShell_SF.upk"] {
+        let package = UpkPackage::load(&cooked.join(file)).unwrap();
+        let mut movies = 0;
+        let mut patched = 0;
+        for index in 0..package.exports.len() {
+            rewrite_export(&package, index, |_, raw| {
+                movies += 1;
+                patched += usize::from(movie::has_title_patch(raw)?);
+                Ok(None)
+            }).unwrap();
+        }
+        println!("{file}: {patched}/{movies} movies contain Title Editor overrides");
+        assert!(movies > 0);
+    }
+}
+
 #[path = "title_patcher/abc.rs"]
 pub(super) mod abc;
 #[path = "title_patcher/ranks.rs"]

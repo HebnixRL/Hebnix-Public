@@ -26,7 +26,7 @@ impl SwapperState {
 
     pub(crate) fn spawn_item_details(&self, category: SwapCategory, source: &str) -> Option<(String, bool)> {
         let item = self.catalogs.get(&category)?.iter().find(|item| item_identity(item) == source)?;
-        Some((item_label(category, item), item.paintable))
+        Some((item_label(category, item), item.spawn_paintable(category)))
     }
     pub(crate) fn web_spawned_preview(&mut self, ctx: &eframe::egui::Context, cooked: &Path, product: i64) -> Option<String> {
         let category = self.catalogs.iter().find(|(_, items)| items.iter().any(|item| item.product_id == Some(product)))
@@ -46,7 +46,7 @@ impl SwapperState {
             index if SwapPaint::SPAWN_ORDER.contains(&index) => (index - 1) as u8,
             _ => return Err("Unsupported inventory paint".into()),
         };
-        if paint != 0 && !item.paintable { return Err("This product does not support painted inventory variants".into()); }
+        if paint != 0 && !item.spawn_paintable(category) { return Err("This product does not support painted inventory variants".into()); }
         Ok((product, paint, item_label(category, item)))
     }
     pub(crate) fn web_recolour_category(&mut self, next: Option<usize>) -> SwapCategory {
@@ -190,6 +190,7 @@ impl SwapperState {
                 "id": id,
                 "product": item.product_id,
                 "paintable": item.paintable,
+                "spawn_paintable": item.spawn_paintable(category),
                 "universal": item.car_name.as_deref().is_some_and(is_universal_car),
                 "label": item_label(category, item),
                 "package": item.upk,
@@ -383,4 +384,38 @@ impl SwapperState {
     }
 
     pub(crate) fn console_category(name: &str) -> Option<SwapCategory> { SwapCategory::from_slug(name) }
+}
+
+#[cfg(test)]
+#[test]
+fn decal_spawn_colours_do_not_require_official_painted_variants() {
+    let mut state = SwapperState::new(&std::env::temp_dir().join(format!("hebnix-decal-spawn-{:032x}", rand::random::<u128>())));
+    let mut parsed = Vec::new();
+    SwapperState::push_item(&mut parsed, &serde_json::json!({
+        "id":"7598", "name":"Affluenter", "upk_path":"Skin_bartees_SF.upk",
+        "thumbnail":"Skin_bartees_T_SF.upk", "universal":true, "scope":"UNIVERSAL",
+        "quality":"Limited", "package":"Skin_bartees", "path":"Skin_bartees.Skin_bartees"
+    }), Some(("UNIVERSAL", "Universal", None)));
+    state.catalogs.insert(SwapCategory::Skins, std::sync::Arc::new(parsed));
+    for car in ["UNIVERSAL", "Octane"] {
+        let item = &mut std::sync::Arc::make_mut(state.catalogs.get_mut(&SwapCategory::Skins).unwrap())[0];
+        item.car_key = Some(car.into());
+        item.car_name = Some(car.into());
+        let id = item_identity(item);
+        assert!(!item.paintable);
+        assert!(state.spawn_item_details(SwapCategory::Skins, &id).unwrap().1);
+        for paint in SwapPaint::SPAWN_ORDER {
+            let (product, attribute, _) = state.web_spawn_selection(SwapCategory::Skins, &id, paint).unwrap();
+            assert_eq!(product, 7598);
+            assert_eq!(attribute, (paint - 1) as u8);
+        }
+        assert!(state.web_spawn_selection(SwapCategory::Skins, &id, 1).is_err());
+        assert!(state.web_spawn_selection(SwapCategory::Skins, &id, usize::MAX).is_err());
+    }
+    assert!(state.web_spawn_selection(SwapCategory::Skins, "missing-item", 2).is_err());
+    state.catalogs.insert(SwapCategory::Wheels, state.catalogs[&SwapCategory::Skins].clone());
+    let id = item_identity(&state.catalogs[&SwapCategory::Wheels][0]);
+    assert!(!state.spawn_item_details(SwapCategory::Wheels, &id).unwrap().1);
+    assert!(state.web_spawn_selection(SwapCategory::Wheels, &id, 2).is_err());
+    assert_eq!(state.web_spawn_selection(SwapCategory::Wheels, &id, 0).unwrap().1, 0);
 }

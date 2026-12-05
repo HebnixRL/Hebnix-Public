@@ -4919,7 +4919,8 @@ impl HebnixApp {
         let scope = data["scope"].as_str().unwrap_or_default();
         let closed = data["closed"].as_bool().unwrap_or(false);
         let clearing = data["clearing"].as_bool().unwrap_or(false);
-        let enabled = closed && !clearing && !scope.is_empty();
+        let live_removal = data["native"]["ready"].as_bool().unwrap_or(false) && data["native"]["scope"].as_str() == Some(scope);
+        let enabled = !clearing && !scope.is_empty();
         let confirm_id = egui::Id::new(("spawned-removal-confirm", scope));
         let mut confirm = ui.ctx().data_mut(|d| d.get_temp::<String>(confirm_id)).unwrap_or_default();
         let action = |key: &str, id: Option<&str>| json!({"type": "spawned_items", "key": key, "id": id, "scope": scope});
@@ -4936,10 +4937,11 @@ impl HebnixApp {
             if let Some(error) = data["error"].as_str() { ui.colored_label(egui::Color32::LIGHT_RED, error); }
             if let Some(message) = data["message"].as_str().filter(|text| !text.is_empty()) { ui.weak(message); }
             if scope.is_empty() { ui.weak("Select an account in the global account picker."); }
-            if !closed { ui.weak("Close Rocket League to remove spawned items."); }
+            if !closed && !clearing { ui.weak(if live_removal { "Items can be removed in game. Saving runs through Rocket League." } else { "Removal will queue until Rocket League's inventory connects." }); }
+            if !closed && clearing { if let Some(message) = data["native"]["message"].as_str() { ui.weak(message); } }
             if clearing {
                 ui.horizontal(|ui| {
-                    if ui.add_enabled(closed, egui::Button::new("Finish removal")).clicked() { actions.push(action("finish", None)); }
+                    if closed && ui.button("Finish removal").clicked() { actions.push(action("finish", None)); }
                     if data["can_cancel"].as_bool().unwrap_or(false) && ui.button("Cancel removal").clicked() { actions.push(action("cancel", None)); }
                 });
             }

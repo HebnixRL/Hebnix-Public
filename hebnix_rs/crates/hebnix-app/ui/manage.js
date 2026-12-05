@@ -2086,6 +2086,15 @@ function studioPage() {
 }
 
 const studioAssetView = { key: "", search: "", page: 0, requested: "", applied: false, downloaded: false, previews: new Map() };
+function finishStudioEdit() {
+  if (!studioAssetView.pendingRender) return;
+  setTimeout(() => {
+    if (studioAssetView.pendingRender && state?.page === "studio-asset") {
+      studioAssetView.pendingRender = false;
+      render();
+    }
+  }, 0);
+}
 const historyView = { query: "", expanded: new Set() };
 const artworkView = { key: "", query: "", page: 0, owned: false, patched: false, names: false, requested: "", draft: null };
 function itemArtwork() {
@@ -2621,10 +2630,12 @@ function studioAsset() {
   const key = state.kind + ":" + state.custom;
   if (view.key !== key) {
     Object.assign(view, { key, page: 0, requested: "" });
+    view.scrolls = {};
     view.previews.clear();
   }
   const { labels } = state;
   const decal = state.kind === "decal";
+  if (decal) content.classList.add("studio-decal-page");
   const action = (command, id = null, value = null) => send(decal ?
     { type: "studio_decal", key: command, id, value } : { type: "studio_asset", key: command, id });
   const controls = panel();
@@ -2654,10 +2665,18 @@ function studioAsset() {
   content.append(controls);
   if (decal) {
     const split = element("div", "studio-decal-panes");
-    const browse = element("div", "d-grid gap-2");
+    const browse = element("div", "d-grid gap-2 studio-decal-library");
+    browse.dataset.decalScroll = "library";
+    browse.addEventListener("scroll", () => {
+      if (browse.isConnected) (view.scrolls ||= {}).library = browse.scrollTop;
+    }, { passive: true });
     browse.append(grid, paging);
     const active = panel();
     active.classList.add("studio-decal-active");
+    active.dataset.decalScroll = "applied";
+    active.addEventListener("scroll", () => {
+      if (active.isConnected) (view.scrolls ||= {}).applied = active.scrollTop;
+    }, { passive: true });
     active.append(element("h2", "h6", labels.active + " · " + state.activeDecals.length));
     if (!state.activeDecals.length) active.append(element("p", "small text-body-secondary", labels.empty));
     for (const row of state.activeDecals) {
@@ -2736,7 +2755,7 @@ function studioAsset() {
         if (decal) {
           if (item.chassis) info.append(element("p", "small text-body-secondary mb-2", "Chassis textures skipped"));
           const apply = button(labels.apply, () => action("apply", item.id), state.busy || Boolean(state.error) ||
-            !item.targets.some(([id, , patched]) => id === item.target && !patched), "primary");
+            !item.targets.some(([id]) => id === item.target), "primary");
           if (!item.body) {
             const body = loadoutSelect("Select body", [["", "Select body…"], ...state.bodies], "", value => action("body", item.id, value));
             body.options[0].disabled = true;
@@ -2744,10 +2763,14 @@ function studioAsset() {
           } else {
             const filter = element("input", "form-control form-control-sm mb-1");
             filter.type = "search"; filter.placeholder = "Filter decals";
+            filter.dataset.decalFilter = item.id;
+            filter.addEventListener("blur", finishStudioEdit);
             filter.setAttribute("aria-label", filter.placeholder);
             if (!view.targetFilters) view.targetFilters = new Map();
             filter.value = view.targetFilters.get(item.id) || "";
             const target = element("select", "form-select form-select-sm");
+            target.dataset.decalTarget = item.id;
+            target.addEventListener("blur", finishStudioEdit);
             target.setAttribute("aria-label", labels.target);
             target.disabled = state.busy;
             const update = () => {
@@ -2757,13 +2780,15 @@ function studioAsset() {
               for (const [id, label, patched] of item.targets) {
                 if (id !== item.target && !(label + " " + id).toLowerCase().includes(query)) continue;
                 const option = new Option(label + (patched ? " (patched)" : ""), id);
-                option.disabled = patched;
                 target.append(option);
               }
               target.value = item.target || "";
             };
             filter.addEventListener("input", () => { view.targetFilters.set(item.id, filter.value); update(); });
-            target.addEventListener("change", () => action("target", item.id, target.value));
+            target.addEventListener("change", () => {
+              apply.disabled = state.busy || Boolean(state.error) || !target.value;
+              action("target", item.id, target.value);
+            });
             update();
             info.append(filter, target);
           }
@@ -2805,6 +2830,9 @@ function studioAsset() {
   }
   search.addEventListener("input", () => { view.search = search.value; view.page = 0; draw(); });
   draw();
+  if (decal) for (const pane of content.querySelectorAll("[data-decal-scroll]")) {
+    pane.scrollTop = view.scrolls?.[pane.dataset.decalScroll] || 0;
+  }
   if (state.confirmRestore) {
     const dialog = element("dialog", "tracker-detail loadout-dialog");
     const title = element("h2", "h5", labels.restoreTitle);
@@ -3638,7 +3666,8 @@ function activeSpawned() {
   if (state.error) content.append(element("p", "text-danger mb-0", state.error));
   if (state.message) content.append(element("p", "text-body-secondary mb-0", state.message));
   if (!state.scope) content.append(element("p", "text-body-secondary mb-0", "Select an account in the global account picker."));
-  if (!state.closed) content.append(element("p", "text-body-secondary mb-0", "Close Rocket League to remove spawned items."));
+  const liveRemoval = !!state.native?.ready && state.native.scope === state.scope;
+  if (!state.closed && !state.clearing) content.append(element("p", "text-body-secondary mb-0", liveRemoval ? "Items can be removed in game. Saving runs through Rocket League." : "Removal will queue until Rocket League's inventory connects."));
   const pages = Math.max(1, Math.ceil(items.length / pageSize));
   page = Math.max(0, Math.min(page, pages - 1));
   const visible = items.slice(page * pageSize, (page + 1) * pageSize);
@@ -3651,7 +3680,7 @@ function activeSpawned() {
   for (const item of visible) {
     const tile = element("button", "btn swapper-tile swapper-restore-tile");
     tile.type = "button";
-    tile.disabled = state.clearing || !state.closed;
+    tile.disabled = state.clearing || !state.scope;
     const label = item.label || "Spawned item";
     tile.title = label;
     tile.setAttribute("aria-label", "Remove " + label);
@@ -3695,10 +3724,10 @@ function activeSpawned() {
   const right = element("div", "swapper-footer-right");
   right.append(button(pendingRemoval === "all" ? "Confirm remove all" : "Remove all", () => {
     if (pendingRemoval === "all") action("remove-all"); else { pendingRemoval = "all"; render(); }
-  }, !all.length || !state.closed || state.clearing || !state.scope, "outline-secondary"));
+  }, !all.length || state.clearing || !state.scope, "outline-secondary"));
   if (state.clearing) {
-    content.append(element("p", "text-body-secondary mb-0", state.closed ? "Finish the pending removal." : "Close Rocket League to finish removing items."));
-    right.append(button("Finish removal", () => action("finish"), !state.closed));
+    content.append(element("p", "text-body-secondary mb-0", state.closed ? "Finish the pending removal." : (state.native?.message || "Waiting for in-game removal. Closing Rocket League also allows save cleanup.")));
+    if (state.closed) right.append(button("Finish removal", () => action("finish")));
     if (state.can_cancel) right.append(button("Cancel removal", () => action("cancel")));
   }
   footer.append(left, paging, right);
@@ -3708,6 +3737,15 @@ function activeSpawned() {
 }
 
 function render() {
+  const studio = state.page === "studio-asset" && state.kind === "decal";
+  const scrollPositions = [];
+  if (studio) {
+    for (let node = rows; node; node = node.parentElement) scrollPositions.push([node, node.scrollTop, node.scrollLeft]);
+    const root = document.scrollingElement;
+    if (root) scrollPositions.push([root, root.scrollTop, root.scrollLeft]);
+  }
+  const paneScroll = studio ? [...rows.querySelectorAll(".studio-decal-library,.studio-decal-active")].map(node => [node.dataset?.decalScroll || node.className, node.scrollTop]) : [];
+  if (studio) for (const [key, top] of paneScroll) (studioAssetView.scrolls ||= {})[key] = top;
   const widgetStatesOpen = rows.querySelector(".theme-editor details")?.open;
   const creatorFocus = document.activeElement?.id?.startsWith("creator-") ? document.activeElement : null;
   const creatorSelection = creatorFocus && creatorFocus.type !== "number" ? [creatorFocus.selectionStart, creatorFocus.selectionEnd] : null;
@@ -3721,6 +3759,11 @@ function render() {
   const selection = focused && ["text", "password", "search"].includes(focused.type)
     ? [focused.selectionStart, focused.selectionEnd] : null;
   renderContent();
+  for (const [node, top, left] of scrollPositions) { node.scrollTop = top; node.scrollLeft = left; }
+  for (const [classes, top] of paneScroll) {
+    const node = [...rows.querySelectorAll(".studio-decal-library,.studio-decal-active")].find(node => (node.dataset?.decalScroll || node.className) === classes);
+    if (node) node.scrollTop = top;
+  }
   if (state.liveDisabled) {
     rows.prepend(element("p", "alert alert-secondary", "Install Live Cosmetics on Dashboard to change these options."));
     rows.querySelectorAll("input, select, textarea, button").forEach(control => { control.disabled = true; });
@@ -3744,6 +3787,7 @@ function render() {
 }
 
 function renderContent() {
+  document.body.classList.toggle("decal-studio-page", state.page === "studio-asset" && state.kind === "decal");
   const scroll = rows.querySelector(".loadout-dialog")?.scrollTop;
   document.body.classList.toggle("preset-creator-page", state.page === "preset-creator");
   document.body.classList.toggle("active-spawned-page", state.page === "active-spawned");
@@ -3844,6 +3888,13 @@ function renderContent() {
 
 query.addEventListener("input", () => { page = 0; render(); });
 window.showManager = data => {
+  const studio = data.page === "studio-asset" && data.kind === "decal";
+  const studioSignature = studio ? JSON.stringify(data) : "";
+  if (studio && state?.page === data.page && state?.kind === data.kind && studioAssetView.modelSignature === studioSignature) return;
+  studioAssetView.modelSignature = studioSignature;
+  const editingStudio = studio && state?.page === data.page && state?.kind === data.kind &&
+    data.busy === state.busy && !data.confirm && !data.confirmRestore &&
+    rows.contains(document.activeElement) && document.activeElement.matches("[data-decal-target],[data-decal-filter]");
   if (data.page === "active-spawned" && state?.scope !== data.scope) {
     page = 0;
     pendingRemoval = null;
@@ -3904,6 +3955,7 @@ window.showManager = data => {
   if (editingLive && data.live) for (const banner of rows.querySelectorAll(".live-setup-status")) {
     banner.textContent = "Live cosmetics: " + (data.live.status || "Starting…");
   }
-  if (!editingName && !editingLive && !editingRank && !editingTheme) render();
+  if (editingStudio) studioAssetView.pendingRender = true;
+  if (!editingName && !editingLive && !editingRank && !editingTheme && !editingStudio) render();
 };
 window.ipc.postMessage(JSON.stringify({ type: "manage_ready" }));
