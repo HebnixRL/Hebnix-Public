@@ -573,9 +573,15 @@ impl HebnixApp {
             }
         }
         if let Some(action) = id.strip_prefix("freeplay-checkpoint.") {
+            use crate::patcher::freeplay_checkpoint::{set_binding, set_rewind_option};
             if key == "bind" { forfeit_command::web_capture_start(id, ctx); return; }
             let kind = if key == "keyboard" { "key" } else { key };
-            if value.as_str().is_some_and(|value| crate::patcher::freeplay_checkpoint::set_binding(&mut self.config.game_mods, action, kind, value)) {
+            let changed = if matches!(key, "mode" | "hold") {
+                set_rewind_option(&mut self.config.game_mods, key, &value)
+            } else {
+                value.as_str().is_some_and(|value| set_binding(&mut self.config.game_mods, action, kind, value))
+            };
+            if changed {
                 self.save_config();
                 if let Err(error) = crate::patcher::live_cosmetics::sync_game_options(&cooked, &self.config.game_mods) {
                     self.console.write(format!("[Live Game Mods] {error}"));
@@ -2989,6 +2995,13 @@ impl HebnixApp {
                 for binding in bindings {
                     let binding_id = binding["id"].as_str().unwrap_or_default();
                     let update = |key: &str, value: Value| json!({ "type": "game_mod", "id": binding_id, "key": key, "value": value });
+                    if let Some(heading) = binding["heading"].as_str() {
+                        ui.add_space(10.0);
+                        ui.separator();
+                        web_heading(ui, heading);
+                        if let Some(hint) = binding["hint"].as_str() { web_muted(ui, hint); }
+                        ui.add_space(4.0);
+                    }
                     let keyboard_label = binding["keyboardLabel"].as_str().or(binding["label"].as_str()).unwrap_or_default();
                     ui.horizontal(|ui| {
                         ui.label(keyboard_label);
@@ -3016,6 +3029,22 @@ impl HebnixApp {
                             actions.push(update("pad", json!("")));
                         }
                     });
+                    let rewind = &binding["rewind"];
+                    if rewind.is_object() {
+                        let names = &rewind["labels"];
+                        let mode = val_str(&rewind["mode"]);
+                        ui.horizontal(|ui| {
+                            ui.label(names["mode"].as_str().unwrap_or_default());
+                            if let Some(value) = web_select(ui, ("checkpoint_mode", binding_id), &mode, &web_pairs(&rewind["modes"]), !busy) {
+                                actions.push(update("mode", json!(value)));
+                            }
+                        });
+                        let range = rewind["min"].as_f64().unwrap_or(0.1)..=rewind["max"].as_f64().unwrap_or(1.5);
+                        if let Some(seconds) = web_slider(ui, names["hold"].as_str().unwrap_or_default(), rewind["hold"].as_f64().unwrap_or(0.5),
+                            range, !busy && mode == "hold", |s| format!("{s:.2} s")) {
+                            actions.push(update("hold", json!((seconds * 20.0).round() / 20.0)));
+                        }
+                    }
                 }
                 if id == "instant-suite" {
                     let names = &module["labels"];

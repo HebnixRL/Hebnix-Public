@@ -24,6 +24,12 @@ fn key_choices() -> impl Iterator<Item = &'static str> {
     std::iter::once("None").chain(KEYS)
 }
 
+/// The page's order: (action, the section it starts).
+const SECTIONS: [(&str, Option<&str>); 5] = [
+    ("rewind", Some("rewind")), ("save", Some("checkpoint")), ("load", None),
+    ("freeze_ball", Some("ball")), ("mirror", None),
+];
+
 fn slots(cfg: &mut GameModsCfg) -> [(&'static str, &mut String, &mut String); 5] {
     [
         ("save", &mut cfg.checkpoint_save_key, &mut cfg.checkpoint_save_pad),
@@ -45,6 +51,35 @@ pub(crate) fn bindings(cfg: &GameModsCfg) -> [(&'static str, &str, &str); 5] {
         ("freeze_ball", pick(&cfg.checkpoint_freeze_ball_key, 3), cfg.checkpoint_freeze_ball_pad.as_str()),
         ("mirror", pick(&cfg.checkpoint_mirror_key, 4), cfg.checkpoint_mirror_pad.as_str()),
     ]
+}
+
+/// The hold times the page offers, in seconds.
+pub(crate) const HOLD_RANGE: std::ops::RangeInclusive<f32> = 0.1..=1.5;
+
+/// What the patch reads as HbxLive.bind.freeplay-checkpoint.rewind.hold: seconds Rewind must be
+/// held, 0 to rewind on press. Always with decimals, since the game reads a bare "0" as unset.
+pub(crate) fn hold_value(cfg: &GameModsCfg) -> String {
+    let seconds = if cfg.checkpoint_rewind_press { 0.0 } else { cfg.checkpoint_hold_seconds.clamp(*HOLD_RANGE.start(), *HOLD_RANGE.end()) };
+    format!("{seconds:.2}")
+}
+
+/// Set how Rewind starts from the page: "mode" ("hold" or "press") or "hold" (seconds).
+/// Returns whether it changed.
+pub(crate) fn set_rewind_option(cfg: &mut GameModsCfg, key: &str, value: &serde_json::Value) -> bool {
+    match (key, value) {
+        ("mode", serde_json::Value::String(mode)) if mode == "hold" || mode == "press" => {
+            let press = mode == "press";
+            if cfg.checkpoint_rewind_press == press { return false; }
+            cfg.checkpoint_rewind_press = press;
+        }
+        ("hold", value) => {
+            let Some(seconds) = value.as_f64().map(|s| s as f32).filter(|s| HOLD_RANGE.contains(s)) else { return false };
+            if cfg.checkpoint_hold_seconds == seconds { return false; }
+            cfg.checkpoint_hold_seconds = seconds;
+        }
+        _ => return false,
+    }
+    true
 }
 
 /// Set `action`'s key ("key") or controller button ("pad", "" for none) from the web page.
@@ -131,9 +166,28 @@ impl State {
     pub(crate) fn web_snapshot(&mut self, ctx: &eframe::egui::Context, cooked: &Path, cfg: &GameModsCfg, live: bool) -> serde_json::Value {
         use crate::i18n::t;
         self.poll(ctx);
-        let rows: Vec<_> = bindings(cfg).into_iter().map(|(action, key, pad)| serde_json::json!({
-            "id": format!("{ID}.{action}"), "label": t(&format!("game-mod-freeplay-checkpoint-{action}")), "keyboard": key, "pad": pad,
-        })).collect();
+        let all = bindings(cfg);
+        // page order, with a heading over the first binding of each section
+        let rows: Vec<_> = SECTIONS.iter().map(|(action, section)| {
+            let (_, key, pad) = all.iter().find(|(a, _, _)| a == action).expect("every action has a binding");
+            let mut row = serde_json::json!({
+                "id": format!("{ID}.{action}"), "label": t(&format!("game-mod-freeplay-checkpoint-{action}")), "keyboard": key, "pad": pad,
+            });
+            if let Some(section) = section {
+                row["heading"] = serde_json::json!(t(&format!("game-mod-freeplay-checkpoint-section-{section}")));
+                row["hint"] = serde_json::json!(t(&format!("game-mod-freeplay-checkpoint-section-{section}-hint")));
+            }
+            if *action == "rewind" {
+                row["rewind"] = serde_json::json!({
+                    "mode": if cfg.checkpoint_rewind_press { "press" } else { "hold" },
+                    "hold": cfg.checkpoint_hold_seconds.clamp(*HOLD_RANGE.start(), *HOLD_RANGE.end()),
+                    "min": HOLD_RANGE.start(), "max": HOLD_RANGE.end(),
+                    "modes": [["hold", t("game-mod-freeplay-checkpoint-mode-hold")], ["press", t("game-mod-freeplay-checkpoint-mode-press")]],
+                    "labels": { "mode": t("game-mod-freeplay-checkpoint-mode"), "hold": t("game-mod-freeplay-checkpoint-hold") },
+                });
+            }
+            row
+        }).collect();
         let mut row = serde_json::json!({
             "id": ID, "enabled": enabled(cooked), "busy": self.busy(), "status": self.status,
             "label": t("game-mod-freeplay-checkpoint"), "description": t("game-mod-freeplay-checkpoint-description"),
@@ -175,6 +229,17 @@ impl State {
                     });
                     changed |= pad_picker(ui, &format!("checkpoint_{action}_pad"), pad);
                 }
+                ui.horizontal(|ui| {
+                    ui.label(t("game-mod-freeplay-checkpoint-mode"));
+                    changed |= ui.radio_value(&mut cfg.checkpoint_rewind_press, false, t("game-mod-freeplay-checkpoint-mode-hold")).changed();
+                    changed |= ui.radio_value(&mut cfg.checkpoint_rewind_press, true, t("game-mod-freeplay-checkpoint-mode-press")).changed();
+                });
+                ui.add_enabled_ui(!cfg.checkpoint_rewind_press, |ui| {
+                    let slider = ui.add(egui::Slider::new(&mut cfg.checkpoint_hold_seconds, HOLD_RANGE).step_by(0.05).suffix(" s")
+                        .text(t("game-mod-freeplay-checkpoint-hold")));
+                    // save once a drag ends, not every frame of it
+                    changed |= slider.drag_stopped() || (slider.changed() && !slider.dragged());
+                });
             });
         });
         if want != on {

@@ -213,6 +213,9 @@ const MOD_IDS: &[&str] = &["forfeit", "celebration", "bots-freeplay", "chat-expo
 fn valid_binding(id: &str, binding: &str) -> bool {
     let Some((feature, kind)) = id.split_once('.') else { return false; };
     let kind = match (feature, kind.split_once('.')) {
+        ("freeplay-checkpoint", Some(("rewind", "hold"))) => {
+            return binding.parse::<f32>().is_ok_and(|seconds| super::freeplay_checkpoint::HOLD_RANGE.contains(&seconds) || seconds == 0.0);
+        }
         ("freeplay-checkpoint", Some((action, kind))) if super::freeplay_checkpoint::ACTIONS.contains(&action) => {
             // the patch reads an unset binding as its default key, so "no key/button" is spelt None
             if binding == "None" { return true; }
@@ -239,6 +242,7 @@ fn apply_game_options(s: &mut Settings, cfg: &crate::config::GameModsCfg) {
         s.bindings.insert(format!("freeplay-checkpoint.{action}.key"), key.to_owned());
         s.bindings.insert(format!("freeplay-checkpoint.{action}.pad"), if pad.is_empty() { "None".into() } else { format!("XboxTypeS_{pad}") });
     }
+    s.bindings.insert("freeplay-checkpoint.rewind.hold".into(), super::freeplay_checkpoint::hold_value(cfg));
     s.instant_mode = ["requeue", "freeplay", "menu", "workshop"].iter().position(|mode| *mode == cfg.instant_suite_mode).map_or(0, |i| i as u8 + 1);
     s.instant_private = cfg.instant_suite_private;
     s.instant_tournaments = cfg.instant_suite_tournaments;

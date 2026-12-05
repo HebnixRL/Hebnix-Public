@@ -744,6 +744,26 @@ function bindingRows(card, id, label, keys, keyboard, padName, busy) {
   card.append(line, pad);
 }
 
+// Freeplay checkpoint: whether Rewind starts on a hold or a press, and how long the hold is.
+function rewindOptions(card, id, rewind, busy) {
+  const update = (key, value) => send({ type: "game_mod", id, key, value });
+  const mode = element("label", "d-flex align-items-center gap-2 mt-2");
+  const select = loadoutSelect(rewind.labels.mode, rewind.modes, rewind.mode, value => update("mode", value));
+  select.disabled = busy;
+  mode.append(element("span", "", rewind.labels.mode), select);
+  const hold = element("label", "d-flex align-items-center gap-2 mt-2");
+  const slider = element("input", "form-range flex-grow-1");
+  slider.type = "range"; slider.min = rewind.min; slider.max = rewind.max; slider.step = "0.05";
+  slider.value = rewind.hold;
+  slider.disabled = busy || rewind.mode !== "hold";
+  slider.setAttribute("aria-label", rewind.labels.hold);
+  const output = element("output", "small text-nowrap", Number(rewind.hold).toFixed(2) + " s");
+  slider.addEventListener("input", () => { output.textContent = Number(slider.value).toFixed(2) + " s"; });
+  slider.addEventListener("change", () => update("hold", Number(slider.value)));
+  hold.append(element("span", "text-nowrap", rewind.labels.hold), slider, output);
+  card.append(mode, hold);
+}
+
 function gameMods() {
   for (const mod of state.rows) {
     const card = panel();
@@ -753,7 +773,12 @@ function gameMods() {
     if (mod.output) card.append(element("p", "text-body-secondary small text-break", mod.output));
     if (mod.bindings) {
       for (const binding of mod.bindings) {
+        if (binding.heading) {
+          card.append(element("hr", "my-3"), element("h3", "h6 mb-1", binding.heading));
+          if (binding.hint) card.append(element("p", "small text-body-secondary mb-2", binding.hint));
+        }
         bindingRows(card, binding.id, binding.label, mod.keys, binding.keyboard, binding.pad, mod.busy);
+        if (binding.rewind) rewindOptions(card, binding.id, binding.rewind, mod.busy);
       }
     } else if (mod.keys) {
       bindingRows(card, mod.id, mod.keyboardLabel, mod.keys, mod.keyboard, mod.pad, mod.busy);
