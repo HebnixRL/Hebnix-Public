@@ -767,6 +767,11 @@ pub fn take_force_hide() -> bool {
 
 pub mod native {
     pub use super::NativeOverlay;
+
+    // The game-drawn overlay is for Windows' exclusive fullscreen; Linux never sends a list.
+    pub fn game_list_due(_fullscreen: bool) -> Option<String> { None }
+    pub fn game_list_sent(_list: String) {}
+    pub fn game_list_forget() {}
 }
 
 /// Windows hosts the HTML plugin overlays in a DirectComposition window. The

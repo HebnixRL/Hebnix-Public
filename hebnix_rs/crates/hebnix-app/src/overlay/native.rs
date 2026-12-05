@@ -326,6 +326,11 @@ const GAME_FONT: f32 = 12.0;
 /// At most one list every this long: each one goes through the Stats API socket.
 const GAME_INTERVAL: std::time::Duration = std::time::Duration::from_millis(66);
 
+// Lite has no Chat functions patch to draw through.
+#[cfg(feature = "lite")]
+fn game_list(_: &[Cmd]) -> String { String::new() }
+
+#[cfg(not(feature = "lite"))]
 fn game_list(cmds: &[Cmd]) -> String {
     use crate::patcher::chat_test::{DRAW_RECORD, IMAGE_KEY};
     let number = |v: f32| format!("{:06}", (v.round() as i64).clamp(-99_999, 999_999));
