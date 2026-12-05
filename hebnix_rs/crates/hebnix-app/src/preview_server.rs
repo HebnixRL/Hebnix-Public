@@ -63,19 +63,44 @@ pub fn warm() {
     });
 }
 
+/// Overlay images the game draws itself in exclusive fullscreen, by key (see
+/// `overlay::native`). Only registered files are served.
+static OVERLAY: Mutex<Option<std::collections::HashMap<String, PathBuf>>> = Mutex::new(None);
+
+/// The address the game downloads an overlay image from. `key` changes with the file.
+pub fn overlay_url(key: &str, path: &Path) -> String {
+    start(&crate::config::base_dir().join("plugins").join("cache").join(crate::ui::workshop::WORKSHOP_PLUGIN_ID));
+    OVERLAY.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_with(Default::default).insert(key.to_owned(), path.to_owned());
+    format!("http://127.0.0.1:{PORT}/o/{key}.png")
+}
+
+/// The overlay image as a PNG, a gif's first frame.
+fn overlay_image(key: &str) -> Option<Vec<u8>> {
+    let path = OVERLAY.lock().unwrap_or_else(|e| e.into_inner()).as_ref()?.get(key)?.clone();
+    let frames = crate::overlay::gif::load(path.to_str()?)?;
+    let mut out = Vec::new();
+    image::DynamicImage::ImageRgba8(frames.images.into_iter().next()?)
+        .write_to(&mut std::io::Cursor::new(&mut out), image::ImageFormat::Png)
+        .ok()?;
+    Some(out)
+}
+
 fn serve(mut stream: TcpStream, dir: &Path) -> std::io::Result<()> {
     stream.set_read_timeout(Some(Duration::from_secs(5)))?;
     stream.set_write_timeout(Some(Duration::from_secs(10)))?;
     let mut head = [0u8; 2048];
     let n = stream.read(&mut head)?;
     let request = String::from_utf8_lossy(&head[..n]);
-    let bytes = request
-            .lines()
-            .next()
-            .and_then(|line| line.strip_prefix("GET /p/"))
+    let line = request.lines().next().unwrap_or("");
+    let id = |prefix: &str| {
+        line.strip_prefix(prefix)
             .and_then(|rest| rest.split(".png").next())
             .filter(|id| !id.is_empty() && id.len() < 32 && id.chars().all(|c| c.is_ascii_alphanumeric() || c == '_'))
-            .and_then(|id| thumbnail(dir, id));
+    };
+    let bytes = match id("GET /o/") {
+        Some(key) => overlay_image(key),
+        None => id("GET /p/").and_then(|id| thumbnail(dir, id)),
+    };
     match bytes {
         Some(bytes) => {
             write!(stream, "HTTP/1.1 200 OK\r\nContent-Type: image/png\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", bytes.len())?;

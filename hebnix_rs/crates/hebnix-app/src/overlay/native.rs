@@ -327,10 +327,12 @@ const GAME_FONT: f32 = 12.0;
 const GAME_INTERVAL: std::time::Duration = std::time::Duration::from_millis(66);
 
 fn game_list(cmds: &[Cmd]) -> String {
+    use crate::patcher::chat_test::{DRAW_RECORD, IMAGE_KEY};
     let number = |v: f32| format!("{:06}", (v.round() as i64).clamp(-99_999, 999_999));
-    let mut records: Vec<(char, [f32; 4], Rgba, f32, Option<usize>)> = Vec::new();
+    // kind, a to d, colour, e, g, and where in the text its words (c) or its key (f) start
+    let mut records: Vec<(char, [f32; 4], Rgba, f32, f32, Option<usize>)> = Vec::new();
     let mut text: Vec<u16> = Vec::new();
-    let rect = |records: &mut Vec<_>, x: f32, y: f32, w: f32, h: f32, color: Rgba| records.push(('R', [x, y, w, h], color, 0.0, None));
+    let rect = |records: &mut Vec<_>, x: f32, y: f32, w: f32, h: f32, color: Rgba| records.push(('R', [x, y, w, h], color, 0.0, 0.0, None));
     for cmd in cmds {
         match cmd {
             Cmd::Rect { x, y, w, h, fill, border, width, filled, .. } => {
@@ -352,7 +354,7 @@ fn game_list(cmds: &[Cmd]) -> String {
                 let (x, y) = (x1.min(*x2) - half, y1.min(*y2) - half);
                 rect(&mut records, x, y, (x1 - x2).abs() + 2.0 * half, (y1 - y2).abs() + 2.0 * half, *color);
             }
-            Cmd::Line(x1, y1, x2, y2, color, width) => records.push(('L', [*x1, *y1, *x2, *y2], *color, width.max(1.0), None)),
+            Cmd::Line(x1, y1, x2, y2, color, width) => records.push(('L', [*x1, *y1, *x2, *y2], *color, width.max(1.0), 0.0, None)),
             Cmd::Text { x, y, s, color, size, halign, .. } => {
                 let units: Vec<u16> = s.encode_utf16().collect();
                 if text.len() + units.len() > GAME_TEXT {
@@ -365,21 +367,37 @@ fn game_list(cmds: &[Cmd]) -> String {
                     "right" => x - width,
                     _ => *x,
                 };
-                records.push(('T', [x, *y, 0.0, units.len() as f32], *color, size / GAME_FONT, Some(text.len())));
+                records.push(('T', [x, *y, 0.0, units.len() as f32], *color, size / GAME_FONT, 0.0, Some(text.len())));
                 text.extend(units);
+            }
+            // the key changes with the file, so the game downloads an edited image again
+            Cmd::Image(path, x, y, w, h, opacity, _) => {
+                let Ok(meta) = std::fs::metadata(path) else { continue };
+                let modified = meta.modified().ok().and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map_or(0, |d| d.as_nanos());
+                let key = format!("HbxImg{:08x}", crc32fast::hash(format!("{path}|{}|{modified}", meta.len()).as_bytes()));
+                let url = crate::preview_server::overlay_url(&key, std::path::Path::new(path));
+                if key.len() != IMAGE_KEY || text.len() + key.len() + url.len() > GAME_TEXT {
+                    continue;
+                }
+                let alpha = (opacity.clamp(0.0, 1.0) * 255.0).round() as u8;
+                records.push(('I', [*x, *y, *w, *h], Rgba(255, 255, 255, alpha), 0.0, url.len() as f32, Some(text.len())));
+                text.extend(key.encode_utf16().chain(url.encode_utf16()));
             }
             _ => {}
         }
     }
     records.truncate(GAME_RECORDS);
-    let start = 4 + records.len() * crate::patcher::chat_test::DRAW_RECORD;
+    let start = 4 + records.len() * DRAW_RECORD;
     let mut list = format!("{:04}", records.len());
-    for (kind, [a, b, mut c, d], Rgba(red, green, blue, alpha), e, at) in records {
-        if let Some(at) = at {
-            c = (start + at) as f32;
+    for (kind, [a, b, mut c, d], Rgba(red, green, blue, alpha), e, g, at) in records {
+        let mut f = 0.0;
+        match (kind, at) {
+            ('I', Some(at)) => f = (start + at) as f32,
+            (_, Some(at)) => c = (start + at) as f32,
+            _ => {}
         }
         let e = (e * 10.0).round().clamp(0.0, 999.0) as u16;
-        list.push_str(&format!("{kind}{}{}{}{}{red:03}{green:03}{blue:03}{alpha:03}{e:03}", number(a), number(b), number(c), number(d)));
+        list.push_str(&format!("{kind}{}{}{}{}{red:03}{green:03}{blue:03}{alpha:03}{e:03}{}{}", number(a), number(b), number(c), number(d), number(f), number(g)));
     }
     list.push_str(&String::from_utf16_lossy(&text));
     if list == "0000" { String::new() } else { list }

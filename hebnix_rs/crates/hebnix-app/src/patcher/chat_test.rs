@@ -558,10 +558,19 @@ const PAINT_FUNCTION: &str = "CameraState_ReplayAutoCam_TA.GetZAngleFromLocation
 /// hook can go at its start; any other size means the game changed it.
 const PAINT_STOCK: (usize, usize) = (77, 125);
 /// The list is a 4 digit count, then that many records this long, then the text they draw:
-/// kind (R rect, T text, L line), a, b, c, d (6 digits each), red, green, blue, alpha and
-/// e (3 digits each). A rect is at (a, b), c by d. A text is at (a, b), the c..c+d of the
-/// list, e tenths of the font's size. A line is from (a, b) to (c, d), e tenths wide.
-pub(crate) const DRAW_RECORD: usize = 40;
+/// kind (R rect, T text, L line, I image), a, b, c, d (6 digits each), red, green, blue,
+/// alpha and e (3 digits each), f and g (6 digits each). A rect is at (a, b), c by d. A
+/// text is at (a, b), the c..c+d of the list, e tenths of the font's size. A line is from
+/// (a, b) to (c, d), e tenths wide. An image is at (a, b), c by d, tinted by the colour;
+/// at f the list has its IMAGE_KEY long key, then its URL, g long.
+pub(crate) const DRAW_RECORD: usize = 52;
+/// The image's object name, `Transient.<key>`: one DynamicLogosConfig_TA per image, made
+/// on its first frame, takes the texture the game's web image cache downloads through its
+/// HandleLogoSynced, which keeps it in LogoImage. The texture can't be read off the
+/// download itself: TAGame doesn't import its Result.
+pub(crate) const IMAGE_KEY: usize = 14;
+const IMAGE_HOLDER: &str = "DynamicLogosConfig_TA";
+const IMAGE_CACHE: &str = "ProjectX.WebImageCache_X";
 /// The dots a line is drawn with: the game's Canvas has no line.
 const LINE_DOTS: f32 = 12.0;
 
@@ -638,6 +647,8 @@ fn draw_list(upk: &UpkPackage) -> Result<Script, String> {
 struct Paint<'a> {
     upk: &'a UpkPackage,
     canvas: Script,
+    /// the record length the hook was built for
+    record: usize,
 }
 
 impl Paint<'_> {
@@ -663,7 +674,7 @@ impl Paint<'_> {
     }
     /// `Mid(List, int(4 + record * DRAW_RECORD + offset), len)`
     fn field(&self, offset: usize, len: i32) -> Result<Script, String> {
-        let at = native(0xae, &[float(4.0 + offset as f32), native(0xab, &[self.counter("X", false)?, float(DRAW_RECORD as f32)])]);
+        let at = native(0xae, &[float(4.0 + offset as f32), native(0xab, &[self.counter("X", false)?, float(self.record as f32)])]);
         Ok(native(0xd0, &[draw_list(self.upk)?, cast(0x44, at), int(len)]))
     }
     fn number(&self, offset: usize) -> Result<Script, String> {
@@ -693,9 +704,14 @@ impl Paint<'_> {
 /// The start of GetZAngleFromLocation: when a HUD made the camera state, paint the list.
 /// The stock body still runs after it, on the changed parameters; DrawHUD drops its result.
 fn paint_hook(upk: &UpkPackage, base: usize) -> Result<Script, String> {
+    paint_with(upk, base, DRAW_RECORD, true)
+}
+
+/// The paint hook for records `record` long, with or without images.
+fn paint_with(upk: &UpkPackage, base: usize, record: usize, images: bool) -> Result<Script, String> {
     let mut hud = field(upk, 0x2e, "Engine.HUD")?;
     hud.append(&field(upk, 0x01, "Core.Object.Outer")?);
-    let p = Paint { upk, canvas: read(upk, hud.clone(), "Engine.HUD.Canvas")? };
+    let p = Paint { upk, canvas: read(upk, hud.clone(), "Engine.HUD.Canvas")?, record };
     let mut asm = Asm::new(base);
     let (done, top, not_rect, not_text, next, dots) = (asm.label(), asm.label(), asm.label(), asm.label(), asm.label(), asm.label());
     asm.jump_unless(done, &native(0xce, &[hud, token(&[0x2a])]));
@@ -718,6 +734,9 @@ fn paint_hook(upk: &UpkPackage, base: usize) -> Result<Script, String> {
     asm.add(&p.canvas("DrawText", &[words, token(&[0x28]), p.value('e')?, p.value('e')?, native_nothing()])?);
     asm.jump(next);
     asm.here(not_text);
+    if images {
+        image_section(&p, &mut asm, next)?;
+    }
     asm.jump_unless(next, &p.kind("L")?);
     asm.add(&assign(p.counter("Y", true)?, float(0.0)));
     asm.here(dots);
@@ -737,6 +756,42 @@ fn paint_hook(upk: &UpkPackage, base: usize) -> Result<Script, String> {
     asm.jump(top);
     asm.here(done);
     asm.finish()
+}
+
+/// An I record: draw its holder's texture, or make the holder and start the download when
+/// there is none yet (see `IMAGE_KEY`). Other kinds fall through.
+fn image_section(p: &Paint, asm: &mut Asm, next: usize) -> Result<(), String> {
+    let upk = p.upk;
+    let (not_image, make) = (asm.label(), asm.label());
+    asm.jump_unless(not_image, &p.kind("I")?);
+    let start = || p.number(40);
+    let key = || Ok::<_, String>(native(0xd0, &[draw_list(upk)?, cast(0x44, start()?), int(IMAGE_KEY as i32)]));
+    // DynamicLogosConfig_TA(FindObject("Transient." $ key, class'DynamicLogosConfig_TA'))
+    let holder = || {
+        let mut s = field(upk, 0x2e, IMAGE_HOLDER)?;
+        s.append(&call(upk, "Core.Object.FindObject", &[concat(vec![string("Transient."), key()?]), field(upk, 0x20, IMAGE_HOLDER)?])?);
+        Ok::<_, String>(s)
+    };
+    let texture = || read(upk, holder()?, &format!("{IMAGE_HOLDER}.LogoImage"));
+    asm.jump_unless(make, &native(0xce, &[holder()?, token(&[0x2a])]));
+    asm.jump_unless(next, &native(0xce, &[texture()?, token(&[0x2a])]));
+    asm.add(&p.canvas("SetPos", &[p.value('a')?, p.value('b')?, native_nothing()])?);
+    asm.add(&p.canvas("DrawRect", &[p.value('c')?, p.value('d')?, texture()?])?);
+    asm.jump(next);
+    asm.here(make);
+    // GetSingleton(class'WebImageCache_X').SyncImageURL(url, new(, name(key)) DynamicLogosConfig_TA.HandleLogoSynced)
+    let url = native(0xd0, &[draw_list(upk)?, cast(0x44, native(0xae, &[start()?, float(IMAGE_KEY as f32)])), cast(0x44, p.number(46)?)]);
+    let mut made = field(upk, 0x2e, IMAGE_HOLDER)?;
+    made.append(&token(&[0x11, 0x0b])).append(&cast(0x60, key()?)).append(&token(&[0x0b])).append(&field(upk, 0x20, IMAGE_HOLDER)?).append(&token(&[0x0b]));
+    // an instance delegate: the function's name, then an object the game leaves empty
+    let mut callback = token(&[0x43]);
+    callback.name(super::celebration::name(upk, "HandleLogoSynced")?).object(0);
+    let callback = context(upk, made, callback, None)?;
+    let cache = call(upk, "Core.Object.GetSingleton", &[field(upk, 0x20, IMAGE_CACHE)?])?;
+    asm.add(&context(upk, cache, call(upk, &format!("{IMAGE_CACHE}.SyncImageURL"), &[url, callback])?, None)?);
+    asm.jump(next);
+    asm.here(not_image);
+    Ok(())
 }
 
 /// Before DrawHUD's end: `if (List != "") new(self) CameraState.GetZAngleFromLocation(Location, Rotation, Location);`
