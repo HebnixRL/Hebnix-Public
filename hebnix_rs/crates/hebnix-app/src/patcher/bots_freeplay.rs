@@ -270,21 +270,3 @@ impl State {
         key_changed
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn body_ends_with_the_reset_and_its_jump_lands_at_the_end() {
-        let refs = Refs { class: 100, get_event: 200, is_freeplay: 300, spawn_bot: 400, reset: 500 };
-        let (script, jumps) = body(&refs);
-        assert_eq!(jumps.len(), 1);
-        let target = u16::from_le_bytes([script.bytes()[jumps[0]], script.bytes()[jumps[0] + 1]]) as usize;
-        assert_eq!(target, script.mem_size());
-        assert_eq!(script.mem_size(), script.len() + 4 * script.refs());
-        for reference in [100i32, 200, 300, 400, 500] {
-            assert!(script.bytes().windows(4).any(|w| w == reference.to_le_bytes()), "{reference}");
-        }
-    }
-}

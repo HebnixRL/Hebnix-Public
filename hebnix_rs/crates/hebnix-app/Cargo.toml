@@ -107,6 +107,3 @@ javascriptcore-rs = "1.1.2"
 embed-manifest = "1.5.0"
 embed-resource = "3.0.6"
 flate2 = "1.0"
-
-[dev-dependencies]
-fluent-syntax = "0.12.0"

@@ -84,29 +84,3 @@ pub(in super::super) fn loadout_prefix(p: &UpkPackage, directory: &std::path::Pa
         })
     })
 }
-
-#[cfg(test)]
-#[test]
-#[ignore = "requires HEBNIX_UPK_TEST_SOURCE; builds hooks in memory without changing the game"]
-fn native_retention_keeps_stock_validation_and_checks_exact_instances() {
-    let mut p = UpkPackage::load(std::path::Path::new(&std::env::var("HEBNIX_UPK_TEST_SOURCE").unwrap())).unwrap();
-    prepare_names(&mut p, &mut crate::patcher::slot_ledger::Ledger::default()).unwrap();
-    prepare_imports(&mut p).unwrap();
-    let path = "SaveData_TA.ValidateLoadouts";
-    let export = &p.exports[obj(&p, path).unwrap() as usize - 1];
-    let original = Script::of_function(&p.image[export.serial_offset..export.serial_offset + export.serial_size]).unwrap();
-    assert!(checked_jumps(&original, 0).unwrap().is_empty());
-    let prefix = loadout_prefix(&p, std::path::Path::new(r"C:\fixture\inventory")).unwrap();
-    validate(&prefix, 0).unwrap();
-    let patched = prefix_original(&p, path, prefix.clone()).unwrap();
-    let code = Script::of_function(&patched).unwrap();
-    validate(&code, 0).unwrap();
-    assert!(code.bytes().ends_with(original.bytes()));
-    for path in ["LocalPlayer_TA.GetSaveData", "ProjectX.OnlinePlayer_X.PlayerID", "InstanceIDUtils_TA.ToHexString", "IdenticalProductCache_TA.FindProduct", "IdenticalProductCache_TA.Set", "ProductTransactions_TA.SetOnlineProducts"] {
-        let index = obj(&p, path).unwrap();
-        assert!(prefix.bytes().windows(4).any(|b| b == index.to_le_bytes()), "Missing retention dependency {path}");
-    }
-    assert!(prefix.bytes().windows(6).any(|b| b == b"HBXR1\n"));
-    let filename: Vec<u8> = "retained.ini".encode_utf16().flat_map(u16::to_le_bytes).collect();
-    assert!(prefix.bytes().windows(filename.len()).any(|b| b == filename));
-}

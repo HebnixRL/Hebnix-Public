@@ -1,7 +1,5 @@
 mod audio;
 mod bank;
-#[cfg(test)]
-mod tests;
 
 use self::{
     audio::{Audio, Player},

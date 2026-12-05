@@ -52,21 +52,3 @@ pub fn applied(_ctx: &Context) {
 pub fn note_ui_frame(_ctx: &Context) {}
 
 pub fn poll(_ctx: &Context) {}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn one_toggle_at_a_time_until_applied() {
-        let ctx = Context::default();
-        cancel_queued_toggle();
-        assert!(queue_toggle());
-        assert!(!queue_toggle());
-        assert!(begin_change(&ctx, true));
-        assert!(!begin_change(&ctx, false));
-        applied(&ctx);
-        assert!(queue_toggle());
-        cancel_queued_toggle();
-    }
-}

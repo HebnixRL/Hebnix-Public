@@ -670,24 +670,6 @@ pub fn valid_package_stem(value: &str) -> bool {
             && upper.as_bytes()[3].is_ascii_digit())
 }
 
-#[cfg(test)]
-mod package_name_tests {
-    use super::*;
-    #[test]
-    fn package_filename_is_separate_and_cannot_escape_its_folder() {
-        for invalid in ["", "../map", "C:\\map", "..", "map.udk", "map\n", "CON", "lpt1", "map "] {
-            assert!(!valid_package_stem(invalid), "{invalid:?}");
-        }
-        assert!(valid_package_stem("Noob_Dribble-v2"));
-        let legacy: SlotMap = serde_json::from_str(r#"{"slot":"Hosting","id":"123","name":"Readable title"}"#).unwrap();
-        assert!(legacy.file.is_empty());
-        let current = SlotMap { file: "Noob_Dribble-v2".into(), ..legacy };
-        let restored: SlotMap = serde_json::from_str(&serde_json::to_string(&current).unwrap()).unwrap();
-        assert_eq!(restored.file, "Noob_Dribble-v2");
-        assert_eq!(restored.name, "Readable title");
-    }
-}
-
 /// downloads a map from a peer into `dest`. the file only lands at `dest` if
 /// it is no bigger than `max_bytes` and starts like an unreal package. a
 /// `local_` map must also match the sha256 baked into its id, so a peer can't

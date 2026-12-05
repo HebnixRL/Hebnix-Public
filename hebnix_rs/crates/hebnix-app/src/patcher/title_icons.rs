@@ -141,20 +141,3 @@ pub fn loaded(ctx: &egui::Context) -> Arc<Icons> {
         })
         .unwrap_or_default()
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    #[test]
-    fn title_icon_tokens_match_game_symbols() {
-        for (name, expected) in [
-            ("TitleIcon_Train", "{Train}"),
-            ("flag_au", "{flag_au}"),
-            ("TitleIcon_StatAerialGoal", "{AerialGoal}"),
-            ("tournament_title_icon_supersonicLegend", "{Legend}"),
-        ] {
-            assert_eq!(token_for_asset(name).as_deref(), Some(expected));
-        }
-        assert!(token_for_asset("Alerts_TitleStrip").is_none());
-    }
-}

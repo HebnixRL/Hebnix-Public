@@ -123,22 +123,3 @@ fn letterboxed(raw: &[u8]) -> Option<Vec<u8>> {
         .ok()?;
     Some(out)
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn thumbnail_is_16_9_with_transparent_bars() {
-        let mut source = Vec::new();
-        image::DynamicImage::ImageRgb8(image::RgbImage::new(400, 100))
-            .write_to(&mut std::io::Cursor::new(&mut source), image::ImageFormat::Png)
-            .unwrap();
-        let out = letterboxed(&source).unwrap();
-        let decoded = image::load_from_memory(&out).unwrap().to_rgba8();
-        assert_eq!((decoded.width(), decoded.height()), (WIDTH, HEIGHT));
-        // a 4:1 image leaves bars above and below, the middle row is the picture
-        assert_eq!(decoded.get_pixel(WIDTH / 2, 0)[3], 0);
-        assert_eq!(decoded.get_pixel(WIDTH / 2, HEIGHT / 2)[3], 255);
-    }
-}

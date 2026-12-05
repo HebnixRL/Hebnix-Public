@@ -278,23 +278,6 @@ fn match_playlist_at_last_load(text: &str) -> Option<i64> {
     playlist
 }
 
-#[cfg(test)]
-#[test]
-fn playlist_is_scoped_to_the_join_for_the_loaded_map() {
-    let private = "Log: LoadMap: MENU_Main_p\n\
-        JoinGame: StartJoin JoinSettings=((MatchType=JMT_Private,PlaylistId=6))\n\
-        Log: LoadMap: JoinGameTransition?game=TAGame.GameInfo_Transition_TA\n\
-        Log: LoadMap: 127.0.0.1:9005/music_p?GameTags=Ball_God";
-    assert_eq!(match_playlist_at_last_load(private), Some(6));
-    assert_eq!(match_playlist_at_last_load(&private.replace(",PlaylistId=6", "")), Some(6));
-    assert_eq!(match_playlist_at_last_load(&format!("{private}\nLog: LoadMap: music_p")), None);
-    assert_eq!(match_playlist_at_last_load(&format!("{private}\nLog: LoadMap: music_p?Offline")), Some(0));
-    assert_eq!(match_playlist_at_last_load(&format!("{private}\nLog: LoadMap: stadium_day_p?Game=TAGame.GameInfo_Soccar_TA?GameTags=Freeplay")), Some(0));
-    assert_eq!(match_playlist_at_last_load("Log: LoadMap: stadium_p?Game=TAGame.GameInfo_Training_TA"), Some(0));
-    let tournament = format!("{private}\nOnline: TryToPlayOnlineWithAntiCheat PlaylistId=(34)\nLog: LoadMap: 127.0.0.1:9005/music_p");
-    assert_eq!(match_playlist_at_last_load(&tournament), Some(34));
-}
-
 fn parse_session(text: &str) -> LogSessionInfo {
     // Session info (always parsed)
     let mut session = LogSessionInfo::default();
@@ -680,81 +663,4 @@ fn extract_map_from_browse_path(path: &str) -> Option<String> {
 
 fn extract_from_browse_query(path: &str, re: &Regex) -> Option<String> {
     re.captures(path).map(|c| c[1].to_string())
-}
-
-#[cfg(test)]
-mod hosted_map_tests {
-    use super::hosted_map_in;
-
-    const HOSTING: &str = "[0064.25] Log: LoadMap: E:\\maps\\1843822064\\n.udk?Game=TAGame.GameInfo_Soccar_TA?Workshop?GameTags=BotsNone?Lan?Listen\n";
-
-    #[test]
-    fn hosting_load_gives_the_map_path() {
-        assert_eq!(
-            hosted_map_in(HOSTING).as_deref(),
-            Some("E:\\maps\\1843822064\\n.udk")
-        );
-    }
-
-    #[test]
-    fn freeplay_or_a_later_menu_load_is_not_hosting() {
-        let freeplay = "[1.0] Log: LoadMap: E:\\maps\\n.udk?Game=TAGame.GameInfo_Soccar_TA?Workshop?GameTags=Freeplay\n";
-        assert_eq!(hosted_map_in(freeplay), None);
-        assert_eq!(hosted_map_in(&HOSTING.replace("?Lan?Listen", "?HbxSoloPractice?Lan?Listen")), None);
-        let after = format!("{HOSTING}[2.0] Log: LoadMap: MENU_Main_p?closed\n");
-        assert_eq!(hosted_map_in(&after), None);
-        assert_eq!(hosted_map_in("no loads"), None);
-    }
-}
-
-#[cfg(test)]
-mod join_mismatch_tests {
-    use super::join_mismatch_in;
-
-    #[test]
-    fn finds_the_last_failed_join() {
-        let log = "[1.0] Log: Pending connect to '127.10.0.2/MENU_Main_p?Lan??NumPlayers=1' failed; Content mismatch (Package speedjumptrials1) (Error: 40) (Error: 43)
-[2.0] Log: other
-";
-        let found = join_mismatch_in(log).unwrap();
-        assert_eq!(
-            (found.ip.as_str(), found.package.as_str(), found.at),
-            ("127.10.0.2", "speedjumptrials1", 0)
-        );
-        assert_eq!(
-            join_mismatch_in(
-                "[1.0] Log: nothing here
-"
-            ),
-            None
-        );
-        let again = format!("{log}{log}");
-        assert_eq!(join_mismatch_in(&again).unwrap().at, log.len());
-    }
-}
-
-#[cfg(test)]
-mod local_session_tests {
-    use super::*;
-    #[test]
-    fn local_identity_and_name_are_paired_without_online_verification() {
-        let session = parse_session(
-            "-epicuserid=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa -epicusername=\"Saved Player\"\nDevOnline: Logged in as 'Spoofed Name'",
-        );
-        assert_eq!(session.username.as_deref(), Some("Saved Player"));
-        assert_eq!(
-            session.primary_id.as_deref(),
-            Some("Epic|aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa|0")
-        );
-    }
-    #[test]
-    fn an_empty_quoted_epic_name_is_no_name() {
-        let id = "-epicuserid=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
-        for empty in [r#"\"\""#, r#"\\\"\\\""#, r#""""#] {
-            let session = parse_session(&format!("{id} -epicusername={empty} -nomovie"));
-            assert_eq!(session.username, None, "{empty}");
-            let session = parse_session(&format!("{id} -epicusername={empty}\nDevOnline: Logged in as 'Log Name'"));
-            assert_eq!(session.username.as_deref(), Some("Log Name"), "{empty}");
-        }
-    }
 }

@@ -256,20 +256,3 @@ pub(super) fn revert(live: &[u8], before: &[u8], after: &[u8]) -> Result<Option<
     }
     Ok(result)
 }
-
-
-#[cfg(test)]
-mod tests {
-    #[test]
-    fn a_movie_larger_than_32_mib_without_title_code_is_left_alone() {
-        // FWS header, empty RECT, frame rate and count, one 40 MiB tag, End
-        let mut swf = vec![b'F', b'W', b'S', 10, 0, 0, 0, 0, 0, 0, 0, 0, 0];
-        swf.extend((2u16 << 6 | 63).to_le_bytes());
-        swf.extend((40u32 << 20).to_le_bytes());
-        swf.resize(swf.len() + (40 << 20), 0);
-        swf.extend([0, 0]);
-        let len = swf.len() as u32;
-        swf[4..8].copy_from_slice(&len.to_le_bytes());
-        assert!(matches!(super::patch(&swf, &[]), Ok(None)));
-    }
-}

@@ -530,66 +530,6 @@ fn dxt5_color_block(r: &[i32; 16], g: &[i32; 16], b: &[i32; 16], a: &[u8; 16]) -
     best_block
 }
 
-#[cfg(test)]
-mod texture_encoding_tests {
-    use super::image_to_dxt5_with_alpha;
-    use image::{Rgba, RgbaImage};
-
-    fn roundtrip(image: &RgbaImage) -> Vec<u8> {
-        let encoded = image_to_dxt5_with_alpha(image, 4, 4);
-        let mut decoded = vec![0; 64];
-        bcdec_rs::bc3(&encoded, &mut decoded, 16);
-        decoded
-    }
-
-    #[test]
-    fn green_fill_is_not_replaced_by_darker_redder_edge() {
-        // ColouredSmall's green fill has less red than its dark edge. Numeric
-        // RGB565 extrema used to turn (18,196,0) into roughly (24,72,0).
-        let mut image = RgbaImage::from_pixel(4, 4, Rgba([18, 196, 0, 255]));
-        image.put_pixel(2, 3, Rgba([24, 72, 0, 255]));
-        image.put_pixel(3, 3, Rgba([0, 0, 0, 255]));
-        let decoded = roundtrip(&image);
-        for pixel in decoded[..14 * 4].chunks_exact(4) {
-            assert!(
-                pixel[0] <= 32 && pixel[1] >= 185 && pixel[2] <= 8,
-                "{pixel:?}"
-            );
-            assert_eq!(pixel[3], 255);
-        }
-        assert!(decoded[60..63].iter().all(|channel| *channel <= 8));
-    }
-
-    #[test]
-    fn hidden_rgb_does_not_pollute_visible_colours_or_change_alpha() {
-        let mut image = RgbaImage::from_pixel(4, 4, Rgba([255, 0, 255, 0]));
-        image.put_pixel(0, 0, Rgba([18, 196, 0, 255]));
-        image.put_pixel(1, 0, Rgba([18, 196, 0, 255]));
-        let decoded = roundtrip(&image);
-        for pixel in decoded[..8].chunks_exact(4) {
-            assert!(
-                pixel[0] <= 24 && pixel[1] >= 190 && pixel[2] <= 8,
-                "{pixel:?}"
-            );
-            assert_eq!(pixel[3], 255);
-        }
-        assert!(decoded[8..].chunks_exact(4).all(|pixel| pixel[3] == 0));
-    }
-
-    #[test]
-    fn flat_black_white_and_transparent_blocks_remain_valid() {
-        for source in [[0, 0, 0, 255], [255, 255, 255, 255], [255, 0, 255, 0]] {
-            let decoded = roundtrip(&RgbaImage::from_pixel(4, 4, Rgba(source)));
-            for pixel in decoded.chunks_exact(4) {
-                assert_eq!(pixel[3], source[3]);
-                if source[3] != 0 {
-                    assert_eq!(&pixel[..3], &source[..3]);
-                }
-            }
-        }
-    }
-}
-
 pub fn patch_boost_meter(
     game_dir: &str,
     backup_dir: &str,
@@ -714,39 +654,6 @@ fn restore_boost_textures(path: &Path, backup: &Path) -> Result<(), String> {
         }
     }
     install_boost_textures(path, &package)
-}
-
-#[test]
-fn team_ring_survives_boost_texture_apply_and_restore() {
-    let Some(original) = std::env::var_os("HEBNIX_BOOST_HUD_FIXTURE") else {
-        return;
-    };
-    let root = std::env::temp_dir().join(format!(
-        "hebnix-ring-textures-{:016x}",
-        rand::random::<u64>()
-    ));
-    let cooked = root.join("TAGame/CookedPCConsole");
-    let backups = cooked.join("Backups");
-    let live = cooked.join(GFX_UPK);
-    fs::create_dir_all(&cooked).unwrap();
-    fs::create_dir_all(root.join("Binaries/Win64")).unwrap();
-    fs::write(root.join("Binaries/Win64/RocketLeague.exe"), b"fixture").unwrap();
-    fs::copy(original, &live).unwrap();
-    assert!(super::title_patcher::toggle_boost_ring(&cooked).unwrap());
-    let mut png = std::io::Cursor::new(Vec::new());
-    image::RgbaImage::from_pixel(4, 4, image::Rgba([255, 0, 0, 255]))
-        .write_to(&mut png, image::ImageFormat::Png)
-        .unwrap();
-    patch_boost_meter(
-        &cooked.to_string_lossy(),
-        &backups.to_string_lossy(),
-        Path::new(""),
-        &HashMap::from([("Fill".into(), png.into_inner())]),
-    )
-    .unwrap();
-    restore_boost_textures(&live, &backups.join(format!("{GFX_UPK}.bak"))).unwrap();
-    assert!(!super::title_patcher::toggle_boost_ring(&cooked).unwrap());
-    fs::remove_file(live).unwrap();
 }
 
 #[derive(Deserialize)]

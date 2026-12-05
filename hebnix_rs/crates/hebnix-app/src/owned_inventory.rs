@@ -135,10 +135,6 @@ pub struct OwnedInventory {
 }
 
 impl OwnedInventory {
-    #[cfg(test)]
-    pub(crate) fn empty_for_ui_tests() -> Self {
-        Self { initial_refresh_attempted: true, ..Default::default() }
-    }
 
 
     fn refresh(&mut self, ctx: &egui::Context) {
@@ -359,5 +355,3 @@ impl OwnedInventory {
         }
     }
 }
-
-

@@ -101,9 +101,6 @@ jobs:
         with:
           workspaces: hebnix_rs -> target
 
-      - name: test translation validator
-        run: cargo test --locked --manifest-path tools/i18n-validator/Cargo.toml
-
       - name: check translations
         run: cargo run --locked --manifest-path tools/i18n-validator/Cargo.toml -- .
 

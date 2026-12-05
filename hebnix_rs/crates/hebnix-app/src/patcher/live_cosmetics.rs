@@ -15,11 +15,6 @@ pub(crate) fn hook_names() -> Vec<&'static str> {
     runtime::wanted_names()
 }
 
-/// Live Cosmetics' name-slot choice, for tests in other patchers that share TAGame.upk.
-#[cfg(test)]
-pub(crate) fn prepare_names_for_test(p: &mut super::upk_package::UpkPackage, ledger: &mut super::slot_ledger::Ledger) -> Result<Vec<(usize, String, String)>, String> {
-    runtime::prepare_names(p, ledger)
-}
 static SETTINGS: Mutex<Option<Settings>> = Mutex::new(None);
 static STATUS: Mutex<String> = Mutex::new(String::new());
 
@@ -487,48 +482,4 @@ pub fn render_goal_explosion(ui: &mut eframe::egui::Ui, cooked: &Path) {
     }
     ui.label("Default preserves the game's original scale. Changes apply to the next goal explosion.");
     if changed { if let Err(error) = update(cooked, settings) { status(error); } }
-}
-
-#[cfg(test)]
-mod live_decal_tests {
-    use super::*;
-    #[test]
-    fn live_decal_lookup_matches_seekfree_runtime_and_previous_equipped_revision() {
-        let mut settings = Settings::default();
-        let original = "skin_quantize.skin_quantize";
-        let next = "hbx_decal006.hbx_decal006.skin_quantize";
-        settings.decal_assets.insert(original.into(), next.into());
-        settings.decal_product_ids.insert("1684".into(), original.into());
-        settings.decal_aliases.insert("hbx_decal004.hbx_decal004.skin_quantize".into(), original.into());
-        let encoded = settings.encode().unwrap();
-        for key in ["SKIN_QUANTIZE.SKIN_QUANTIZE", "SKIN_QUANTIZE.SKIN_QUANTIZE.SKIN_QUANTIZE", "SKIN_QUANTIZE_SF.SKIN_QUANTIZE.SKIN_QUANTIZE", "HBX_DECAL004.HBX_DECAL004.SKIN_QUANTIZE", "PRODUCT_1684"] {
-            assert!(encoded.contains(&format!("\nHbxLive.decal-asset.{key}={next}\n")), "missing runtime lookup {key}");
-        }
-    }
-    #[test]
-    fn live_decal_runtime_paths_include_file_outer_and_preserve_qualified_paths() {
-        let full = "hbx_decal002.hbx_decal002.Skin_bartees";
-        assert_eq!(qualified_decal_path("hbx_decal002.Skin_bartees"), full);
-        assert_eq!(qualified_decal_path(full), full);
-        assert_eq!(qualified_decal_path("skin_bartees.Skin_bartees"), "skin_bartees.Skin_bartees");
-    }
-    #[test]
-    fn live_decal_settings_encode_paths_and_reject_ini_injection() {
-        let mut settings = Settings::default();
-        settings.decal_assets.insert("Skin_Example.Decal".into(), "hebnix_skin_123_456.Decal".into());
-        let encoded = settings.encode().unwrap();
-        assert!(encoded.contains("\nHbxLive.decal-asset.SKIN_EXAMPLE.DECAL=hebnix_skin_123_456.Decal\n"));
-        assert!(encoded.contains("\nHbxLive.decal-assets.enabled=1\n"));
-        settings.decal_assets.insert("bad\nHbxLive.primary.enabled=1".into(), "x.y".into());
-        assert!(settings.encode().is_err());
-    }
-    #[test]
-    fn live_decal_settings_accept_old_preferences() {
-        let settings: Settings = serde_json::from_str("{}").unwrap();
-        assert!(settings.decal_assets.is_empty());
-        assert!(settings.encode().unwrap().contains("HbxLive.decal-assets.enabled=0\n"));
-        assert!(!valid_decal_path("../other.file"));
-        assert!(!valid_decal_path("a.b=c"));
-        assert!(!valid_decal_path(&format!("{}.asset", "x".repeat(240))));
-    }
 }

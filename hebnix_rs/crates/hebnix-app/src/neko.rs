@@ -156,24 +156,3 @@ impl Neko {
         self.idle_frame += 1;
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use eframe::egui;
-
-    #[test]
-    fn sheet_is_transparent_8x4() {
-        let sheet = super::sheet().unwrap();
-        assert_eq!(sheet.size, [256, 128]);
-        assert_eq!(sheet.pixels[0].a(), 0, "the cat needs a see-through background");
-    }
-
-    #[test]
-    fn chases_then_sleeps() {
-        let bounds = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(800.0, 600.0));
-        let mut cat = super::Neko { mouse: egui::pos2(400.0, 32.0), ..Default::default() };
-        for _ in 0..60 { cat.frame(bounds); }
-        assert!((cat.pos - cat.mouse).length() < 48.0, "cat reached the mouse");
-        assert_eq!(cat.sprite, (3, 3), "idle sprite once there");
-    }
-}

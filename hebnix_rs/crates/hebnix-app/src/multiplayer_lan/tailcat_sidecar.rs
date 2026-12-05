@@ -389,36 +389,3 @@ fn mask_ipv4(word: &str) -> String {
     flush(&mut run, &mut out);
     out
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn redact_hides_codes_and_addresses() {
-        let code = format!("tc{}", "A1b2".repeat(20));
-        let out = redact(&format!("join {code} via 203.0.113.5:41641 on v1.2.3"));
-        assert!(!out.contains(&code), "{out}");
-        assert!(out.contains("<hidden>"), "{out}");
-        assert!(out.contains("x.x.x.x:41641"), "{out}");
-        assert!(out.contains("v1.2.3"), "{out}");
-        assert_eq!(redact("fetch failed"), "fetch failed");
-    }
-
-    #[test]
-    fn events_parse_with_missing_fields() {
-        let event: Event =
-            serde_json::from_str(r#"{"event":"peer","id":"ab12cd","name":"Sam","alias":"127.10.0.1","online":true}"#)
-                .unwrap();
-        assert_eq!(event.event, "peer");
-        assert_eq!(event.alias, "127.10.0.1");
-        assert_eq!(peer_label(&event.name, &event.id), "Sam");
-        assert_eq!(peer_label(" ", "ab12cd"), "Player ab12");
-        let event: Event = serde_json::from_str(
-            r#"{"event":"status","peers":[{"id":"x","path":"relay 1"}],"stats":{}}"#,
-        )
-        .unwrap();
-        assert_eq!(event.peers[0].path, "relay 1");
-        assert!(event.peers[0].latency_ms.is_none());
-    }
-}

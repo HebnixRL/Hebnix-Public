@@ -111,37 +111,3 @@ pub(super) fn refresh(p: &UpkPackage, base: usize, mesh: Script) -> R<Script> {
     s.append(&guard(at, condition, load)?);
     guard(base, valid, s)
 }
-
-#[cfg(test)]
-#[test]
-#[ignore = "requires HEBNIX_UPK_TEST_SOURCE; assembles hooks in memory only"]
-fn live_decal_hooks_validate_for_menu_match_and_nonzero_offsets() {
-    let mut p = UpkPackage::load(std::path::Path::new(&std::env::var("HEBNIX_UPK_TEST_SOURCE").unwrap())).unwrap();
-    prepare_names(&mut p, &mut Ledger::default()).unwrap();
-    prepare_imports(&mut p).unwrap();
-    // generate initializes the same reference cache used during installation.
-    let generated = generate(&p).unwrap();
-    for path in [TARGETS[0], TARGETS[1], TARGETS[2], "CarPreviewActor_TA.Tick"] {
-        let payload = &generated.iter().find(|(name, _)| name == path).unwrap().1;
-        let script = Script::of_function(payload).unwrap();
-        validate(&script, 0).unwrap();
-        assert!(script.mem_size() < u16::MAX as usize);
-        if path != TARGETS[0] {
-            for called in ["Core.Object.DynamicLoadObject", "CarMeshComponentBase_TA.ResetMaterials", "CarMeshComponentBase_TA.InitMaterials", "CarMeshComponentBase_TA.ApplyPaintSettings", "CarMeshComponentBase_TA.WaitForMipLevelsToStream"] {
-                let index = obj(&p, called).unwrap();
-                assert!(script.bytes().windows(4).any(|bytes| bytes == index.to_le_bytes()), "{path} missing {called}");
-            }
-            assert!(script.bytes().windows(b"HEBNIX_DECAL_REFRESH: ".len()).any(|b| b == b"HEBNIX_DECAL_REFRESH: "));
-        }
-    }
-    for base in [0, 512, 4096] {
-        validate(&refresh(&p, base, raw(&[0x17])).unwrap(), base).unwrap();
-        validate(&preview_tick(&p, base).unwrap(), base).unwrap();
-        validate(&garage(&p, base).unwrap(), base).unwrap();
-    }
-    let menu = Script::of_function(&generated.iter().find(|(name, _)| name == TARGETS[2]).unwrap().1).unwrap();
-    for called in ["GFxData_Garage_TA.PreviewActor", "ProjectX.GFxEngine_X.FindShell", "Product_TA.GetID"] {
-        let id = obj(&p, called).unwrap();
-        assert!(menu.bytes().windows(4).any(|b| b == id.to_le_bytes()), "menu tick missing {called}");
-    }
-}

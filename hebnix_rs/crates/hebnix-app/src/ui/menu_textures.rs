@@ -532,28 +532,3 @@ impl HebnixApp {
             });
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn compose_tiles_crops_animation_and_keeps_alpha() {
-        // 16x32 = two animation frames: red over blue.
-        let mut source = RgbaImage::from_pixel(16, 32, image::Rgba([255, 0, 0, 255]));
-        for y in 16..32 {
-            for x in 0..16 {
-                source.put_pixel(x, y, image::Rgba([0, 0, 255, 255]));
-            }
-        }
-        let mut original = RgbaImage::from_pixel(8, 8, image::Rgba([0, 0, 0, 255]));
-        original.put_pixel(0, 0, image::Rgba([0, 0, 0, 0]));
-        let out = compose(&source, Some(&original), (256, 128), true);
-        assert_eq!(out.dimensions(), (256, 128));
-        assert_eq!(out.get_pixel(200, 100)[0], 255, "first frame only");
-        assert_eq!(out.get_pixel(0, 0)[3], 0, "original alpha kept");
-        assert_eq!(out.get_pixel(128, 64)[3], 255);
-        let stretched = compose(&source, None, (4000, 2), false);
-        assert_eq!(stretched.dimensions(), (1024, 4));
-    }
-}

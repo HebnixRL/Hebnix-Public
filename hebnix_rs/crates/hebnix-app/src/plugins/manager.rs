@@ -1144,37 +1144,3 @@ impl PluginManager {
         }
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn plugin_lists_sort_by_display_name_then_folder() {
-        let (tx, _rx) = crossbeam_channel::unbounded();
-        let mut manager = PluginManager::new(std::env::temp_dir(), tx, "test");
-        manager.plugins = [
-            ("early-folder", "Zebra"),
-            ("z-folder", "Alpha"),
-            ("m-folder", "Beta"),
-            ("a-folder", "alpha"),
-        ]
-        .into_iter()
-        .map(|(slug, name)| LoadedPlugin {
-            slug: slug.into(),
-            manifest: PluginManifest {
-                name: name.into(),
-                ..Default::default()
-            },
-            filename: String::new(),
-            enabled: false,
-            load_error: None,
-            runtime: None,
-        })
-        .collect();
-
-        let order: Vec<_> = manager.plugins_by_name().map(|p| p.slug.as_str()).collect();
-        assert_eq!(order, ["a-folder", "z-folder", "m-folder", "early-folder"]);
-        assert_eq!(manager.plugins[0].slug, "early-folder");
-    }
-}

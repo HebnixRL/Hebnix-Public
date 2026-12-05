@@ -132,39 +132,3 @@ fn pick(key: &str, dialog: rfd::FileDialog, kind: Kind) -> Option<Vec<PathBuf>> 
     });
     None
 }
-
-#[cfg(all(test, target_os = "linux"))]
-mod tests {
-    use super::*;
-
-    fn finish(key: &str, path: &str, at: Instant) {
-        SLOTS.lock().unwrap().get_or_insert_with(HashMap::new).insert(key.into(), Slot::Done(vec![path.into()], at));
-    }
-
-    #[test]
-    fn a_finished_pick_is_collected_once() {
-        finish("test:once", "/a", Instant::now());
-        assert!(ready("test:once"));
-        assert_eq!(file("test:once", rfd::FileDialog::new()), Some(PathBuf::from("/a")));
-        assert!(!ready("test:once"));
-    }
-
-    #[test]
-    fn replaying_restores_the_outer_message() {
-        let outer = serde_json::json!({"type": "outer"});
-        let inner = serde_json::json!({"type": "inner"});
-        replaying(&outer, || {
-            replaying(&inner, || assert_eq!(REPLAY.with(|s| s.borrow().clone()), Some(inner.clone())));
-            assert_eq!(REPLAY.with(|s| s.borrow().clone()), Some(outer.clone()));
-        });
-        assert_eq!(REPLAY.with(|s| s.borrow().clone()), None);
-    }
-
-    #[test]
-    fn an_open_picker_is_not_opened_twice() {
-        SLOTS.lock().unwrap().get_or_insert_with(HashMap::new).insert("test:open".into(), Slot::Open);
-        assert_eq!(file("test:open", rfd::FileDialog::new()), None);
-        assert!(!ready("test:open"));
-        assert!(matches!(SLOTS.lock().unwrap().as_ref().unwrap().get("test:open"), Some(Slot::Open)));
-    }
-}

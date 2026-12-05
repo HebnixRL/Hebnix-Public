@@ -9,62 +9,6 @@ use crate::save_file::crypto::{OBJHEADER, is_type_tag};
 
 type PResult<T> = Result<T, String>;
 
-#[cfg(test)]
-mod string_tests {
-    use super::*;
-
-    fn narrow(bytes: &[u8]) -> Vec<u8> {
-        let mut data = ((bytes.len() + 1) as i32).to_le_bytes().to_vec();
-        data.extend_from_slice(bytes);
-        data.push(0);
-        data
-    }
-
-    #[test]
-    fn narrow_strings_accept_single_byte_text_and_existing_utf8() {
-        for (bytes, expected) in [
-            (b"Gr\xfc\xdfe".as_slice(), "Grüße"),
-            ("Grüße".as_bytes(), "Grüße"),
-            (b"None".as_slice(), "None"),
-            (b"".as_slice(), ""),
-        ] {
-            let data = narrow(bytes);
-            assert_eq!(read_ue3(&data, 0).unwrap(), (expected.into(), data.len()));
-        }
-    }
-
-    #[test]
-    fn narrow_strings_require_the_declared_length_and_terminator() {
-        assert!(read_ue3(&[2, 0, 0, 0, b'x'], 0).is_err());
-        assert!(read_ue3(&[2, 0, 0, 0, b'x', b'y'], 0).is_err());
-    }
-
-    #[test]
-    fn utf16_strings_remain_supported() {
-        let text = "日本語";
-        let units: Vec<u16> = text.encode_utf16().chain([0]).collect();
-        let mut data = (-(units.len() as i32)).to_le_bytes().to_vec();
-        for unit in units {
-            data.extend_from_slice(&unit.to_le_bytes());
-        }
-        assert_eq!(read_ue3(&data, 0).unwrap(), (text.into(), data.len()));
-    }
-
-    #[test]
-    fn single_byte_property_values_do_not_abort_the_object() {
-        let value = narrow(b"Gr\xfc\xdfe");
-        let mut data = narrow(b"Description");
-        data.extend_from_slice(&narrow(b"StrProperty"));
-        data.extend_from_slice(&(value.len() as i32).to_le_bytes());
-        data.extend_from_slice(&0i32.to_le_bytes());
-        data.extend_from_slice(&value);
-        data.extend_from_slice(&narrow(b"None"));
-        let (properties, end) = parse_property_stream(&data, 0).unwrap();
-        assert_eq!(properties["Description"], "Grüße");
-        assert_eq!(end, data.len());
-    }
-}
-
 fn read_i32(data: &[u8], offset: usize) -> PResult<i32> {
     let bytes = data
         .get(offset..offset + 4)

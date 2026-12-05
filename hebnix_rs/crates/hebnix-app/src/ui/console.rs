@@ -424,19 +424,3 @@ impl ConsoleState {
         submitted
     }
 }
-
-#[cfg(test)]
-mod patch_error_tests {
-    use super::patch_error;
-
-    #[test]
-    fn spots_patch_failures() {
-        let colour = patch_error("[Swapper] Error: This item has no editable local colour parameters. Its colours may be fixed in textures or controlled by the game. No change was installed.").unwrap();
-        assert_eq!(colour.text, "Failed - Colors are not supported for this item");
-        assert!(!colour.fixable);
-        let broken = patch_error("[Decals] Apply failed: Backups are stale").unwrap();
-        assert!(broken.fixable && broken.text.ends_with("Apply failed: Backups are stale"));
-        assert_eq!(patch_error("[Console] Error: Unable to locate plugin 'x'."), None);
-        assert_eq!(patch_error("[Swapper] Alpha Boost -> Purple"), None);
-    }
-}

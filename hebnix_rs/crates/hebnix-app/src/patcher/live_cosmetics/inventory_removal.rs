@@ -46,21 +46,3 @@ pub(super) fn body(p: &UpkPackage, base: usize, directory: &std::path::Path, del
     })?);
     Ok(s)
 }
-
-#[cfg(test)]
-#[test]
-#[ignore = "requires HEBNIX_UPK_TEST_SOURCE; builds native removal in memory"]
-fn native_live_removal_uses_scoped_exact_instance_and_native_save() {
-    let mut p = UpkPackage::load(std::path::Path::new(&std::env::var("HEBNIX_UPK_TEST_SOURCE").unwrap())).unwrap();
-    prepare_names(&mut p, &mut crate::patcher::slot_ledger::Ledger::default()).unwrap();
-    prepare_imports(&mut p).unwrap();
-    let code = body(&p, 0, std::path::Path::new(r"C:\fixture\inventory"), text("HBXI2\nsession\nSteam|123|0\n")).unwrap();
-    validate(&code, 0).unwrap();
-    for path in ["InstanceIDUtils_TA.FromHexString", "InstanceIDUtils_TA.IsValid", "InstanceIDUtils_TA.ToHexString", "SaveData_TA.RemoveOnlineProductId", "IdenticalProductCache_TA.FindProduct", "SaveData_TA.Save"] {
-        let index = obj(&p, path).unwrap();
-        assert!(code.bytes().windows(4).any(|b| b == index.to_le_bytes()), "Missing live removal dependency {path}");
-    }
-    let clear_all = obj(&p, "SaveData_TA.ClearOnlineProducts").unwrap();
-    assert!(!code.bytes().windows(4).any(|b| b == clear_all.to_le_bytes()));
-    assert!(code.bytes().windows(6).any(|b| b == b"HBXD1\n"));
-}

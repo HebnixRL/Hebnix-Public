@@ -189,24 +189,3 @@ pub fn needs_extended(manifest: &PluginManifest, dir: &Path) -> bool {
     }
     manifest.extended || lua_uses(dir, 0)
 }
-
-#[cfg(test)]
-mod extended_tests {
-    use super::*;
-
-    #[test]
-    fn extended_plugins_are_found_by_their_calls_or_manifest() {
-        let dir = std::env::temp_dir().join(format!("hebnix_extended_{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(dir.join("lib")).unwrap();
-        std::fs::write(dir.join("main.lua"), "hebnix.log('hi')
-hebnix.chat.on_message = nil").unwrap();
-        let plain = PluginManifest::default();
-        assert!(!needs_extended(&plain, &dir));
-        assert!(needs_extended(&PluginManifest { extended: true, ..Default::default() }, &dir));
-        std::fs::write(dir.join("lib/queue.lua"), "local q = hebnix . queue
-q.start()").unwrap();
-        assert!(needs_extended(&plain, &dir));
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-}

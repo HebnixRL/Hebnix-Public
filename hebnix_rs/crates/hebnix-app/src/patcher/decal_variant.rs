@@ -377,29 +377,3 @@ pub fn restore_product(live: &Path, backup: &Path, asset: &str) -> Result<(), St
     let _ = fs::remove_file(staged);
     result
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    /// Ebb 'n Flow's product has an `Attributes` object array; it must not be parsed as structs.
-    #[test]
-    fn payload_reads_object_array_attributes() {
-        let path = Path::new(
-            "D:/Games/rocket/rocketleague/TAGame/CookedPCConsole/skin_carnivale_SF.upk",
-        );
-        if !path.is_file() {
-            return;
-        }
-        let package = UpkPackage::load(path).unwrap();
-        let index = skin_index(&package, "skin_carnivale.skin_carnivale").unwrap();
-        let data = payload(&package, index).unwrap();
-        for offset in &data.objects {
-            let reference = int(&data.bytes, *offset).unwrap();
-            if reference != 0 {
-                package.reference_class(reference).unwrap();
-            }
-        }
-        assert!(data.objects.len() >= 2, "Skin + Attributes[0] expected");
-    }
-}

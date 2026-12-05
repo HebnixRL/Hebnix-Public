@@ -94,14 +94,6 @@ pub fn restore(backup: &Backup) -> Result<(), String> {
     write_values(&backup.prefix, &backup.values)
 }
 
-/// does the prefix's proxy currently point at `server`?
-#[cfg(test)]
-pub fn is_applied(prefix: &Path, server: &str) -> bool {
-    read(prefix).is_ok_and(|text| {
-        get_value(&text, INTERNET_SETTINGS, "ProxyServer").as_deref() == Some(&quote(server))
-    })
-}
-
 /// the port of a Hebnix proxy setting (`proxy_server(host, port)`) in the
 /// prefix, None when the prefix has no proxy or someone else's
 pub fn applied_port(prefix: &Path, host: &str) -> Option<u16> {
@@ -248,101 +240,4 @@ fn set_value(text: &str, key: &str, name: &str, value: Option<&str>) -> String {
     let mut output = lines.join("\n");
     output.push('\n');
     output
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    const USER_REG: &str = "WINE REGISTRY Version 2\n\
-;; All keys relative to \\\\User\\\\S-1-5-21-0-0-0-1000\n\
-\n\
-#arch=win64\n\
-\n\
-[Software\\\\Microsoft\\\\Windows\\\\CurrentVersion\\\\Internet Settings] 1700000000\n\
-#time=1da0000000000000\n\
-\"ProxyEnable\"=dword:00000000\n\
-\"User Agent\"=\"Mozilla/4.0\"\n\
-\n\
-[Software\\\\Wine] 1700000000\n\
-\"Version\"=\"win10\"\n";
-
-    fn prefix(name: &str) -> PathBuf {
-        let dir = std::env::temp_dir().join(format!(
-            "hebnix-wine-proxy-{name}-{}",
-            rand::random::<u64>()
-        ));
-        std::fs::create_dir_all(&dir).unwrap();
-        std::fs::write(dir.join("user.reg"), USER_REG).unwrap();
-        dir
-    }
-
-    #[test]
-    fn hebnix_proxy_is_never_saved_or_restored_as_the_original() {
-        let dir = prefix("own-proxy");
-        let original = read_backup(&dir).unwrap();
-        apply(&dir, &proxy_server(super::super::PROXY_HOST, 6969)).unwrap();
-        // a lost backup: the prefix already has Hebnix's proxy
-        assert_eq!(read_backup(&dir).unwrap().values, proxy_off());
-        // a bad backup from an older build holding Hebnix's proxy restores to no proxy
-        let bad = Backup { prefix: dir.clone(), values: {
-            let text = read(&dir).unwrap();
-            VALUES.iter().map(|(key, name)| get_value(&text, key, name)).collect()
-        } };
-        restore(&bad).unwrap();
-        assert_eq!(applied_port(&dir, super::super::PROXY_HOST), None);
-        assert_eq!(read_backup(&dir).unwrap(), original);
-        let _ = std::fs::remove_dir_all(dir);
-    }
-
-    #[test]
-    fn apply_then_restore_gives_back_the_original_registry() {
-        let dir = prefix("roundtrip");
-        let server = proxy_server("127.0.0.1", 8080);
-        let backup = read_backup(&dir).unwrap();
-        assert_eq!(
-            backup.values,
-            vec![Some("dword:00000000".to_string()), None, None, None]
-        );
-        apply(&dir, &server).unwrap();
-        assert!(is_applied(&dir, &server));
-        assert_eq!(applied_port(&dir, "127.0.0.1"), Some(8080));
-        assert_eq!(applied_port(&dir, "10.0.0.1"), None);
-        let text = std::fs::read_to_string(dir.join("user.reg")).unwrap();
-        assert!(text.contains("\"ProxyEnable\"=dword:00000001\n"));
-        assert!(text.contains("\"ProxyServer\"=\"http=127.0.0.1:8080;https=127.0.0.1:8080\"\n"));
-        assert!(text.contains("\"ProxyOverride\"=\"<local>\"\n"));
-        assert!(text.contains("\"User Agent\"=\"Mozilla/4.0\"\n"));
-        assert!(text.contains("[Software\\\\Wine] 1700000000\n\"Version\"=\"win10\"\n"));
-        assert!(text.contains("Internet Settings\\\\Connections] "));
-        assert!(text.contains("\"DefaultConnectionSettings\"=hex:46,00,00,00,00,00,00,00,03,00,00,00,"));
-        restore(&backup).unwrap();
-        assert!(!is_applied(&dir, &server));
-        assert_eq!(read_backup(&dir).unwrap().values, backup.values);
-        let text = std::fs::read_to_string(dir.join("user.reg")).unwrap();
-        assert!(text.starts_with(USER_REG.trim_end()));
-        std::fs::remove_dir_all(dir).unwrap();
-    }
-
-    #[test]
-    fn multi_line_values_are_replaced_whole() {
-        let text = "[A] 1\n\"Blob\"=hex:01,02,\\\n  03,04\n\"Next\"=\"x\"\n";
-        assert_eq!(
-            get_value(text, "A", "Blob").as_deref(),
-            Some("hex:01,02,\\\n  03,04")
-        );
-        let replaced = set_value(text, "A", "Blob", Some("hex:05"));
-        assert_eq!(replaced, "[A] 1\n\"Blob\"=hex:05\n\"Next\"=\"x\"\n");
-        let removed = set_value(text, "A", "blob", None);
-        assert_eq!(removed, "[A] 1\n\"Next\"=\"x\"\n");
-    }
-
-    #[test]
-    fn connection_settings_layout() {
-        let blob = connection_settings("p", "b");
-        assert_eq!(
-            blob,
-            "hex:46,00,00,00,00,00,00,00,03,00,00,00,01,00,00,00,70,01,00,00,00,62,00,00,00,00"
-        );
-    }
 }

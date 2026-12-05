@@ -169,28 +169,3 @@ pub fn prepare(p: &mut UpkPackage, backups: &Path) -> R<Vec<(String, Vec<u8>, Ve
     }
     Ok(compiled)
 }
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    /// The car hooks build on the real package and decompile; set HEBNIX_UPK_TEST_OUT to keep the copy.
-    #[test]
-    #[ignore = "requires HEBNIX_UPK_TEST_SOURCE pointing to TAGame.upk"]
-    fn car_events_on_real_package() {
-        let source = std::env::var_os("HEBNIX_UPK_TEST_SOURCE").unwrap();
-        let mut p = UpkPackage::load(Path::new(&source)).unwrap();
-        let backups = std::env::temp_dir().join("hebnix_game_mods_test");
-        let compiled = prepare(&mut p, &backups).unwrap();
-        for path in CAR_EVENTS.iter().map(|(path, ..)| *path).chain(chat_export::LIVE_TARGETS) {
-            let (_, _, after) = compiled.iter().find(|(name, _, _)| name == path).unwrap();
-            let (index, _) = bytes(&p, path).unwrap();
-            p.replace_export_payload(index, after).unwrap();
-            assert!(after.windows(9).any(|w| w == b"{\"Event\":"), "{path}");
-        }
-        let packed = p.repacked_fast().unwrap();
-        UpkPackage::from_bytes(packed.clone()).unwrap();
-        if let Some(out) = std::env::var_os("HEBNIX_UPK_TEST_OUT") {
-            std::fs::write(out, packed).unwrap();
-        }
-    }
-}

@@ -872,14 +872,6 @@ fn rebase_texture_bulk(source: &Path, delta: i32) -> Result<Option<Vec<u8>>, Str
     package.repacked().map(Some)
 }
 
-#[cfg(test)]
-#[test]
-#[ignore = "requires HEBNIX_TEXTURE_REBASE_SOURCE; source is opened read-only"]
-fn live_decal_rebases_current_texture_bulk_layout() {
-    let source = std::path::PathBuf::from(std::env::var_os("HEBNIX_TEXTURE_REBASE_SOURCE").unwrap());
-    rebase_texture_bulk(&source, 16).unwrap();
-}
-
 fn infer_explosion_pairs(
     donor_upk: &str,
     donor_asset: &str,

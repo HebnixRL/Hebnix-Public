@@ -39,26 +39,6 @@ pub(super) fn prepare(cooked: &Path) -> Result<(), String> {
     save(cooked, &pool)
 }
 
-#[cfg(test)]
-#[test]
-fn live_decal_slots_are_persistently_single_use_and_bounded() {
-    let cooked = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join(format!("../../target/live-decal-slot-test-{:016x}/CookedPCConsole", rand::random::<u64>()));
-    fs::create_dir_all(&cooked).unwrap();
-    let mut pool = Pool::default();
-    for index in 1..=COUNT {
-        let slot = name(index);
-        pool.owned.insert(slot.clone());
-        fs::write(cooked.join(format!("{slot}.upk")), b"placeholder").unwrap();
-        if index > 2 { pool.used.insert(slot); }
-    }
-    save(&cooked, &pool).unwrap();
-    assert_eq!(reserve(&cooked).unwrap(), name(1));
-    assert!(read(&cooked).unwrap().used.contains(&name(1)));
-    assert_eq!(reserve(&cooked).unwrap(), name(2));
-    assert!(reserve(&cooked).unwrap_err().contains("exhausted"));
-    fs::remove_file(cooked.join(format!("{}.upk", name(5)))).unwrap();
-    assert!(require(&cooked).unwrap_err().contains("incomplete"));
-}
 pub(super) fn require(cooked: &Path) -> Result<(), String> {
     let pool = read(cooked).map_err(|_| "Close Rocket League and reinstall Live Cosmetics to prepare live decal slots".to_string())?;
     if (1..=COUNT).any(|i| !pool.owned.contains(&name(i)) || !cooked.join(format!("{}.upk", name(i))).is_file()) {

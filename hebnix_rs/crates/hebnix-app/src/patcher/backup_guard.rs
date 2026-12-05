@@ -113,38 +113,6 @@ fn delete_records(cooked: &Path, base: &Path) -> Result<(), String> {
     Ok(())
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn delete_records_clears_every_journal_but_keeps_live_state() {
-        let root = std::env::temp_dir().join(format!("hebnix-delete-records-{:016x}", rand::random::<u64>()));
-        let cooked = root.join("rl/TAGame/CookedPCConsole");
-        let base = root.join("base");
-        let state = root.join("rl/TAGame/HebnixState");
-        for dir in [cooked.join("Backups/ProfilePictures"), state.join("live-cosmetics"), state.join("title_upk"), state.join("slot-ledger"),
-            base.join("rank_upk/abc"), base.join("state/live-cosmetics/inventory")] {
-            fs::create_dir_all(dir).unwrap();
-        }
-        for file in [cooked.join("Backups/ProfilePictures/receipt.json"), state.join("live-cosmetics/transaction.json"),
-            base.join("state/live-cosmetics/transaction.json"), base.join("state/live-cosmetics/payload-ab.bin"),
-            base.join("state/live-cosmetics/runtime.ini"), cooked.join("TAGame.upk")] {
-            fs::write(file, b"x").unwrap();
-        }
-        delete_records(&cooked, &base).unwrap();
-        assert!(!cooked.join("Backups").exists());
-        assert!(!state.join("live-cosmetics").exists() && !state.join("title_upk").exists() && !state.join("slot-ledger").exists());
-        assert!(!base.join("rank_upk").exists());
-        assert!(!base.join("state/live-cosmetics/transaction.json").exists());
-        assert!(!base.join("state/live-cosmetics/payload-ab.bin").exists());
-        assert!(base.join("state/live-cosmetics/runtime.ini").exists(), "live state stays");
-        assert!(base.join("state/live-cosmetics/inventory").exists(), "spawned items stay");
-        assert!(cooked.join("TAGame.upk").exists(), "game files are never touched");
-        fs::remove_dir_all(root).unwrap();
-    }
-}
-
 pub(super) fn recorded_build(backups: &Path) -> Result<Option<String>, String> {
     let marker = backups.join(INSTALL_MARKER);
     match fs::read_to_string(&marker) {

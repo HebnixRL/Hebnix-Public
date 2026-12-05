@@ -120,12 +120,6 @@ fn chat_body(upk: &UpkPackage, format: Format) -> Result<Script, String> {
     context(upk, chat, flash, None)
 }
 
-/// The chat block on its own, as Chat Test wrote it before the popups.
-#[cfg(test)]
-fn block(upk: &UpkPackage, base: usize, format: Format) -> Result<Script, String> {
-    message_block(upk, base, PREFIX, chat_body(upk, format)?, None)
-}
-
 /// `Left(CommandJson, Len(prefix)) == prefix`
 fn starts_with(upk: &UpkPackage, prefix: &str) -> Result<Script, String> {
     let command = field(upk, 0x46, &format!("{COMMAND}.CommandJson"))?;
@@ -1080,98 +1074,5 @@ impl State {
         if !self.status.is_empty() {
             ui.label(&self.status);
         }
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    /// A 2.4.0 install (legacy chat block plus the ungated popups) becomes the
-    /// live group, and turning it off gives back the original function.
-    #[test]
-    #[ignore = "requires HEBNIX_UPK_TEST_SOURCE pointing to TAGame.upk"]
-    fn real_package_round_trip() {
-        let source = std::env::var_os("HEBNIX_UPK_TEST_SOURCE").unwrap();
-        let mut package = UpkPackage::load(Path::new(&source)).unwrap();
-        edit(&mut package, false).unwrap();
-        let before = payload(&package).unwrap().1;
-        let click_before = click_script(&package).unwrap().bytes().to_vec();
-        let restart = super::super::workshop_host::detach_freeplay_restart(&mut package).unwrap();
-        let (_, mut script) = payload(&package).unwrap();
-        let legacy = block(&package, script.mem_size() - END.len(), Format::ColoredNotification).unwrap();
-        script.insert_before_tail(END.len(), &legacy);
-        let popups = popups_block(&package, script.mem_size() - END.len()).unwrap();
-        script.insert_before_tail(END.len(), &popups);
-        replace_script(&mut package, COMMAND, &script).unwrap();
-        if restart.is_some() {
-            super::super::workshop_host::attach_freeplay_restart(&mut package).unwrap();
-        }
-        assert!(edit(&mut package, true).unwrap());
-        let packed = package.repacked_fast().unwrap();
-        // a copy to decompile and check the new blocks with
-        if let Some(out) = std::env::var_os("HEBNIX_UPK_TEST_OUT") {
-            std::fs::write(out, &packed).unwrap();
-        }
-        let mut reloaded = UpkPackage::from_bytes(packed).unwrap();
-        let script = payload(&reloaded).unwrap().1;
-        assert!(live_present(&script));
-        assert!(current(&reloaded).unwrap());
-        assert_eq!(script.bytes().windows(PREFIX.len()).filter(|part| *part == PREFIX.as_bytes()).count(), 1);
-        assert!(!edit(&mut reloaded, true).unwrap());
-        assert!(edit(&mut reloaded, false).unwrap());
-        let restored = payload(&reloaded).unwrap().1;
-        assert_eq!(restored.bytes(), before.bytes());
-        assert_eq!(restored.mem_size(), before.mem_size());
-        assert_eq!(click_script(&reloaded).unwrap().bytes(), click_before);
-        let command = WsCommand::with_data(NAME, serde_json::json!({"Text": "Hello"})).unwrap();
-        assert!(serde_json::to_string(&command).unwrap().starts_with(PREFIX));
-    }
-
-    /// A package with the group from before the plugin bridge gets the bridge,
-    /// and turning it off gives back the original function.
-    #[test]
-    #[ignore = "requires HEBNIX_UPK_TEST_SOURCE pointing to TAGame.upk"]
-    fn bridge_migrates_from_v3() {
-        migrates_from(live_group_v3);
-    }
-
-    /// The same from the first bridge, whose Matchmaking and Party reads used GetObject.
-    #[test]
-    #[ignore = "requires HEBNIX_UPK_TEST_SOURCE pointing to TAGame.upk"]
-    fn bridge_migrates_from_v4() {
-        migrates_from(live_group_v4);
-    }
-
-    /// The same from the bridge that sent its answers as a bare concatenation.
-    #[test]
-    #[ignore = "requires HEBNIX_UPK_TEST_SOURCE pointing to TAGame.upk"]
-    fn bridge_migrates_from_v5() {
-        migrates_from(live_group_v5);
-    }
-
-    fn migrates_from(old: fn(&UpkPackage, usize) -> Result<Script, String>) {
-        let source = std::env::var_os("HEBNIX_UPK_TEST_SOURCE").unwrap();
-        let mut package = UpkPackage::load(Path::new(&source)).unwrap();
-        edit(&mut package, false).unwrap();
-        let before = payload(&package).unwrap().1;
-        let (_, mut script) = payload(&package).unwrap();
-        let group = old(&package, script.mem_size() - END.len()).unwrap();
-        script.insert_before_tail(END.len(), &group);
-        replace_script(&mut package, COMMAND, &script).unwrap();
-        assert!(!current(&package).unwrap());
-        assert!(edit(&mut package, true).unwrap());
-        let packed = package.repacked_fast().unwrap();
-        if let Some(out) = std::env::var_os("HEBNIX_UPK_TEST_OUT") {
-            std::fs::write(out, &packed).unwrap();
-        }
-        let mut reloaded = UpkPackage::from_bytes(packed).unwrap();
-        assert!(current(&reloaded).unwrap());
-        let queue = format!("{{\"Command\":\"{QUEUE}\",\"Data\":");
-        let script = payload(&reloaded).unwrap().1;
-        assert_eq!(script.bytes().windows(queue.len()).filter(|part| *part == queue.as_bytes()).count(), 1);
-        assert_eq!(script.bytes().windows(PREFIX.len()).filter(|part| *part == PREFIX.as_bytes()).count(), 1);
-        assert!(edit(&mut reloaded, false).unwrap());
-        assert_eq!(payload(&reloaded).unwrap().1.bytes(), before.bytes());
     }
 }

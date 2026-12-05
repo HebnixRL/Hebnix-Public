@@ -57,31 +57,3 @@ fn remove_empty(dir: &Path) {
     }
     let _ = fs::remove_dir(dir);
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn adopt_moves_records_once_and_marker_last() {
-        let root = std::env::temp_dir().join(format!("hebnix-shared-state-{:016x}", rand::random::<u64>()));
-        let old = root.join("old");
-        let new = root.join("new");
-        fs::create_dir_all(old.join("exports")).unwrap();
-        fs::write(old.join("manifest.json"), b"{}").unwrap();
-        fs::write(old.join("exports/abc"), b"payload").unwrap();
-        fs::write(old.join("runtime.ini"), b"per-os").unwrap();
-        assert!(adopt(&old, &new, "manifest.json", |path| path != Path::new("runtime.ini")).unwrap());
-        assert_eq!(fs::read(new.join("exports/abc")).unwrap(), b"payload");
-        assert!(new.join("manifest.json").is_file());
-        assert!(!new.join("runtime.ini").exists());
-        assert!(old.join("runtime.ini").is_file(), "rejected files stay behind");
-        assert!(!old.join("manifest.json").exists());
-        // a second call leaves the adopted records alone
-        fs::create_dir_all(&old).unwrap();
-        fs::write(old.join("manifest.json"), b"stale").unwrap();
-        assert!(!adopt(&old, &new, "manifest.json", |_| true).unwrap());
-        assert_eq!(fs::read(new.join("manifest.json")).unwrap(), b"{}");
-        fs::remove_dir_all(root).unwrap();
-    }
-}

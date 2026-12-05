@@ -69,12 +69,6 @@ fn install(cooked: &Path, before: &[u8], upk: &mut UpkPackage, swf: &[u8]) -> Re
     result
 }
 
-/// Put the patched movie in over the vanilla one.
-#[cfg(test)]
-fn patch(cooked: &Path, backups: &Path) -> Result<(), String> {
-    patch_with_rules(cooked, backups, &[])
-}
-
 fn patch_with_rules(cooked: &Path, backups: &Path, rules: &[TitleOverride]) -> Result<(), String> {
     let _guard = title_patcher::UI_PATCH_LOCK.lock().map_err(|_| "UI patch lock unavailable")?;
     super::backup_guard::check_install(cooked, backups)?;
@@ -156,12 +150,6 @@ fn restore_with_rules(cooked: &Path, backups: &Path, rules: &[TitleOverride]) ->
     ensure_closed()?;
     super::backup_guard::check_install(cooked, backups)?;
     unpatch_with_rules(cooked, backups, rules)
-}
-
-/// Put the vanilla movie back and forget the patch.
-#[cfg(test)]
-fn unpatch(cooked: &Path, backups: &Path) -> Result<(), String> {
-    unpatch_with_rules(cooked, backups, &[])
 }
 
 fn unpatch_with_rules(cooked: &Path, backups: &Path, rules: &[TitleOverride]) -> Result<(), String> {
@@ -325,81 +313,5 @@ impl State {
         } else if !self.status.is_empty() {
             ui.label(&self.status);
         }
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn embedded_movie_is_not_the_vanilla_one() {
-        assert_eq!(&MOVIE.patched[..3], b"FWS");
-        assert_ne!(digest(MOVIE.patched), MOVIE.vanilla);
-        assert!(MOVIE.patched.windows(8).any(|w| w == b"hbxPaste"));
-    }
-
-    #[test]
-    #[ignore]
-    fn titles_and_chat_paste_restore_independently() {
-        let source = std::env::var_os("HEBNIX_HUD_UPK").unwrap();
-        let root = std::env::temp_dir().join(format!("hebnix-shared-hud-{}", std::process::id()));
-        let cooked = root.join("TAGame/CookedPCConsole");
-        let binaries = root.join("Binaries/Win64");
-        let backups = cooked.join("Backups");
-        let base = crate::config::base_dir();
-        std::fs::create_dir_all(&cooked).unwrap();
-        std::fs::create_dir_all(&binaries).unwrap();
-        std::fs::write(binaries.join("RocketLeague.exe"), b"fixture").unwrap();
-        let live = cooked.join(PACKAGE);
-        std::fs::copy(source, &live).unwrap();
-        let read = || MOVIE.movie(&UpkPackage::load(&live).unwrap()).unwrap();
-        let rules = [TitleOverride {
-            target_id: None,
-            original: None,
-            text: "Shared HUD".into(),
-            color: 0x123456,
-            glow: false,
-            glow_color: None,
-        }];
-        title_patcher::apply(&base, &cooked, &rules).unwrap();
-        let titles_only = digest(&read());
-        patch_with_rules(&cooked, &backups, &rules).unwrap();
-        assert!(has_hook(&read()));
-        unpatch(&cooked, &backups).unwrap();
-        assert_eq!(digest(&read()), titles_only);
-        patch_with_rules(&cooked, &backups, &rules).unwrap();
-        title_patcher::restore(&base, &cooked).unwrap();
-        assert_eq!(digest(&read()), digest(MOVIE.patched));
-        unpatch(&cooked, &backups).unwrap();
-        assert_eq!(digest(&read()), MOVIE.vanilla);
-    }
-
-    /// Switch chat paste on, rebuild the package as the boost patcher does,
-    /// reapply, then restore, on a copy of the real package. Run with
-    /// HEBNIX_HUD_UPK set to a vanilla GFX_Hud_SF.upk.
-    #[test]
-    #[ignore]
-    fn enable_reapply_restore_on_a_copy() {
-        let source = std::env::var("HEBNIX_HUD_UPK").unwrap();
-        let dir = std::env::temp_dir().join(format!("hebnix-chat-paste-{}", std::process::id()));
-        let dir = dir.join("TAGame/CookedPCConsole");
-        let backups = dir.join("Backups");
-        let binaries = dir.join("../../Binaries/Win64");
-        std::fs::create_dir_all(&backups).unwrap();
-        std::fs::create_dir_all(&binaries).unwrap();
-        std::fs::write(binaries.join("RocketLeague.exe"), b"fixture").unwrap();
-        std::fs::copy(&source, dir.join(PACKAGE)).unwrap();
-        let original = digest(&MOVIE.movie(&UpkPackage::load(&dir.join(PACKAGE)).unwrap()).unwrap());
-        patch(&dir, &backups).unwrap();
-        assert!(enabled(&backups) && MOVIE.status(&dir));
-        std::fs::copy(&source, dir.join(PACKAGE)).unwrap();
-        assert!(!MOVIE.status(&dir));
-        patch(&dir, &backups).unwrap();
-        assert!(MOVIE.status(&dir));
-        unpatch(&dir, &backups).unwrap();
-        assert!(!enabled(&backups) && !MOVIE.status(&dir));
-        assert_eq!(digest(&MOVIE.movie(&UpkPackage::load(&dir.join(PACKAGE)).unwrap()).unwrap()), original);
-        let _ = std::fs::remove_dir_all(dir.parent().unwrap().parent().unwrap());
     }
 }

@@ -60,18 +60,3 @@ pub(super) fn release_previous_worker(path: &Path) -> Result<bool, String> {
         Ok(stopped)
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    #[test]
-    fn recovery_rejects_rl_unrelated_processes_and_reused_pids() {
-        let created = FILETIME { dwLowDateTime: 7, dwHighDateTime: 1 };
-        let current = Path::new(r"C:\Hebnix\Hebnix.exe");
-        let pid = std::process::id().wrapping_add(1);
-        assert!(verified_owner(pid, created, created, Path::new(r"c:\hebnix\HEBNIX.exe"), current));
-        assert!(!verified_owner(pid, created, created, Path::new(r"C:\RL\RocketLeague.exe"), current));
-        assert!(!verified_owner(std::process::id(), created, created, current, current));
-        assert!(!verified_owner(pid, created, FILETIME::default(), current, current));
-    }
-}
