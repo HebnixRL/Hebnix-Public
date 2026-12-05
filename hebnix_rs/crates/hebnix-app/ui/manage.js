@@ -222,14 +222,18 @@ function pluginSettings() {
     rows.append(card);
     return;
   }
-  const layout = element("div", "loadout-layout plugin-settings-layout");
+  const layout = element("div", "plugin-settings-layout");
   layout.dataset.plugin = state.selected;
   const navigation = element("nav", "tracker-detail p-2 d-grid gap-1");
+  navigation.setAttribute("aria-label", "Plugins");
+  navigation.tabIndex = 0;
   for (const [id, label] of state.plugins) {
     navigation.append(button(label, () => send({ type: "plugin_settings_select", id }), false,
       id === state.selected ? "primary" : "outline-secondary"));
   }
   const view = panel();
+  view.setAttribute("aria-label", "Plugin settings");
+  view.tabIndex = 0;
   view.append(element("h2", "h5 mb-3", state.title));
   if (state.error) view.append(element("p", "text-warning", state.error));
   const widgets = element("div", "plugin-settings-widgets");
@@ -724,6 +728,42 @@ function replayLibrary() {
   if (model) rows.append(replayTrack(model, call));
 }
 
+// A key picker and a controller button binder for the binding `id` (a mod, or one of its actions).
+function bindingRows(card, id, label, keys, keyboard, padName, busy) {
+  const update = (key, value = null) => send({ type: "game_mod", id, key, value });
+  const line = element("label", "d-flex align-items-center gap-2 mb-2");
+  const select = loadoutSelect(label, keys.map(key => [key, key]), keyboard, key => update("keyboard", key));
+  select.disabled = busy;
+  line.append(element("span", "", label), select);
+  const pad = element("div", "d-flex flex-wrap align-items-center gap-2");
+  const waiting = state.capturing === id;
+  pad.append(element("strong", "", state.labels.pad),
+    element("span", "small text-body-secondary", waiting ? state.labels.press : padName || state.labels.none),
+    button(state.labels.bind, () => update("bind"), busy || !!state.capturing));
+  if (padName) pad.append(button(state.labels.clear, () => update("pad", ""), busy || waiting));
+  card.append(line, pad);
+}
+
+// Freeplay checkpoint: whether Rewind starts on a hold or a press, and how long the hold is.
+function rewindOptions(card, id, rewind, busy) {
+  const update = (key, value) => send({ type: "game_mod", id, key, value });
+  const mode = element("label", "d-flex align-items-center gap-2 mt-2");
+  const select = loadoutSelect(rewind.labels.mode, rewind.modes, rewind.mode, value => update("mode", value));
+  select.disabled = busy;
+  mode.append(element("span", "", rewind.labels.mode), select);
+  const hold = element("label", "d-flex align-items-center gap-2 mt-2");
+  const slider = element("input", "form-range flex-grow-1");
+  slider.type = "range"; slider.min = rewind.min; slider.max = rewind.max; slider.step = "0.05";
+  slider.value = rewind.hold;
+  slider.disabled = busy || rewind.mode !== "hold";
+  slider.setAttribute("aria-label", rewind.labels.hold);
+  const output = element("output", "small text-nowrap", Number(rewind.hold).toFixed(2) + " s");
+  slider.addEventListener("input", () => { output.textContent = Number(slider.value).toFixed(2) + " s"; });
+  slider.addEventListener("change", () => update("hold", Number(slider.value)));
+  hold.append(element("span", "text-nowrap", rewind.labels.hold), slider, output);
+  card.append(mode, hold);
+}
+
 function gameMods() {
   for (const mod of state.rows) {
     const card = panel();
@@ -731,19 +771,17 @@ function gameMods() {
     card.append(toggle(mod.label, mod.enabled, value => update("enabled", value), mod.busy),
       element("p", "text-body-secondary small", mod.description));
     if (mod.output) card.append(element("p", "text-body-secondary small text-break", mod.output));
-    if (mod.keys) {
-      const line = element("label", "d-flex align-items-center gap-2 mb-2");
-      const select = loadoutSelect(mod.keyboardLabel, mod.keys.map(key => [key, key]), mod.keyboard,
-        key => update("keyboard", key));
-      select.disabled = mod.busy;
-      line.append(element("span", "", mod.keyboardLabel), select);
-      const pad = element("div", "d-flex flex-wrap align-items-center gap-2");
-      const waiting = state.capturing === mod.id;
-      pad.append(element("strong", "", state.labels.pad),
-        element("span", "small text-body-secondary", waiting ? state.labels.press : mod.pad || state.labels.none),
-        button(state.labels.bind, () => update("bind"), mod.busy || !!state.capturing));
-      if (mod.pad) pad.append(button(state.labels.clear, () => update("pad", ""), mod.busy || waiting));
-      card.append(line, pad);
+    if (mod.bindings) {
+      for (const binding of mod.bindings) {
+        if (binding.heading) {
+          card.append(element("hr", "my-3"), element("h3", "h6 mb-1", binding.heading));
+          if (binding.hint) card.append(element("p", "small text-body-secondary mb-2", binding.hint));
+        }
+        bindingRows(card, binding.id, binding.label, mod.keys, binding.keyboard, binding.pad, mod.busy);
+        if (binding.rewind) rewindOptions(card, binding.id, binding.rewind, mod.busy);
+      }
+    } else if (mod.keys) {
+      bindingRows(card, mod.id, mod.keyboardLabel, mod.keys, mod.keyboard, mod.pad, mod.busy);
     }
     if (mod.id === "instant-suite") {
       const options = element("div", "d-flex gap-3 flex-wrap");
@@ -1233,14 +1271,9 @@ function rankDialog() {
   dialog.append(header, grid, fields, recommendation, footer); update(); openLoadoutModal(dialog, close);
 }
 
-const titleSearch = { library: "", target: "" };
-
-function titles() {
-  const action = (type, data = {}) => send({ type: "titles", action: { type, ...data } });
-  const top = panel();
-  if (state.inventory.error) top.append(element("p", "text-warning small", state.inventory.error));
-  if (state.busy) top.append(element("p", "small text-body-secondary", "Title patch operation in progress. Editing will resume when it finishes."));
-  if (top.childElementCount) rows.append(top);
+const titleSearch = { library: "", target: "", spawning: "" };
+const titleSpawnView = { selected: null, scope: null, page: 0 };
+window.addEventListener("resize", () => { if (state?.page === "titles" && state.spawning) render(); });
 
   const flatten = value => String(value || "").replace(/^#/, "");
   const colour = rgb => rgb.map(byte => byte.toString(16).padStart(2, "0")).join("");
@@ -1259,6 +1292,15 @@ function titles() {
     }
     return preview;
   }
+
+function titles() {
+  titles.resizeObserver?.disconnect();
+  const action = (type, data = {}) => send({ type: "titles", action: { type, ...data } });
+  const top = panel();
+  if (state.inventory.error) top.append(element("p", "text-warning small", state.inventory.error));
+  if (state.busy) top.append(element("p", "small text-body-secondary", "Title patch operation in progress. Editing will resume when it finishes."));
+  if (top.childElementCount) rows.append(top);
+
   const search = (part, label, update) => {
     const input = element("input", "form-control form-control-sm mb-2");
     input.type = "search";
@@ -1271,6 +1313,71 @@ function titles() {
     });
     return input;
   };
+  if (state.spawning) {
+    const scope = state.native?.scope || "";
+    if (titleSpawnView.scope !== scope) { titleSpawnView.selected = null; titleSpawnView.scope = scope; }
+    const box = panel();
+    box.classList.add("title-spawn-panel");
+    const grid = element("div", "title-spawn-grid");
+    const footer = element("div", "title-spawn-footer");
+    const pagination = element("div", "title-spawn-pagination");
+    const ready = state.spawnEnabled && state.native?.ready && !state.loading;
+    const spawn = button("Spawn", () => action("spawn", { id: titleSpawnView.selected, scope }),
+      !ready || !titleSpawnView.selected, "success");
+    const show = query => {
+      grid.replaceChildren();
+      pagination.replaceChildren();
+      const matches = state.catalog.filter(item => item.text.toLowerCase().includes(query) || item.id.toLowerCase().includes(query));
+      const canvas = document.createElement("canvas");
+      const measure = canvas.getContext("2d");
+      measure.font = "13px " + getComputedStyle(grid).fontFamily;
+      const tileWidth = Math.ceil(Math.max(0, ...state.catalog.map(item =>
+        item.text.split(/(\{[^{}]+\})/g).reduce((width, part) =>
+          width + (Object.hasOwn(state.icons, part) ? 19.5 : measure.measureText(part).width), 0)))) + 32;
+      const columns = Math.max(1, Math.floor((grid.clientWidth + 8) / (tileWidth + 8)));
+      const gridHeight = Math.max(48, window.innerHeight - grid.getBoundingClientRect().top - footer.getBoundingClientRect().height - 24);
+      const rowsPerPage = Math.max(1, Math.floor((gridHeight + 8) / 56));
+      grid.style.height = gridHeight + "px";
+      grid.style.gridTemplateRows = "repeat(" + rowsPerPage + ", minmax(0, 1fr))";
+      const pageSize = columns * rowsPerPage;
+      const pages = Math.max(1, Math.ceil(matches.length / pageSize));
+      titleSpawnView.page = Math.min(titleSpawnView.page, pages - 1);
+      grid.style.gridTemplateColumns = "repeat(" + columns + ", minmax(" + tileWidth + "px, 1fr))";
+      for (const item of matches.slice(titleSpawnView.page * pageSize, (titleSpawnView.page + 1) * pageSize)) {
+        const selected = titleSpawnView.selected === item.id;
+        const tile = button("", () => { titleSpawnView.selected = item.id; show(titleSearch.spawning.trim().toLowerCase()); }, false,
+          selected ? "primary" : "outline-secondary");
+        tile.classList.add("title-spawn-tile");
+        tile.setAttribute("aria-pressed", String(selected));
+        tile.title = item.text;
+        tile.append(titleArt(item.text, item.color, item.glow));
+        grid.append(tile);
+      }
+      pagination.append(
+        button("Previous", () => { titleSpawnView.page--; show(query); }, titleSpawnView.page === 0),
+        element("span", "small", (titleSpawnView.page + 1) + " / " + pages),
+        button("Next", () => { titleSpawnView.page++; show(query); }, titleSpawnView.page + 1 >= pages));
+      spawn.disabled = !ready || !state.catalog.some(item => item.id === titleSpawnView.selected);
+      if (!grid.childElementCount) grid.append(element("p", "small text-body-secondary", state.loading ? "Loading titles…" : "No matching titles."));
+    };
+    const searchRow = element("div", "plugin-search-row mb-2");
+    const titleSearchInput = search("spawning", "Search titles", query => { titleSpawnView.page = 0; show(query); });
+    titleSearchInput.classList.remove("mb-2");
+    searchRow.append(titleSearchInput, pluginAction("refresh", "Refresh", () => action("reload"), state.loading));
+    box.append(element("h2", "h6", "Title Spawning"),
+      element("p", "small text-body-secondary", "Select a title to spawn. Manage retained titles in Items > Active Spawned."), searchRow);
+    if (state.spawnStatus) box.append(element("p", "small", state.spawnStatus));
+    if (state.catalogError) box.append(element("p", "text-warning small", state.catalogError));
+    footer.append(pagination, spawn);
+    box.append(grid, footer);
+    rows.append(box);
+    const redraw = () => { if (box.isConnected) show(titleSearch.spawning.trim().toLowerCase()); };
+    titles.resizeObserver?.disconnect();
+    titles.resizeObserver = new ResizeObserver(redraw);
+    titles.resizeObserver.observe(box);
+    show(titleSearch.spawning.trim().toLowerCase());
+    return;
+  }
   const columns = element("div", "title-editor-columns");
   const library = panel();
   const list = element("div", "title-editor-list");
@@ -2004,6 +2111,15 @@ function studioPage() {
 }
 
 const studioAssetView = { key: "", search: "", page: 0, requested: "", applied: false, downloaded: false, previews: new Map() };
+function finishStudioEdit() {
+  if (!studioAssetView.pendingRender) return;
+  setTimeout(() => {
+    if (studioAssetView.pendingRender && state?.page === "studio-asset") {
+      studioAssetView.pendingRender = false;
+      render();
+    }
+  }, 0);
+}
 const historyView = { query: "", expanded: new Set() };
 const artworkView = { key: "", query: "", page: 0, owned: false, patched: false, names: false, requested: "", draft: null };
 function itemArtwork() {
@@ -2539,10 +2655,12 @@ function studioAsset() {
   const key = state.kind + ":" + state.custom;
   if (view.key !== key) {
     Object.assign(view, { key, page: 0, requested: "" });
+    view.scrolls = {};
     view.previews.clear();
   }
   const { labels } = state;
   const decal = state.kind === "decal";
+  if (decal) content.classList.add("studio-decal-page");
   const action = (command, id = null, value = null) => send(decal ?
     { type: "studio_decal", key: command, id, value } : { type: "studio_asset", key: command, id });
   const controls = panel();
@@ -2572,10 +2690,18 @@ function studioAsset() {
   content.append(controls);
   if (decal) {
     const split = element("div", "studio-decal-panes");
-    const browse = element("div", "d-grid gap-2");
+    const browse = element("div", "d-grid gap-2 studio-decal-library");
+    browse.dataset.decalScroll = "library";
+    browse.addEventListener("scroll", () => {
+      if (browse.isConnected) (view.scrolls ||= {}).library = browse.scrollTop;
+    }, { passive: true });
     browse.append(grid, paging);
     const active = panel();
     active.classList.add("studio-decal-active");
+    active.dataset.decalScroll = "applied";
+    active.addEventListener("scroll", () => {
+      if (active.isConnected) (view.scrolls ||= {}).applied = active.scrollTop;
+    }, { passive: true });
     active.append(element("h2", "h6", labels.active + " · " + state.activeDecals.length));
     if (!state.activeDecals.length) active.append(element("p", "small text-body-secondary", labels.empty));
     for (const row of state.activeDecals) {
@@ -2654,7 +2780,7 @@ function studioAsset() {
         if (decal) {
           if (item.chassis) info.append(element("p", "small text-body-secondary mb-2", "Chassis textures skipped"));
           const apply = button(labels.apply, () => action("apply", item.id), state.busy || Boolean(state.error) ||
-            !item.targets.some(([id, , patched]) => id === item.target && !patched), "primary");
+            !item.targets.some(([id]) => id === item.target), "primary");
           if (!item.body) {
             const body = loadoutSelect("Select body", [["", "Select body…"], ...state.bodies], "", value => action("body", item.id, value));
             body.options[0].disabled = true;
@@ -2662,10 +2788,14 @@ function studioAsset() {
           } else {
             const filter = element("input", "form-control form-control-sm mb-1");
             filter.type = "search"; filter.placeholder = "Filter decals";
+            filter.dataset.decalFilter = item.id;
+            filter.addEventListener("blur", finishStudioEdit);
             filter.setAttribute("aria-label", filter.placeholder);
             if (!view.targetFilters) view.targetFilters = new Map();
             filter.value = view.targetFilters.get(item.id) || "";
             const target = element("select", "form-select form-select-sm");
+            target.dataset.decalTarget = item.id;
+            target.addEventListener("blur", finishStudioEdit);
             target.setAttribute("aria-label", labels.target);
             target.disabled = state.busy;
             const update = () => {
@@ -2675,13 +2805,15 @@ function studioAsset() {
               for (const [id, label, patched] of item.targets) {
                 if (id !== item.target && !(label + " " + id).toLowerCase().includes(query)) continue;
                 const option = new Option(label + (patched ? " (patched)" : ""), id);
-                option.disabled = patched;
                 target.append(option);
               }
               target.value = item.target || "";
             };
             filter.addEventListener("input", () => { view.targetFilters.set(item.id, filter.value); update(); });
-            target.addEventListener("change", () => action("target", item.id, target.value));
+            target.addEventListener("change", () => {
+              apply.disabled = state.busy || Boolean(state.error) || !target.value;
+              action("target", item.id, target.value);
+            });
             update();
             info.append(filter, target);
           }
@@ -2723,6 +2855,9 @@ function studioAsset() {
   }
   search.addEventListener("input", () => { view.search = search.value; view.page = 0; draw(); });
   draw();
+  if (decal) for (const pane of content.querySelectorAll("[data-decal-scroll]")) {
+    pane.scrollTop = view.scrolls?.[pane.dataset.decalScroll] || 0;
+  }
   if (state.confirmRestore) {
     const dialog = element("dialog", "tracker-detail loadout-dialog");
     const title = element("h2", "h5", labels.restoreTitle);
@@ -2803,7 +2938,7 @@ function liveCosmeticEditor(kind, settings = structuredClone(state.live.settings
     clearTimeout(timer);
     timer = setTimeout(() => send({type: "live_cosmetics", settings}), 100);
   });
-  section.append(element("h2", "h6", kind === "alignment" ? "Live Wheel Alignment · All local cars" : "Colours"));
+    section.append(element("h2", "h6", kind === "alignment" ? "Live Wheel Alignment · All local cars" : kind === "heatseeker" ? "Heatseeker Ball" : "Colours"));
   if (kind === "alignment") section.append(
     element("p", "small text-body-secondary", "Changes are saved automatically and update in Rocket League. Values remain available while Hebnix is closed."),
     element("p", "small text-body-secondary live-setup-status", "Live cosmetics: " + (state.live.status || "Starting…")));
@@ -2832,21 +2967,22 @@ function liveCosmeticEditor(kind, settings = structuredClone(state.live.settings
     for (const [key, label] of [["primary", "Primary paint"], ["secondary", "Secondary paint"], ["trim", "Body / trim"], ["decal", "Decal"], ["wheels", "Wheels"],
       // ["antenna", "Antenna"],
       ["topper", "Topper"], ["boost", "Boost"], ["trail", "Trail"], ["goal_explosion", "Goal explosion"], ["banner", "Player banner"], ["avatar_border", "Avatar border"], ["heatseeker", "Heatseeker ball"]]) {
+      if ((key === "heatseeker") !== (kind === "heatseeker")) continue;
       if (key === "primary") section.append(element("h3", "h6 mt-3 mb-3", "Car Colours"));
       if (key === "boost") section.append(element("hr", "my-4"), element("h3", "h6 mb-3", "Effects"));
       if (key === "banner") section.append(element("hr", "my-4"), element("h3", "h6 mb-3", "Player Colours"));
-      if (key === "heatseeker") section.append(element("hr", "my-4"), element("h3", "h6 mb-3", "Heatseeker Ball"));
       const row = element("div", "live-colour-row mb-3");
       const input = element("input", "form-control form-control-color");
       input.type = "color";
       input.value = "#" + settings[key].rgb.map(b => b.toString(16).padStart(2, "0")).join("");
       input.setAttribute("aria-label", label);
-      if (key === "goal_explosion") settings[key].rainbow = false;
+      if (["goal_explosion", "boost", "trail"].includes(key)) settings[key].rainbow = false;
       input.disabled = !!settings[key].rainbow;
       input.addEventListener("input", () => { settings[key].rgb = input.value.slice(1).match(/../g).map(b => parseInt(b, 16)); save(); });
       row.append(toggle(label, settings[key].enabled, on => { settings[key].enabled = on; save(); }), input);
       // Rainbow goal explosions rebuild FX state and are disabled.
-      if (key !== "goal_explosion") row.append(toggle("Rainbow", !!settings[key].rainbow, on => { settings[key].rainbow = on; input.disabled = on; save(); }));
+      // Rainbow goal explosions rebuild FX state; Boost and Trail rainbow are disabled.
+      if (!["goal_explosion", "boost", "trail"].includes(key)) row.append(toggle("Rainbow", !!settings[key].rainbow, on => { settings[key].rainbow = on; input.disabled = on; save(); }));
       section.append(row);
       if (key === "goal_explosion") {
         row.classList.remove("mb-3");
@@ -2858,7 +2994,8 @@ function liveCosmeticEditor(kind, settings = structuredClone(state.live.settings
 }
 
 function gameColours() {
-  const content = state.live ? rows : studioPage();
+  const gameOnly = state.page === "game-colours";
+  const content = gameOnly || !state.live ? studioPage() : rows;
   const { labels } = state;
   const settings = structuredClone(state.settings);
   const liveSettings = state.live && structuredClone(state.live.settings);
@@ -2872,7 +3009,7 @@ function gameColours() {
     clearTimeout(liveTimer);
     liveTimer = setTimeout(() => send({type: "live_cosmetics", settings: liveSettings}), 100);
   };
-  if (liveSettings) content.append(liveCosmeticEditor("colours", liveSettings, saveLiveColours));
+  if (liveSettings && !gameOnly) content.append(liveCosmeticEditor("colours", liveSettings, saveLiveColours));
   const saveTeamColours = key => {
     if (!liveSettings) return;
     liveSettings[key] = { enabled: settings[key + "_colours"], blue: settings[key + "_blue"].slice(), orange: settings[key + "_orange"].slice() };
@@ -2935,6 +3072,7 @@ function gameColours() {
     // the garage palette's custom colours, which loadouts and BakkesMod imports use
     const carGroup = () => {
       const section = panel();
+      if (false) {
       section.append(element("h2", "h6", labels.car), toggle(labels.carOn, settings.car_colours, enabled => {
         settings.car_colours = enabled; draw();
       }), element("p", "small text-body-secondary", labels.carHint));
@@ -2945,7 +3083,8 @@ function gameColours() {
         section.append(row);
       });
       if (settings.car_colours) section.append(icon("+", "Add colour", () => { settings.custom_colours.push([255, 0, 0]); draw(); }));
-      section.append(element("hr", "my-3"), toggle(labels.paletteOn, settings.extended_palette, enabled => {
+      }
+      section.append(toggle(labels.paletteOn, settings.extended_palette, enabled => {
         settings.extended_palette = enabled;
       }), element("p", "small text-body-secondary", labels.paletteHint),
         element("p", "small text-body-secondary", "Rocket League must be closed to apply palette colours."),
@@ -2957,7 +3096,7 @@ function gameColours() {
       return section;
     };
     if (liveSettings) {
-      controls.replaceChildren(...teamGroups, carGroup());
+      controls.replaceChildren(...(gameOnly ? teamGroups : [carGroup()]));
       return;
     }
     controls.replaceChildren(
@@ -2970,6 +3109,7 @@ function gameColours() {
   const apply = restore => send({ type: "game_colours", settings, restore });
   if (liveSettings) {
     content.append(controls);
+    if (gameOnly) content.append(liveCosmeticEditor("heatseeker", liveSettings, saveLiveColours));
     return;
   }
   const status = panel();
@@ -3234,6 +3374,54 @@ function launchSetup(model) {
   openLoadoutModal(dialog, cancel);
 }
 
+function themeEditor() {
+  const editor = state.editor;
+  const card = panel();
+  card.classList.add("theme-editor");
+  card.append(element("h2", "h6", "Theme editor"), element("p", "small text-body-secondary",
+    editor.edited ? "Changes save to this copy as you make them." : "Your first change saves a copy of this theme, preserving the original."));
+  const edit = (key, value = null, path = []) => send({type:"theme_editor", theme: state.theme, key, value, path});
+  if (editor.error) card.append(element("p", "text-danger", editor.error));
+  const fonts = element("div", "d-flex flex-wrap align-items-center gap-2 mb-3");
+  const filter = element("input", "form-control form-control-sm w-auto");
+  filter.type = "search"; filter.placeholder = "Filter fonts"; filter.setAttribute("aria-label", "Filter fonts");
+  const select = loadoutSelect("Font", [["", "Default"], ...editor.fonts.map(font => [font, font])], editor.font, value => edit("font", value));
+  filter.addEventListener("input", () => {
+    const matches = editor.fonts.filter(font => font.toLowerCase().includes(filter.value.toLowerCase()));
+    if (editor.font && !matches.includes(editor.font)) matches.unshift(editor.font);
+    select.replaceChildren(new Option("Default", ""), ...matches.map(font => new Option(font, font)));
+    select.value = editor.font;
+  });
+  fonts.append(element("span", "", "Font"), select, filter,
+    button("Import font", () => edit("import_font")), button("Download theme font", () => edit("download_font"), editor.downloading));
+  const google = element("div", "d-flex flex-wrap gap-2 mb-3");
+  const family = element("input", "form-control form-control-sm w-auto");
+  family.placeholder = "Google Fonts family, e.g. Inter"; family.setAttribute("aria-label", "Google Fonts family");
+  google.append(family, button(editor.downloading ? "Downloading…" : "Get from Google Fonts", () => edit("google_font", family.value.trim()), editor.downloading));
+  card.append(fonts, google, element("h3", "h6", "Colours"));
+  const colorRow = item => {
+    const row = element("label", "theme-editor-colour");
+    const input = element("input", "form-control form-control-color");
+    input.type = "color"; input.value = item.hex; input.setAttribute("aria-label", item.label);
+    const hex = element("span", "small font-monospace", item.hex);
+    input.addEventListener("input", () => { hex.textContent = input.value.toUpperCase(); });
+    input.addEventListener("change", () => { edit("color", input.value, item.path); input.blur(); });
+    row.append(element("span", "", item.label), input, hex);
+    return row;
+  };
+  const colors = element("div", "theme-editor-palette");
+  colors.append(...editor.colors.map(colorRow)); card.append(colors);
+  const widgets = element("details", "mt-3");
+  widgets.append(element("summary", "", "Widget states"));
+  for (const widget of editor.widgets) {
+    const group = element("div", "theme-editor-palette mt-2");
+    group.append(...widget.colors.map(colorRow));
+    widgets.append(element("h4", "h6 mt-3", widget.label), group);
+  }
+  card.append(widgets);
+  return card;
+}
+
 function appearanceSettings() {
   const labels = state.labels;
   const update = (key, value = null) => send({ type: "appearance", key, value });
@@ -3259,10 +3447,8 @@ function appearanceSettings() {
     return line(title, slider, number);
   };
   if (state.themePage) {
-    card.append(toggle(labels.wry, state.wry && !state.legacy, value => update("wry", value)),
-      element("p", "small text-body-secondary", labels.wryHint),
-      toggle(labels.legacy, state.legacy, value => update("legacy", value)),
-      element("p", "small text-body-secondary", labels.legacyHint));
+    card.append(line("Layout", loadoutSelect("Layout", [["wry", "Wry"], ["modern", "Modern"], ["legacy", "Legacy"]],
+      state.legacy ? "legacy" : state.wry ? "wry" : "modern", value => update("layout", value))));
     card.append(line(labels.themeLabel, loadoutSelect(labels.themeLabel, state.themes.map(name => [name, name]),
       state.theme, value => update("theme", value)),
       button(labels.refresh, () => update("refresh_theme")),
@@ -3270,8 +3456,10 @@ function appearanceSettings() {
       button(labels.folder, () => update("theme_folder")),
       button(labels.fonts, () => update("fonts_folder"))));
     rows.append(card);
+    if (state.editor) rows.append(themeEditor());
     return;
   }
+  card.append(toggle("Remove on close", state.removeOnClose, value => update("remove_on_close", value)));
   const general = state.general;
   const hotkey = element("input", "form-control form-control-sm w-auto");
   hotkey.value = general.capturing ? "…" : general.hotkey;
@@ -3493,7 +3681,97 @@ function presets() {
   rows.append(share);
 }
 
+function activeSpawned() {
+  const all = state.items || [];
+  const items = all.filter(item => [item.label, item.paint_label].join(" ").toLowerCase().includes(query.value.trim().toLowerCase()));
+  const action = (key, id = null) => { pendingRemoval = null; send({ type: "spawned_items", key, id, scope: state.scope || "" }); };
+  const card = element("section", "tracker-detail active-spawned-editor");
+  const content = element("div", "card-body p-3 d-grid gap-3");
+  content.append(element("div", "swapper-picker-banner", "Active spawned items"));
+  if (state.error) content.append(element("p", "text-danger mb-0", state.error));
+  if (state.message) content.append(element("p", "text-body-secondary mb-0", state.message));
+  if (!state.scope) content.append(element("p", "text-body-secondary mb-0", "Select an account in the global account picker."));
+  const liveRemoval = !!state.native?.ready && state.native.scope === state.scope;
+  if (!state.closed && !state.clearing) content.append(element("p", "text-body-secondary mb-0", liveRemoval ? "Items can be removed in game. Saving runs through Rocket League." : "Removal will queue until Rocket League's inventory connects."));
+  const pages = Math.max(1, Math.ceil(items.length / pageSize));
+  page = Math.max(0, Math.min(page, pages - 1));
+  const visible = items.slice(page * pageSize, (page + 1) * pageSize);
+  const signature = JSON.stringify([state.scope, visible.map(item => item.id)]);
+  if (requested !== signature) {
+    requested = signature;
+    send({ type: "spawned_previews", ids: visible.filter(item => !item.title).map(item => item.id) });
+  }
+  const grid = element("div", "swapper-grid spawned-items-grid");
+  for (const item of visible) {
+    const tile = element("button", "btn swapper-tile swapper-restore-tile");
+    tile.type = "button";
+    tile.disabled = state.clearing || !state.scope;
+    const label = item.label || "Spawned item";
+    tile.title = label;
+    tile.setAttribute("aria-label", "Remove " + label);
+    const art = element("span", "swapper-tile-art");
+    if (item.title) {
+      art.classList.add("spawned-title-art");
+      art.append(titleArt(item.title.text, item.title.color, item.title.glow));
+    } else if (item.image) {
+      const image = document.createElement("img");
+      image.src = item.image;
+      image.alt = "";
+      art.append(image);
+    } else art.textContent = "Preview unavailable";
+    const caption = element("span", "swapper-tile-caption");
+    caption.append(element("span", "", label));
+    if (!item.title) caption.append(element("small", "", item.paint_label || "None"));
+    if (item.pending) caption.append(element("small", "", "Delivery pending"));
+    caption.append(element("small", "", pendingRemoval === item.id ? "Confirm removal" : "Remove"));
+    tile.append(art, caption);
+    const wrapper = element("div", "spawned-item-card");
+    wrapper.append(tile);
+    if (item.delivery_error) wrapper.append(element("p", "small text-warning mb-0", item.delivery_error));
+    if (item.pending && item.delivery_error) wrapper.append(button("Retry delivery", () => action("retry", item.id), !state.native?.ready));
+    tile.addEventListener("click", () => {
+      if (pendingRemoval === item.id) action("remove", item.id); else { pendingRemoval = item.id; render(); }
+    });
+    grid.append(wrapper);
+  }
+  grid.hidden = !items.length;
+  content.append(grid);
+  if (!items.length) content.append(element("p", "small text-body-secondary mb-0", query.value.trim() ? "No spawned items match these filters." : "No spawned items are active."));
+  const footer = element("footer", "swapper-footer");
+  const left = element("div", "swapper-footer-left");
+  left.append(element("span", "small text-body-secondary", all.length + " active changes"));
+  const paging = element("nav", "swapper-pages d-flex align-items-center gap-2");
+  paging.setAttribute("aria-label", "Spawned item pages");
+  paging.hidden = !items.length;
+  paging.append(button("Previous", () => { page--; render(); }, page === 0),
+    element("span", "small text-nowrap", (page + 1) + " / " + pages),
+    button("Next", () => { page++; render(); }, page + 1 >= pages));
+  const right = element("div", "swapper-footer-right");
+  right.append(button(pendingRemoval === "all" ? "Confirm remove all" : "Remove all", () => {
+    if (pendingRemoval === "all") action("remove-all"); else { pendingRemoval = "all"; render(); }
+  }, !all.length || state.clearing || !state.scope, "outline-secondary"));
+  if (state.clearing) {
+    content.append(element("p", "text-body-secondary mb-0", state.closed ? "Finish the pending removal." : (state.native?.message || "Waiting for in-game removal. Closing Rocket League also allows save cleanup.")));
+    if (state.closed) right.append(button("Finish removal", () => action("finish")));
+    if (state.can_cancel) right.append(button("Cancel removal", () => action("cancel")));
+  }
+  footer.append(left, paging, right);
+  content.append(footer);
+  card.append(content);
+  rows.append(card);
+}
+
 function render() {
+  const studio = state.page === "studio-asset" && state.kind === "decal";
+  const scrollPositions = [];
+  if (studio) {
+    for (let node = rows; node; node = node.parentElement) scrollPositions.push([node, node.scrollTop, node.scrollLeft]);
+    const root = document.scrollingElement;
+    if (root) scrollPositions.push([root, root.scrollTop, root.scrollLeft]);
+  }
+  const paneScroll = studio ? [...rows.querySelectorAll(".studio-decal-library,.studio-decal-active")].map(node => [node.dataset?.decalScroll || node.className, node.scrollTop]) : [];
+  if (studio) for (const [key, top] of paneScroll) (studioAssetView.scrolls ||= {})[key] = top;
+  const widgetStatesOpen = rows.querySelector(".theme-editor details")?.open;
   const creatorFocus = document.activeElement?.id?.startsWith("creator-") ? document.activeElement : null;
   const creatorSelection = creatorFocus && creatorFocus.type !== "number" ? [creatorFocus.selectionStart, creatorFocus.selectionEnd] : null;
   const layout = rows.querySelector(".plugin-settings-layout");
@@ -3506,6 +3784,16 @@ function render() {
   const selection = focused && ["text", "password", "search"].includes(focused.type)
     ? [focused.selectionStart, focused.selectionEnd] : null;
   renderContent();
+  for (const [node, top, left] of scrollPositions) { node.scrollTop = top; node.scrollLeft = left; }
+  for (const [classes, top] of paneScroll) {
+    const node = [...rows.querySelectorAll(".studio-decal-library,.studio-decal-active")].find(node => (node.dataset?.decalScroll || node.className) === classes);
+    if (node) node.scrollTop = top;
+  }
+  if (state.liveDisabled) {
+    rows.prepend(element("p", "alert alert-secondary", "Install Live Cosmetics on Dashboard to change these options."));
+    rows.querySelectorAll("input, select, textarea, button").forEach(control => { control.disabled = true; });
+  }
+  if (widgetStatesOpen) { const details = rows.querySelector(".theme-editor details"); if (details) details.open = true; }
   // A page-level fallback covers every patch model with a busy flag. Cards
   // containing separate patch workers add their own bars below their controls.
   if (!rows.querySelector(".patch-progress, progress"))
@@ -3524,21 +3812,23 @@ function render() {
 }
 
 function renderContent() {
+  document.body.classList.toggle("decal-studio-page", state.page === "studio-asset" && state.kind === "decal");
   const scroll = rows.querySelector(".loadout-dialog")?.scrollTop;
   document.body.classList.toggle("preset-creator-page", state.page === "preset-creator");
+  document.body.classList.toggle("active-spawned-page", state.page === "active-spawned");
   controls.replaceChildren();
   rows.replaceChildren();
   rows.inert = false;
   document.getElementById("menu-lock")?.remove();
   controls.classList.add("mb-3");
-  query.hidden = state.page !== "installed" && state.page !== "browse";
+  query.hidden = state.page !== "installed" && state.page !== "browse" && (state.page !== "active-spawned" || !(state.items || []).length);
   field("plugin-search-row").hidden = query.hidden;
   field("plugin-refresh").replaceChildren();
   document.body.classList.toggle("plugin-settings-page", state.page === "plugin-settings");
   const term = query.value.trim().toLowerCase();
   const list = (state.rows || []).filter(plugin => [plugin.name, plugin.author, plugin.description]
     .some(value => typeof value === "string" && value.toLowerCase().includes(term)));
-  status.textContent = state.error || (state.loading ? "Loading…" : !query.hidden && !list.length ? "No plugins found." : "");
+  status.textContent = state.error || (state.loading ? "Loading…" : ["installed", "browse"].includes(state.page) && !list.length ? "No plugins found." : "");
   status.hidden = !status.textContent;
 
   rows.classList.remove("player-name-layout");
@@ -3573,6 +3863,7 @@ function renderContent() {
   if (state.page === "controller-menu") return controllerMenu();
   if (state.page === "plugin-window") return floatingPlugin();
   if (state.page === "upk-history") return upkHistory();
+  if (state.page === "active-spawned") return activeSpawned();
   if (state.page === "anthems") return anthems();
   if (state.page === "item-artwork") return itemArtwork();
   if (state.page === "plugin-settings") return pluginSettings();
@@ -3622,6 +3913,18 @@ function renderContent() {
 
 query.addEventListener("input", () => { page = 0; render(); });
 window.showManager = data => {
+  const studio = data.page === "studio-asset" && data.kind === "decal";
+  const studioSignature = studio ? JSON.stringify(data) : "";
+  if (studio && state?.page === data.page && state?.kind === data.kind && studioAssetView.modelSignature === studioSignature) return;
+  studioAssetView.modelSignature = studioSignature;
+  const editingStudio = studio && state?.page === data.page && state?.kind === data.kind &&
+    data.busy === state.busy && !data.confirm && !data.confirmRestore &&
+    rows.contains(document.activeElement) && document.activeElement.matches("[data-decal-target],[data-decal-filter]");
+  if (data.page === "active-spawned" && state?.scope !== data.scope) {
+    page = 0;
+    pendingRemoval = null;
+    requested = "";
+  }
   if (state?.page !== data.page) {
     query.value = "";
     query.placeholder = "Search";
@@ -3649,6 +3952,8 @@ window.showManager = data => {
     rows.contains(document.activeElement) && document.activeElement.matches("input[type=text]");
   const editingLive = state?.page === data.page && document.activeElement?.closest(".live-cosmetics") &&
     document.activeElement.matches("input");
+  const editingTheme = state?.page === data.page && state?.themePage === data.themePage && state?.theme === data.theme &&
+    document.activeElement?.closest(".theme-editor") && document.activeElement.matches("input,select");
   if (state?.page !== data.page && data.page === "anthems") anthemView.requested = "";
   if (state?.page !== data.page && data.page === "item-artwork") artworkView.key = "";
   if (state?.page !== data.page && data.page === "studio-asset") studioAssetView.requested = "";
@@ -3675,6 +3980,7 @@ window.showManager = data => {
   if (editingLive && data.live) for (const banner of rows.querySelectorAll(".live-setup-status")) {
     banner.textContent = "Live cosmetics: " + (data.live.status || "Starting…");
   }
-  if (!editingName && !editingLive && !editingRank) render();
+  if (editingStudio) studioAssetView.pendingRender = true;
+  if (!editingName && !editingLive && !editingRank && !editingTheme && !editingStudio) render();
 };
 window.ipc.postMessage(JSON.stringify({ type: "manage_ready" }));

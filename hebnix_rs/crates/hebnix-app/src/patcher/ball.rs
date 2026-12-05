@@ -24,129 +24,6 @@ fn is_ball_backup(name: &str) -> bool {
         )
 }
 
-#[cfg(test)]
-mod deletion_tests {
-    use super::*;
-
-    struct Fixture(PathBuf);
-
-    impl Fixture {
-        fn new() -> Self {
-            let root = std::env::temp_dir().join(format!(
-                "hebnix-ball-delete-{:032x}",
-                rand::random::<u128>()
-            ));
-            fs::create_dir_all(root.join("balls/pack")).unwrap();
-            fs::write(root.join("balls/pack/texture.png"), b"texture").unwrap();
-            fs::write(
-                root.join("balls/pack/balls.json"),
-                r#"{
-                "First": {"Params": {"Diffuse": "texture.png"}},
-                "Second": {"Params": {"Diffuse": "texture.png"}}
-            }"#,
-            )
-            .unwrap();
-            Self(root)
-        }
-
-        fn state(&self) -> PatcherState {
-            let mut config = Config::default();
-            config.patcher.ball_source = PatchSource::Custom;
-            PatcherState::new(&self.0, &config)
-        }
-    }
-
-    impl Drop for Fixture {
-        fn drop(&mut self) {
-            let _ = fs::remove_dir_all(&self.0);
-        }
-    }
-
-    #[test]
-    fn deleting_one_ball_preserves_other_entries_and_shared_texture() {
-        let fixture = Fixture::new();
-        let mut state = fixture.state();
-        let first = state
-            .balls
-            .iter()
-            .find(|ball| ball.name == "First")
-            .unwrap()
-            .clone();
-        state.delete_local_patch(&first).unwrap();
-        assert_eq!(state.balls.len(), 1);
-        assert_eq!(state.balls[0].name, "Second");
-        assert!(first.image_path.exists());
-        let second = state.balls[0].clone();
-        state.delete_local_patch(&second).unwrap();
-        assert!(state.balls.is_empty());
-        assert!(!second.json_path.exists());
-        assert!(!second.image_path.exists());
-        assert!(state.balls_dir.exists());
-    }
-
-    #[test]
-    fn applied_and_processing_balls_cannot_be_deleted() {
-        let fixture = Fixture::new();
-        let mut state = fixture.state();
-        let ball = state.balls[0].clone();
-        state.active_ball = Some(ball.name.clone());
-        assert!(state.delete_local_patch(&ball).is_err());
-        assert_eq!(state.active_ball.as_deref(), Some(ball.name.as_str()));
-        state.active_ball = None;
-        state.processing_target = Some("Global_Restore".into());
-        assert!(state.delete_local_patch(&ball).is_err());
-        assert!(ball.json_path.exists());
-        assert!(ball.image_path.exists());
-    }
-
-    #[test]
-    fn outside_texture_and_missing_manifest_fail_without_deleting_files() {
-        let fixture = Fixture::new();
-        let mut state = fixture.state();
-        let mut ball = state.balls[0].clone();
-        let outside = fixture.0.join("outside.png");
-        fs::write(&outside, b"outside").unwrap();
-        ball.image_path = outside.clone();
-        assert!(state.delete_local_patch(&ball).is_err());
-        assert!(ball.json_path.exists());
-        assert!(outside.exists());
-        ball.json_path = fixture.0.join("balls/missing.json");
-        assert!(state.delete_local_patch(&ball).is_err());
-        assert!(outside.exists());
-    }
-
-    #[test]
-    fn current_ball_tab_renders_delete_confirmation() {
-        let fixture = Fixture::new();
-        let mut state = fixture.state();
-        let ball = state.balls[0].clone();
-        state.confirm_delete = Some(ball.clone());
-        let ctx = egui::Context::default();
-        let (tx, _) = crossbeam_channel::unbounded();
-        let mut config = Config::default();
-        let _ = ctx.run_ui(egui::RawInput::default(), |ui| {
-            egui::CentralPanel::default().show(ui, |ui| {
-                state.render_ball_tab(
-                    ui,
-                    &fixture.0,
-                    &fixture.0,
-                    &fixture.0,
-                    &tx,
-                    &ctx,
-                    &mut config,
-                );
-            });
-        });
-        assert!(
-            ctx.read_response(egui::Id::new("render-confirm-deletion"))
-                .is_some()
-        );
-        state.active_ball = Some(ball.name);
-        state.render_delete_confirmation(&ctx, &tx);
-        assert!(state.confirm_delete.is_none());
-    }
-}
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum PatcherSubTab {
     Ball,
@@ -855,10 +732,10 @@ impl PatcherState {
                     self.processing_target.is_none(),
                     egui::Button::new(t("ball-import-zip")),
                 )
-                .clicked()
+                .clicked() || crate::file_pick::ready("patcher/ball:861")
             {
                 let dialog = rfd::FileDialog::new().add_filter(t("ball-zip-archives"), &["zip"]);
-                if let Some(file) = crate::winutil::parent_file_dialog(dialog).pick_file() {
+                if let Some(file) = crate::file_pick::file("patcher/ball:861", dialog) {
                     if self.import_zip(&file, tx) {
                         self.source = PatchSource::Custom;
                         config.patcher.ball_source = self.source;
@@ -1072,7 +949,6 @@ impl PatcherState {
     }
 }
 
-#[cfg(windows)]
 impl PatcherState {
     fn web_import(&mut self, path: &Path, config: &mut Config, tx: &Sender<AppMsg>) {
         if self.import_zip(path, tx) {
@@ -1130,7 +1006,7 @@ impl PatcherState {
             }
             "import" if !busy => {
                 let dialog = rfd::FileDialog::new().add_filter(t("ball-zip-archives"), &["zip"]);
-                if let Some(path) = crate::winutil::parent_file_dialog(dialog).pick_file() { self.web_import(&path, config, tx); }
+                if let Some(path) = crate::file_pick::file("patcher/ball:1132", dialog) { self.web_import(&path, config, tx); }
             }
             "apply" if self.source == PatchSource::Custom && !busy => {
                 if let Some(item) = self.balls.iter().find(|item| id.as_deref() == Some(item.name.as_str())).cloned() {

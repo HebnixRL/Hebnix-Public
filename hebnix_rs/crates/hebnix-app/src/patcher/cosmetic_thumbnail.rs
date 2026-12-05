@@ -292,31 +292,67 @@ fn colour_decal_preview(image: &mut RgbaImage) {
 }
 
 pub fn extract_png(path: &Path, category: &str) -> Result<Vec<u8>, String> {
-    let package = UpkPackage::load(path)?;
-    let (_, mut pixels) = readable_texture(&package, path, category)?;
-    if category == "skins" || category.starts_with("skins|") {
-        colour_decal_preview(&mut pixels);
-    }
-    preview_png(pixels)
+    cached(path, category, || {
+        let package = UpkPackage::load(path)?;
+        let (_, mut pixels) = readable_texture(&package, path, category)?;
+        if category == "skins" || category.starts_with("skins|") {
+            colour_decal_preview(&mut pixels);
+        }
+        preview_png(pixels)
+    })
 }
 
-#[cfg(windows)]
 pub(crate) fn extract_arena_preview(path: &Path) -> Result<Vec<u8>, String> {
-    let package = UpkPackage::load(path)?;
-    let (_, pixels) = readable_texture(&package, path, "arena")?;
-    let image = DynamicImage::ImageRgba8(pixels).thumbnail(320, 200).to_rgb8();
-    let mut bytes = Vec::new();
-    image::codecs::jpeg::JpegEncoder::new_with_quality(&mut bytes, 80)
-        .encode_image(&image)
-        .map_err(|error| error.to_string())?;
-    Ok(bytes)
+    cached(path, "arena", || {
+        let package = UpkPackage::load(path)?;
+        let (_, pixels) = readable_texture(&package, path, "arena")?;
+        let image = DynamicImage::ImageRgba8(pixels).thumbnail(320, 200).to_rgb8();
+        let mut bytes = Vec::new();
+        image::codecs::jpeg::JpegEncoder::new_with_quality(&mut bytes, 80)
+            .encode_image(&image)
+            .map_err(|error| error.to_string())?;
+        Ok(bytes)
+    })
 }
 
 /// The thumbnail editor displays the stored colours, including greyscale artwork.
 pub(crate) fn extract_raw_png(path: &Path, category: &str) -> Result<Vec<u8>, String> {
-    let package = UpkPackage::load(path)?;
-    let (_, pixels) = readable_texture(&package, path, category)?;
-    preview_png(pixels)
+    cached(path, &format!("raw|{category}"), || {
+        let package = UpkPackage::load(path)?;
+        let (_, pixels) = readable_texture(&package, path, category)?;
+        preview_png(pixels)
+    })
+}
+
+/// Bump when the previews these functions make change, so cached ones are made again.
+const PREVIEW_CACHE_VERSION: u32 = 1;
+
+/// Previews made before, kept in `cache/previews` with one file for each package and kind.
+/// The file starts with what it was made from (kind, path, size and modified time), so a
+/// patched or updated package makes a new one in its place and the folder doesn't grow.
+fn cached(path: &Path, kind: &str, make: impl FnOnce() -> Result<Vec<u8>, String>) -> Result<Vec<u8>, String> {
+    let Some((file, stamp)) = preview_stamp(path, kind) else { return make() };
+    if let Ok(bytes) = std::fs::read(&file)
+        && let Some(preview) = bytes.strip_prefix(stamp.as_slice())
+    {
+        return Ok(preview.to_vec());
+    }
+    let preview = make()?;
+    if let Some(dir) = file.parent() {
+        let _ = std::fs::create_dir_all(dir);
+    }
+    let _ = std::fs::write(&file, [stamp.as_slice(), &preview].concat());
+    Ok(preview)
+}
+
+fn preview_stamp(path: &Path, kind: &str) -> Option<(std::path::PathBuf, Vec<u8>)> {
+    let meta = std::fs::metadata(path).ok()?;
+    let modified = meta.modified().ok()?.duration_since(std::time::UNIX_EPOCH).ok()?.as_nanos();
+    let key = format!("{PREVIEW_CACHE_VERSION}|{kind}|{}", path.display());
+    let file = crate::config::base_dir().join("cache").join("previews").join(format!("{:08x}", crc32fast::hash(key.as_bytes())));
+    let mut stamp = format!("{key}|{}|{modified}\n", meta.len()).into_bytes();
+    stamp.push(0);
+    Some((file, stamp))
 }
 
 pub(crate) fn preview_png(pixels: RgbaImage) -> Result<Vec<u8>, String> {

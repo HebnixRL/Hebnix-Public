@@ -415,20 +415,115 @@ fn simple_launch_uri(cfg: &crate::config::RlLaunchCfg, game_path: &std::path::Pa
     }
 }
 
+fn configured_launch_uri(cfg: &crate::config::RlLaunchCfg, game_path: &std::path::Path) -> std::io::Result<String> {
+    use crate::config::RlLaunchMode;
+    let steam = matches!(cfg.mode, RlLaunchMode::SteamNative | RlLaunchMode::SteamShortcut)
+        || cfg.mode == RlLaunchMode::Unconfigured && is_steam_path(game_path);
+    if steam {
+        if cfg.without_eac {
+            if cfg.mode == RlLaunchMode::SteamShortcut {
+                return Err(std::io::Error::other("Steam shortcuts cannot forward launch arguments. Add -noeac to the shortcut's launch options or select the native Steam setup."));
+            }
+            let id = if cfg.mode == RlLaunchMode::SteamNative { cfg.steam_id.as_str() } else { "252950" };
+            return Ok(format!("steam://run/{id}//-noeac/"));
+        }
+    } else {
+        update_epic_eac_option(cfg.without_eac).map_err(std::io::Error::other)?;
+    }
+    Ok(simple_launch_uri(cfg, game_path))
+}
+
+fn steam_no_eac_arguments(launch: &str) -> Option<[String; 3]> {
+    let (app_id, arguments) = launch.strip_prefix("steam://run/")?.split_once("//")?;
+    if arguments != "-noeac/" || app_id.is_empty() || !app_id.bytes().all(|byte| byte.is_ascii_digit()) { return None; }
+    Some(["-applaunch".into(), app_id.into(), "-noeac".into()])
+}
+
+fn launch_configured_game(cfg: &crate::config::RlLaunchCfg, game_path: &std::path::Path) -> std::io::Result<()> {
+    use std::os::windows::process::CommandExt;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    let launch = configured_launch_uri(cfg, game_path)?;
+    // Steam forwards -applaunch to its existing client when it is already open.
+    // Keep each argument separate so the game flag reaches Steam unchanged.
+    if let (Some(arguments), Some(steam)) = (steam_no_eac_arguments(&launch), crate::rl_launch::steam_executable()) {
+        tracing::info!(app_id = %arguments[1], "Launching Rocket League through Steam with -noeac");
+        return std::process::Command::new(steam).args(arguments)
+            .creation_flags(CREATE_NO_WINDOW).spawn().map(|_| ());
+    }
+    std::process::Command::new("cmd").args(["/C", "start", "", &launch])
+        .creation_flags(CREATE_NO_WINDOW).spawn().map(|_| ())
+}
+
+/// Epic only reads its per-game arguments when its launcher starts. Preserve
+/// other launch options, and only remove a flag previously installed by Hebnix.
+fn set_no_eac_argument(previous: &str, enabled: bool) -> String {
+    let mut quoted = false;
+    let mut escaped = false;
+    let mut start = 0;
+    let mut retained = String::new();
+    for (at, character) in previous.char_indices() {
+        if character == '"' && !escaped { quoted = !quoted; }
+        if character.is_whitespace() && !quoted {
+            if !previous[start..at].eq_ignore_ascii_case("-noeac") { retained.push_str(&previous[start..at + character.len_utf8()]); }
+            start = at + character.len_utf8();
+        }
+        escaped = character == '\\' && !escaped;
+    }
+    if !previous[start..].eq_ignore_ascii_case("-noeac") { retained.push_str(&previous[start..]); }
+    let mut arguments = retained.trim().to_owned();
+    if enabled { if !arguments.is_empty() { arguments.push(' '); } arguments.push_str("-noeac"); }
+    arguments
+}
+
+fn update_epic_eac_option(enabled: bool) -> Result<(), String> {
+    let marker = crate::config::base_dir().join("state/launch-without-eac");
+    if !enabled && !marker.exists() { return Ok(()); }
+    let root = dirs::data_local_dir().ok_or("Cannot locate Epic launcher settings")?.join("EpicGamesLauncher/Saved/Config");
+    let command = "9773aa1aa54f4f7b80e44bef04986cea:530145df28a24424923f5828cc9031a1:Sugar_AdditionalCommands";
+    let active = format!("{command}Enabled");
+    let mut found = false;
+    let mut changed = false;
+    for name in ["WindowsEditor", "Windows"] {
+        let path = root.join(name).join("GameUserSettings.ini");
+        if !path.is_file() { continue; }
+        let original = std::fs::read_to_string(&path).map_err(|error| error.to_string())?;
+        let mut lines: Vec<_> = original.lines().map(str::to_owned).collect();
+        let prefixes: Vec<_> = lines.iter().filter_map(|line| line.strip_prefix('[')?.strip_suffix("_Launcher]").map(str::to_owned)).collect();
+        for prefix in prefixes {
+            let heading = format!("[{prefix}_Settings]");
+            let start = if let Some(start) = lines.iter().position(|line| line == &heading) { start }
+                else { lines.push(heading); lines.len() - 1 };
+            let end = (start + 1..lines.len()).find(|index| lines[*index].starts_with('[')).unwrap_or(lines.len());
+            let position = (start + 1..end).find(|index| lines[*index].split_once('=').is_some_and(|(key, _)| key == command));
+            let previous = position.and_then(|index| lines[index].split_once('=').map(|(_, value)| value.to_owned())).unwrap_or_default();
+            let arguments = set_no_eac_argument(&previous, enabled);
+            if let Some(position) = position { lines[position] = format!("{command}={arguments}"); }
+            else { lines.insert(end, format!("{command}={arguments}")); }
+            let end = (start + 1..lines.len()).find(|index| lines[*index].starts_with('[')).unwrap_or(lines.len());
+            let position = (start + 1..end).find(|index| lines[*index].split_once('=').is_some_and(|(key, _)| key == active));
+            let flag = format!("{active}={}", if arguments.is_empty() { "False" } else { "True" });
+            if let Some(position) = position { lines[position] = flag; } else { lines.insert(end, flag); }
+            found = true;
+        }
+        let updated = lines.join("\r\n") + "\r\n";
+        if updated != original { std::fs::write(&path, updated).map_err(|error| error.to_string())?; changed = true; }
+    }
+    if !found { return Err("Open Epic Games Launcher once to create its launch settings, then try again".into()); }
+    if enabled {
+        std::fs::create_dir_all(marker.parent().unwrap()).map_err(|error| error.to_string())?;
+        std::fs::write(&marker, b"-noeac").map_err(|error| error.to_string())?;
+    }
+    if changed { restart_epic_launcher_for_multihome()?; }
+    if !enabled { let _ = std::fs::remove_file(marker); }
+    Ok(())
+}
+
+
 pub fn start_rocket_league(
     cfg: &crate::config::RlLaunchCfg,
     game_path: &std::path::Path,
 ) -> std::io::Result<()> {
-    #[cfg(target_os = "windows")]
-use std::os::windows::process::CommandExt;
-    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-
-    let launch = simple_launch_uri(cfg, game_path);
-    std::process::Command::new("cmd")
-        .args(["/C", "start", "", &launch])
-        .creation_flags(CREATE_NO_WINDOW)
-        .spawn()
-        .map(|_| ())
+    launch_configured_game(cfg, game_path)
 }
 
 pub fn restart_rocket_league(
@@ -455,12 +550,7 @@ use std::os::windows::process::CommandExt;
         std::thread::sleep(std::time::Duration::from_millis(250));
     }
 
-    let launch = simple_launch_uri(cfg, game_path);
-    std::process::Command::new("cmd")
-        .args(["/C", "start", "", &launch])
-        .creation_flags(CREATE_NO_WINDOW)
-        .spawn()
-        .map(|_| ())
+    launch_configured_game(cfg, game_path)
 }
 
 pub fn restart_rocket_league_multihome(
@@ -500,7 +590,8 @@ use std::os::windows::process::CommandExt;
         } else {
             "252950"
         };
-        let launch = format!("steam://run/{steam_id}//-multihome%3D{address}/");
+        let extra = if cfg.without_eac { "%20-noeac" } else { "" };
+        let launch = format!("steam://run/{steam_id}//-multihome%3D{address}{extra}/");
         std::process::Command::new("cmd")
             .args(["/C", "start", "", &launch])
             .creation_flags(CREATE_NO_WINDOW)
@@ -508,6 +599,7 @@ use std::os::windows::process::CommandExt;
             .map_err(|error| error.to_string())?;
         return Ok(());
     }
+    update_epic_eac_option(cfg.without_eac)?;
     apply_epic_multihome(address)?;
     restart_epic_launcher_for_multihome()?;
     std::process::Command::new("cmd")

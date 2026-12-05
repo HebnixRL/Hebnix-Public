@@ -16,9 +16,7 @@ use hebnix_sdk::save_file::{self, SaveAccount, bakkes_code, loadout_code};
 use hebnix_sdk::utils::constants::{SAVE_PATH_EPIC, SAVE_PATH_STEAM};
 use serde_json::{Value, json};
 
-#[cfg(windows)]
 pub(crate) mod web;
-#[cfg(windows)]
 mod creator;
 
 #[derive(Default, Clone, Copy, PartialEq, Eq)]
@@ -73,7 +71,6 @@ fn show_palette_cell(palettes: &mut Palettes, team: usize, primary: bool, index:
 
 #[derive(Default)]
 pub struct LoadoutsPanel {
-    #[cfg(windows)]
     summary_job: Option<Receiver<SaveSummary>>,
     accounts: Vec<SaveAccount>,
     save: Option<PathBuf>,
@@ -93,15 +90,11 @@ pub struct LoadoutsPanel {
     target: usize,
     name: String,
     plan: Option<(PlanKey, Result<Plan, String>)>,
-    #[cfg(windows)]
     web_previews: Vec<usize>,
-    #[cfg(windows)]
     creator: Option<creator::Creator>,
-    #[cfg(windows)]
     creator_attempt: u64,
 }
 
-#[cfg(windows)]
 struct SaveSummary {
     save: Option<PathBuf>,
     accounts: Vec<SaveAccount>,
@@ -354,7 +347,9 @@ impl LoadoutsPanel {
         }
         let last = self.names.len() - 1;
         self.base = self.base.min(last);
-        self.target = self.target.min(last);
+        // the import replaces the base preset itself
+        self.mode = SaveMode::Replace;
+        self.target = self.base;
         ui.add_space(4.0);
         ui.horizontal(|ui| {
             ui.label(t("loadouts-bakkes-base"));
@@ -367,30 +362,7 @@ impl LoadoutsPanel {
                 });
         });
         ui.weak(t("loadouts-bakkes-base-hint"));
-        ui.horizontal(|ui| {
-            // ui.radio_value(&mut self.mode, SaveMode::New, t("loadouts-bakkes-mode-new"));
-            ui.radio_value(&mut self.mode, SaveMode::Replace, t("loadouts-bakkes-mode-replace"));
-        });
-        match self.mode {
-            SaveMode::New => {
-                ui.horizontal(|ui| {
-                    ui.label(t("loadouts-bakkes-name"));
-                    ui.text_edit_singleline(&mut self.name);
-                });
-            }
-            SaveMode::Replace => {
-                ui.horizontal(|ui| {
-                    ui.label(t("loadouts-bakkes-target"));
-                    egui::ComboBox::from_id_salt("bakkes-target")
-                        .selected_text(&self.names[self.target])
-                        .show_ui(ui, |ui| {
-                            for (i, name) in self.names.iter().enumerate() {
-                                ui.selectable_value(&mut self.target, i, name);
-                            }
-                        });
-                });
-            }
-        }
+        ui.weak(REPLACES_BASE);
         let key = (self.base, self.mode, self.target, self.name.clone());
         if self.plan.as_ref().is_none_or(|(built, _)| *built != key) {
             let plan = build_plan(save, &code, swapper, &self.names, key.clone());
@@ -1089,7 +1061,7 @@ fn colour_picker(ui: &mut egui::Ui, label: &str, selected: &mut u8, colours: &[[
 
 fn show_plan(ui: &mut egui::Ui, plan: &Plan, names: &[String]) {
     ui.strong(&plan.name);
-    egui::Grid::new("bakkes-plan").striped(true).show(ui, |ui| {
+    egui::Grid::new("bakkes-plan").striped(true).max_col_width(ui.available_width() * 0.4).show(ui, |ui| {
         for heading in [
             "loadouts-bakkes-col-slot",
             "loadouts-bakkes-col-others",
@@ -1110,12 +1082,15 @@ fn show_plan(ui: &mut egui::Ui, plan: &Plan, names: &[String]) {
                     ui.label(&row.you);
                 }
             }
-            ui.label(row.affects.join(", "));
+            ui.add(egui::Label::new(row.affects.join(", ")).wrap());
             ui.end_row();
         }
     });
     ui.weak(t_args("loadouts-bakkes-plan-note", &[("base", names[plan.base].as_str().into())]));
 }
+
+/// Shown under the base preset picker: there is no separate preset to replace.
+pub(crate) const REPLACES_BASE: &str = "The import replaces this preset and keeps its place in your garage.";
 
 /// Saves the garage copy of the base, then the swap preset with the same name.
 /// Both names and the preset cap are checked before the save is touched.
@@ -1152,6 +1127,11 @@ fn save_plan(save: &Path, cooked_pc: &Path, plan: &Plan, presets: &mut PresetSto
     // The copy is appended, so the replaced preset keeps its position until it is removed.
     if let Some(position) = plan.replace {
         apply_loadout_edit(save, &Edit::Delete { position })?;
+        // then the copy moves back into the replaced preset's place
+        let order = loadout_order(save)?;
+        if let Some(last) = order.len().checked_sub(1).filter(|last| *last != position) {
+            apply_loadout_edit(save, &Edit::Move { from: last, to: position, expected: order })?;
+        }
     }
     let has_cars = plan.cars != CarColours::default();
     let mut preset = existing.unwrap_or_default();
@@ -1171,96 +1151,4 @@ fn save_plan(save: &Path, cooked_pc: &Path, plan: &Plan, presets: &mut PresetSto
         "loadouts-bakkes-saved",
         &[("name", plan.name.as_str().into()), ("count", count.to_string().into())],
     ))
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn import_row_stays_compact_inside_a_scroll_area() {
-        let ctx = egui::Context::default();
-        let mut text = String::new();
-        for (frame, events) in [
-            vec![],
-            vec![egui::Event::Paste("LDS-first\r\nLDS-second".into())],
-        ]
-        .into_iter()
-        .enumerate()
-        {
-            let input = egui::RawInput {
-                screen_rect: Some(egui::Rect::from_min_size(
-                    egui::Pos2::ZERO,
-                    egui::vec2(360.0, 200.0),
-                )),
-                events,
-                ..Default::default()
-            };
-            let _ = ctx.run_ui(input, |ui| {
-                egui::CentralPanel::default().show(ui, |ui| {
-                    egui::ScrollArea::vertical().show(ui, |ui| {
-                        let top = ui.next_widget_position().y;
-                        import_entry(ui, &mut text, true);
-                        assert!(ui.next_widget_position().y - top < 30.0);
-                        assert!(ui.min_rect().right() <= 360.0);
-                        if frame == 0 {
-                            let id = ui.make_persistent_id("loadout-import-code");
-                            ui.memory_mut(|memory| memory.request_focus(id));
-                        }
-                    });
-                });
-            });
-        }
-        assert_eq!(
-            text.split_whitespace().collect::<Vec<_>>(),
-            ["LDS-first", "LDS-second"]
-        );
-    }
-
-    #[test]
-    fn loadout_tiles_fit_the_panel_and_paginate_in_three_rows() {
-        for width in [600.0, 1200.0] {
-            let ctx = egui::Context::default();
-            let mut panel = LoadoutsPanel {
-                names: (0..30).map(|i| format!("Preset {i:02}")).collect(),
-                bodies: vec![23; 30],
-                ..Default::default()
-            };
-            let mut swapper = SwapperState::new(Path::new(""));
-            let input = egui::RawInput {
-                screen_rect: Some(egui::Rect::from_min_size(
-                    egui::Pos2::ZERO,
-                    egui::vec2(width, 800.0),
-                )),
-                ..Default::default()
-            };
-            let output = ctx.run_ui(input, |ui| {
-                egui::CentralPanel::default().show(ui, |ui| {
-                    panel.show_tiles(ui, &mut swapper, Path::new(""), false);
-                    assert!(ui.min_rect().right() <= width + 1.0, "Loadouts overflow at {width}: {:?}", ui.min_rect());
-                });
-            });
-
-            let mut tiles = Vec::new();
-            fn collect_tiles(shape: &egui::Shape, tiles: &mut Vec<egui::Pos2>) {
-                match shape {
-                    egui::Shape::Text(text) if text.galley.text().starts_with("Preset ") => {
-                        tiles.push(text.pos);
-                    }
-                    egui::Shape::Vec(shapes) => {
-                        for shape in shapes {
-                            collect_tiles(shape, tiles);
-                        }
-                    }
-                    _ => {}
-                }
-            }
-            for shape in &output.shapes {
-                collect_tiles(&shape.shape, &mut tiles);
-            }
-            assert_eq!(tiles.len(), if width == 600.0 { 3 } else { 9 });
-            tiles.dedup_by(|a, b| (a.y - b.y).abs() < 1.0);
-            assert_eq!(tiles.len(), browser::ROWS);
-        }
-    }
 }

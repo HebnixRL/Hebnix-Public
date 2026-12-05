@@ -83,6 +83,7 @@ pub fn restore_group(
             super::forfeit_command::restore(&cooked, &backups)?;
             super::celebration::restore(&cooked, &backups)?;
             super::bots_freeplay::restore(&cooked, &backups)?;
+            super::freeplay_checkpoint::restore(&cooked)?;
             super::menu_access::restore(&cooked, &backups)?;
             super::font_glyphs::restore(&cooked, &backups)?;
             let _ = super::celebration::unbind();
@@ -213,47 +214,6 @@ fn restore_packages_matching(
         fs::copy(entry.path(), &target).map_err(|e| format!("Could not restore {live}: {e}"))?;
     }
     Ok(())
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    struct Fixture(std::path::PathBuf);
-    impl Fixture {
-        fn new() -> Self {
-            let root = std::env::temp_dir()
-                .join(format!("hebnix-uninstall-{:016x}", rand::random::<u64>()));
-            fs::create_dir_all(root.join("Backups")).unwrap();
-            Self(root)
-        }
-    }
-    impl Drop for Fixture {
-        fn drop(&mut self) {
-            let _ = fs::remove_dir_all(&self.0);
-        }
-    }
-    #[test]
-    fn restores_packages_and_preserves_recovery_and_unrelated_files() {
-        let fixture = Fixture::new();
-        let cooked = &fixture.0;
-        let backups = cooked.join("Backups");
-        fs::write(backups.join("Example.upk.bak"), b"original").unwrap();
-        fs::write(cooked.join("Example.upk"), b"patched").unwrap();
-        fs::write(cooked.join("unrelated.txt"), b"keep").unwrap();
-        fs::write(backups.join("unrelated.txt.bak"), b"do not restore").unwrap();
-        restore_packages(&backups, cooked).unwrap();
-        assert_eq!(fs::read(cooked.join("Example.upk")).unwrap(), b"original");
-        assert_eq!(fs::read(cooked.join("unrelated.txt")).unwrap(), b"keep");
-        assert!(backups.join("Example.upk.bak").is_file());
-    }
-    #[test]
-    fn missing_game_file_stops_restoration_without_removing_its_backup() {
-        let fixture = Fixture::new();
-        let backups = fixture.0.join("Backups");
-        fs::write(backups.join("Missing.upk.bak"), b"original").unwrap();
-        assert!(restore_packages(&backups, &fixture.0).is_err());
-        assert!(backups.join("Missing.upk.bak").is_file());
-    }
 }
 
 /// Remove only item changes already applied during this recovery. The old

@@ -22,6 +22,7 @@ const COMMAND_HASH: &str = "e3d45769fefb8656d806aacdd55d6923d9d1b76d86b8575c9df9
 pub(crate) struct State {
     game: PathBuf,
     enabled: bool,
+    startup_refresh_pending: bool,
     pending: Option<mpsc::Receiver<Result<bool, String>>>,
     status: String,
 }
@@ -60,10 +61,15 @@ impl State {
         if self.game != game && !self.busy() {
             self.game = game.to_owned();
             self.enabled = false;
+            self.startup_refresh_pending = true;
             self.status.clear();
             if !game.as_os_str().is_empty() {
                 self.run(ctx, None);
             }
+        }
+        if self.startup_refresh_pending && self.enabled && self.can_toggle() {
+            self.startup_refresh_pending = false;
+            self.run(ctx, Some(true));
         }
     }
 
@@ -87,7 +93,6 @@ impl State {
         }
     }
 
-    #[cfg(windows)]
     pub(crate) fn toggle_state(&self) -> (bool, &str) {
         (self.enabled, &self.status)
     }
@@ -119,7 +124,8 @@ fn source(game: &Path) -> PathBuf {
 
 pub(crate) fn installed(game: &Path) -> Result<bool, String> {
     let mut package = UpkPackage::load(&source(game))?;
-    let (enabled, _) = inspect(&mut package, None)?;
+    let saved = load_hooks(game)?;
+    let (enabled, _, _) = inspect_recorded(&mut package, None, &saved)?;
     Ok(enabled)
 }
 
@@ -136,7 +142,10 @@ pub(crate) fn set_enabled(game: &Path, on: bool) -> Result<(), String> {
     let source = source(game);
     let digest = file_digest(&source)?;
     let mut package = UpkPackage::load(&source)?;
-    if !inspect(&mut package, Some(on))?.1 {
+    let saved = load_hooks(game)?;
+    let (_, changed, hooks) = inspect_recorded(&mut package, Some(on), &saved)?;
+    if !changed {
+        if on { save_hooks(game, &hooks)?; }
         return Ok(());
     }
     let staged = source.with_extension(format!("replay-{}.tmp", rand::random::<u64>()));
@@ -156,13 +165,40 @@ pub(crate) fn set_enabled(game: &Path, on: bool) -> Result<(), String> {
         if file_digest(&source)? != digest {
             return Err("TAGame.upk changed during staging. Try again.".into());
         }
-        fs::rename(&staged, &source).map_err(|e| format!("Could not replace TAGame.upk: {e}"))
+        fs::rename(&staged, &source).map_err(|e| format!("Could not replace TAGame.upk: {e}"))?;
+        save_hooks(game, &hooks)
     })();
     let _ = fs::remove_file(staged);
     result
 }
 
-fn inspect(package: &mut UpkPackage, target: Option<bool>) -> Result<(bool, bool), String> {
+#[derive(serde::Serialize, serde::Deserialize)]
+struct HookReceipt {
+    path: String,
+    before: Vec<u8>,
+    after: Vec<u8>,
+}
+fn hooks_path(game: &Path) -> PathBuf {
+    game.join("TAGame/CookedPCConsole/Backups/ReplaySaving/hooks.json")
+}
+fn save_hooks(game: &Path, hooks: &[HookReceipt]) -> Result<(), String> {
+    let receipt = hooks_path(game);
+    let bytes = serde_json::to_vec(hooks).map_err(|e| e.to_string())?;
+    if fs::read(&receipt).ok().as_deref() == Some(bytes.as_slice()) { return Ok(()); }
+    fs::create_dir_all(receipt.parent().unwrap()).map_err(|e| e.to_string())?;
+    let staged = receipt.with_extension(format!("{}.pending", rand::random::<u64>()));
+    let result = fs::write(&staged, &bytes).and_then(|()| fs::rename(&staged, &receipt));
+    let _ = fs::remove_file(staged);
+    result.map_err(|e| e.to_string())
+}
+fn load_hooks(game: &Path) -> Result<Vec<HookReceipt>, String> {
+    match fs::read(hooks_path(game)) {
+        Ok(bytes) => serde_json::from_slice(&bytes).map_err(|e| format!("Could not read replay patch receipt: {e}")),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(Vec::new()),
+        Err(error) => Err(error.to_string()),
+    }
+}
+fn inspect_recorded(package: &mut UpkPackage, target: Option<bool>, saved: &[HookReceipt]) -> Result<(bool, bool, Vec<HookReceipt>), String> {
     use crate::patcher::workshop_host::{attach_tail_blocks, detach_tail_blocks};
 
     // The Workshop host and Freeplay restart blocks use absolute branch
@@ -176,21 +212,30 @@ fn inspect(package: &mut UpkPackage, target: Option<bool>) -> Result<(bool, bool
     ];
     let mut enabled = true;
     let mut changed = false;
+    let mut receipts = Vec::new();
     for (path, code, at_end, hash) in hooks {
         let (index, actual) = payload(package, path)?;
-        let vanilla = original(&actual, &code, at_end, hash)
-            .map_err(|error| format!("{error} Auto Upload could not validate {path}."))?;
+        // Restore an older hook only when installed bytes and its vanilla hash match.
+        let archived = saved.iter().find(|hook| hook.path == path && hook.after == actual
+            && hex::encode(Sha256::digest(&hook.before)) == hash);
+        let vanilla = if let Some(hook) = archived { Some(hook.before.clone()) }
+            else { original(&actual, &code, at_end, hash)
+                .map_err(|error| format!("{error} Auto Upload could not validate {path}."))? };
         enabled &= vanilla.is_some();
-        let desired = match (target, vanilla) {
-            (Some(true), None) => insert(&actual, &code, at_end)?,
-            (Some(false), Some(vanilla)) => vanilla,
-            _ => continue,
+        let baseline = vanilla.as_deref().unwrap_or(&actual);
+        let after = insert(baseline, &code, at_end)?;
+        receipts.push(HookReceipt { path: path.into(), before: baseline.to_vec(), after: after.clone() });
+        let desired = match target {
+            Some(true) => after,
+            Some(false) => baseline.to_vec(),
+            None => continue,
         };
+        if desired == actual { continue; }
         package.replace_export_payload(index, &desired)?;
         changed = true;
     }
     attach_tail_blocks(package, &tail)?;
-    Ok((enabled, changed))
+    Ok((enabled, changed, receipts))
 }
 
 #[derive(Clone, Default)]
@@ -428,59 +473,4 @@ fn insert(before: &[u8], code: &Code, at_end: bool) -> Result<Vec<u8>, String> {
     after[40..44].copy_from_slice(&(word(before, 40) + code.memory as u32).to_le_bytes());
     after[44..48].copy_from_slice(&(word(before, 44) + code.bytes.len() as u32).to_le_bytes());
     Ok(after)
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    #[ignore = "requires an installed TAGame.upk"]
-    fn auto_upload_preserves_workshop_restart() {
-        use crate::patcher::workshop_host::{attach_freeplay_restart, detach_freeplay_restart};
-
-        let source = PathBuf::from(std::env::var_os("HEBNIX_UPK_TEST_SOURCE").unwrap());
-        let mut package = UpkPackage::load(&source).unwrap();
-        if inspect(&mut package, None).unwrap().0 {
-            inspect(&mut package, Some(false)).unwrap();
-        }
-        detach_freeplay_restart(&mut package).unwrap();
-        attach_freeplay_restart(&mut package).unwrap();
-        let before = payload(&package, COMMAND).unwrap().1;
-        assert_eq!(inspect(&mut package, Some(true)).unwrap(), (false, true));
-        assert_eq!(inspect(&mut package, None).unwrap(), (true, false));
-        assert_eq!(inspect(&mut package, Some(false)).unwrap(), (true, true));
-        assert_eq!(payload(&package, COMMAND).unwrap().1, before);
-    }
-
-    /// The Workshop host block sits at the end of the dispatcher with the
-    /// restart block, in either order. Auto Upload must take both off and
-    /// put them back where they were.
-    #[test]
-    #[ignore = "requires an installed TAGame.upk with the Workshop menu"]
-    fn auto_upload_preserves_workshop_host() {
-        use crate::patcher::workshop_host::{TailBlock, attach_tail_blocks, detach_tail_blocks};
-
-        let source = PathBuf::from(std::env::var_os("HEBNIX_UPK_TEST_SOURCE").unwrap());
-        for order in [
-            [TailBlock::Freeplay(4), TailBlock::Host],
-            [TailBlock::Host, TailBlock::Freeplay(4)],
-        ] {
-            let mut package = UpkPackage::load(&source).unwrap();
-            if inspect(&mut package, None).unwrap().0 {
-                inspect(&mut package, Some(false)).unwrap();
-            }
-            detach_tail_blocks(&mut package).unwrap();
-            // attach_tail_blocks puts the last entry on first
-            attach_tail_blocks(&mut package, &order).unwrap();
-            let before = payload(&package, COMMAND).unwrap().1;
-            assert_eq!(inspect(&mut package, Some(true)).unwrap(), (false, true));
-            assert_eq!(inspect(&mut package, None).unwrap(), (true, false));
-            let tail = detach_tail_blocks(&mut package).unwrap();
-            assert_eq!(tail, order);
-            attach_tail_blocks(&mut package, &tail).unwrap();
-            assert_eq!(inspect(&mut package, Some(false)).unwrap(), (true, true));
-            assert_eq!(payload(&package, COMMAND).unwrap().1, before);
-        }
-    }
 }

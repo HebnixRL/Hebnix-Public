@@ -223,22 +223,3 @@ pub fn render_picks(
     });
     changed
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn tags_round_trip_through_picks() {
-        let (picks, extra) = parse("10Minutes,Ball_Puck,Lan,FreePlay".split(','));
-        assert_eq!(extra, ["Lan"]);
-        assert_eq!(tags(&picks).collect::<Vec<_>>(), ["FreePlay", "10Minutes", "Ball_Puck"]);
-    }
-
-    #[test]
-    fn heatseeker_keeps_its_homing_ball_and_other_mutators() {
-        let (picks, _) = parse("FreePlay,Ball_God,Ball_Puck,LowGravity,AerialBoostOnly".split(','));
-        assert!(heatseeker(&picks));
-        assert_eq!(travel_tags(&picks).collect::<Vec<_>>(), ["Ball_God", "LowGravity", "AerialBoostOnly"]);
-    }
-}

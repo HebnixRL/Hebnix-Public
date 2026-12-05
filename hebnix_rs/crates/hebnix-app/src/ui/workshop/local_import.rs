@@ -588,7 +588,6 @@ pub struct ImportWizard {
 }
 
 impl ImportWizard {
-    #[cfg(windows)]
     pub(super) fn web_snapshot(&self) -> serde_json::Value {
         use serde_json::json;
         let labels = json!({
@@ -610,7 +609,6 @@ impl ImportWizard {
         })
     }
 
-    #[cfg(windows)]
     pub(super) fn web_action(&mut self, key: &str, fields: Option<[String; 3]>, cache: &Path, runtime: &Path) -> Option<LocalMap> {
         if self.step == Step::Details && let Some([name, author, description]) = fields {
             self.meta.name = name;
@@ -622,7 +620,7 @@ impl ImportWizard {
             "vdf" if self.step == Step::Details => self.import_vdf(),
             "image" if self.step == Step::Details => {
                 let dialog = rfd::FileDialog::new().add_filter(t("render-image"), &["png", "jpg", "jpeg", "webp", "bmp"]);
-                if let Some(path) = crate::winutil::parent_file_dialog(dialog).pick_file() { self.banner = Some(path); }
+                if let Some(path) = crate::file_pick::file("ui/workshop/local_import:623", dialog) { self.banner = Some(path); }
             }
             "clear" => self.banner = None,
             "back" => self.reset(),
@@ -693,7 +691,7 @@ impl ImportWizard {
             t("pick-map-file-rocket-league-map-or-map-zip"),
             &["upk", "udk", "zip"],
         );
-        if let Some(file) = crate::winutil::parent_file_dialog(dialog).pick_file() {
+        if let Some(file) = crate::file_pick::file("ui/workshop/local_import:694", dialog) {
             if file
                 .extension()
                 .is_some_and(|e| e.eq_ignore_ascii_case("zip"))
@@ -724,7 +722,7 @@ impl ImportWizard {
     fn import_vdf(&mut self) {
         let dialog =
             rfd::FileDialog::new().add_filter(t("import-vdf-steam-workshop-item"), &["vdf", "txt"]);
-        let Some(file) = crate::winutil::parent_file_dialog(dialog).pick_file() else {
+        let Some(file) = crate::file_pick::file("ui/workshop/local_import:725", dialog) else {
             return;
         };
         let item = match std::fs::read_to_string(&file)
@@ -786,7 +784,7 @@ impl ImportWizard {
                     ui.small(t("render-find-it-under-browse-maps-in"));
                     ui.add_space(6.0);
                 }
-                if ui.button(t("render-choose-map-file")).clicked() {
+                if ui.button(t("render-choose-map-file")).clicked() || crate::file_pick::ready("ui/workshop/local_import:694") {
                     self.pick_map_file();
                 }
             }
@@ -801,7 +799,7 @@ impl ImportWizard {
                 ui.add_space(6.0);
                 if ui
                     .button(t("render-import-details-from-a-vdf-file"))
-                    .clicked()
+                    .clicked() || crate::file_pick::ready("ui/workshop/local_import:725")
                 {
                     self.import_vdf();
                 }
@@ -820,10 +818,10 @@ impl ImportWizard {
                         ui.end_row();
                     });
                 ui.horizontal(|ui| {
-                    if ui.button(t("render-choose-image")).clicked() {
+                    if ui.button(t("render-choose-image")).clicked() || crate::file_pick::ready("ui/workshop/local_import:824") {
                         let dialog = rfd::FileDialog::new()
                             .add_filter(t("render-image"), &["png", "jpg", "jpeg", "webp", "bmp"]);
-                        if let Some(file) = crate::winutil::parent_file_dialog(dialog).pick_file() {
+                        if let Some(file) = crate::file_pick::file("ui/workshop/local_import:824", dialog) {
                             self.banner = Some(file);
                         }
                     }

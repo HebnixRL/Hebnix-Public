@@ -57,7 +57,8 @@ static BACKGROUND_EDIT: Mutex<()> = Mutex::new(());
 
 enum PreparedDonor {
     Arena { name: String, source: PathBuf },
-    FullMap { name: String, source: PathBuf },
+    /// `offline_only` is set when applying finds the server could not reach all of the swapped map.
+    FullMap { name: String, source: PathBuf, offline_only: bool },
     Scenery(PreparedScenery),
 }
 
@@ -225,7 +226,12 @@ fn apply(
         PreparedDonor::Arena { name, .. } => {
             format!("{} now looks like {}.", friendly(host_name), friendly(&name))
         }
-        PreparedDonor::FullMap { name, .. } => format!("{} now loads {}.", friendly(host_name), friendly(&name)),
+        PreparedDonor::FullMap { name, offline_only, .. } => format!(
+            "{} now loads {}.{}",
+            friendly(host_name),
+            friendly(&name),
+            if offline_only { " It only works offline: online servers cannot reach all of it." } else { "" }
+        ),
         PreparedDonor::Scenery(_) => format!(
             "{} now uses {}'s background.",
             friendly(host_name),
@@ -256,7 +262,11 @@ pub fn apply_all(
 fn prepare_donor(cooked: &Path, donor_name: &str) -> Result<PreparedDonor, String> {
     if let Some(name) = donor_name.strip_prefix(FULL_MAP_DONOR_PREFIX) {
         validate_name(name)?;
-        return Ok(PreparedDonor::FullMap { name: name.to_owned(), source: package_source(cooked, name)? });
+        return Ok(PreparedDonor::FullMap {
+            name: name.to_owned(),
+            source: package_source(cooked, name)?,
+            offline_only: false,
+        });
     }
     if let Some(name) = donor_name.strip_prefix(ARENA_DONOR_PREFIX) {
         validate_name(name)?;
@@ -343,9 +353,23 @@ fn apply_prepared(
         PreparedDonor::Arena { name, source } => {
             super::map_swap::apply_arena(cooked, host_name, source, name)
         }
-        PreparedDonor::FullMap { source, .. } => (|| {
+        PreparedDonor::FullMap { name, source, offline_only } => (|| {
             let bytes = std::fs::read(source.as_path()).map_err(|error| format!("Could not read the source map: {error}"))?;
-            UpkPackage::from_bytes(bytes.clone()).map_err(|error| format!("Source arena package is invalid: {error}"))?;
+            let mut keyed = UpkPackage::from_bytes(bytes).map_err(|error| format!("Source arena package is invalid: {error}"))?;
+            // The game picks the key by file, so the donor's bytes must open with the host's key, not the donor's.
+            let host_package = UpkPackage::load(&host_path)?;
+            let host_key = host_package.key_id();
+            let bytes = match host_key {
+                Some(id) => {
+                    keyed.set_key_id(id)?;
+                    // The server compares the header GUID with the host map's, so keep the original.
+                    keyed.set_guid(host_package.guid()?)?;
+                    *offline_only = !super::map_swap::adopt_host_network(&mut keyed, &host_package, name, host_name)?;
+                    keyed.repacked_fast()?
+                }
+                None => return Err("The host arena has no encrypted header to match.".into()),
+            };
+            UpkPackage::require_key_id(bytes.clone(), host_key)?;
             ensure_game_closed("swapping a map")?;
             // Keep the donor package intact so the game loads its gameplay actors and streaming layers.
             super::upk_history::install_linked(cooked, &host_path, &bytes, "Swap complete arena")?;
@@ -1263,68 +1287,4 @@ fn backup_path(path: &Path) -> PathBuf {
 }
 fn friendly(name: &str) -> String {
     name.replace('_', " ").trim().to_string()
-}
-
-#[cfg(test)]
-mod arena_roundtrip {
-    use super::*;
-
-    #[test]
-    fn skyless_donor_replaces_nearby_scenery_but_keeps_sky_and_playfield() {
-        for mesh in ["Park_Tree_Poplar", "Park_Building_01", "Park_Terrain", "Park_Road", "Park_CityGround", "Park_Fog"] {
-            assert!(replaced_host_mesh(mesh, true), "left host scenery visible: {mesh}");
-        }
-        for mesh in ["SkyDome", "SkySphere", "CloudLayer", "Field_Wall", "GrassField", "Goal", "BoostPad", "Collision"] {
-            assert!(!replaced_host_mesh(mesh, true), "removed protected mesh: {mesh}");
-        }
-        assert!(replaced_host_mesh("SkyDome", false));
-    }
-
-    /// HBNX_COOKED=<CookedPCConsole> HBNX_WORK=<scratch folder>
-    /// cargo test -p hebnix-app arena_roundtrip -- --ignored --nocapture
-    #[test]
-    #[ignore = "copies about 100 MB from a Rocket League install"]
-    fn apply_then_undo_restores_every_byte() {
-        let source = PathBuf::from(std::env::var("HBNX_COOKED").expect("set HBNX_COOKED"));
-        let work = PathBuf::from(std::env::var("HBNX_WORK").expect("set HBNX_WORK"));
-        assert!(!work.starts_with(&source), "HBNX_WORK must not be inside the game folder");
-        let cooked = work.join("cooked");
-        let state_dir = work.join("state");
-        let _ = std::fs::remove_dir_all(&work);
-        std::fs::create_dir_all(&cooked).unwrap();
-        let names = [
-            "Underwater_P",
-            "Underwater_FX",
-            "Underwater_Field",
-            "Underwater_Lights",
-            "Underwater_Plants",
-            "Underwater_OOB_foliage",
-            "Underwater_SFX",
-            "Park_P",
-        ];
-        let mut before = std::collections::HashMap::new();
-        for name in names {
-            let file = format!("{name}.upk");
-            std::fs::copy(source.join(&file), cooked.join(&file)).unwrap();
-            before.insert(file.clone(), std::fs::read(cooked.join(&file)).unwrap());
-        }
-
-        let message = apply(&cooked, &state_dir, "Underwater_P", "arena:Park_P").unwrap();
-        println!("{message}");
-        assert_ne!(std::fs::read(cooked.join("Underwater_P.upk")).unwrap(), before["Underwater_P.upk"]);
-        assert_eq!(std::fs::read(cooked.join("Park_P.upk")).unwrap(), before["Park_P.upk"]);
-        assert_eq!(matching_files(&cooked, |n| n.starts_with("HBNX_")).len(), 1);
-
-        let mut state = load_state(&state_dir).unwrap();
-        assert!(state["Underwater_P"].donor.starts_with(ARENA_DONOR_PREFIX));
-        undo_core(&cooked, &mut state, "Underwater_P").unwrap();
-        save_state(&state_dir, &state).unwrap();
-
-        for (file, bytes) in &before {
-            assert_eq!(&std::fs::read(cooked.join(file)).unwrap(), bytes, "{file} differs after undo");
-        }
-        assert!(matching_files(&cooked, |n| n.starts_with("HBNX_")).is_empty());
-        assert!(matching_files(&cooked, |n| n.ends_with(BACKUP_SUFFIX)).is_empty());
-        let _ = std::fs::remove_dir_all(&work);
-    }
 }

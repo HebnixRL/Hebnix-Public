@@ -790,64 +790,76 @@ fn apply_deltas(
     Ok(())
 }
 
+#[derive(Clone, Debug)]
+pub(crate) struct TextureBulkRecord {
+    pub flags: u32,
+    pub size: usize,
+    pub count: usize,
+    pub offset: Option<usize>,
+    pub offset_field: Option<usize>,
+    pub size_field: usize,
+    pub dimensions: Option<(usize, usize)>,
+}
+/// Walk native records rather than searching pixel data for plausible integers.
+/// Inline compressed pixels can contain values that resemble external mips.
+pub(crate) fn texture_bulk_records(package: &crate::patcher::upk_package::UpkPackage, index: usize) -> Result<Vec<TextureBulkRecord>, String> {
+    let export = &package.exports[index];
+    let (_, native) = package.serialized_props(export)?;
+    let serial = &package.image[export.serial_offset..export.serial_offset + export.serial_size];
+    let mut at = native;
+    let mut records = Vec::new();
+    let read_record = |at: &mut usize| -> Result<TextureBulkRecord, String> {
+        let flags = read_i32(serial, *at)? as u32;
+        let count = read_i32(serial, *at + 4)?;
+        let stored = read_i32(serial, *at + 8)?;
+        let size_field = export.serial_offset + *at + 8;
+        *at += 12;
+        let size = if flags & 32 != 0 && count == 0 && stored == -1 { 0 } else {
+            usize::try_from(stored).map_err(|_| format!("Invalid texture bulk size in {} at {}", package.asset_path(index as i32 + 1), *at - 12))?
+        };
+        let count = usize::try_from(count).map_err(|_| "Negative texture bulk count")?;
+        let (offset, offset_field) = if flags & 0x10000 == 0 || flags & 1 != 0 {
+            let value = read_i64(serial, *at)?;
+            // Unused bulk records can carry a -1 offset sentinel. They own no
+            // payload and must retain that sentinel without rebasing it.
+            let offset = if value < 0 && flags & 32 != 0 { None } else {
+                Some(usize::try_from(value).map_err(|_| "Negative texture bulk offset")?)
+            };
+            let field = export.serial_offset + *at; *at += 8; (offset, Some(field))
+        } else { (None, None) };
+        if flags & (1 | 32) == 0 { *at = at.checked_add(size).ok_or("Texture bulk size overflow")?; }
+        if *at > serial.len() { return Err("Truncated texture bulk data".into()); }
+        Ok(TextureBulkRecord { flags, size, count, offset, offset_field, size_field, dimensions: None })
+    };
+    records.push(read_record(&mut at)?);
+    let mips = read_i32(serial, at)?; at += 4;
+    if !(0..=32).contains(&mips) { return Err("Unsupported texture mip layout".into()); }
+    for _ in 0..mips {
+        let mut record = read_record(&mut at)?;
+        let width = usize::try_from(read_i32(serial, at)?).map_err(|_| "Negative texture width")?;
+        let height = usize::try_from(read_i32(serial, at + 4)?).map_err(|_| "Negative texture height")?;
+        at += 8;
+        if width == 0 || height == 0 || width > 65536 || height > 65536 { return Err("Invalid texture dimensions".into()); }
+        record.dimensions = Some((width, height)); records.push(record);
+    }
+    Ok(records)
+}
+
 // Texture mip offsets can refer to a shared .tfc or to this package. Only local
 // offsets move with the virtual data region; pixels and external offsets stay put.
 fn rebase_texture_bulk(source: &Path, delta: i32) -> Result<Option<Vec<u8>>, String> {
     use crate::patcher::upk_package::{UpkPackage, strip};
     let mut package = UpkPackage::load(source)?;
     let mut patches = Vec::new();
-    for export in &package.exports {
-        if strip(&package.class_of(export)) != "Texture2D" {
-            continue;
-        }
-        let (_, native) = package.serialized_props(export)?;
-        let serial =
-            &package.image[export.serial_offset..export.serial_offset + export.serial_size];
-        let mut at = native;
-        let mut record = |at: &mut usize| -> Result<(), String> {
-            let flags = read_i32(serial, *at)? as u32;
-            let count = read_i32(serial, *at + 4)?;
-            let stored = read_i32(serial, *at + 8)?;
-            *at += 12;
-            let size = if flags & 32 != 0 && count == 0 && stored == -1 {
-                0
-            } else {
-                usize::try_from(stored).map_err(|_| "Negative texture bulk size")?
-            };
-            if flags & 0x10000 == 0 || flags & 1 != 0 {
-                let old = read_i64(serial, *at)?;
-                if flags & (1 | 32) == 0 && size > 0 {
-                    // Current cooked inline records must point to their own bytes.
-                    if old != (export.serial_offset + *at + 8) as i64 {
-                        return Err("Unsupported out-of-line local texture bulk data".into());
-                    }
-                    patches.push((
-                        export.serial_offset + *at,
-                        old.checked_add(i64::from(delta))
-                            .ok_or("Texture bulk offset overflow")?,
-                    ));
-                }
-                *at += 8;
-            }
-            if flags & (1 | 32) == 0 {
-                *at = at.checked_add(size).ok_or("Texture bulk size overflow")?;
-            }
-            if *at > serial.len() {
-                return Err("Truncated texture bulk data".into());
-            }
-            Ok(())
-        };
-        record(&mut at)?;
-        let mips = read_i32(serial, at)?;
-        at += 4;
-        if !(0..=32).contains(&mips) {
-            return Err("Unsupported texture mip layout".into());
-        }
-        for _ in 0..mips {
-            record(&mut at)?;
-            at = at.checked_add(8).ok_or("Texture dimensions overflow")?;
-            if at > serial.len() {
-                return Err("Truncated texture mip dimensions".into());
+    for (index, export) in package.exports.iter().enumerate() {
+        if strip(&package.class_of(export)) != "Texture2D" { continue; }
+        for record in texture_bulk_records(&package, index)? {
+            if record.flags & (1 | 32) != 0 || record.size == 0 { continue; }
+            if let (Some(old), Some(field)) = (record.offset, record.offset_field) {
+                if old != field + 8 { return Err("Unsupported out-of-line local texture bulk data".into()); }
+                let value = i64::try_from(old).map_err(|_| "Texture offset overflow")?
+                    .checked_add(i64::from(delta)).ok_or("Texture bulk offset overflow")?;
+                patches.push((field, value));
             }
         }
     }

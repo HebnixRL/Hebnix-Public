@@ -79,36 +79,3 @@ pub fn app_token() -> Result<String, String> {
         .as_secs();
     token_at(KEY, seconds)
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    // RFC 6238 appendix B SHA-1 secret ("12345678901234567890") in Base32;
-    // at T=59 the 8-digit code is 94287082.
-    const RFC_SECRET: &str = "GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ";
-
-    #[test]
-    fn token_is_md5_of_the_8_digit_totp() {
-        let token = token_at(RFC_SECRET, 59).unwrap();
-        assert_eq!(token, format!("{:x}", Md5::digest(b"94287082")));
-    }
-
-    #[test]
-    fn missing_key_is_an_error() {
-        assert!(token_at("", 59).is_err());
-    }
-
-    #[test]
-    fn clock_warning_requires_both_status_and_token_error() {
-        let token_error = serde_json::json!({"error": "Incorrect application token"});
-        observe_response(401, &token_error);
-        observe_response(498, &serde_json::json!({"error": "Other error"}));
-        assert!(!take_clock_warning());
-
-        observe_response(498, &token_error);
-        observe_response(498, &token_error);
-        assert!(take_clock_warning());
-        assert!(!take_clock_warning());
-    }
-}

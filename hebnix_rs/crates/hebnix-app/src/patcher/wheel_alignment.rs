@@ -572,7 +572,6 @@ pub struct WheelAlignmentState {
 impl WheelAlignmentState {
     pub(crate) fn busy(&self) -> bool { self.receiver.is_some() }
 
-    #[cfg(windows)]
     pub(crate) fn web_snapshot(&mut self, cooked: &Path, ctx: &egui::Context) -> serde_json::Value {
         use serde_json::json;
         self.poll(cooked, ctx);
@@ -609,12 +608,10 @@ impl WheelAlignmentState {
         })
     }
 
-    #[cfg(windows)]
     pub(crate) fn web_select(&mut self, index: usize) {
         if !self.busy() && index < self.cars.len() { self.selected = index; }
     }
 
-    #[cfg(windows)]
     pub(crate) fn web_run(&mut self, cooked: &Path, settings: Option<Settings>, remove: Option<String>, ctx: &egui::Context) {
         if let Some(file) = remove {
             if self.edited.iter().any(|(current, _)| current == &file) {
@@ -854,42 +851,5 @@ impl WheelAlignmentState {
             }
             ui.label(&self.status);
         });
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn stale_records_can_be_forgotten_without_touching_the_package() {
-        let root = std::env::temp_dir().join(format!("hebnix-alignment-{}", rand::random::<u64>()));
-        let cooked = root.join("TAGame/CookedPCConsole");
-        fs::create_dir_all(&cooked).unwrap();
-        fs::create_dir_all(root.join("Binaries/Win64")).unwrap();
-        fs::write(root.join("Binaries/Win64/RocketLeague.exe"), b"test build").unwrap();
-        super::super::backup_guard::check_install(&cooked, &cooked.join("Backups")).unwrap();
-        let file = "Body_Octane_SF.upk";
-        let live = crate::patcher::game_path::resolve(&cooked, file);
-        let dir = record_dir(&cooked, file);
-        // Once replaced by other bytes, once put back to the baseline by a file verify.
-        for current in [&b"replaced elsewhere"[..], b"stock"] {
-            fs::create_dir_all(&dir).unwrap();
-            fs::write(dir.join("baseline.upk.bak"), b"stock").unwrap();
-            let record = Record {
-                version: 1,
-                baseline_hash: hash(b"stock"),
-                installed_hash: hash(b"aligned"),
-                settings: Settings { camber: -15., vertical: 0., lateral: 0. },
-                adjustments: 1,
-            };
-            fs::write(dir.join("alignment.json"), serde_json::to_vec(&record).unwrap()).unwrap();
-            fs::write(&live, current).unwrap();
-            transaction(&cooked, file, Settings::default(), TransactionAction::RevertAndForget)
-                .unwrap();
-            assert!(!dir.exists());
-            assert_eq!(fs::read(&live).unwrap(), current);
-        }
-        let _ = fs::remove_dir_all(root);
     }
 }

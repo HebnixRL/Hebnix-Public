@@ -339,7 +339,6 @@ impl Default for State {
 impl State {
     pub(crate) fn busy(&self) -> bool { self.running }
 
-    #[cfg(windows)]
     pub(crate) fn web_snapshot(&mut self, cfg: &SpeedPatchCfg, ctx: &egui::Context, tx: &Sender<AppMsg>) -> serde_json::Value {
         self.poll(ctx, tx);
         serde_json::json!({
@@ -358,16 +357,14 @@ impl State {
         })
     }
 
-    #[cfg(windows)]
     pub(crate) fn web_choose(&mut self, cooked: &Path) {
         let dialog = rfd::FileDialog::new().set_directory(cooked).add_filter("UPK", &["upk"]);
-        if let Some(path) = crate::winutil::parent_file_dialog(dialog).pick_file() {
+        if let Some(path) = crate::file_pick::file("patcher/speed_patch:362", dialog) {
             self.package = Some(path);
             self.status = None;
         }
     }
 
-    #[cfg(windows)]
     pub(crate) fn web_run(&mut self, cooked: &Path, speed: f32, restore: bool, tx: &Sender<AppMsg>) {
         self.speed = clamp(speed);
         self.run(if restore { Job::Restore } else { Job::Patch }, cooked, &cooked.join("Backups"), tx);
@@ -431,11 +428,11 @@ impl State {
         ui.weak(t("speed-patch-oneoff-hint"));
         ui.add_space(4.0);
         ui.horizontal(|ui| {
-            if ui.button(t("speed-patch-choose")).clicked() {
-                if let Some(file) = rfd::FileDialog::new()
+            if ui.button(t("speed-patch-choose")).clicked() || crate::file_pick::ready("patcher/speed_patch:435") {
+                if let Some(file) = crate::file_pick::file("patcher/speed_patch:435", rfd::FileDialog::new()
                     .set_directory(cooked_pc)
                     .add_filter("UPK", &["upk"])
-                    .pick_file()
+                    )
                 {
                     self.package = Some(file);
                     self.status = None;

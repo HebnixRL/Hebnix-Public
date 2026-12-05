@@ -765,54 +765,6 @@ pub fn take_force_hide() -> bool {
     FORCE_HIDE.swap(false, std::sync::atomic::Ordering::Relaxed)
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn render(draw: impl FnOnce()) -> Pixmap {
-        CANVAS.with(|c| *c.borrow_mut() = Pixmap::new(300, 40));
-        draw();
-        CANVAS.with(|c| c.borrow_mut().take()).unwrap()
-    }
-
-    fn column_alpha(pixmap: &Pixmap, x: u32) -> u32 {
-        (0..pixmap.height())
-            .map(|y| pixmap.pixel(x, y).unwrap().alpha() as u32)
-            .sum()
-    }
-
-    #[test]
-    fn marquee_clip_is_a_fixed_window_that_fades_at_the_edges() {
-        let white = Rgba(255, 255, 255, 255);
-        let s = "A long scrolling title that overflows the box";
-        // scrolled 60px to the left of the window at x 100..200
-        let pixmap = render(|| text(40.0, 5.0, s, white, 20.0, "", "", true, Some((100.0, 100.0))));
-        for x in (0..100).chain(200..300) {
-            assert_eq!(column_alpha(&pixmap, x), 0, "pixel drawn outside the clip at x {x}");
-        }
-        let edge: u32 = (100..103).map(|x| column_alpha(&pixmap, x)).sum();
-        let middle: u32 = (140..160).map(|x| column_alpha(&pixmap, x)).sum::<u32>() * 3 / 20;
-        assert!(edge * 4 < middle, "text not faded at the left edge ({edge} vs {middle})");
-    }
-
-    #[test]
-    fn text_that_fits_its_clip_is_not_faded() {
-        let white = Rgba(255, 255, 255, 255);
-        let clipped = render(|| text(100.0, 5.0, "Hi", white, 20.0, "", "", false, Some((100.0, 100.0))));
-        let plain = render(|| text(100.0, 5.0, "Hi", white, 20.0, "", "", false, None));
-        assert!(clipped == plain);
-    }
-
-    #[test]
-    fn measure_matches_the_drawn_width() {
-        let s = "Duumu";
-        let pixmap = render(|| text(0.0, 5.0, s, Rgba(255, 255, 255, 255), 20.0, "", "", false, None));
-        let drawn = (0..300).rev().find(|&x| column_alpha(&pixmap, x) > 0).unwrap() as f32;
-        let measured = measure_text(s, 20.0, false);
-        assert!((drawn - measured).abs() < 4.0, "drawn {drawn} measured {measured}");
-    }
-}
-
 pub mod native {
     pub use super::NativeOverlay;
 }

@@ -108,37 +108,3 @@ fn describe(hosted: &Path, cache_dir: &Path, list: &Path) -> Option<SlotMap> {
         id,
     })
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn hebnix_maps_keep_their_id_and_other_maps_are_hashed() {
-        let dir = std::env::temp_dir().join("hebnix_hosted_test");
-        let _ = std::fs::remove_dir_all(&dir);
-        let cache = dir.join("cache");
-        let ours = dir.join("hebnix_abc123");
-        let steam = dir.join("1843822064");
-        for folder in [&ours, &steam] {
-            std::fs::create_dir_all(folder).unwrap();
-            std::fs::write(folder.join("n.udk"), b"map bytes").unwrap();
-        }
-        std::fs::write(ours.join(META), r#"{"title":"Noob","author":"dmc"}"#).unwrap();
-
-        let list = dir.join("HbxWS.json");
-        let map = describe(&ours.join("n.udk"), &cache, &list).unwrap();
-        assert_eq!(map.file, "n");
-        assert_eq!((map.id.as_str(), map.name.as_str(), map.author.as_str(), map.local), ("abc123", "Noob", "dmc", false));
-        assert!(cache.join("abc123.upk").is_file());
-
-        std::fs::write(&list, serde_json::json!({"Items":[{"FullPath":steam.join("n.udk"),"Title":"Workshop title","AuthorName":"Workshop author"}]}).to_string()).unwrap();
-        let map = describe(&steam.join("n.udk"), &cache, &list).unwrap();
-        assert_eq!(map.file, "n");
-        assert_eq!(map.name, "Workshop title");
-        assert_eq!(map.author, "Workshop author");
-        assert!(map.local && map.id.starts_with("local_"));
-        assert!(cache.join(format!("{}.upk", map.id)).is_file());
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-}

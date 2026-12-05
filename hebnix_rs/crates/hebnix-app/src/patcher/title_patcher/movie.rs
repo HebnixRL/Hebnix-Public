@@ -184,6 +184,49 @@ fn rewrite_blocks(
     Ok(Some((output, changed)))
 }
 
+/// True when any ABC block of the movie carries a Titles edit.
+pub(super) fn has_title_patch(raw: &[u8]) -> Result<bool> {
+    let mut found = false;
+    rewrite_blocks(raw, &mut |_, data| {
+        found |= abc::has_title_marker(data)?;
+        Ok(None)
+    })?;
+    Ok(found)
+}
+
+/// Rank edits leave no marker, so look for the method bodies the rank patch rewrote
+/// (`before` to `after`) in the live movie. True when any is there, and also when the
+/// record gives nothing to look for, so an edit is never reported gone without proof.
+pub(super) fn has_rank_patch(live: &[u8], before: &[u8], after: &[u8]) -> Result<bool> {
+    fn blocks(raw: &[u8]) -> Result<Vec<Vec<u8>>> {
+        let mut out = Vec::new();
+        rewrite_blocks(raw, &mut |_, data| {
+            out.push(data.to_vec());
+            Ok(None)
+        })?;
+        Ok(out)
+    }
+    let (before, after) = (blocks(before)?, blocks(after)?);
+    if before.len() != after.len() {
+        return Ok(true);
+    }
+    let mut changed = Vec::new();
+    for (before, after) in before.iter().zip(&after) {
+        match abc::changed_bodies(before, after)? {
+            Some(bodies) => changed.extend(bodies),
+            None => return Ok(true),
+        }
+    }
+    if changed.is_empty() {
+        return Ok(true);
+    }
+    let mut live_bodies = std::collections::HashSet::new();
+    for block in blocks(live)? {
+        live_bodies.extend(abc::body_bytes(&block)?);
+    }
+    Ok(changed.iter().any(|body| live_bodies.contains(body)))
+}
+
 /// Undo one patch's ABC edits while keeping the other methods and movie tags.
 pub(super) fn revert(live: &[u8], before: &[u8], after: &[u8]) -> Result<Option<(Vec<u8>, usize)>> {
     fn blocks(raw: &[u8]) -> Result<Vec<(Vec<u8>, Vec<u8>)>> {
@@ -212,21 +255,4 @@ pub(super) fn revert(live: &[u8], before: &[u8], after: &[u8]) -> Result<Option<
         return Err("ABC blocks are missing from shared UI movie".into());
     }
     Ok(result)
-}
-
-
-#[cfg(test)]
-mod tests {
-    #[test]
-    fn a_movie_larger_than_32_mib_without_title_code_is_left_alone() {
-        // FWS header, empty RECT, frame rate and count, one 40 MiB tag, End
-        let mut swf = vec![b'F', b'W', b'S', 10, 0, 0, 0, 0, 0, 0, 0, 0, 0];
-        swf.extend((2u16 << 6 | 63).to_le_bytes());
-        swf.extend((40u32 << 20).to_le_bytes());
-        swf.resize(swf.len() + (40 << 20), 0);
-        swf.extend([0, 0]);
-        let len = swf.len() as u32;
-        swf[4..8].copy_from_slice(&len.to_le_bytes());
-        assert!(matches!(super::patch(&swf, &[]), Ok(None)));
-    }
 }

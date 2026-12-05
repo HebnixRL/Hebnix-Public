@@ -25,6 +25,7 @@ mod panel {
 }
 mod plugins;
 mod runtime_assets;
+mod screen;
 mod recovery_tasks;
 mod statsapi_ini;
 #[allow(dead_code)] // lite only resolves fonts; downloads live in the full app

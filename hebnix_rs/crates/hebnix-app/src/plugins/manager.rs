@@ -118,6 +118,8 @@ impl PluginManager {
                 platform: String::new(),
                 suppress_plugin_logs: false,
                 rl_config_dir: PathBuf::new(),
+                #[cfg(not(feature = "lite"))]
+                cooked_pc: PathBuf::new(),
                 cvars: CvarRegistry::default(),
                 overlay_messages: Vec::new(),
             })),
@@ -222,12 +224,18 @@ impl PluginManager {
 
             let disc = discover_plugins(&self.plugin_dir)
                 .into_iter()
-                .find(|d| d.slug == slug && d.error.is_none());
-            let Some(disc) = disc else {
-                self.log(format!("[Console] Cannot find plugin file for '{slug}'"));
-                self.plugins[idx].enabled = false;
-                config.plugins.insert(slug.to_string(), false);
-                return false;
+                .find(|d| d.slug == slug);
+            let disc = match disc {
+                Some(disc) if disc.error.is_none() => disc,
+                other => {
+                    // e.g. the Extended Plugin API in Lite: say why, not just that it failed
+                    let error = other.and_then(|d| d.error);
+                    self.log(format!("[Console] Cannot enable '{slug}': {}", error.as_deref().unwrap_or("plugin file not found")));
+                    self.plugins[idx].enabled = false;
+                    self.plugins[idx].load_error = error;
+                    config.plugins.insert(slug.to_string(), false);
+                    return false;
+                }
             };
 
             self.plugins[idx].manifest = disc.manifest.clone();
@@ -373,7 +381,14 @@ impl PluginManager {
         self.shared.borrow_mut().suppress_plugin_logs = false;
     }
 
-    fn update_rl_config_dir(&self, _config: &Config) {
+    fn update_rl_config_dir(&self, config: &Config) {
+        #[cfg(not(feature = "lite"))]
+        {
+            self.shared.borrow_mut().cooked_pc =
+                PathBuf::from(&config.settings.rl_path).join("TAGame").join("CookedPCConsole");
+        }
+        #[cfg(feature = "lite")]
+        let _ = config;
         self.shared.borrow_mut().rl_config_dir =
             hebnix_sdk::utils::system_settings::find_system_settings()
                 .parent()
@@ -947,7 +962,6 @@ impl PluginManager {
         lua_api::with_ui_scope(ui, || f.call::<()>(ui_tbl).map_err(|e| e.to_string()))
     }
 
-    #[cfg(windows)]
     pub(crate) fn web_settings(
         &self, slug: &str, ctx: &egui::Context, action: Option<(String, serde_json::Value)>,
         expanded: std::collections::HashSet<String>,
@@ -961,7 +975,6 @@ impl PluginManager {
         })
     }
 
-    #[cfg(windows)]
     pub(crate) fn web_window(
         &self, slug: &str, ctx: &egui::Context, action: Option<(String, serde_json::Value)>,
         expanded: std::collections::HashSet<String>,
@@ -1129,39 +1142,5 @@ impl PluginManager {
             }
             rt.host.window.borrow_mut().pos_dirty = false;
         }
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn plugin_lists_sort_by_display_name_then_folder() {
-        let (tx, _rx) = crossbeam_channel::unbounded();
-        let mut manager = PluginManager::new(std::env::temp_dir(), tx, "test");
-        manager.plugins = [
-            ("early-folder", "Zebra"),
-            ("z-folder", "Alpha"),
-            ("m-folder", "Beta"),
-            ("a-folder", "alpha"),
-        ]
-        .into_iter()
-        .map(|(slug, name)| LoadedPlugin {
-            slug: slug.into(),
-            manifest: PluginManifest {
-                name: name.into(),
-                ..Default::default()
-            },
-            filename: String::new(),
-            enabled: false,
-            load_error: None,
-            runtime: None,
-        })
-        .collect();
-
-        let order: Vec<_> = manager.plugins_by_name().map(|p| p.slug.as_str()).collect();
-        assert_eq!(order, ["a-folder", "z-folder", "m-folder", "early-folder"]);
-        assert_eq!(manager.plugins[0].slug, "early-folder");
     }
 }

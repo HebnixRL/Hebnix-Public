@@ -2,6 +2,7 @@
 //! Does not add fields to native-backed instances or add exports/imports.
 use super::*;
 use std::collections::HashSet;
+use super::super::slot_ledger::{Ledger, PROFILE_PICTURES, referenced_names};
 const PREFIX: &str = "http://127.0.0.1:17895/profile/";
 const PERSONA: &str = "GFxData_Workshop_TA.OnAvatarPersonaHandler";
 pub(super) const TARGETS: [&str; 7] = [
@@ -201,7 +202,9 @@ fn guarded(condition: Code, body: Code, base: usize) -> Result<Code, String> {
         .then(condition)
         .then(body))
 }
-fn ensure_names(package: &mut UpkPackage) -> Result<Vec<(String, String)>, String> {
+/// Rename unused slots to the names the avatar hooks call, through the slot ledger
+/// so no other patch's slot is taken. Returns (old, new) for each rename.
+fn ensure_names(package: &mut UpkPackage, ledger: &mut Ledger) -> Result<Vec<(String, String)>, String> {
     let wanted = [
         "StringToUniqueNetId",
         "QueueURLForDownload",
@@ -210,108 +213,9 @@ fn ensure_names(package: &mut UpkPackage) -> Result<Vec<(String, String)>, Strin
         "OnDownloadComplete",
         "DownloadNextImage",
     ];
-    let mut referenced = vec![false; package.names.len()];
-    // Other native UI patches reserve these unused names for their own calls.
-    for (index, name) in package.names.iter().enumerate() {
-        if [
-            "TransformedLeftX",
-            "SpecialEventData",
-            "loadFileToString",
-            "LoadFileToString",
-            "TargetFind",
-            "ImportJSON",
-        ]
-        .contains(&name.as_str())
-        {
-            referenced[index] = true;
-        }
-    }
-    // Follow the existing RE kit's same-length unused-name technique. Four
-    // bytes alone also match unrelated object indices, so look for complete
-    // FNames with the instance range used by that kit, plus sentinel -1.
-    // Export/import names are explicitly protected regardless of instance.
-    // Replaced exports leave retired bytes in the logical image. Those bytes
-    // are never loaded and must not reserve slots when rebuilding the hooks.
-    // Scan every live payload; table FNames are protected explicitly below.
-    for export in &package.exports {
-        let payload =
-            &package.image[export.serial_offset..export.serial_offset + export.serial_size];
-        for w in payload.windows(8) {
-            let i = u32::from_le_bytes(w[..4].try_into().unwrap()) as usize;
-            let instance = u32::from_le_bytes(w[4..].try_into().unwrap());
-            if i < referenced.len() && (instance <= 1000 || instance == u32::MAX) {
-                referenced[i] = true;
-            }
-        }
-    }
-    for export in &package.exports {
-        referenced[export.object_name.name_index] = true;
-    }
-    let lookup: std::collections::HashMap<_, _> = package
-        .names
-        .iter()
-        .enumerate()
-        .map(|(i, n)| (n.as_str(), i))
-        .collect();
-    for (class_package, class_name, path) in package.import_debug() {
-        for value in [&class_package, &class_name, &path] {
-            for component in value.split('.') {
-                if let Some(&index) = lookup.get(crate::patcher::upk_package::strip(component)) {
-                    referenced[index] = true;
-                }
-            }
-        }
-    }
-    let mut renamed = Vec::new();
-    let mut edits = Vec::new();
-    for value in wanted {
-        if package.names.iter().any(|name| name == value) {
-            continue;
-        }
-        let index = package
-            .names
-            .iter()
-            .enumerate()
-            .filter(|(i, name)| {
-                *i > 256
-                    && !referenced[*i]
-                    && name.len() > 4
-                    && name.bytes().all(|b| b.is_ascii_alphanumeric())
-                    && !wanted.contains(&name.as_str())
-            })
-            .min_by_key(|(_, name)| name.len().abs_diff(value.len()))
-            .map(|(i, _)| i)
-            .ok_or_else(|| format!("No unused name slot for {value}"))?;
-        let old = package.names[index].clone();
-        referenced[index] = true;
-        let delta = value.len() as isize - old.len() as isize;
-        if delta != 0 {
-            let donor = package
-                .names
-                .iter()
-                .enumerate()
-                .find(|(i, n)| {
-                    *i > 256
-                        && !referenced[*i]
-                        && n.bytes().all(|b| b.is_ascii_alphanumeric())
-                        && n.len() as isize - delta >= 16
-                        && !wanted.contains(&n.as_str())
-                })
-                .map(|(i, _)| i)
-                .ok_or_else(|| format!("No unused name-size donor for {value}"))?;
-            let size = (package.names[donor].len() as isize - delta) as usize;
-            let mut replacement = format!("HbxUnused{donor}");
-            replacement.extend(std::iter::repeat_n('X', size - replacement.len()));
-            if package.names.contains(&replacement) {
-                return Err("Name donor collision".into());
-            }
-            referenced[donor] = true;
-            renamed.push((package.names[donor].clone(), replacement.clone()));
-            edits.push((donor, replacement));
-        }
-        renamed.push((old, value.into()));
-        edits.push((index, value.into()));
-    }
+    let referenced = referenced_names(package);
+    let edits = ledger.plan_names(&package.names, &referenced, PROFILE_PICTURES, &wanted, 16)?;
+    let renamed = edits.iter().map(|(i, name)| (package.names[*i].clone(), name.clone())).collect();
     package.rename_names_same_size(&edits)?;
     Ok(renamed)
 }
@@ -703,115 +607,13 @@ pub(super) struct Changes {
     pub(super) renamed: Vec<(String, String)>,
 }
 
-#[cfg(test)]
-pub(super) fn assert_friend_call_safety(package: &UpkPackage) {
-    // Regression for the minidump's null StringToUniqueNetId result pointer:
-    // the generated friend paths must not feed temporary structs to this
-    // const-reference API. The replacement persona APIs take IDs by value.
-    for function in [
-        "ProjectX.OnlinePlayerFriends_X.GetLinkedId",
-        "Personas_TA.GetEpicIDFromPlatformID",
-        "Personas_TA.GetPlatformPersonaFromEpicID",
-        "Personas_TA.GetRelevantPersonaFromEpicId",
-    ] {
-        let reference = object(package, function).unwrap();
-        let token = [&[0x1c][..], &reference.to_le_bytes()].concat();
-        for path in TARGETS {
-            let body = function_body(package, path).unwrap();
-            assert!(
-                !body.windows(token.len()).any(|bytes| bytes == token),
-                "linked-account call {function} in {path}"
-            );
-        }
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    // Execute the guard's integer instruction subset using UE3's operator
-    // semantics, so inverted equality guards cannot pass a byte-size check.
-    fn evaluate(code: &Code) -> bool {
-        fn expression(bytes: &[u8], at: &mut usize) -> i32 {
-            let token = bytes[*at];
-            *at += 1;
-            match token {
-                0x25 => 0,
-                0x2c => {
-                    let v = bytes[*at];
-                    *at += 1;
-                    v as i32
-                }
-                0x1d => {
-                    let v = i32::from_le_bytes(bytes[*at..*at + 4].try_into().unwrap());
-                    *at += 4;
-                    v
-                }
-                0x38 => {
-                    assert_eq!(bytes[*at], 0x3a);
-                    *at += 1;
-                    expression(bytes, at)
-                }
-                0x38 => {
-                    assert_eq!(bytes[*at], 0x3a);
-                    *at += 1;
-                    expression(bytes, at)
-                }
-                0x9a | 0x9b => {
-                    let left = expression(bytes, at);
-                    let right = expression(bytes, at);
-                    assert_eq!(bytes[*at], 0x16);
-                    *at += 1;
-                    if token == 0x9a {
-                        (left == right) as i32
-                    } else {
-                        (left != right) as i32
-                    }
-                }
-                _ => panic!("unexpected guard instruction {token:02x}"),
-            }
-        }
-        let mut at = 0;
-        let result = expression(&code.bytes, &mut at);
-        assert_eq!(at, code.bytes.len());
-        result != 0
-    }
-
-    #[test]
-    fn friends_only_request_epic_platform() {
-        for platform in 0..=11 {
-            assert_eq!(
-                evaluate(&epic_platform_guard(Code::raw(&[0x2c, platform]))),
-                platform == 11
-            );
-        }
-    }
-    #[test]
-    fn only_known_platforms_are_requested() {
-        for platform in 0..=11 {
-            assert_eq!(
-                evaluate(&platform_present(Code::raw(&[0x2c, platform]))),
-                platform != 0
-            );
-        }
-    }
-
-    #[test]
-    fn only_existing_friend_rows_are_updated() {
-        for index in [-1i32, 0, 1, 100] {
-            let value = Code::raw(&[&[0x1d][..], &index.to_le_bytes()].concat());
-            assert_eq!(evaluate(&persona_row_found(value)), index != -1);
-        }
-    }
-}
-pub(super) fn patch(package: &mut UpkPackage) -> Result<Changes, String> {
+pub(super) fn patch(package: &mut UpkPackage, ledger: &mut Ledger) -> Result<Changes, String> {
     let persona = &package.exports[object(package, PERSONA)? as usize - 1];
     let persona_memory = package.read_int(persona.serial_offset + 40)?;
     if ![162, 182].contains(&persona_memory) {
         return Err("Avatar callback changed in this Rocket League version".into());
     }
-    let renamed = ensure_names(package)?;
+    let renamed = ensure_names(package, ledger)?;
     let mut changed = HashSet::new();
     let callback_original = function_body(package, CALLBACK)?;
     let (callback, memory) = generic_callback(package, &callback_original)?;

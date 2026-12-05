@@ -22,6 +22,33 @@ pub(crate) fn web_category(index: usize) -> Option<SwapCategory> {
 }
 
 impl SwapperState {
+    pub(crate) fn take_spawn_request(&mut self) -> Option<(SwapCategory, String)> { self.spawn_request.take() }
+
+    pub(crate) fn spawn_item_details(&self, category: SwapCategory, source: &str) -> Option<(String, bool)> {
+        let item = self.catalogs.get(&category)?.iter().find(|item| item_identity(item) == source)?;
+        Some((item_label(category, item), item.spawn_paintable(category)))
+    }
+    pub(crate) fn web_spawned_preview(&mut self, ctx: &eframe::egui::Context, cooked: &Path, product: i64) -> Option<String> {
+        let category = self.catalogs.iter().find(|(_, items)| items.iter().any(|item| item.product_id == Some(product)))
+            .map(|(category, _)| *category)?;
+        self.web_loadout_preview(ctx, category, cooked, product)
+    }
+
+    /// Resolve the browser identity server-side; the UI cannot invent product IDs.
+    pub(crate) fn web_spawn_selection(&self, category: SwapCategory, source: &str, paint: usize) -> Result<(i32, u8, String), String> {
+        let item = self.catalogs.get(&category).and_then(|items| items.iter().find(|item| item_identity(item) == source))
+            .ok_or("The selected item is no longer in the catalogue")?;
+        let product = item.product_id.and_then(|id| i32::try_from(id).ok()).filter(|id| *id > 0)
+            .ok_or("This item has no inventory product ID")?;
+        // UI index 1 is Custom and is never a valid inventory attribute.
+        let paint = match paint {
+            0 => 0,
+            index if SwapPaint::SPAWN_ORDER.contains(&index) => (index - 1) as u8,
+            _ => return Err("Unsupported inventory paint".into()),
+        };
+        if paint != 0 && !item.spawn_paintable(category) { return Err("This product does not support painted inventory variants".into()); }
+        Ok((product, paint, item_label(category, item)))
+    }
     pub(crate) fn web_recolour_category(&mut self, next: Option<usize>) -> SwapCategory {
         if let Some(category) = next.and_then(web_category).filter(|category| category.supports_recolour()) {
             if self.recolour_category != category {
@@ -162,6 +189,8 @@ impl SwapperState {
                 json!({
                 "id": id,
                 "product": item.product_id,
+                "paintable": item.paintable,
+                "spawn_paintable": item.spawn_paintable(category),
                 "universal": item.car_name.as_deref().is_some_and(is_universal_car),
                 "label": item_label(category, item),
                 "package": item.upk,
@@ -313,4 +342,46 @@ impl SwapperState {
         self.restore_swap(key, cooked, &backups)?;
         Ok(format!("Restored {name}"))
     }
+}
+
+/// Console lookups: resolve typed names and product IDs against the loaded catalogues.
+impl SwapperState {
+    pub(crate) fn console_find(&self, category: Option<SwapCategory>, query: &str) -> Vec<(SwapCategory, String, String, Option<i64>)> {
+        let needle = query.trim().to_ascii_lowercase();
+        let id = needle.parse::<i64>().ok();
+        let mut out = Vec::new();
+        for cat in SwapCategory::ALL.into_iter().filter(|c| category.is_none_or(|only| only == *c)) {
+            for item in self.catalogs.get(&cat).map(|items| items.iter()).into_iter().flatten() {
+                let label = item_label(cat, item);
+                let hit = match id {
+                    Some(id) => item.product_id == Some(id),
+                    None => !needle.is_empty() && label.to_ascii_lowercase().contains(&needle),
+                };
+                if hit { out.push((cat, item_identity(item), label, item.product_id)); }
+            }
+        }
+        out
+    }
+
+    /// One identity, or an error that lists what matched.
+    pub(crate) fn console_resolve(&self, category: SwapCategory, query: &str) -> Result<(String, String), String> {
+        let mut found = self.console_find(Some(category), query);
+        if found.len() > 1 {
+            let exact: Vec<_> = found.iter().filter(|f| f.2.eq_ignore_ascii_case(query.trim())).cloned().collect();
+            if exact.len() == 1 { found = exact; }
+        }
+        match found.len() {
+            0 => Err(format!("No {} matches '{}'", category.slug(), query.trim())),
+            1 => Ok((found[0].1.clone(), found[0].2.clone())),
+            n => Err(format!("{n} matches for '{}': {}{}", query.trim(),
+                found.iter().take(5).map(|f| f.2.as_str()).collect::<Vec<_>>().join(", "), if n > 5 { ", ..." } else { "" })),
+        }
+    }
+
+    pub(crate) fn console_active(&mut self, cooked: &Path) -> Vec<(String, String, String)> {
+        self.load_active(&cooked.join("Backups"));
+        self.active.iter().map(|swap| (swap.key(), swap.source_name.clone(), swap.target_name.clone())).collect()
+    }
+
+    pub(crate) fn console_category(name: &str) -> Option<SwapCategory> { SwapCategory::from_slug(name) }
 }

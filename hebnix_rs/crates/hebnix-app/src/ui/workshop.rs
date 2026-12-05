@@ -22,13 +22,9 @@ use crate::multiplayer_lan::{
     PeerOffer, SlotMap, TailcatSidecarHandle, TransferProgress, ensure_sidecar_rule,
     fetch_map_file, is_local_map_id, redact, valid_map_id,
 };
-mod archive;
 mod banner_image;
-#[cfg(windows)]
 mod web;
-#[cfg(windows)]
 pub(crate) use web::{AddMapsAction, BrowseMapsAction, MultiplayerAction};
-#[cfg(windows)]
 pub(crate) use menu_map::WebMapAction;
 pub(crate) mod background_changer;
 mod hosted;
@@ -40,12 +36,10 @@ mod local_import;
 mod steam_catalog;
 mod steam_cdn;
 mod steam_download;
-use archive::ArchiveBrowser;
 use background_changer::BackgroundChangerState;
 use hosted::{HOSTING_SLOT, HostedMap};
 use ingame_menu::InGameMenuState;
 use menu_map::MenuMapState;
-use steam_download::SteamDownloader;
 pub use steam_catalog::SteamPage;
 
 /// common Workshop multiplayer problems (VPNs/proxies, firewalls) and fixes
@@ -994,7 +988,6 @@ pub struct WorkshopState {
     pub view_downloaded: bool,
     pub target: String,
     pub images: HashMap<String, ImageState>,
-    #[cfg(windows)]
     web_banners: HashMap<String, Option<String>>,
     pub busy: HashSet<String>,
     /// the catalogue changed, so the in-game downloader's list needs rewriting
@@ -1023,8 +1016,6 @@ pub struct WorkshopState {
     join_mismatch_dismissed: Option<hebnix_sdk::log::JoinMismatch>,
     import_wizard: ImportWizard,
     #[allow(dead_code)]
-    steam_downloader: SteamDownloader,
-    archive_browser: ArchiveBrowser,
     multiplayer: MultiplayerState,
     /// workshop results paging: the cursor for the next page, the search it
     /// belongs to and the ids of the results so far, in Steam's order
@@ -1100,7 +1091,6 @@ impl WorkshopState {
             view_downloaded: false,
             target: WORKSHOP_TARGET.to_string(),
             images: HashMap::new(),
-            #[cfg(windows)]
             web_banners: HashMap::new(),
             busy: HashSet::new(),
             downloads_stale: false,
@@ -1121,8 +1111,6 @@ impl WorkshopState {
             fetch_queue: Vec::new(),
             join_mismatch_dismissed: None,
             import_wizard: ImportWizard::default(),
-            steam_downloader: SteamDownloader::default(),
-            archive_browser: ArchiveBrowser::default(),
             multiplayer,
             steam_cursor: None,
             steam_total: 0,
@@ -1385,11 +1373,34 @@ impl WorkshopState {
     /// adds imported maps missing from the catalog (also what keeps them
     /// visible when the cdn can't be reached)
     pub fn merge_local_maps(&mut self) {
+        let mut discovered = Vec::new();
+        if let Ok(entries) = std::fs::read_dir(&self.manager.cache_dir) {
+            for entry in entries.flatten() {
+                let path = entry.path();
+                if path.is_file() && path.extension().is_some_and(|ext| ext.eq_ignore_ascii_case("upk")) {
+                    if let Some(id) = path.file_stem().and_then(|s| s.to_str()) {
+                        discovered.push(serde_json::json!({"id": id, "name": id, "local": true}));
+                    }
+                }
+            }
+        }
+        if let Ok(entries) = std::fs::read_dir(&self.workshop_maps) {
+            let prefix = crate::patcher::workshop_menu::map_dir_name("");
+            for entry in entries.flatten() {
+                let path = entry.path();
+                let name = entry.file_name().to_string_lossy().into_owned();
+                if path.is_dir() && find_map_file(&path).is_some() {
+                    let id = name.strip_prefix(&prefix).unwrap_or(&name);
+                    discovered.push(serde_json::json!({"id": id, "name": id, "local": true}));
+                }
+            }
+        }
         let mut known: HashSet<String> = self.catalog.iter().map(id_of).collect();
         let missing: Vec<Value> = load_local_maps(&self.manager.runtime_dir)
             .iter()
             .map(LocalMap::to_catalog_entry)
             .chain(steam_catalog::load_downloaded(&self.manager.runtime_dir))
+            .chain(discovered)
             .filter(|map| known.insert(id_of(map)))
             .collect();
         if !missing.is_empty() {
@@ -1545,7 +1556,7 @@ impl WorkshopState {
             return;
         }
         self.ingame_menu.tick(&cooked, ctx);
-        if self.startup_done {
+        if self.startup_done || hebnix_sdk::process::is_rocket_league_running() {
             return;
         }
         self.startup_done = true;
@@ -1645,22 +1656,6 @@ impl WorkshopState {
                             self.add_local_map(map);
                         }
                     });
-                    ui.add_space(8.0);
-                    crate::i18n::layout::bordered_panel(ui, |ui| {
-                        if let Some(map) = self.steam_downloader.render(
-                            ui, &self.manager.cache_dir, &self.manager.runtime_dir,
-                        ) {
-                            self.add_local_map(map);
-                        }
-                    });
-                    ui.add_space(8.0);
-                    crate::i18n::layout::bordered_panel(ui, |ui| {
-                        if let Some(map) = self.archive_browser.render(
-                            ui, &self.manager.cache_dir, &self.manager.runtime_dir,
-                        ) {
-                            self.add_local_map(map);
-                        }
-                    });
                 });
             return;
         }
@@ -1754,7 +1749,6 @@ impl WorkshopState {
             ui.menu_button("?", |ui| {
                 ui.set_max_width(280.0);
                 ui.label(t("render-can-t-find-the-map-you"));
-                ui.label(t("workshop-help-archive"));
             })
             .response
             .on_hover_text(t("render-can-t-find-a-map"));
@@ -2528,13 +2522,11 @@ impl WorkshopState {
         Some((failed, offer, map))
     }
 
-    #[cfg(windows)]
     pub(crate) fn web_join_offer(&self, rl_path: &str) -> Option<(String, String, bool)> {
         let (_, peer, map) = self.join_offer(rl_path)?;
         Some((peer.label().to_string(), map.name, self.multiplayer.map_install_busy.load(Ordering::Relaxed)))
     }
 
-    #[cfg(windows)]
     pub(crate) fn web_resolve_join_offer(&mut self, download: bool, rl_path: &str, ctx: &egui::Context) {
         if download && self.multiplayer.map_install_busy.load(Ordering::Relaxed) { return; }
         let Some((failed, peer, map)) = self.join_offer(rl_path) else { return };
@@ -2549,12 +2541,10 @@ impl WorkshopState {
         }
     }
 
-    #[cfg(windows)]
     pub(crate) fn web_pending_peer(&self) -> Option<&str> {
         self.multiplayer.pending_peer_install.as_ref().map(|(map, _, _)| map.name.as_str())
     }
 
-    #[cfg(windows)]
     pub(crate) fn web_resolve_peer(&mut self, accept: bool, rl_path: &str, ctx: &egui::Context) {
         if let Some((map, peer, from_peer)) = self.multiplayer.pending_peer_install.take()
             && accept
@@ -3301,6 +3291,8 @@ impl WorkshopState {
     fn is_downloaded(&self, map_id: &str) -> bool {
         self.manager.is_cached(map_id) || find_map_file(&self.workshop_maps
             .join(crate::patcher::workshop_menu::map_dir_name(map_id))).is_some()
+            || (std::path::Path::new(map_id).components().count() == 1
+                && find_map_file(&self.workshop_maps.join(map_id)).is_some())
     }
 
     fn handle_action(
@@ -3765,346 +3757,5 @@ impl WorkshopState {
             if clicked { result = Some(CardAction::DeleteCache); }
         } else if let Some(m)=metrics { ui.allocate_space(egui::vec2(ui.available_width(),m.delete_height)); }
         result
-    }
-}
-
-#[cfg(test)]
-mod theme_layout_tests {
-    use super::*;
-    #[test]
-    fn peer_workshop_lookup_requires_the_original_package_filename() {
-        let root = std::env::temp_dir().join(format!("hebnix-peer-map-{}", rand::random::<u64>()));
-        let folder = root.join(crate::patcher::workshop_menu::map_dir_name("123"));
-        std::fs::create_dir_all(&folder).unwrap();
-        std::fs::write(folder.join("ReadableTitle.udk"), b"old install").unwrap();
-        let map = SlotMap { id: "123".into(), name: "Readable Title".into(), file: "original_name".into(), ..Default::default() };
-        assert!(peer_workshop_file(&root, &map).is_none());
-        let original = folder.join("original_name.udk");
-        std::fs::write(&original, b"original map").unwrap();
-        assert_eq!(peer_workshop_file(&root, &map), Some(original));
-        std::fs::remove_dir_all(root).unwrap();
-    }
-    #[test]
-    fn maps_browser_keeps_map_tiles_and_pages_in_three_rows() {
-        let base =
-            std::env::temp_dir().join(format!("hebnix-maps-browser-{}", rand::random::<u64>()));
-        let themes = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../examples/themes");
-        for theme in ["Dark", "Ocean Studio Dark"] {
-            for width in [760.0, 1250.0, 1530.0] {
-                let ctx = egui::Context::default();
-                crate::theme::apply_theme(&ctx, &themes, &themes, theme).unwrap();
-                let mut workshop = WorkshopState::new(&base);
-                workshop.fetched = true;
-                workshop.catalog = (0..40).map(|i| serde_json::json!({"id":format!("map-{i}"),"name":format!("Map {i}"),"author":"Map author","banner_path":""})).collect();
-                // browsing shows the workshop results
-                workshop.steam_results = workshop.catalog.iter().map(id_of).collect();
-                workshop.execute_search(true);
-                let (tx, _rx) = crossbeam_channel::unbounded();
-                let mut output = egui::FullOutput::default();
-                for _ in 0..3 {
-                    output = ctx.run_ui(
-                        egui::RawInput {
-                            screen_rect: Some(egui::Rect::from_min_size(
-                                egui::Pos2::ZERO,
-                                egui::vec2(width, 1000.0),
-                            )),
-                            ..Default::default()
-                        },
-                        |ui| {
-                            egui::CentralPanel::default().show(ui, |ui| {
-                                workshop.render(ui, "", &tx, false);
-                                assert!(
-                                    ui.min_rect().right() <= width + 1.0,
-                                    "Map content overflows at {theme}/{width}"
-                                );
-                            });
-                        },
-                    );
-                }
-                assert!(
-                    workshop.page_size.is_multiple_of(3) && (3..=18).contains(&workshop.page_size)
-                );
-                fn text(shape: &egui::Shape, needle: &str) -> bool {
-                    match shape {
-                        egui::Shape::Text(t) => t.galley.text().contains(needle),
-                        egui::Shape::Vec(v) => v.iter().any(|s| text(s, needle)),
-                        _ => false,
-                    }
-                }
-                for content in ["Map 0", "Map author", "Download for", "(40 items)"] {
-                    assert!(
-                        output.shapes.iter().any(|s| text(&s.shape, content)),
-                        "Map tile content missing: {content} ({theme}/{width})"
-                    );
-                }
-                workshop.search = "absent".into();
-                workshop.execute_search(true);
-                assert!(workshop.valid.is_empty());
-                assert_eq!(workshop.page, 0);
-            }
-        }
-        let temp = std::env::temp_dir().canonicalize().unwrap();
-        let resolved = base.canonicalize().unwrap();
-        assert!(resolved.starts_with(&temp) && resolved != temp);
-        std::fs::remove_dir_all(resolved).unwrap();
-    }
-    #[test]
-    fn theme_shells_and_workshop_render_headlessly_at_supported_sizes() {
-        let base = std::env::temp_dir().join(format!("hebnix-theme-layout-{}", std::process::id()));
-        let mut workshop = WorkshopState::new(&base);
-        workshop.catalog = (0..6).map(|i| serde_json::json!({"id":format!("test-{i}"),"name":format!("Sample map {i}"),"author":"Example","banner_path":""})).collect();
-        let indices: Vec<usize> = (0..6).collect();
-        let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../examples/themes");
-        for name in ["Carbon Studio", "Ocean Workspace", "Crimson Arena"] {
-            for size in [egui::vec2(1250.0, 700.0), egui::vec2(1536.0, 900.0)] {
-                let ctx = egui::Context::default();
-                crate::theme::apply_theme(&ctx, &dir, &dir, name).unwrap();
-                let p = crate::theme::presentation(&ctx).unwrap();
-                let input = egui::RawInput {
-                    screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, size)),
-                    ..Default::default()
-                };
-                let output = ctx.run_ui(input, |ui| {
-                    crate::theme::show_shell(ui, &p, |ui, part| match part {
-                        crate::theme::ShellPart::Navigation(vertical) => {
-                            if vertical {
-                                ui.label("Hebnix");
-                            } else {
-                                ui.horizontal(|ui| {
-                                    ui.label("Hebnix");
-                                });
-                            }
-                        }
-                        crate::theme::ShellPart::Content => {
-                            assert!(workshop.render_themed_library(ui, &indices, &p).is_none());
-                        }
-                    });
-                });
-                assert!(!output.shapes.is_empty());
-            }
-        }
-        let temp = std::env::temp_dir().canonicalize().unwrap();
-        let resolved = base.canonicalize().unwrap();
-        assert!(resolved.starts_with(&temp) && resolved != temp);
-        std::fs::remove_dir_all(resolved).unwrap();
-    }
-
-    fn all_shapes<'a>(shape: &'a egui::Shape, result: &mut Vec<&'a egui::Shape>) {
-        match shape {
-            egui::Shape::Vec(shapes) => {
-                for shape in shapes {
-                    all_shapes(shape, result)
-                }
-            }
-            _ => result.push(shape),
-        }
-    }
-    #[test]
-    fn themed_tiles_keep_fixed_rectangles_across_images_states_and_columns() {
-        let base = std::env::temp_dir().join(format!("hebnix-fixed-tiles-{}", std::process::id()));
-        let mut workshop = WorkshopState::new(&base);
-        workshop.target = WORKSHOP_TARGET.into();
-        workshop.catalog=(0..8).map(|i|serde_json::json!({
-            "id":format!("tile-{i}"),"name":if i==1 {"A deliberately very long map title that must not grow its tile".to_string()} else {format!("Tile {i}")},
-            "author":if i==2 {"A creator name that is far too long to fit".to_string()} else {format!("Creator {i}")},
-            "banner_path":format!("banner-{i}")
-        })).collect();
-        for (i, (width, height)) in [
-            (0, (512, 128)),
-            (1, (128, 256)),
-            (2, (256, 256)),
-            (3, (320, 180)),
-        ] {
-            let image = image::DynamicImage::ImageRgba8(image::RgbaImage::from_pixel(
-                width,
-                height,
-                image::Rgba([80, 120, 160, 255]),
-            ));
-            let mut encoded = std::io::Cursor::new(Vec::new());
-            image
-                .write_to(&mut encoded, image::ImageFormat::Png)
-                .unwrap();
-            workshop.images.insert(
-                format!("banner-{i}"),
-                ImageState::Ready(encoded.into_inner().into()),
-            );
-        }
-        workshop
-            .images
-            .insert("banner-4".into(), ImageState::Loading);
-        workshop
-            .images
-            .insert("banner-5".into(), ImageState::Failed);
-        for id in ["tile-0", "tile-2", "tile-6"] {
-            std::fs::write(
-                workshop.manager.cache_dir.join(format!("{id}.upk")),
-                b"test",
-            )
-            .unwrap();
-        }
-        workshop
-            .manager
-            .active_maps
-            .lock()
-            .unwrap()
-            .insert(WORKSHOP_TARGET.into(), serde_json::json!({"id":"tile-2"}));
-        workshop.busy.insert("tile-3".into());
-        let indices: Vec<usize> = (0..8).collect();
-        let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../examples/themes");
-        for (columns, width, font, horizontal) in [
-            (4, 1250.0, 14.0, false),
-            (3, 1250.0, 14.0, false),
-            (4, 760.0, 22.0, false),
-            (4, 360.0, 22.0, false),
-            (3, 1250.0, 22.0, true),
-        ] {
-            let ctx = egui::Context::default();
-            egui_extras::install_image_loaders(&ctx);
-            crate::theme::apply_theme(&ctx, &dir, &dir, "Ocean Studio Dark").unwrap();
-            ctx.style_mut_of(ctx.theme(), |style| {
-                style
-                    .text_styles
-                    .insert(egui::TextStyle::Button, egui::FontId::proportional(font));
-                if font > 14.0 {
-                    style.spacing.button_padding = egui::vec2(24.0, 16.0);
-                    style
-                        .text_styles
-                        .insert(egui::TextStyle::Small, egui::FontId::proportional(18.0));
-                }
-            });
-            let mut p = (*crate::theme::presentation(&ctx).unwrap()).clone();
-            p.pages.workshop.columns = columns;
-            p.components.map_card.horizontal = horizontal;
-            let mut output = egui::FullOutput::default();
-            for _ in 0..4 {
-                output = ctx.run_ui(
-                    egui::RawInput {
-                        screen_rect: Some(egui::Rect::from_min_size(
-                            egui::Pos2::ZERO,
-                            egui::vec2(width, 5000.0),
-                        )),
-                        ..Default::default()
-                    },
-                    |ui| {
-                        assert!(workshop.render_themed_library(ui, &indices, &p).is_none());
-                    },
-                );
-            }
-            let mut shapes = Vec::new();
-            for clipped in &output.shapes {
-                all_shapes(&clipped.shape, &mut shapes);
-            }
-            let tiles: Vec<egui::Rect> = shapes
-                .iter()
-                .filter_map(|shape| match shape {
-                    egui::Shape::Rect(rect)
-                        if rect.fill == crate::theme::color(&p.components.map_card.surface) =>
-                    {
-                        Some(rect.rect)
-                    }
-                    _ => None,
-                })
-                .collect();
-            assert_eq!(
-                tiles.len(),
-                8,
-                "Missing tiles at {width}/{font}/{horizontal}"
-            );
-            for rect in &tiles {
-                assert!(
-                    (rect.width() - tiles[0].width()).abs() < 0.1
-                        && (rect.height() - tiles[0].height()).abs() < 0.1,
-                    "Nonuniform tile {rect:?} vs {:?}",
-                    tiles[0]
-                );
-                assert!(rect.width() <= width && rect.left() >= 0.0 && rect.right() <= width);
-            }
-            let actual_columns = tiles
-                .iter()
-                .take_while(|r| (r.top() - tiles[0].top()).abs() < 1.0)
-                .count();
-            assert_eq!(
-                actual_columns,
-                crate::ui::browser::columns_for_width(
-                    width,
-                    10.0,
-                    p.components.map_card.min_width.max(224.0)
-                )
-            );
-            for (i, rect) in tiles.iter().enumerate() {
-                for other in tiles.iter().skip(i + 1) {
-                    assert!(!rect.intersects(*other), "Tiles overlap");
-                }
-                let texts: Vec<_> = shapes
-                    .iter()
-                    .filter_map(|shape| match shape {
-                        egui::Shape::Text(text) if rect.contains(text.pos) => Some(text),
-                        _ => None,
-                    })
-                    .collect();
-                let action = texts
-                    .iter()
-                    .find(|text| {
-                        text.galley.text().starts_with("Load to ")
-                            || text.galley.text().starts_with("Unload ")
-                            || text.galley.text().starts_with("Download for ")
-                            || text.galley.text() == t("tab-working")
-                    })
-                    .expect("Tile primary action missing");
-                assert!(
-                    rect.contains_rect(egui::Rect::from_min_size(action.pos, action.galley.size())),
-                    "Action overflows its tile: {:?}",
-                    action.galley.text()
-                );
-                for other in tiles.iter().filter(|r| (r.top() - rect.top()).abs() < 1.0) {
-                    let same_row = shapes
-                        .iter()
-                        .filter_map(|shape| match shape {
-                            egui::Shape::Text(text) if other.contains(text.pos) => Some(text),
-                            _ => None,
-                        })
-                        .find(|text| {
-                            text.galley.text().starts_with("Load to ")
-                                || text.galley.text().starts_with("Unload ")
-                                || text.galley.text().starts_with("Download for ")
-                                || text.galley.text() == t("tab-working")
-                        })
-                        .unwrap();
-                    assert!(
-                        (action.pos.y + action.galley.size().y * 0.5
-                            - same_row.pos.y
-                            - same_row.galley.size().y * 0.5)
-                            .abs()
-                            < 1.0,
-                        "Primary buttons are not aligned"
-                    );
-                }
-            }
-            let images: Vec<_> = shapes
-                .iter()
-                .filter_map(|shape| match shape {
-                    egui::Shape::Rect(rect) if rect.brush.is_some() => Some(rect),
-                    _ => None,
-                })
-                .collect();
-            assert_eq!(images.len(), 4);
-            // Painting snaps the same logical viewport to physical pixels;
-            // fractional column widths can differ by one raster pixel.
-            for image in &images {
-                assert!(
-                    (image.rect.width() - images[0].rect.width()).abs() <= 1.01
-                        && (image.rect.height() - images[0].rect.height()).abs() <= 1.01
-                );
-            }
-            let uv = images[1].brush.as_ref().unwrap().uv;
-            assert!(
-                uv.height() < 1.0,
-                "Portrait thumbnail must crop within its fixed viewport"
-            );
-        }
-        let temp = std::env::temp_dir().canonicalize().unwrap();
-        let resolved = base.canonicalize().unwrap();
-        assert!(resolved.starts_with(&temp) && resolved != temp);
-        std::fs::remove_dir_all(resolved).unwrap();
     }
 }

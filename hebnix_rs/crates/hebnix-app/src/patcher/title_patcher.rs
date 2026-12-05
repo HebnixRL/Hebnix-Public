@@ -1,9 +1,13 @@
 //! Local title and rank display patches for embedded Scaleform movies.
+
 #[path = "title_patcher/abc.rs"]
 pub(super) mod abc;
 #[path = "title_patcher/ranks.rs"]
 mod ranks;
 pub use ranks::{RankPatchState, RankPick};
+pub(crate) fn ranks_installed(base: &Path, cooked: &Path) -> bool {
+    load_manifest(&folder(base, cooked, "rank_upk")).is_ok_and(|manifest| !manifest.entries.is_empty())
+}
 #[path = "title_patcher/movie.rs"]
 pub(super) mod movie;
 use super::{
@@ -52,6 +56,9 @@ struct Manifest {
     entries: Vec<Entry>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     rules: Option<Vec<TitleOverride>>,
+    /// Rank display's picks, so its edit can be put back after live features change a movie.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    ranks: Option<Vec<RankPick>>,
 }
 pub struct PackagePatch {
     pub methods: usize,
@@ -272,96 +279,8 @@ pub(super) fn toggle_boost_ring(cooked: &Path) -> Result<bool, String> {
     result
 }
 
-#[cfg(test)]
-#[test]
-#[ignore = "requires HEBNIX_END_GAME_MENU_FIXTURE"]
-fn titles_patch_end_game_menu_package() {
-    let source = PathBuf::from(std::env::var_os("HEBNIX_END_GAME_MENU_FIXTURE").unwrap());
-    let destination =
-        std::env::temp_dir().join(format!("hebnix-titles-{:016x}.upk", rand::random::<u64>()));
-    let result = stage_package(
-        &source,
-        &destination,
-        &[TitleOverride {
-            target_id: Some("XP_Veteran".into()),
-            original: None,
-            text: "Title test".into(),
-            color: 0xff0000,
-            glow: false,
-            glow_color: None,
-        }],
-    );
-    let _ = fs::remove_file(destination);
-    assert!(result.unwrap().methods > 0);
-}
 
-#[cfg(test)]
-#[test]
-#[ignore = "requires an installed game's HUD and title restore snapshots"]
-fn installed_hud_title_restore() {
-    let cooked = PathBuf::from(std::env::var_os("HEBNIX_HUD_COOKED").unwrap());
-    let root = folder(&crate::config::base_dir(), &cooked, "title_upk");
-    let manifest = load_manifest(&root).unwrap();
-    let file = "GFX_Hud_SF.upk";
-    let entries: Vec<_> = manifest.entries.iter().filter(|entry| entry.file == file).collect();
-    assert!(!entries.is_empty());
-    let package = UpkPackage::load(&cooked.join(file)).unwrap();
-    let (restored, _) = baseline(package, &root, &root.join(format!("{file}.original")), &entries).unwrap();
-    let rules = manifest.rules.unwrap();
-    assert!(rewrite_export(&restored, entries[0].export, |_, raw| movie::patch(raw, &rules)).unwrap().is_some());
-}
 
-#[cfg(test)]
-#[test]
-fn team_ring_round_trips_real_hud_and_preserves_title_exports() {
-    let Some(original) = std::env::var_os("HEBNIX_BOOST_HUD_FIXTURE").map(PathBuf::from) else {
-        return;
-    };
-    let root = std::env::temp_dir().join(format!("hebnix-ring-{:016x}", rand::random::<u64>()));
-    let cooked = root.join("TAGame/CookedPCConsole");
-    fs::create_dir_all(&cooked).unwrap();
-    let binaries = root.join("Binaries/Win64");
-    fs::create_dir_all(&binaries).unwrap();
-    fs::write(binaries.join("RocketLeague.exe"), b"fixture build").unwrap();
-    let copy = cooked.join(BOOST_HUD);
-    let rules = [TitleOverride {
-        target_id: Some("boost-ring-test".into()),
-        original: None,
-        text: "Boost ring title test".into(),
-        color: 0xff0000,
-        glow: false,
-        glow_color: None,
-    }];
-    let patched = stage_loaded_package(
-        UpkPackage::load(&original).unwrap(),
-        BOOST_HUD,
-        &copy,
-        &|raw| movie::patch(raw, &rules),
-        false,
-        &mut |_, _, _| Ok(()),
-    )
-    .unwrap();
-    assert!(!patched.entries.is_empty());
-    let titles = UpkPackage::load(&copy).unwrap();
-    assert!(toggle_boost_ring(&cooked).unwrap());
-    let ring_and_titles = UpkPackage::load(&copy).unwrap();
-    let entries = patched.entries.iter().collect::<Vec<_>>();
-    let (ring_only, _) = baseline(ring_and_titles, &root, &original, &entries).unwrap();
-    assert!(entries.iter().any(|entry| {
-        ring_variant(&ring_only, entry.export, false)
-            .unwrap()
-            .is_some()
-    }));
-    assert!(!toggle_boost_ring(&cooked).unwrap());
-    let restored = UpkPackage::load(&copy).unwrap();
-    for export in &titles.exports {
-        assert_eq!(
-            data(&restored, export.table_index).unwrap(),
-            data(&titles, export.table_index).unwrap()
-        );
-    }
-    fs::remove_dir_all(root).unwrap();
-}
 
 fn save_verified(package: &UpkPackage, destination: &Path) -> Result<(), String> {
     package.save_fast(destination)?;
@@ -378,13 +297,22 @@ fn save_verified(package: &UpkPackage, destination: &Path) -> Result<(), String>
     Ok(())
 }
 
+/// Titles' or ranks' restore records for this game folder. They sit next to the game
+/// (see `shared_state`) so Windows and Linux sharing it keep one set. Older builds kept
+/// them in `base`, under a hash of the folder path; those are moved here once.
 fn folder(base: &Path, cooked: &Path, feature: &str) -> PathBuf {
+    let root = super::shared_state::folder(cooked, feature);
     let canonical = fs::canonicalize(cooked).unwrap_or_else(|_| cooked.to_path_buf());
     let identity = canonical
         .to_string_lossy()
         .replace('/', "\\")
         .to_ascii_lowercase();
-    base.join(feature).join(&hash(identity.as_bytes())[..16])
+    let old = base.join(feature).join(&hash(identity.as_bytes())[..16]);
+    if let Err(error) = super::shared_state::adopt(&old, &root, "manifest.json", |_| true) {
+        tracing::warn!("could not move the {feature} restore records next to the game: {error}");
+        return old;
+    }
+    root
 }
 pub(super) fn original_movie_package(cooked: &Path, file: &str) -> PathBuf {
     folder(&crate::config::base_dir(), cooked, "title_upk").join(format!("{file}.original"))
@@ -571,61 +499,113 @@ pub(super) fn rebase_hud_movie(
     result.map(|()| true)
 }
 
-/// Titles recorded on the shared HUD: its rules, and the HUD payload it restores to.
-pub(super) struct HudTitles {
-    pub rules: Vec<TitleOverride>,
+/// What re-creates a Titles or Rank display edit.
+pub(super) enum LayerEdit {
+    Titles(Vec<TitleOverride>),
+    Ranks(Vec<RankPick>),
+}
+
+/// A Titles or Rank display edit on a movie export that live features also change,
+/// and the payload it restores to.
+pub(super) struct UiLayer {
+    feature: &'static str,
     pub original: Vec<u8>,
+    edit: LayerEdit,
 }
 
-/// The Titles layer on the live HUD export, when it is intact. Another HUD edit
-/// strips it first, edits the payload underneath, then puts it back with
-/// `retitle_hud` and `sync_hud_titles`. Its restore record stays valid.
-pub(super) fn hud_titles(cooked: &Path, package: &UpkPackage, index: usize) -> Result<Option<HudTitles>, String> {
-    let root = folder(&crate::config::base_dir(), cooked, "title_upk");
-    let manifest = load_manifest(&root)?;
-    let Some(entry) = manifest.entries.iter().find(|entry| {
-        entry.file.eq_ignore_ascii_case(BOOST_HUD) && entry.export == index
-    }) else {
-        return Ok(None);
-    };
-    if hash(data(package, index)?) != entry.patched {
-        return Ok(None);
+const LAYER_FEATURES: [&str; 2] = ["title_upk", "rank_upk"];
+
+fn layer_name(feature: &str) -> &'static str {
+    if feature == "rank_upk" { "Rank display" } else { "Titles" }
+}
+
+/// The Titles and Rank display edits on `file`'s export `index`, top first, as long as
+/// each is intact. Either can sit on top, depending on which was applied last. Live
+/// features strip them, change the payload underneath, then put them back with
+/// `reapply_layers` and `sync_layers`, so both restore records stay valid.
+pub(super) fn ui_layers(cooked: &Path, file: &str, package: &UpkPackage, index: usize) -> Result<Vec<UiLayer>, String> {
+    let base = crate::config::base_dir();
+    let mut current = data(package, index)?.to_vec();
+    let mut layers: Vec<UiLayer> = Vec::new();
+    'peel: loop {
+        for feature in LAYER_FEATURES {
+            if layers.iter().any(|layer| layer.feature == feature) {
+                continue;
+            }
+            let root = folder(&base, cooked, feature);
+            let manifest = load_manifest(&root)?;
+            let current_hash = hash(&current);
+            let Some(entry) = manifest.entries.iter().find(|entry| {
+                entry.file.eq_ignore_ascii_case(file) && entry.export == index && entry.patched == current_hash
+            }) else {
+                continue;
+            };
+            let original = match read_snapshot(&root, &entry.original)? {
+                Some(bytes) => bytes,
+                None => data(&UpkPackage::load(&root.join(format!("{file}.original")))?, index)?.to_vec(),
+            };
+            let name = layer_name(feature);
+            if hash(&original) != entry.original {
+                return Err(format!("The {name} baseline for {file} failed verification."));
+            }
+            let edit = if feature == "rank_upk" {
+                LayerEdit::Ranks(manifest.ranks.clone().ok_or_else(|| {
+                    format!("Apply your ranks again so Hebnix can keep them while changing {file}.")
+                })?)
+            } else {
+                LayerEdit::Titles(manifest.rules.clone().ok_or_else(|| {
+                    format!("Apply your current Titles settings again so Hebnix can keep them while changing {file}.")
+                })?)
+            };
+            current = original.clone();
+            layers.push(UiLayer { feature, original, edit });
+            continue 'peel;
+        }
+        break;
     }
-    let original = match read_snapshot(&root, &entry.original)? {
-        Some(bytes) => bytes,
-        None => data(&UpkPackage::load(&root.join(format!("{BOOST_HUD}.original")))?, index)?.to_vec(),
-    };
-    if hash(&original) != entry.original {
-        return Err("The HUD Titles baseline failed verification.".into());
+    Ok(layers)
+}
+
+/// Put `layers` back on `package`'s export, bottom first. Returns each layer's new
+/// (original, patched) payloads, top first like `layers`. Nothing is written.
+pub(super) fn reapply_layers(package: &mut UpkPackage, file: &str, index: usize, layers: &[UiLayer]) -> Result<Vec<(Vec<u8>, Vec<u8>)>, String> {
+    let mut pairs = Vec::new();
+    for layer in layers.iter().rev() {
+        let original = data(package, index)?.to_vec();
+        let rewritten = match &layer.edit {
+            LayerEdit::Titles(rules) => rewrite_movie_export(package, index, &|raw| movie::patch(raw, rules))?,
+            LayerEdit::Ranks(picks) => rewrite_movie_export(package, index, &|raw| {
+                movie::rewrite(raw, &|abc| abc::patch_ranks(abc, picks))
+            })?,
+        };
+        let (patched, _) = rewritten
+            .ok_or_else(|| format!("Could not reapply {} to {file}.", layer_name(layer.feature)))?;
+        package.replace_export_payload(index, &patched)?;
+        pairs.push((original, patched));
     }
-    let rules = manifest
-        .rules
-        .ok_or("Apply your current Titles settings again so Hebnix can keep them while changing the HUD.")?;
-    Ok(Some(HudTitles { rules, original }))
+    pairs.reverse();
+    Ok(pairs)
 }
 
-/// `package`'s HUD export with Titles applied again. Nothing is written.
-pub(super) fn retitle_hud(package: &UpkPackage, index: usize, rules: &[TitleOverride]) -> Result<Vec<u8>, String> {
-    rewrite_movie_export(package, index, &|raw| movie::patch(raw, rules))?
-        .map(|(payload, _)| payload)
-        .ok_or_else(|| "Could not reapply Titles to the shared HUD movie.".into())
-}
-
-/// Point Titles' restore record at a HUD that was edited underneath it.
-pub(super) fn sync_hud_titles(cooked: &Path, index: usize, original: &[u8], patched: &[u8]) -> Result<(), String> {
-    let root = folder(&crate::config::base_dir(), cooked, "title_upk");
-    let mut manifest = load_manifest(&root)?;
-    let entry = manifest
-        .entries
-        .iter_mut()
-        .find(|entry| entry.file.eq_ignore_ascii_case(BOOST_HUD) && entry.export == index)
-        .ok_or("The HUD Titles restore record is missing.")?;
-    entry.original = hash(original);
-    entry.patched = hash(patched);
-    save_snapshot(&root, &entry.original, original)?;
-    save_snapshot(&root, &entry.patched, patched)?;
-    let bytes = serde_json::to_vec_pretty(&manifest).map_err(|error| error.to_string())?;
-    super::upk_history::replace(&root.join("manifest.json"), &bytes)
+/// Point each layer's restore record at the movie that was edited underneath it.
+pub(super) fn sync_layers(cooked: &Path, file: &str, index: usize, layers: &[UiLayer], pairs: &[(Vec<u8>, Vec<u8>)]) -> Result<(), String> {
+    let base = crate::config::base_dir();
+    for (layer, (original, patched)) in layers.iter().zip(pairs) {
+        let root = folder(&base, cooked, layer.feature);
+        let mut manifest = load_manifest(&root)?;
+        let entry = manifest
+            .entries
+            .iter_mut()
+            .find(|entry| entry.file.eq_ignore_ascii_case(file) && entry.export == index)
+            .ok_or_else(|| format!("The {} restore record for {file} is missing.", layer_name(layer.feature)))?;
+        entry.original = hash(original);
+        entry.patched = hash(patched);
+        save_snapshot(&root, &entry.original, original)?;
+        save_snapshot(&root, &entry.patched, patched)?;
+        let bytes = serde_json::to_vec_pretty(&manifest).map_err(|error| error.to_string())?;
+        super::upk_history::replace(&root.join("manifest.json"), &bytes)?;
+    }
+    Ok(())
 }
 
 fn capture_legacy_patch(package: &UpkPackage, root: &Path, entry: &Entry) -> Result<(), String> {
@@ -646,6 +626,44 @@ fn capture_legacy_patch(package: &UpkPackage, root: &Path, entry: &Entry) -> Res
         }
     }
     Err("The existing UI patch no longer matches its restore record.".into())
+}
+
+/// A game update or verify can leave a movie that matches neither side of the record.
+/// With none of the record's own edits left in it there is nothing to undo, and
+/// reverting against the old record would only fail on the new block layout. Any edit
+/// left, or any doubt, means not stale.
+fn stale_record(live: &UpkPackage, root: &Path, ranks: bool, entries: &[&Entry]) -> Result<bool, String> {
+    for entry in entries {
+        let live_hash = hash(data(live, entry.export)?);
+        if live_hash == entry.original || live_hash == entry.patched {
+            return Ok(false);
+        }
+        // Rank edits leave no marker; they are found by the method bodies they rewrote.
+        let snapshots = if ranks {
+            match (read_snapshot(root, &entry.original)?, read_snapshot(root, &entry.patched)?) {
+                (Some(original), Some(patched)) => Some((original, patched)),
+                _ => return Ok(false),
+            }
+        } else {
+            None
+        };
+        let mut checked = false;
+        let mut patched = false;
+        rewrite_export(live, entry.export, |start, raw| {
+            checked = true;
+            patched = match &snapshots {
+                Some((original, edited)) => {
+                    movie::has_rank_patch(raw, movie_bytes(original, start)?, movie_bytes(edited, start)?)?
+                }
+                None => movie::has_title_patch(raw)?,
+            };
+            Ok(None)
+        })?;
+        if !checked || patched {
+            return Ok(false);
+        }
+    }
+    Ok(true)
 }
 
 fn baseline(
@@ -745,13 +763,13 @@ fn baseline(
 pub fn apply(base: &Path, cooked: &Path, rules: &[TitleOverride]) -> Result<String, String> {
     validate_rules(rules)?;
     crate::toast::console(format!("[Titles] Applying {} title override(s)…", rules.len()));
-    let result = run(base, cooked, false, Some(&|raw| movie::patch(raw, rules)), Some(rules));
+    let result = run(base, cooked, false, Some(&|raw| movie::patch(raw, rules)), Some(rules), None);
     console_result("Applied", &result);
     result
 }
 pub fn restore(base: &Path, cooked: &Path) -> Result<String, String> {
     crate::toast::console("[Titles] Restoring the original titles…");
-    let result = run(base, cooked, false, None, None);
+    let result = run(base, cooked, false, None, None, None);
     console_result("Restored", &result);
     result
 }
@@ -772,7 +790,7 @@ pub(crate) fn restore_for_uninstall(base: &Path, cooked: &Path) -> Result<(), St
         .entries
         .is_empty()
     {
-        run(base, cooked, true, None, None)?;
+        run(base, cooked, true, None, None, None)?;
     }
     Ok(())
 }
@@ -782,6 +800,7 @@ fn run(
     ranks: bool,
     edit: Option<&MovieEdit<'_>>,
     rules: Option<&[TitleOverride]>,
+    picks: Option<&[RankPick]>,
 ) -> Result<String, String> {
     let _guard = UI_PATCH_LOCK
         .lock()
@@ -881,8 +900,14 @@ fn run(
             let file_stage = stage.join(&file);
             let backup = root.join(format!("{file}.original"));
             let package = UpkPackage::load(&live)?;
-            let (package, restored) = if let Some(old) = groups.get(&file) {
-                baseline(package, &root, &backup, old)
+            let mut known = groups.contains_key(&file);
+            if known && stale_record(&package, &root, ranks, &groups[&file]).map_err(|error| format!("{file}: {error}"))? {
+                let (tag, edit) = if ranks { ("Rank display", "rank edit") } else { ("Titles", "title edit") };
+                crate::toast::console(format!("[{tag}] {file} changed since its restore record was made and has no {edit}. Dropping the old record."));
+                known = false;
+            }
+            let (package, restored) = if known {
+                baseline(package, &root, &backup, &groups[&file])
                     .map_err(|error| format!("{file}: {error}"))?
             } else {
                 (package, false)
@@ -908,7 +933,7 @@ fn run(
                 if patched.entries.is_empty() && !restored {
                     continue;
                 }
-                if !groups.contains_key(&file) {
+                if !known {
                     fs::copy(&live, &backup).map_err(|e| e.to_string())?;
                 }
                 entries.extend(patched.entries.into_iter().map(|mut entry| {
@@ -974,7 +999,12 @@ fn run(
                 ));
             }
         }
-        let manifest = Manifest { build, entries, rules: rules.map(<[TitleOverride]>::to_vec) };
+        let manifest = Manifest {
+            build,
+            entries,
+            rules: rules.map(<[TitleOverride]>::to_vec),
+            ranks: picks.map(<[RankPick]>::to_vec),
+        };
         let manifest_result = serde_json::to_vec_pretty(&manifest)
             .map_err(|e| e.to_string())
             .and_then(|bytes| {

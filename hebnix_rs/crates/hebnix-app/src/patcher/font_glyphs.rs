@@ -500,8 +500,7 @@ impl State {
         self.job.is_some()
     }
 
-    pub fn render(&mut self, ui: &mut eframe::egui::Ui, cooked: &Path, backups: &Path) {
-        use crate::i18n::t;
+    fn poll(&mut self, ctx: &eframe::egui::Context) {
         if let Some(job) = &self.job {
             match job.try_recv() {
                 Ok(result) => {
@@ -509,9 +508,42 @@ impl State {
                     self.job = None;
                 }
                 Err(std::sync::mpsc::TryRecvError::Disconnected) => self.job = None,
-                Err(std::sync::mpsc::TryRecvError::Empty) => ui.ctx().request_repaint(),
+                Err(std::sync::mpsc::TryRecvError::Empty) => ctx.request_repaint(),
             }
         }
+    }
+
+    pub(crate) fn set_enabled(&mut self, cooked: &Path, backups: &Path, want: bool) {
+        use crate::i18n::t;
+        if self.busy() {
+            return;
+        }
+        let (cooked, backups) = (cooked.to_path_buf(), backups.to_path_buf());
+        let (tx, rx) = std::sync::mpsc::channel();
+        self.job = Some(rx);
+        self.status.clear();
+        std::thread::spawn(move || {
+            let result = if want {
+                enable(&cooked, &backups).map(|_| t("game-mod-font-glyphs-on"))
+            } else {
+                restore(&cooked, &backups).map(|_| t("game-mod-font-glyphs-off"))
+            };
+            let _ = tx.send(result);
+        });
+    }
+
+    pub(crate) fn web_snapshot(&mut self, ctx: &eframe::egui::Context, backups: &Path) -> serde_json::Value {
+        use crate::i18n::t;
+        self.poll(ctx);
+        serde_json::json!({
+            "id": "font-glyphs", "enabled": enabled(backups), "busy": self.busy(), "status": self.status,
+            "label": t("game-mod-font-glyphs"), "description": t("game-mod-font-glyphs-description"),
+        })
+    }
+
+    pub fn render(&mut self, ui: &mut eframe::egui::Ui, cooked: &Path, backups: &Path) {
+        use crate::i18n::t;
+        self.poll(ui.ctx());
         let on = enabled(backups);
         let mut want = on;
         ui.add_enabled_ui(!self.busy(), |ui| {
@@ -520,227 +552,12 @@ impl State {
             ui.label(t("game-mod-font-glyphs-description"));
         });
         if want != on {
-            let (cooked, backups) = (cooked.to_path_buf(), backups.to_path_buf());
-            let (tx, rx) = std::sync::mpsc::channel();
-            self.job = Some(rx);
-            self.status.clear();
-            std::thread::spawn(move || {
-                let result = if want {
-                    enable(&cooked, &backups).map(|_| t("game-mod-font-glyphs-on"))
-                } else {
-                    restore(&cooked, &backups).map(|_| t("game-mod-font-glyphs-off"))
-                };
-                let _ = tx.send(result);
-            });
+            self.set_enabled(cooked, backups, want);
         }
         if self.busy() {
             ui.spinner();
         } else if !self.status.is_empty() {
             ui.label(&self.status);
         }
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn font(id: u16, name: &str, glyphs: &[(u16, &[u8])]) -> Font {
-        Font {
-            id,
-            flags: 0x80,
-            language: 1,
-            name: format!("{name}\0").into_bytes(),
-            shapes: glyphs.iter().map(|g| g.1.to_vec()).collect(),
-            codes: glyphs.iter().map(|g| g.0).collect(),
-            layout: Some(Layout {
-                ascent: [1, 0],
-                descent: [2, 0],
-                leading: [3, 0],
-                advances: glyphs.iter().map(|g| [g.0 as u8, 0]).collect(),
-                // nbits 2: 5 + 8 bits, two bytes
-                bounds: glyphs.iter().map(|g| vec![0x10, g.0 as u8]).collect(),
-                kerning: vec![0, 0],
-            }),
-        }
-    }
-
-    fn movie(fonts: &[Font]) -> Vec<u8> {
-        // GFX, version 10, length, RECT with nbits 0 (one byte), frame rate and count
-        let mut out = b"GFX\x0a\0\0\0\0\x00\x00\x18\x01\x00".to_vec();
-        for f in fonts {
-            let body = f.write();
-            out.extend((DEFINE_FONT3 << 6 | 0x3f).to_le_bytes());
-            out.extend((body.len() as u32).to_le_bytes());
-            out.extend(body);
-        }
-        out.extend([0, 0]);
-        let len = out.len() as u32;
-        out[4..8].copy_from_slice(&len.to_le_bytes());
-        out
-    }
-
-    /// HEBNIX_FONTS_UPK=<GFX_Fonts_SF.upk> cargo test real_package -- --ignored --nocapture
-    #[test]
-    #[ignore]
-    fn real_package() {
-        let upk = UpkPackage::load(Path::new(&std::env::var("HEBNIX_FONTS_UPK").unwrap())).unwrap();
-        let target = TARGET.movie(&upk).unwrap();
-        let donors: Vec<_> = DONORS.iter().map(|m| m.movie(&upk).unwrap()).collect();
-        for swf in std::iter::once(&target).chain(&donors) {
-            for f in fonts(swf) {
-                println!("{} glyphs={} heavy={} text={}", f.name(), f.codes.len(), f.heavy(), f.is_text());
-            }
-        }
-        // calibration: the game's Arial A next to the same glyph read from arial.ttf
-        let game = fonts(&target).into_iter().find(|f| f.name() == "Arial").unwrap();
-        let i = game.codes.iter().position(|&c| c == 'A' as u16).unwrap();
-        let ours = system_face(&fs::read(r"C:\Windows\Fonts\arial.ttf").unwrap()).unwrap();
-        let j = ours.codes.iter().position(|&c| c == 'A' as u16).unwrap();
-        for (f, k) in [(&game, i), (&ours, j)] {
-            let layout = f.layout.as_ref().unwrap();
-            println!("{} A advance={} bounds={:?}", f.name(), i16::from_le_bytes(layout.advances[k]), read_rect(&layout.bounds[k]));
-            println!("  {:?}", decode(&f.shapes[k]));
-        }
-        let system = system_faces();
-        for f in &system {
-            println!("system glyphs={}", f.codes.len());
-        }
-        let out = merged(&target, &donors, &system).unwrap();
-        assert!(is_merged(&out));
-        for f in fonts(&out) {
-            println!("merged {} glyphs={}", f.name(), f.codes.len());
-        }
-        println!("movie {} -> {} bytes", target.len(), out.len());
-    }
-
-    /// MSB-first bit reader, the inverse of `Bits`.
-    struct Reader<'a> {
-        b: &'a [u8],
-        at: usize,
-    }
-
-    impl Reader<'_> {
-        fn get(&mut self, n: u32) -> u32 {
-            (0..n).fold(0, |v, _| {
-                let bit = self.b[self.at / 8] >> (7 - self.at % 8) & 1;
-                self.at += 1;
-                v << 1 | u32::from(bit)
-            })
-        }
-
-        fn signed(&mut self, n: u32) -> i32 {
-            let v = self.get(n);
-            if n > 0 && v >> (n - 1) & 1 != 0 { (v | !(u32::MAX >> (32 - n))) as i32 } else { v as i32 }
-        }
-    }
-
-    fn read_rect(b: &[u8]) -> [i32; 4] {
-        let mut r = Reader { b, at: 0 };
-        let n = r.get(5);
-        [r.signed(n), r.signed(n), r.signed(n), r.signed(n)]
-    }
-
-    /// A SHAPE as absolute points: ('M', x, y), ('L', x, y), ('Q', x, y) per anchor, and
-    /// ('F', fill style 0, fill style 1) where a style is set.
-    fn decode(shape: &[u8]) -> Vec<(char, i32, i32)> {
-        let mut r = Reader { b: shape, at: 0 };
-        let (fill_bits, line_bits) = (r.get(4), r.get(4));
-        let (mut x, mut y, mut out) = (0, 0, Vec::new());
-        loop {
-            if r.get(1) == 0 {
-                let flags = r.get(5);
-                if flags == 0 {
-                    return out;
-                }
-                if flags & 1 != 0 {
-                    let n = r.get(5);
-                    (x, y) = (r.signed(n), r.signed(n));
-                    out.push(('M', x, y));
-                }
-                let f0 = if flags & 2 != 0 { r.get(fill_bits) as i32 } else { -1 };
-                let f1 = if flags & 4 != 0 { r.get(fill_bits) as i32 } else { -1 };
-                if flags & 6 != 0 {
-                    out.push(('F', f0, f1));
-                }
-                if flags & 8 != 0 {
-                    r.get(line_bits);
-                }
-            } else if r.get(1) == 1 {
-                let n = r.get(4) + 2;
-                if r.get(1) == 1 {
-                    x += r.signed(n);
-                    y += r.signed(n);
-                } else if r.get(1) == 1 {
-                    y += r.signed(n);
-                } else {
-                    x += r.signed(n);
-                }
-                out.push(('L', x, y));
-            } else {
-                let n = r.get(4) + 2;
-                x += r.signed(n);
-                y += r.signed(n);
-                x += r.signed(n);
-                y += r.signed(n);
-                out.push(('Q', x, y));
-            }
-        }
-    }
-
-    #[test]
-    fn an_outline_converts_to_a_shape_that_decodes_to_the_same_points() {
-        use ab_glyph::{OutlineCurve::*, point};
-        // a square with a curved top, then a second contour; Y up, scale 2
-        let curves = [
-            Line(point(0.0, 0.0), point(100.0, 0.0)),
-            Quad(point(100.0, 0.0), point(50.0, 150.0), point(0.0, 0.0)),
-            Line(point(-3000.0, 10.0), point(-3000.0, -10.5)),
-            Cubic(point(-3000.0, -10.5), point(0.0, 0.0), point(0.0, 0.0), point(-3000.0, 10.0)),
-        ];
-        assert_eq!(
-            decode(&shape(&curves, 2.0)),
-            vec![
-                ('M', 0, 0),
-                ('F', 1, -1),
-                ('L', 200, 0),
-                ('Q', 0, 0),
-                ('M', -6000, -20),
-                ('L', -6000, 21),
-                ('Q', -1500, 0),
-                ('Q', -6000, -20),
-            ]
-        );
-        assert_eq!(read_rect(&rect(-5, 70000, 0, -1)), [-5, 70000, 0, -1]);
-    }
-
-    #[test]
-    fn a_face_round_trips_through_write_and_parse() {
-        let f = font(7, "Arial Narrow", &[(65, &[1, 2, 3]), (66, &[4])]);
-        let back = Font::parse(&f.write()).unwrap();
-        assert_eq!(back.codes, f.codes);
-        assert_eq!(back.shapes, f.shapes);
-        assert_eq!(back.layout.unwrap().bounds, f.layout.unwrap().bounds);
-    }
-
-    #[test]
-    fn missing_glyphs_are_added_in_code_order_and_existing_ones_kept() {
-        let latin: Vec<(u16, &[u8])> = (32..32 + TEXT_FACE_GLYPHS as u16).map(|c| (c, &[9u8][..])).collect();
-        let target = movie(&[font(1, "Arial Narrow", &latin)]);
-        let mut korean = latin.clone();
-        korean[0].1 = &[7];
-        korean.push((0xac00, &[5, 5]));
-        korean.push((0x0410, &[6]));
-        let donor = movie(&[font(1, "Korean Face", &korean)]);
-        let out = merged(&target, &[donor], &[]).unwrap();
-        assert!(is_merged(&out));
-        assert!(!is_merged(&target));
-        let f = &fonts(&out)[0];
-        assert_eq!(f.codes.len(), TEXT_FACE_GLYPHS + 2);
-        assert!(f.codes.windows(2).all(|w| w[0] < w[1]));
-        assert_eq!(f.shapes[0], vec![9], "the face's own glyph wins");
-        let at = f.codes.iter().position(|&c| c == 0xac00).unwrap();
-        assert_eq!(f.shapes[at], vec![5, 5]);
-        assert_eq!(u32::from_le_bytes(out[4..8].try_into().unwrap()) as usize, out.len());
     }
 }

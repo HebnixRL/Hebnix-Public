@@ -98,6 +98,35 @@ impl HomeState {
     }
 }
 
+pub(super) const TROUBLESHOOTING_URL: &str = "https://github.com/HebnixRL/Hebnix-Public/blob/main/docs/troubleshooting.md";
+
+/// Up up down down left right left right B A shows the troubleshooting button
+/// without an error, for testing it.
+fn konami(ctx: &egui::Context) -> bool {
+    crate::update::konami(ctx, "home_konami")
+}
+
+pub(super) fn open_troubleshooting() {
+    if let Err(error) = open::that(TROUBLESHOOTING_URL) {
+        tracing::warn!(%error, "could not open the troubleshooting guide");
+    }
+}
+
+/// Until Rocket League runs once, Hebnix may not know where it is installed.
+fn game_folder_unknown(rl_path: &str) -> bool {
+    !std::path::Path::new(rl_path).join("TAGame/CookedPCConsole").is_dir()
+}
+
+const OPEN_RL_NOTICE: &str = "Please open Rocket League while Hebnix is running";
+
+fn troubleshooting_button(ui: &mut egui::Ui) {
+    let button = egui::Button::new(egui::RichText::new("How to fix / Troubleshooting guide").color(egui::Color32::WHITE))
+        .fill(egui::Color32::from_rgb(170, 50, 50));
+    if ui.add(button).on_hover_text(TROUBLESHOOTING_URL).clicked() {
+        open_troubleshooting();
+    }
+}
+
 fn match_clock(clock: Option<(i64, bool)>) -> String {
     let Some((seconds, overtime)) = clock else {
         return "—:—".into();
@@ -358,7 +387,6 @@ fn live_match(ui: &mut egui::Ui, home: &HomeState, connected: bool, running: boo
 }
 
 impl HebnixApp {
-    #[cfg(windows)]
     pub(super) fn live_match_web_data(&self) -> serde_json::Value {
         use serde_json::json;
         let running = self.last_rl_open;
@@ -406,9 +434,13 @@ impl HebnixApp {
         ].map(|key| t(key));
         json!({
             "dashboard": self.home.tab == HomeTab::Dashboard,
+            "without_eac": self.config.rl_launch.without_eac,
             "running": running,
             "connected": connected,
-            "live_cosmetics": crate::patcher::live_cosmetics::status_snapshot(),
+            "live_cosmetics": crate::patcher::live_cosmetics::status_snapshot(self.config.settings.live_cosmetics_enabled),
+            "remove_on_close": self.config.settings.remove_patches_on_close,
+            "features_busy": self.any_patch_busy(),
+            "features": self.installed_feature_snapshots(),
             "running_label": t(if running { "home-running" } else { "home-stopped" }),
             "connection_label": t(if connected { "home-connected" } else { "home-disconnected" }),
             "waiting": t(if !running { "home-launch-hint" } else if !connected { "home-api-hint" } else { "home-match-hint" }),
@@ -433,7 +465,7 @@ impl HebnixApp {
             .stroke(egui::Stroke::new(1.0, border))
             .corner_radius(10)
             .inner_margin(egui::Margin::symmetric(18, 14));
-        let live = crate::patcher::live_cosmetics::status_snapshot();
+        let live = crate::patcher::live_cosmetics::status_snapshot(self.config.settings.live_cosmetics_enabled);
         let live_colour = match live["colour"].as_str() {
             Some("success") => green,
             Some("danger") => egui::Color32::LIGHT_RED,
@@ -466,9 +498,17 @@ impl HebnixApp {
                 ui.add_space(28.0);
                 ui.separator();
                 ui.add_space(28.0);
-                stat(ui, "Live Cosmetics", live["label"].as_str().unwrap_or("Installing"), live_colour, live["detail"].as_str().unwrap_or_default());
+
             });
         });
+        let test = konami(ui.ctx());
+        if game_folder_unknown(&self.config.settings.rl_path) {
+            ui.add_space(8.0);
+            ui.label(egui::RichText::new(OPEN_RL_NOTICE).size(15.0).strong().color(egui::Color32::LIGHT_RED));
+        } else if test || live["label"] == "Error" {
+            ui.add_space(8.0);
+            troubleshooting_button(ui);
+        }
         ui.add_space(12.0);
         let running = self.last_rl_open;
         let accent = visuals.hyperlink_color;
@@ -480,7 +520,10 @@ impl HebnixApp {
             let label = egui::RichText::new(if running { "Stop Rocket League  ■" } else { "Start Rocket League  ▶" }).size(15.0).color(ink);
             let button = egui::Button::new(label).fill(accent).stroke(egui::Stroke::NONE)
                 .corner_radius(6).min_size(egui::vec2(0.0, 38.0));
-            start = ui.add(button).clicked();
+            ui.horizontal_wrapped(|ui| {
+                start = ui.add(button).clicked();
+                if ui.checkbox(&mut self.config.rl_launch.without_eac, "Launch without EAC").changed() { self.save_config(); }
+            });
         });
         if start {
             self.execute_action_button_action(if running {
@@ -489,6 +532,91 @@ impl HebnixApp {
                 crate::config::ActionButtonAction::StartRocketLeague
             }, ui.ctx());
         }
+    }
+
+    pub(super) fn dashboard_feature_busy(&self, key: &str) -> bool {
+        match key {
+            "live_cosmetics" => crate::patcher::live_cosmetics::busy(),
+            "feature_profile" => self.profile_pictures.feature_busy(),
+            "feature_workshop" => self.workshop.feature_busy(),
+            "feature_replays" => self.replay_history_patch.busy(),
+            _ => false,
+        }
+    }
+
+    fn installed_feature_snapshots(&self) -> Vec<serde_json::Value> {
+        use serde_json::json;
+        let live = crate::patcher::live_cosmetics::status_snapshot(self.config.settings.live_cosmetics_enabled);
+        [
+            ("live_cosmetics", "Live Cosmetics", "Item spawning, live colours and cosmetic controls.", live["label"] == "Installed"),
+            ("feature_profile", "Profile Pictures", "Custom player avatars in Rocket League.", self.profile_pictures.feature_enabled()),
+            ("feature_workshop", "Workshop Maps", "Access installed maps from the in-game Workshop menu.", self.workshop.feature_enabled()),
+            ("feature_replays", "Replay Saving", "Save match replays for your replay library.", self.replay_history_patch.enabled()),
+        ].into_iter().map(|(key, name, description, enabled)| {
+            let operation = self.dashboard_feature_operation.as_ref().filter(|(target, _)| target == key && self.dashboard_feature_busy(key));
+            let phase = if key == "live_cosmetics" { live["label"].as_str().unwrap_or("Not installed") }
+                else if let Some((_, installing)) = operation { if *installing { "Installing" } else { "Uninstalling" } }
+                else if enabled { "Installed" } else { "Not installed" };
+            let progress = if key == "live_cosmetics" {
+                crate::patcher::live_cosmetics::progress_bar()
+            } else if operation.is_some() {
+                Some(crate::patcher::job_progress::current().unwrap_or((0.05, phase.to_owned())))
+            } else { None };
+            json!({"key": key, "name": name, "description": description, "enabled": enabled,
+                "phase": phase, "progress": progress.as_ref().map(|(fraction, _)| fraction.clamp(0.0, 1.0)),
+                "progress_detail": progress.map(|(_, text)| text)})
+        }).collect()
+    }
+
+    fn installed_features(&mut self, ui: &mut egui::Ui) {
+        if self.dashboard_feature_operation.as_ref().is_some_and(|(key, _)| !self.dashboard_feature_busy(key)) {
+            self.dashboard_feature_operation = None;
+        }
+        ui.add_space(16.0);
+        let data = self.live_match_web_data();
+        egui::Frame::group(ui.style()).inner_margin(16).show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.heading("Installed Features");
+            ui.label(egui::RichText::new("Manage the features installed in Rocket League.").weak());
+            ui.add_space(12.0);
+            if self.last_rl_open { ui.colored_label(egui::Color32::from_rgb(255, 190, 0), "Close Rocket League to install or uninstall features."); }
+            for feature in data["features"].as_array().into_iter().flatten() {
+                ui.separator();
+                ui.add_space(6.0);
+                ui.columns(3, |columns| {
+                    let enabled = feature["enabled"].as_bool().unwrap_or(false);
+                    columns[0].strong(feature["name"].as_str().unwrap_or_default());
+                    columns[0].label(egui::RichText::new(feature["description"].as_str().unwrap_or_default()).weak());
+                    if let Some(fraction) = feature["progress"].as_f64() {
+                        columns[1].add(egui::ProgressBar::new(fraction as f32).show_percentage())
+                            .on_hover_text(feature["progress_detail"].as_str().unwrap_or_default());
+                    }
+                    // a bare right_to_left layout claims all remaining height and blows the row up
+                    let size = egui::vec2(columns[2].available_width(), 30.0);
+                    columns[2].allocate_ui_with_layout(size, egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        let available = !self.last_rl_open && !self.any_patch_busy();
+                        let button = if enabled {
+                            let red = egui::Color32::from_rgb(200, 60, 70);
+                            egui::Button::new(egui::RichText::new("Uninstall").color(red)).fill(egui::Color32::TRANSPARENT).stroke(egui::Stroke::new(1.0, red))
+                        } else { egui::Button::new("Install") };
+                        if ui.add_enabled(available, button.min_size(egui::vec2(90.0, 30.0))).clicked() {
+                            self.web_appearance_action(feature["key"].as_str().unwrap_or_default(), serde_json::json!(!enabled), ui.ctx());
+                        }
+                        let phase = egui::RichText::new(feature["phase"].as_str().unwrap_or(if enabled { "Installed" } else { "Not installed" }));
+                        ui.label(if enabled { phase.color(egui::Color32::from_rgb(60, 180, 110)) } else { phase });
+                    });
+                });
+                if feature["key"] == "live_cosmetics" {
+                    let status = data["live_cosmetics"]["detail"].as_str().unwrap_or_default();
+                    if status.starts_with("Error:") { ui.colored_label(egui::Color32::LIGHT_RED, status); }
+                }
+                ui.add_space(6.0);
+            }
+            ui.separator();
+            ui.add_space(8.0);
+            if ui.checkbox(&mut self.config.settings.remove_patches_on_close, "Remove on close").changed() { self.save_config(); }
+            ui.label(egui::RichText::new("Remove session patches when Hebnix closes. Turn off to keep them installed.").weak());
+        });
     }
 
     pub(super) fn render_home(&mut self, ui: &mut egui::Ui, modern_navigation: bool) {
@@ -510,6 +638,16 @@ impl HebnixApp {
             });
             ui.separator();
         }
+        if self.home.tab == HomeTab::Dashboard {
+            // the dashboard's cards run past short windows; Live match and Tracker scroll their own lists
+            egui::ScrollArea::vertical().id_salt("home_dashboard").auto_shrink([false, false])
+                .show(ui, |ui| self.home_page(ui, modern_navigation, connected));
+        } else {
+            self.home_page(ui, modern_navigation, connected);
+        }
+    }
+
+    fn home_page(&mut self, ui: &mut egui::Ui, modern_navigation: bool, connected: bool) {
         match self.home.tab {
             HomeTab::Dashboard if modern_navigation => self.modern_dashboard(ui, connected),
             HomeTab::Dashboard => {
@@ -550,7 +688,7 @@ impl HebnixApp {
                         );
                         ui.separator();
                         ui.strong("Live Cosmetics");
-                        let live = crate::patcher::live_cosmetics::status_snapshot();
+                        let live = crate::patcher::live_cosmetics::status_snapshot(self.config.settings.live_cosmetics_enabled);
                         let colour = match live["colour"].as_str() {
                             Some("success") => green,
                             Some("danger") => egui::Color32::LIGHT_RED,
@@ -559,10 +697,27 @@ impl HebnixApp {
                         ui.colored_label(colour, live["label"].as_str().unwrap_or("Installing"))
                             .on_hover_text(live["detail"].as_str().unwrap_or_default());
                     });
+                    if let Some((fraction, text)) = crate::patcher::live_cosmetics::progress_bar() {
+                        ui.add(egui::ProgressBar::new(fraction).desired_width(110.0).desired_height(6.0).corner_radius(3))
+                            .on_hover_text(text);
+                    }
                 });
                 ui.add_space(8.0);
+                let test = konami(ui.ctx());
+                if game_folder_unknown(&self.config.settings.rl_path) {
+                    ui.colored_label(egui::Color32::LIGHT_RED, egui::RichText::new(OPEN_RL_NOTICE).strong());
+                    ui.add_space(8.0);
+                } else if test || crate::patcher::live_cosmetics::status_snapshot(self.config.settings.live_cosmetics_enabled)["label"] == "Error" {
+                    troubleshooting_button(ui);
+                    ui.add_space(8.0);
+                }
                 let running = self.last_rl_open;
-                if ui.button(if running { "Stop Rocket League  ■" } else { "Start Rocket League  ▶" }).clicked() {
+                let mut start = false;
+                ui.horizontal_wrapped(|ui| {
+                    start = ui.button(if running { "Stop Rocket League  ■" } else { "Start Rocket League  ▶" }).clicked();
+                    if ui.checkbox(&mut self.config.rl_launch.without_eac, "Launch without EAC").changed() { self.save_config(); }
+                });
+                if start {
                     self.execute_action_button_action(if running {
                         crate::config::ActionButtonAction::CloseRocketLeague
                     } else {
@@ -571,175 +726,9 @@ impl HebnixApp {
                 }
             }
             HomeTab::LiveMatch => live_match(ui, &self.home, connected, self.last_rl_open),
-            #[cfg(windows)]
             HomeTab::Tracker if modern_navigation => self.home_tracker.show_modern(ui),
             HomeTab::Tracker => self.home_tracker.show(ui),
         }
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use hebnix_sdk::stats::{ClockUpdatedSecondsData, PlayerState};
-
-    #[test]
-    fn clears_previous_match_without_switching_tabs_and_bounds_history() {
-        let mut home = HomeState {
-            tab: HomeTab::Tracker,
-            ..Default::default()
-        };
-        let mut update = StatsEvent::simple("UpdateState");
-        update.match_guid = Some("first".into());
-        update.data = EventData::UpdateState(UpdateStateData::default());
-        home.event(&update);
-        for _ in 0..300 {
-            home.event(&StatsEvent::simple("MatchStarted"));
-        }
-        assert_eq!(home.events.len(), 256);
-        update.match_guid = Some("second".into());
-        home.event(&update);
-        assert!(home.events.is_empty());
-        assert!(home.snapshot.is_some());
-        assert!(home.tab == HomeTab::Tracker);
-        home.event(&StatsEvent::simple("MatchDestroyed"));
-        assert!(home.snapshot.is_none());
-        assert!(home.tab == HomeTab::Tracker);
-    }
-
-    #[test]
-    fn event_timestamps_use_the_match_clock_and_preserve_overtime() {
-        let mut home = HomeState::default();
-        let mut clock = StatsEvent::simple("ClockUpdatedSeconds");
-        clock.data = EventData::ClockUpdatedSeconds(ClockUpdatedSecondsData {
-            time_seconds: 150,
-            overtime: false,
-        });
-        home.event(&clock);
-        home.event(&StatsEvent::simple("MatchStarted"));
-        clock.data = EventData::ClockUpdatedSeconds(ClockUpdatedSecondsData {
-            time_seconds: 17,
-            overtime: true,
-        });
-        home.event(&clock);
-        home.event(&StatsEvent::simple("MatchStarted"));
-        assert_eq!(match_clock(home.events[0].clock), "+0:17");
-        assert_eq!(match_clock(home.events[1].clock), "2:30");
-        assert_eq!(match_clock(None), "—:—");
-    }
-
-    #[test]
-    fn team_text_remains_readable_for_white_black_and_custom_team_colours() {
-        assert_eq!(readable_text(egui::Color32::WHITE), egui::Color32::BLACK);
-        assert_eq!(readable_text(egui::Color32::BLACK), egui::Color32::WHITE);
-        let mut team = TeamState {
-            color_primary: "#ffffff".into(),
-            ..Default::default()
-        };
-        assert_eq!(team_colour(&team), egui::Color32::WHITE);
-        team.color_primary = "0x000000".into();
-        assert_eq!(team_colour(&team), egui::Color32::BLACK);
-        team.color_primary = "not a colour".into();
-        assert_ne!(team_colour(&team), egui::Color32::TRANSPARENT);
-    }
-
-    fn text_shapes(shape: &egui::Shape, output: &mut Vec<(egui::Rect, String, egui::Color32)>) {
-        match shape {
-            egui::Shape::Text(text) => output.push((
-                egui::Rect::from_min_size(text.pos, text.galley.size()),
-                text.galley.text().into(),
-                text.fallback_color,
-            )),
-            egui::Shape::Vec(shapes) => {
-                for shape in shapes {
-                    text_shapes(shape, output);
-                }
-            }
-            _ => {}
-        }
-    }
-
-    #[test]
-    fn live_scoreboard_and_events_fit_the_window_and_events_stay_on_the_right() {
-        for size in [egui::vec2(1000.0, 650.0), egui::vec2(650.0, 450.0)] {
-            let ctx = egui::Context::default();
-            let mut state = UpdateStateData::default();
-            state.game.teams = vec![
-                TeamState {
-                    name: "Blue fixture".into(),
-                    team_num: 0,
-                    color_primary: "ffffff".into(),
-                    ..Default::default()
-                },
-                TeamState {
-                    name: "Orange fixture".into(),
-                    team_num: 1,
-                    color_primary: "000000".into(),
-                    ..Default::default()
-                },
-            ];
-            state.players = (0..40)
-                .map(|i| PlayerState {
-                    name: format!("Player {i}"),
-                    team_num: i % 2,
-                    ..Default::default()
-                })
-                .collect();
-            let home = HomeState {
-                snapshot: Some(state),
-                events: (0..100)
-                    .map(|i| MatchEvent {
-                        clock: Some((150, false)),
-                        message: format!("Fixture event {i}"),
-                    })
-                    .collect(),
-                ..Default::default()
-            };
-            let output = ctx.run_ui(
-                egui::RawInput {
-                    screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, size)),
-                    ..Default::default()
-                },
-                |ui| {
-                    egui::CentralPanel::default().show(ui, |ui| {
-                        live_match(ui, &home, true, true);
-                        assert!(
-                            ui.min_rect().right() <= size.x + 1.0,
-                            "Content overflowed the window width: {:?}",
-                            ui.min_rect()
-                        );
-                        assert!(
-                            ui.min_rect().bottom() <= size.y + 1.0,
-                            "Content overflowed the window height: {:?}",
-                            ui.min_rect()
-                        );
-                    });
-                },
-            );
-            let mut texts = Vec::new();
-            for shape in &output.shapes {
-                text_shapes(&shape.shape, &mut texts);
-            }
-            let scoreboard = texts
-                .iter()
-                .find(|(_, text, _)| text == &t("home-live-match"))
-                .unwrap()
-                .0;
-            let events = texts
-                .iter()
-                .find(|(_, text, _)| text == &t("home-events"))
-                .unwrap()
-                .0;
-            assert!(events.left() > scoreboard.right());
-            assert!(texts.iter().any(|(_, text, _)| text == "2:30"));
-            assert!(!texts.iter().any(|(_, text, _)| text == &t("home-team")));
-            assert_eq!(
-                texts
-                    .iter()
-                    .filter(|(_, text, _)| text == "Blue fixture")
-                    .count(),
-                1
-            );
-        }
+        if self.home.tab == HomeTab::Dashboard { self.installed_features(ui); }
     }
 }

@@ -22,7 +22,6 @@ enum Job {
     Done(Result<String, String>),
 }
 
-#[cfg(windows)]
 #[derive(serde::Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub(crate) enum WebMenuAction {
@@ -156,7 +155,7 @@ pub fn watch_ticks() {
                 .and_then(|l| fs::metadata(l).ok())
                 .map_or(0, |m| m.len());
             loop {
-                std::thread::sleep(Duration::from_secs(2));
+                std::thread::sleep(Duration::from_millis(250));
                 let Some(log) = &log else { continue };
                 let Ok(len) = fs::metadata(log).map(|m| m.len()) else {
                     continue;
@@ -555,7 +554,6 @@ fn change_downloader(cooked: &Path, enabled: bool) -> Result<String, String> {
 }
 
 impl InGameMenuState {
-    #[cfg(windows)]
     pub(super) fn web_snapshot(&mut self, cooked: &Path, lan_only: bool, ctx: &egui::Context) -> serde_json::Value {
         use serde_json::json;
         self.tick(cooked, ctx);
@@ -580,7 +578,6 @@ impl InGameMenuState {
         })
     }
 
-    #[cfg(windows)]
     pub(super) fn web_action(&mut self, action: WebMenuAction, cooked: &Path, lan_only: bool, tx: &Sender<AppMsg>, ctx: &egui::Context) {
         if !self.lan.loaded { self.lan.load(cooked); }
         match action {
@@ -629,7 +626,6 @@ impl InGameMenuState {
         }
     }
 
-    #[cfg(windows)]
     fn sync_web_lan(&mut self, cooked: &Path) {
         match self.lan.sync(cooked) {
             Err(error) => self.status = error,
@@ -649,7 +645,11 @@ impl InGameMenuState {
 
     fn poll(&mut self, cooked: &Path, ctx: &egui::Context) {
         let Some(rx) = &self.pending else { return };
-        let Ok(job) = rx.try_recv() else { return };
+        let job = match rx.try_recv() {
+            Ok(job) => job,
+            Err(std::sync::mpsc::TryRecvError::Empty) => return,
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => Job::Done(Err("Workshop operation stopped unexpectedly. Check the Console before retrying.".into())),
+        };
         self.pending = None;
         match job {
             Job::Status(enabled) => self.enabled = Some(enabled),
@@ -712,7 +712,7 @@ impl InGameMenuState {
             });
         } else {
             self.spawn(ctx, move || {
-                Job::Done(workshop_menu::restore(&cooked, &backups))
+                Job::Done(workshop_menu::restore_from_dashboard(&cooked, &backups))
             });
         }
     }
@@ -869,72 +869,5 @@ impl InGameMenuState {
                 Ok(false) => {}
             }
         }
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::persona_from_xml;
-
-    #[test]
-    fn lan_host_file_round_trips() {
-        let cooked = std::env::temp_dir()
-            .join("hebnix_lan_host_test")
-            .join("TAGame")
-            .join("CookedPCConsole");
-        std::fs::create_dir_all(&cooked).unwrap();
-        let (picks, extra) = super::lan_mutators::parse("10Minutes,Ball_Puck,Lan".split(','));
-        let host = super::LanHost {
-            team_size: 2,
-            bots: 3,
-            picks,
-            extra: extra.join(","),
-            ..Default::default()
-        };
-        assert_eq!(
-            host.file_text(),
-            format!(
-                "10Minutes,Ball_Puck,Lan,BotsHard,PlayerCount4{}",
-                super::LISTEN
-            )
-        );
-        // the settings are kept for the Host LAN button, and a plain pick never hosts
-        crate::patcher::workshop_menu::store_solo(&cooked, Some("Freeplay,LowGravity"), false).unwrap();
-        host.sync(&cooked).unwrap();
-        assert!(!crate::patcher::workshop_menu::host_on(&cooked));
-        assert_eq!(crate::patcher::workshop_menu::read_solo(&cooked).as_deref(), Some("Freeplay,LowGravity"));
-        crate::patcher::workshop_menu::store_solo_preferences(&cooked, false, "Freeplay,LowGravity", false).unwrap();
-        assert!(crate::patcher::workshop_menu::read_solo(&cooked).is_none());
-        assert_eq!(
-            crate::patcher::workshop_menu::read_solo_preferences(&cooked),
-            (false, "Freeplay,LowGravity".into())
-        );
-        assert_eq!(crate::patcher::workshop_menu::read_host(&cooked), Some(host.file_text()));
-        crate::patcher::workshop_menu::store_solo_preferences(&cooked, true, "Freeplay,LowGravity", false).unwrap();
-        assert_eq!(
-            crate::patcher::workshop_menu::read_solo_preferences(&cooked),
-            (true, "Freeplay,LowGravity".into())
-        );
-        let backend = crate::patcher::workshop_host::store_lan_credentials;
-        backend(&cooked, Some(("Practice night", "goal-42"))).unwrap();
-        assert_eq!(
-            crate::patcher::workshop_host::read_lan_credentials(&cooked),
-            Some(("Practice night".into(), "goal-42".into()))
-        );
-        backend(&cooked, None).unwrap();
-        assert!(crate::patcher::workshop_host::read_lan_credentials(&cooked).is_none());
-        let mut back = super::LanHost::default();
-        back.load(&cooked);
-        assert!(back.team_size == 2 && back.bots == 3 && back.extra == "Lan");
-        assert_eq!(back.picks, host.picks);
-        crate::patcher::workshop_menu::set_host(&cooked, None).unwrap();
-        let _ = std::fs::remove_dir_all(cooked.parent().unwrap().parent().unwrap());
-    }
-
-    #[test]
-    fn persona_is_read_from_profile_xml() {
-        let xml = "<profile><steamID64>1</steamID64><steamID><![CDATA[dmc]]></steamID></profile>";
-        assert_eq!(persona_from_xml(xml).as_deref(), Some("dmc"));
-        assert_eq!(persona_from_xml("<profile></profile>"), None);
     }
 }

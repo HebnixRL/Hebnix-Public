@@ -22,7 +22,7 @@ use crate::plugins::PluginManager;
 use crate::tray::Tray;
 use crate::{dpi_fix, statsapi_ini, theme, winutil};
 
-pub const APP_VERSION: &str = "2.4.0";
+pub const APP_VERSION: &str = "2.4.3";
 pub const DEFAULT_WIDTH: f32 = 760.0;
 pub const DEFAULT_HEIGHT: f32 = 520.0;
 pub const MIN_WIDTH: f32 = 520.0;
@@ -210,6 +210,7 @@ impl LiteApp {
 
         let (tx, rx) = crossbeam_channel::unbounded();
         let (control_tx, control_rx) = crossbeam_channel::unbounded();
+        crate::screen::init(tx.clone());
         crate::notifications::check_on_start(
             config.notification_id,
             tx.clone(),
@@ -1431,6 +1432,11 @@ impl LiteApp {
         let Some(info) = self.update_info.clone() else {
             return;
         };
+        // Konami code skips the update lock, like skip_update_lock in portable.txt.
+        if crate::update::konami(ctx, "skip_update_lock_konami") {
+            self.update_info = None;
+            return;
+        }
         egui::Window::new(t("update-required-title"))
             .id(egui::Id::new("lite_update_required_window"))
             .collapsible(false)

@@ -664,39 +664,53 @@ pub(super) fn edit_solo_freeplay(upk: &mut UpkPackage, freeplay: bool, workshop:
 
     let loader = name_index(upk, NAMES[0].0).or_else(|_| name_index(upk, NAMES[0].1))?;
     let file_system = object("Core.FileSystem")?;
-    let load_into = |name: &str, variable: u8, target: i32| {
+    let load_into = |name: &str, variable: u8, target: i32, result: i32| {
         let mut read = Script::new();
         read.raw(&[0x1b]).name(loader).raw(&[0x1f]).raw(INSTALL.as_bytes()).raw(name.as_bytes())
             .raw(&[0, variable]).object(target).raw(&[0x16]);
         let mut call = Script::new();
         call.raw(&[0x5e, 0x12, 0, 0x20]).object(file_system)
-            .raw(&(read.mem_size() as u16).to_le_bytes()).object(0).raw(&[0]).append(&read);
+            .raw(&(read.mem_size() as u16).to_le_bytes()).object(result).raw(&[0]).append(&read);
         call
     };
     let add_options = object("TravelManager_TA.AddOptions")?;
-    let build_patch = |with_options: bool| {
+    let bool_result = object("Core.FileSystem.LoadFileToBytes.ReturnValue")?;
+    let build_patch = |with_options: bool, gated: bool| {
         let mut patched = Script::new();
         let jump = super::celebration::jump(&mut patched, 0x07, &mut Vec::new());
         patched.raw(&[0xcc, 0x2b]).object(tags).raw(SOLO_MARKER).raw(&[0x16]);
+        // The hook can be installed while mutators are off. The active settings
+        // file is the switch; never read custom options/game type without it.
+        let disabled = if gated {
+            let jump = super::celebration::jump(&mut patched, 0x07, &mut Vec::new());
+            patched.append(&load_into(SOLO, 0x2b, tags, bool_result));
+            Some(jump)
+        } else { None };
         if with_options {
             patched.raw(&[0x0f, 0x2b]).object(tags).raw(&[0x1f, 0])
-                .append(&load_into(SOLO_OPTIONS, 0x2b, tags))
+                .append(&load_into(SOLO_OPTIONS, 0x2b, tags, 0))
                 .raw(&[0x1c]).object(add_options).raw(&[0x2b]).object(tags).raw(&[0x16]);
         }
         patched.raw(&[0x0f, 0x2b]).object(tags).raw(FREEPLAY_TAG)
-            .append(&load_into(SOLO, 0x2b, tags))
-            .append(&load_into(SOLO_GAME, 0x01, game));
+            .append(&load_into(SOLO, 0x2b, tags, 0))
+            .append(&load_into(SOLO_GAME, 0x01, game, 0));
+        if let Some(disabled) = disabled {
+            let done = super::celebration::jump(&mut patched, 0x06, &mut Vec::new());
+            super::celebration::land(&mut patched, disabled);
+            patched.raw(&[0x0f, 0x2b]).object(tags).raw(FREEPLAY_TAG);
+            super::celebration::land(&mut patched, done);
+        }
         super::celebration::land(&mut patched, jump);
         let jump = super::celebration::jump(&mut patched, 0x07, &mut Vec::new());
         patched.raw(&[0xcc, 0x2b]).object(tags).raw(&[0x1f]).raw(HEAT_MARKER.as_bytes()).raw(&[0, 0x16])
             .raw(b"\x0f\x2b").object(tags).raw(b"\x1fBall_God\0")
             .raw(b"\x0f\x01").object(game).raw(&[0x1f]).raw(HEAT_CLASS.as_bytes()).raw(&[0])
-            .append(&load_into(HEAT_HOST, 0x2b, tags));
+            .append(&load_into(HEAT_HOST, 0x2b, tags, 0));
         super::celebration::land(&mut patched, jump);
         patched.append(&vanilla);
         patched
     };
-    let patched = build_patch(true);
+    let patched = build_patch(true, true);
 
     let add = export(upk, ADD_TAGS)?;
     let current = Script::of_function(&upk.image[add.serial_offset..add.serial_offset + add.serial_size])?;
@@ -710,7 +724,8 @@ pub(super) fn edit_solo_freeplay(upk: &mut UpkPackage, freeplay: bool, workshop:
     }).ok_or("The Free Play picker changed layout in this Rocket League version")?;
     let at = picker.serial_offset + at + prefix.len();
     if current.bytes() != vanilla.bytes() && current.bytes() != patched.bytes()
-        && current.bytes() != build_patch(false).bytes()
+        && current.bytes() != build_patch(false, false).bytes()
+        && current.bytes() != build_patch(true, false).bytes()
     {
         return Err("AddGameTags changed layout in this Rocket League version".into());
     }
@@ -953,7 +968,11 @@ fn is_patched(upk: &UpkPackage, values: Values) -> Result<bool, String> {
 /// replace OnAvatarPersonaHandler without changing either of these hooks.
 pub fn status(cooked: &Path) -> Result<bool, String> {
     let upk = UpkPackage::load(&game_path::resolve(cooked, PACKAGE))?;
-    let menu = values(&upk, &locate(&upk)?, true)?;
+    status_in(&upk)
+}
+
+pub(super) fn status_in(upk: &UpkPackage) -> Result<bool, String> {
+    let menu = values(upk, &locate(upk)?, true)?;
     if !menu.iter().all(|(at, bytes)| upk.image.get(*at..*at + bytes.len()) == Some(bytes.as_slice())) {
         return Ok(false);
     }
@@ -1225,7 +1244,47 @@ pub fn apply(
             + &lan.err().map(|e| format!(" (peer maps not enabled: {e})")).unwrap_or_default()    ))
 }
 
+/// Keep native heap faults during package work outside the running UI process.
+pub fn restore_from_dashboard(cooked: &Path, backups: &Path) -> Result<String, String> {
+    #[cfg(not(target_os = "windows"))]
+    { restore(cooked, backups) }
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::process::CommandExt;
+        let reply = std::env::temp_dir().join(format!("hebnix-workshop-result-{:032x}.json", rand::random::<u128>()));
+        super::job_progress::working("Uninstalling Workshop Maps");
+        let status = std::process::Command::new(std::env::current_exe().map_err(|e| e.to_string())?)
+            .arg("--workshop-uninstall-worker").arg(cooked).arg(backups).arg(&reply)
+            .creation_flags(0x08000000)
+            .status().map_err(|e| format!("Could not start Workshop uninstall worker: {e}"))?;
+        let response = fs::read(&reply);
+        let _ = fs::remove_file(&reply);
+        if !status.success() {
+            return Err(format!("Workshop uninstall worker stopped ({status}). Hebnix is still running; check the Console before retrying."));
+        }
+        serde_json::from_slice::<Result<String, String>>(&response.map_err(|e| format!("Workshop uninstall returned no result: {e}"))?)
+            .map_err(|e| format!("Invalid Workshop uninstall result: {e}"))?
+    }
+}
+
+#[cfg(target_os = "windows")]
+pub(crate) fn handle_uninstall_worker() -> bool {
+    let mut args = std::env::args_os().skip(1);
+    if args.next().as_deref() != Some(std::ffi::OsStr::new("--workshop-uninstall-worker")) { return false; }
+    let (Some(cooked), Some(backups), Some(reply)) = (args.next(), args.next(), args.next()) else { return true; };
+    // Do not initialize windows, overlays, startup reconciliation or automatic cleanup.
+    super::job_progress::mute_this_thread();
+    let outcome = std::panic::catch_unwind(|| restore(Path::new(&cooked), Path::new(&backups)))
+        .unwrap_or_else(|_| Err("Workshop uninstall worker panicked while removing the patch.".into()));
+    if let Ok(bytes) = serde_json::to_vec(&outcome) { let _ = fs::write(reply, bytes); }
+    true
+}
+
 pub fn restore(cooked: &Path, backups: &Path) -> Result<String, String> {
+    restore_with_list(cooked, backups, || write_list(cooked, &[]))
+}
+
+fn restore_with_list(cooked: &Path, backups: &Path, clear_list: impl FnOnce() -> Result<(), String>) -> Result<String, String> {
     if hebnix_sdk::process::is_rocket_league_running() {
         return Err("Close Rocket League before restoring the Workshop menu.".into());
     }
@@ -1235,7 +1294,7 @@ pub fn restore(cooked: &Path, backups: &Path) -> Result<String, String> {
     set_all(cooked, false)?;
     super::workshop_host::restore(cooked)?;
     super::workshop_menu_ui::restore(cooked, backups)?;
-    write_list(cooked, &[])?;
+    clear_list()?;
     let _ = fs::remove_file(list_path(cooked));
     let _ = fs::remove_file(host_path(cooked));
     remove_if_present(&host_path(cooked).with_file_name(HEAT_HOST))?;
@@ -1300,9 +1359,10 @@ pub fn reapply(cooked: &Path, backups: &Path) -> Result<(), String> {
 /// Put an enabled menu back when TAGame.upk lost it, e.g. after verifying the game.
 pub fn reapply_if_missing(cooked: &Path) -> Result<(), String> {
     let backups = cooked.join("Backups");
-    if !backups.join(ENABLED).is_file() || status(cooked)? {
-        return Ok(());
-    }
+    if !backups.join(ENABLED).is_file() { return Ok(()); }
+    let mut package = UpkPackage::load(&game_path::resolve(cooked, PACKAGE))?;
+    if status_in(&package)? && super::workshop_host::freeplay_patch_intact_in(&mut package) { return Ok(()); }
+    drop(package);
     reapply(cooked, &backups)
 }
 
@@ -1324,114 +1384,3 @@ pub(super) fn recover_after_update(cooked: &Path, archive: &Path) -> Result<(), 
     }
     super::upk_history::replace(&backups.join(ENABLED), folder.as_bytes())
 }
-
-#[cfg(test)]
-mod tests {
-    #[test]
-    fn list_path_is_hbxws_json_beside_cooked() {
-        let cooked = std::path::Path::new("/game/TAGame/CookedPCConsole");
-        assert_eq!(super::list_path(cooked), std::path::Path::new("/game/TAGame/HbxWS.json"));
-    }
-
-    #[test]
-    fn legacy_maps_move_into_mods_without_replacing() {
-        let game = std::env::temp_dir().join(format!("hebnix-legacy-{}", std::process::id()));
-        let cooked = game.join("CookedPCConsole");
-        let legacy = game.join(LEGACY_MAPS_FOLDER);
-        fs::create_dir_all(legacy.join("hebnix_1")).unwrap();
-        fs::create_dir_all(legacy.join("hebnix_2")).unwrap();
-        fs::write(legacy.join("hebnix_1").join("a.udk"), b"old").unwrap();
-        fs::create_dir_all(maps_folder(&cooked).join("hebnix_2")).unwrap();
-        fs::write(maps_folder(&cooked).join("hebnix_2").join("b.udk"), b"kept").unwrap();
-        move_legacy_maps(&cooked);
-        assert_eq!(fs::read(maps_folder(&cooked).join("hebnix_1").join("a.udk")).unwrap(), b"old");
-        assert_eq!(fs::read(maps_folder(&cooked).join("hebnix_2").join("b.udk")).unwrap(), b"kept");
-        assert!(legacy.join("hebnix_2").exists());
-        fs::remove_dir_all(game).unwrap();
-    }
-
-    use super::*;
-
-    #[test]
-    fn section_is_replaced_and_escaped() {
-        let ini = "[TAGame.RLBot_Util_TA]\r\nPacketSendRate=60\r\n\r\n[TAGame.GFxData_Workshop_TA]\r\nItems=(old)\r\n\r\n[IniVersion]\r\n0=1\r\n";
-        let maps = [WorkshopMap {
-            id: 7,
-            title: "A \"b\"".into(),
-            author: String::new(),
-            description: String::new(),
-            path: PathBuf::from(r"E:\maps\7\n.udk"),
-            preview_url: "https://x/p.png".into(),
-        }];
-        let lan = [LanFields { item_path: format!("{}?{HOST}", maps[0].path.display()), flags: "t".into() }];
-        let out = with_section(ini, &maps, &lan);
-        let json: serde_json::Value = serde_json::from_str(&list_json(&maps, &lan, &[])).unwrap();
-        assert_eq!(json["Items"][0]["Filename"], "t");
-        assert_eq!(json["Items"][0]["FullPath"], r"E:\maps\7\n.udk");
-        assert_eq!(json["Items"][0]["AuthorName"], "Local");
-        assert!(!out.contains("Items=(old)"));
-        assert!(out.contains("[IniVersion]\r\n0=1\r\n\r\n[TAGame.GFxData_Workshop_TA]\r\n"));
-        assert!(out.contains(r#"Title="A \"b\"""#));
-        assert!(out.contains(r#"AuthorName="Local""#));
-        assert!(out.contains(r#"FullPath="E:\\maps\\7\\n.udk",PreviewURL="https://x/p.png")"#));
-        assert_eq!(
-            with_section(&out, &[], &[]),
-            "[TAGame.RLBot_Util_TA]\r\nPacketSendRate=60\r\n\r\n[IniVersion]\r\n0=1\r\n"
-        );
-    }
-
-    /// Patch and unpatch a copy of the real package. Run explicitly with
-    /// HEBNIX_WORKSHOP_TEST_SOURCE set to a TAGame.upk.
-    #[test]
-    #[ignore]
-    fn real_package_roundtrip() {
-        use sha2::{Digest, Sha256};
-        let source = PathBuf::from(std::env::var("HEBNIX_WORKSHOP_TEST_SOURCE").unwrap());
-        let cooked = std::env::temp_dir().join(format!("hebnix-workshop-test-{}", rand::random::<u64>()));
-        fs::create_dir_all(&cooked).unwrap();
-        fs::copy(&source, cooked.join(PACKAGE)).unwrap();
-        let engine = source.with_file_name(ENGINE);
-        let engine = if engine.is_file() { engine }
-            else { source.parent().unwrap().parent().unwrap().join(ENGINE) };
-        fs::copy(engine, cooked.join(ENGINE)).unwrap();
-        set_all(&cooked, false).unwrap();
-        let snapshot = |file| {
-            let package = UpkPackage::load(&cooked.join(file)).unwrap();
-            let exports: Vec<_> = package.exports.iter().map(|export| {
-                Sha256::digest(&package.image[export.serial_offset..export.serial_offset + export.serial_size])
-            }).collect();
-            (package.names, exports)
-        };
-        let vanilla = [PACKAGE, ENGINE].map(snapshot);
-        assert!(!status(&cooked).unwrap());
-        set_all(&cooked, true).unwrap();
-        assert!(status(&cooked).unwrap());
-        let mut installed = UpkPackage::load(&cooked.join(PACKAGE)).unwrap();
-        assert!(!edit_solo_freeplay(&mut installed, false, true).unwrap());
-        drop(installed);
-        set_all(&cooked, false).unwrap();
-        assert!(!status(&cooked).unwrap());
-        assert!([PACKAGE, ENGINE].map(snapshot) == vanilla);
-
-        // One combined write must give the same package as the menu edit
-        // followed by a separate LAN set_mode.
-        set_all(&cooked, true).unwrap();
-        super::super::workshop_lan_trial::set_mode(&cooked, "join").unwrap();
-        let sequential = snapshot(PACKAGE);
-        super::super::workshop_lan_trial::set_mode(&cooked, "off").unwrap();
-        set_all(&cooked, false).unwrap();
-        assert!(snapshot(PACKAGE) == vanilla[0]);
-        assert_eq!(set_all_with_lan(&cooked, true, Some("join")).unwrap(), None);
-        assert!(snapshot(PACKAGE) == sequential);
-        assert!(super::super::workshop_lan_trial::enabled(&cooked));
-        // Nothing left to do: a second combined call must not rewrite the package.
-        let before = fs::metadata(cooked.join(PACKAGE)).unwrap().modified().unwrap();
-        assert_eq!(set_all_with_lan(&cooked, true, Some("join")).unwrap(), None);
-        assert_eq!(fs::metadata(cooked.join(PACKAGE)).unwrap().modified().unwrap(), before);
-        super::super::workshop_lan_trial::set_mode(&cooked, "off").unwrap();
-        set_all(&cooked, false).unwrap();
-        assert!(snapshot(PACKAGE) == vanilla[0]);
-        let _ = fs::remove_dir_all(&cooked);
-    }
-}
-

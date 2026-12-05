@@ -1,7 +1,5 @@
 mod audio;
 mod bank;
-#[cfg(test)]
-mod tests;
 
 use self::{
     audio::{Audio, Player},
@@ -696,7 +694,6 @@ impl AnthemPatcherState {
         });
     }
 
-    #[cfg(windows)]
     fn web_thumbnail(&mut self, cooked: &Path, anthem: &Anthem, ctx: &egui::Context) -> Option<String> {
         let path = cooked.join(&anthem.thumbnail);
         let key = path.to_string_lossy().into_owned();
@@ -707,7 +704,6 @@ impl AnthemPatcherState {
         self.thumbnails.get(&key).and_then(|bytes| bytes.as_deref()).and_then(crate::ui::browser::image_url)
     }
 
-    #[cfg(windows)]
     pub(crate) fn web_snapshot(&mut self, cooked: &Path, tx: &Sender<AppMsg>, config: &mut Config, owned_ids: &HashSet<i64>, visible: &[String], ctx: &egui::Context) -> Value {
         use serde_json::json;
         self.update(cooked, tx, config, ctx);
@@ -748,7 +744,6 @@ impl AnthemPatcherState {
             "error": self.error, "status": self.status, "active": !self.active_anthems.is_empty()})
     }
 
-    #[cfg(windows)]
     pub(crate) fn web_action(&mut self, key: &str, id: Option<String>, value: Value, cooked: &Path, ctx: &egui::Context) {
         if self.receiver.is_some() {
             return;
@@ -786,12 +781,11 @@ impl AnthemPatcherState {
         }
     }
 
-    #[cfg(windows)]
     fn web_edit(&mut self, editor: &mut Editor, key: &str, value: &Value, cooked: &Path, ctx: &egui::Context) {
         match key {
             "import" => {
                 let dialog = rfd::FileDialog::new().add_filter("Audio", &["wav", "mp3", "ogg", "flac"]);
-                if let Some(path) = crate::winutil::parent_file_dialog(dialog).pick_file() {
+                if let Some(path) = crate::file_pick::file("patcher/anthem_patcher:790", dialog) {
                     let name = path.file_name().unwrap_or_default().to_string_lossy().into_owned();
                     self.job(ctx, "Decoding imported audio…", move || Audio::decode(&path).map(|audio| JobResult::Import(audio, name, true)));
                 }
@@ -1114,10 +1108,10 @@ impl AnthemPatcherState {
             });
         });
         ui.horizontal(|ui| {
-            if ui.button("Import Audio").clicked() {
+            if ui.button("Import Audio").clicked() || crate::file_pick::ready("patcher/anthem_patcher:1116") {
                 let dialog =
                     rfd::FileDialog::new().add_filter("Audio", &["wav", "mp3", "ogg", "flac"]);
-                if let Some(path) = crate::winutil::parent_file_dialog(dialog).pick_file() {
+                if let Some(path) = crate::file_pick::file("patcher/anthem_patcher:1116", dialog) {
                     let name = path
                         .file_name()
                         .unwrap_or_default()

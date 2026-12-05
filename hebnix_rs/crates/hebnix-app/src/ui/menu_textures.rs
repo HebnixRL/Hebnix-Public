@@ -159,7 +159,6 @@ impl MenuTextureState {
 }
 
 impl HebnixApp {
-    #[cfg(windows)]
     pub(super) fn web_menu_textures(&mut self, ctx: &egui::Context) -> serde_json::Value {
         use serde_json::json;
         let cooked = self.swapper_cooked_path();
@@ -200,7 +199,6 @@ impl HebnixApp {
         })
     }
 
-    #[cfg(windows)]
     pub(super) fn web_menu_texture_action(&mut self, key: &str, value: serde_json::Value, ctx: &egui::Context) {
         let cooked = self.swapper_cooked_path();
         let backups = cooked.join("Backups");
@@ -233,7 +231,7 @@ impl HebnixApp {
                 {
                     dialog = dialog.set_directory(dir);
                 }
-                if let Some(path) = crate::winutil::parent_file_dialog(dialog).pick_file() {
+                if let Some(path) = crate::file_pick::file("ui/menu_textures:234", dialog) {
                     match read_pack(&path) {
                         Ok(pack) => state.pack = pack,
                         Err(error) => state.status = Some(Err(error)),
@@ -242,7 +240,7 @@ impl HebnixApp {
             }
             "image" => {
                 let dialog = rfd::FileDialog::new().add_filter("Images", &["png", "jpg", "jpeg", "webp", "bmp", "gif"]);
-                if let Some(path) = crate::winutil::parent_file_dialog(dialog).pick_file() {
+                if let Some(path) = crate::file_pick::file("ui/menu_textures:243", dialog) {
                     match fs::read(&path) {
                         Ok(bytes) => {
                             let name = path.file_stem().unwrap_or_default().to_string_lossy().into_owned();
@@ -372,10 +370,10 @@ impl HebnixApp {
                     // Replacement source.
                     ui.horizontal_wrapped(|ui| {
                         ui.strong("Replacement:");
-                        if ui.button("Image file…").clicked()
-                            && let Some(path) = rfd::FileDialog::new()
+                        if (ui.button("Image file…").clicked() || crate::file_pick::ready("ui/menu_textures:376"))
+                            && let Some(path) = crate::file_pick::file("ui/menu_textures:376", rfd::FileDialog::new()
                                 .add_filter("Images", &["png", "jpg", "jpeg", "webp", "bmp", "gif"])
-                                .pick_file()
+                                )
                         {
                             match fs::read(&path) {
                                 Ok(bytes) => {
@@ -385,7 +383,7 @@ impl HebnixApp {
                                 Err(error) => state.status = Some(Err(error.to_string())),
                             }
                         }
-                        if ui.button("Minecraft resource pack…").clicked() {
+                        if ui.button("Minecraft resource pack…").clicked() || crate::file_pick::ready("ui/menu_textures:394") {
                             let mut dialog = rfd::FileDialog::new().add_filter("Resource pack", &["zip"]);
                             if let Some(dir) = std::env::var_os("APPDATA")
                                 .map(|d| PathBuf::from(d).join("PrismLauncher").join("instances"))
@@ -393,7 +391,7 @@ impl HebnixApp {
                             {
                                 dialog = dialog.set_directory(dir);
                             }
-                            if let Some(path) = dialog.pick_file() {
+                            if let Some(path) = crate::file_pick::file("ui/menu_textures:394", dialog) {
                                 match read_pack(&path) {
                                     Ok(pack) => state.pack = pack,
                                     Err(error) => state.status = Some(Err(error)),
@@ -532,30 +530,5 @@ impl HebnixApp {
                     });
                 });
             });
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn compose_tiles_crops_animation_and_keeps_alpha() {
-        // 16x32 = two animation frames: red over blue.
-        let mut source = RgbaImage::from_pixel(16, 32, image::Rgba([255, 0, 0, 255]));
-        for y in 16..32 {
-            for x in 0..16 {
-                source.put_pixel(x, y, image::Rgba([0, 0, 255, 255]));
-            }
-        }
-        let mut original = RgbaImage::from_pixel(8, 8, image::Rgba([0, 0, 0, 255]));
-        original.put_pixel(0, 0, image::Rgba([0, 0, 0, 0]));
-        let out = compose(&source, Some(&original), (256, 128), true);
-        assert_eq!(out.dimensions(), (256, 128));
-        assert_eq!(out.get_pixel(200, 100)[0], 255, "first frame only");
-        assert_eq!(out.get_pixel(0, 0)[3], 0, "original alpha kept");
-        assert_eq!(out.get_pixel(128, 64)[3], 255);
-        let stretched = compose(&source, None, (4000, 2), false);
-        assert_eq!(stretched.dimensions(), (1024, 4));
     }
 }

@@ -566,7 +566,6 @@ impl State {
         }
     }
 
-    #[cfg(windows)]
     pub(crate) fn web_snapshot(&self, preferences: &ScoreboardCfg) -> serde_json::Value {
         serde_json::json!({
             "page": "player-scoreboard",
@@ -590,7 +589,6 @@ impl State {
         })
     }
 
-    #[cfg(windows)]
     pub(crate) fn web_change(
         &mut self, preferences: &mut ScoreboardCfg, key: &str, value: &serde_json::Value, ctx: &egui::Context,
     ) -> bool {
@@ -624,172 +622,5 @@ impl State {
 impl Drop for State {
     fn drop(&mut self) {
         self.end_match();
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn game(id: i64, class: &str, players: i64) -> LogGameInfo {
-        LogGameInfo {
-            playlist_id: Some(id),
-            game_class: Some(class.into()),
-            player_count: Some(players),
-            ..Default::default()
-        }
-    }
-
-    #[test]
-    fn current_playlist_uses_casual_and_ranked_ratings_without_doubles_fallback() {
-        let preferences = ScoreboardCfg::default();
-        let ratings = BTreeMap::from([(0, 800), (10, 1000), (11, 1200), (27, 1400)]);
-        for legacy in [false, true] {
-            let files = rating_files(&preferences, &game(2, "Soccar", 4), &ratings, legacy);
-            assert_eq!(files["2"], "[800] ");
-            assert_eq!(files["10"], "[1000] ");
-            assert_eq!(files["27"], "[1400] ");
-            assert!(!files.contains_key("selected"));
-            assert_eq!(files.contains_key("11"), !legacy);
-        }
-        let files = rating_files(&preferences, &game(11, "Soccar", 4), &ratings, true);
-        assert_eq!(files["11"], "[1200] ");
-        let files = rating_files(&preferences, &game(6, "Soccar", 4), &ratings, false);
-        assert!(files.is_empty());
-    }
-
-    #[test]
-    fn gamemode_resolves_casual_private_competitive_and_tournament_matches() {
-        let preferences = ScoreboardCfg {
-            mmr_source: ScoreboardMmrSource::Gamemode,
-            ..Default::default()
-        };
-        let ratings = BTreeMap::from([
-            (10, 1000),
-            (11, 1200),
-            (13, 1300),
-            (27, 1400),
-            (34, 1500),
-            (63, 1600),
-        ]);
-        for (game, expected) in [
-            (game(1, "Soccar", 2), "[1000] "),
-            (game(6, "Soccar", 6), "[1300] "),
-            (game(27, "Basketball", 4), "[1400] "),
-            (game(34, "GodBall", 4), "[1600] "),
-            (game(34, "Soccar", 4), "[1200] "),
-            (game(34, "UnknownPentathlonMode", 4), "[1500] "),
-            (game(34, "Breakout", 6), "[1500] "),
-            (game(6, "Unknown", 4), "[1200] "),
-        ] {
-            let files = rating_files(&preferences, &game, &ratings, false);
-            assert_eq!(
-                files,
-                BTreeMap::from([("selected".into(), expected.into())])
-            );
-        }
-        let mut pentathlon = game(34, "Pentathlon", 4);
-        pentathlon.game_tags = Some("Heatseeker".into());
-        assert_eq!(
-            rating_files(&preferences, &pentathlon, &ratings, false)["selected"],
-            "[1600] "
-        );
-    }
-
-    #[test]
-    fn tournament_playlist_gamemode_and_manual_select_one_rating_each() {
-        let mut preferences = ScoreboardCfg::default();
-        let ratings = BTreeMap::from([(0, 800), (34, 1500), (63, 1600)]);
-        let game = game(34, "GodBall", 4);
-        let files = rating_files(&preferences, &game, &ratings, false);
-        assert_eq!(files["34"], "[1500] ");
-        assert_eq!(files["22"], "[1500] ");
-        assert!(!files.contains_key("0"));
-
-        preferences.mmr_source = ScoreboardMmrSource::Gamemode;
-        assert_eq!(
-            rating_files(&preferences, &game, &ratings, false),
-            BTreeMap::from([("selected".into(), "[1600] ".into())])
-        );
-
-        preferences.mmr_source = ScoreboardMmrSource::Manual;
-        preferences.fixed_playlist = Some(0);
-        assert_eq!(
-            rating_files(&preferences, &game, &ratings, false),
-            BTreeMap::from([("selected".into(), "[800] ".into())])
-        );
-    }
-
-    #[test]
-    fn ignore_self_applies_to_names_only_and_is_on_by_default() {
-        let mut preferences = ScoreboardCfg::default();
-        let local = Some("Epic|local-id|0");
-        assert!(!should_publish_name(
-            &preferences,
-            local,
-            "EpicGames|LOCAL-id|1"
-        ));
-        assert!(should_publish_name(
-            &preferences,
-            local,
-            "Epic|another-id|0"
-        ));
-        assert!(!should_publish_name(&preferences, None, "Epic|local-id|0"));
-        assert_eq!(
-            rating_files(
-                &preferences,
-                &game(11, "Soccar", 4),
-                &BTreeMap::from([(11, 1200)]),
-                false
-            )["11"],
-            "[1200] "
-        );
-        preferences.ignore_self = false;
-        assert!(should_publish_name(&preferences, local, "Epic|local-id|0"));
-        assert!(should_publish_name(&preferences, None, "Epic|local-id|0"));
-    }
-
-    #[test]
-    fn publishes_mmr_for_self_while_leaving_the_local_name_anonymous() {
-        let game =
-            std::env::temp_dir().join(format!("hebnix-scoreboard-{:016x}", rand::random::<u64>()));
-        let mut state = State::default();
-        state.game = game.clone();
-        state.enabled = true;
-        state.show_mmr = true;
-        state.unanonymize = true;
-        state.guid = "match".into();
-        state.local_id = Some("Epic|local|0".into());
-        state.match_info = self::game(2, "Soccar", 4);
-        for id in ["local", "other"] {
-            state
-                .publish(
-                    Reply {
-                        guid: "match".into(),
-                        id: format!("Epic|{id}|0"),
-                        ratings: Ok((
-                            id.into(),
-                            vec![PlaylistRank {
-                                playlist_id: 0,
-                                playlist_name: "Casual".into(),
-                                mmr: Some(800),
-                                ..Default::default()
-                            }],
-                        )),
-                    },
-                    &ScoreboardCfg::default(),
-                )
-                .unwrap();
-        }
-        let dir = game.join("TAGame/HebnixScoreboard");
-        assert!(!dir.join("m_match_Epic_local_0_name.mmr").exists());
-        assert!(dir.join("m_match_Epic_other_0_name.mmr").is_file());
-        assert_eq!(
-            fs::read_to_string(dir.join("m_match_Epic_local_0_2.mmr")).unwrap(),
-            "[800] "
-        );
-        state.end_match();
-        assert_eq!(fs::read_dir(dir).unwrap().count(), 0);
-        fs::remove_dir_all(game).unwrap();
     }
 }

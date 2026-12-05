@@ -8,14 +8,33 @@ window.animateHebnixTab = () => {
   );
 };
 
+let themeFontVersion = "";
+let themeFontFace;
 window.applyHebnixTheme = theme => {
   const root = document.documentElement;
   root.dataset.bsTheme = theme?.mode || "dark";
   root.toggleAttribute("data-hebnix-theme", Boolean(theme));
+  const fontVersion = theme?.fontVersion || "";
+  if (fontVersion !== themeFontVersion) {
+    themeFontVersion = fontVersion;
+    if (themeFontFace) document.fonts.delete(themeFontFace);
+    themeFontFace = null;
+    root.style.removeProperty("--bs-body-font-family");
+    if (theme?.fontFile) {
+      const font = new FontFace("HebnixThemeFont", `url('/theme-font?v=${encodeURIComponent(fontVersion)}')`);
+      font.load().then(loaded => {
+        if (themeFontVersion !== fontVersion) return;
+        themeFontFace = loaded; document.fonts.add(loaded);
+        root.style.setProperty("--bs-body-font-family", '"HebnixThemeFont", system-ui, sans-serif');
+      }).catch(() => {});
+    } else if (theme?.font) root.style.setProperty("--bs-body-font-family", JSON.stringify(theme.font) + ", system-ui, sans-serif");
+  }
   if (!theme) return;
-  for (const key of ["background", "surface", "input", "text", "muted", "border", "accent"]) {
+  for (const key of ["background", "surface", "input", "text", "muted", "border", "accent", "link", "warn", "error", "code", "faint"]) {
     root.style.setProperty("--theme-" + key, theme[key]);
   }
+  for (const [state, colors] of Object.entries(theme.widgets || {}))
+    for (const [key, value] of Object.entries(colors)) root.style.setProperty(`--theme-widget-${state}-${key}`, value);
   root.style.setProperty("--theme-radius", theme.radius + "px");
   root.style.setProperty("--theme-padding", theme.padding === null ? ".85rem" : theme.padding + "px");
   const [surface, selected, text] = theme.navigation || [theme.background, theme.accent, theme.text];

@@ -43,6 +43,9 @@ pub struct HostShared {
     /// Directory containing DefaultStatsAPI.ini and the game configuration
     /// files exposed through the deliberately small Lua config API.
     pub rl_config_dir: PathBuf,
+    /// The game's CookedPCConsole folder, where the map loading files go.
+    #[cfg(not(feature = "lite"))]
+    pub cooked_pc: PathBuf,
     /// Process-local values registered by enabled plugins. Any plugin may read
     /// or write them; ownership is used to clean them up when a plugin unloads.
     pub cvars: CvarRegistry,
@@ -1269,7 +1272,6 @@ fn send_multipart_req(
 //   screen.average(x, y, w, h)                  -> r, g, b
 //   screen.match_color(x, y, w, h, r, g, b, tol) -> 0..1 share of matching pixels
 //   screen.cursor()                             -> x, y of the mouse in window pixels
-#[cfg(not(feature = "lite"))]
 fn install_screen_api(lua: &Lua, hebnix: &Table) -> mlua::Result<()> {
     use crate::screen::service;
 
@@ -1721,7 +1723,7 @@ pub fn install_api(lua: &Lua, host: Rc<HostCtx>) -> mlua::Result<()> {
         chat.set("msg", lua.create_function(move |_, text: String| {
             let shared = host.shared.borrow();
             if !shared.local_chat_enabled {
-                return Err(mlua::Error::RuntimeError("Turn on Chat Test in Match Tools > Chat first. If it is on, close Rocket League so Hebnix can finish installing it.".into()));
+                return Err(mlua::Error::RuntimeError("Turn on Chat functions and Extended plugins in Match Tools > Chat first. If it is on, close Rocket League so Hebnix can finish installing them.".into()));
             }
             let socket = shared.local_chat_socket.as_ref().ok_or_else(|| {
                 mlua::Error::RuntimeError("Rocket League StatsAPI is disconnected.".into())
@@ -1730,11 +1732,29 @@ pub fn install_api(lua: &Lua, host: Rc<HostCtx>) -> mlua::Result<()> {
             Ok(true)
         })?)?;
     }
+    // hebnix.chat.say(text, channel?) -> true once queued. A real chat message from
+    // you that other players see; channel "all" (default), "team" or "party".
+    #[cfg(not(feature = "lite"))]
+    {
+        let host = Rc::clone(&host);
+        chat.set("say", lua.create_function(move |_, (text, channel): (String, Option<String>)| {
+            let shared = host.shared.borrow();
+            if !shared.local_chat_enabled {
+                return Err(mlua::Error::RuntimeError("Turn on Chat functions and Extended plugins in Match Tools > Chat first. If it is on, close Rocket League so Hebnix can finish installing them.".into()));
+            }
+            let socket = shared.local_chat_socket.as_ref().ok_or_else(|| {
+                mlua::Error::RuntimeError("Rocket League StatsAPI is disconnected.".into())
+            })?;
+            crate::patcher::chat_test::say(socket, &text, channel.as_deref().unwrap_or("all"))
+                .map_err(mlua::Error::RuntimeError)?;
+            Ok(true)
+        })?)?;
+    }
     hebnix.set("chat", chat)?;
     // hebnix.game.popup(title, body?) -> the social/challenge popup in the corner.
     // hebnix.game.notice(title, body?) -> the centred notice with an OK button; it takes
     // input until closed, and in a match it shows once the pause menu is open.
-    // Both only show to you and need Chat Test on.
+    // Both only show to you and need Chat functions and Extended plugins on.
     #[cfg(not(feature = "lite"))]
     {
         use crate::patcher::chat_test::{Popup, send_popup};
@@ -1744,7 +1764,7 @@ pub fn install_api(lua: &Lua, host: Rc<HostCtx>) -> mlua::Result<()> {
             game.set(name, lua.create_function(move |_, (title, body): (String, Option<String>)| {
                 let shared = host.shared.borrow();
                 if !shared.local_chat_enabled {
-                    return Err(mlua::Error::RuntimeError("Turn on Chat Test in Match Tools > Chat first. If it is on, close Rocket League so Hebnix can finish installing it.".into()));
+                    return Err(mlua::Error::RuntimeError("Turn on Chat functions and Extended plugins in Match Tools > Chat first. If it is on, close Rocket League so Hebnix can finish installing them.".into()));
                 }
                 let socket = shared.local_chat_socket.as_ref().ok_or_else(|| {
                     mlua::Error::RuntimeError("Rocket League StatsAPI is disconnected.".into())
@@ -1754,9 +1774,139 @@ pub fn install_api(lua: &Lua, host: Rc<HostCtx>) -> mlua::Result<()> {
                 Ok(true)
             })?)?;
         }
+        // hebnix.game.notice(title, body?, {"Yes", "No"}) -> id. Up to 4 buttons replace OK;
+        // the click arrives as on_game_event("NoticeButton", {data = {id, button, label}}).
+        let host = Rc::clone(&host);
+        let notice: mlua::Function = game.get("notice")?;
+        game.set("notice", lua.create_function(move |lua, (title, body, buttons): (String, Option<String>, Option<Vec<String>>)| {
+            let Some(buttons) = buttons else {
+                return Ok(LuaValue::Boolean(notice.call::<bool>((title, body))?));
+            };
+            let shared = host.shared.borrow();
+            if !shared.local_chat_enabled {
+                return Err(mlua::Error::RuntimeError("Turn on Chat functions and Extended plugins in Match Tools > Chat first. If it is on, close Rocket League so Hebnix can finish installing them.".into()));
+            }
+            let socket = shared.local_chat_socket.as_ref().ok_or_else(|| {
+                mlua::Error::RuntimeError("Rocket League StatsAPI is disconnected.".into())
+            })?;
+            crate::patcher::chat_test::send_button_notice(socket, &title, body.as_deref().unwrap_or_default(), &buttons)
+                .map_err(mlua::Error::RuntimeError)
+                .and_then(|id| Ok(LuaValue::String(lua.create_string(&id)?)))
+        })?)?;
         hebnix.set("game", game)?;
     }
+    // hebnix.map.load(name)       travel to a stock map, e.g. "Stadium_P", in freeplay
+    // hebnix.workshop.list()      -> { {id, title, author, path}, ... } installed Workshop maps
+    // hebnix.workshop.load(id)    travel to one of them
+    // Need the Freeplay patch (Workshop Maps). Allowed online, as in BakkesMod; load a map
+    // while connected to a match and you leave it.
     #[cfg(not(feature = "lite"))]
+    {
+        let send = |host: &Rc<HostCtx>, target: String| -> mlua::Result<bool> {
+            let shared = host.shared.borrow();
+            let socket = shared.local_chat_socket.as_ref().filter(|s| s.connected()).ok_or_else(|| {
+                mlua::Error::RuntimeError("Rocket League StatsAPI is disconnected.".into())
+            })?;
+            let command = crate::patcher::workshop_host::open_map(&shared.cooked_pc, &target)
+                .map_err(mlua::Error::RuntimeError)?;
+            socket.send_command(command).map_err(|e| mlua::Error::RuntimeError(e.to_string()))?;
+            Ok(true)
+        };
+        let map = lua.create_table()?;
+        let h = Rc::clone(&host);
+        map.set("load", lua.create_function(move |_, name: String| send(&h, name))?)?;
+        hebnix.set("map", map)?;
+        let workshop = lua.create_table()?;
+        let h = Rc::clone(&host);
+        workshop.set("list", lua.create_function(move |lua, ()| {
+            let cooked = h.shared.borrow().cooked_pc.clone();
+            let maps: Vec<serde_json::Value> = crate::ui::workshop::ingame_menu::all_maps(&cooked)
+                .iter()
+                .map(|m| serde_json::json!({
+                    "id": m.id.to_string(), "title": m.title, "author": m.author,
+                    "path": m.path.to_string_lossy(),
+                }))
+                .collect();
+            to_lua(lua, &maps)
+        })?)?;
+        let h = Rc::clone(&host);
+        workshop.set("load", lua.create_function(move |_, id: String| {
+            let cooked = h.shared.borrow().cooked_pc.clone();
+            let map = crate::ui::workshop::ingame_menu::all_maps(&cooked)
+                .into_iter()
+                .find(|m| m.id.to_string() == id)
+                .ok_or_else(|| mlua::Error::RuntimeError(format!("no installed Workshop map has id {id}")))?;
+            send(&h, map.path.to_string_lossy().into_owned())
+        })?)?;
+        hebnix.set("workshop", workshop)?;
+    }
+    // Matchmaking, party and settings through the game's own menus. They need
+    // Chat functions and Extended plugins on. Answers come back as on_game_event:
+    //   hebnix.queue.start(playlist_id?)  queue that playlist, or what the Play menu has picked
+    //   hebnix.queue.cancel()
+    //   hebnix.queue.eta()                -> "QueueEta" {seconds}
+    //   hebnix.party.create() / leave()   leave asks first, as the menu does
+    //   hebnix.party.list()               -> "Party" {count, members = {names}}
+    //   hebnix.party.kick(n) / join(n)    n is the member's place in that list, from 1
+    //   hebnix.settings.set(id, value)    a user setting by its id, e.g. "CameraFOV"
+    //   hebnix.settings.get(id)           -> "Setting" {id, value}
+    // Car events, only for your car: "Supersonic" {on} and "Landed".
+    #[cfg(not(feature = "lite"))]
+    {
+        let bridge = |name: &'static str, data: fn(LuaValue, LuaValue) -> mlua::Result<serde_json::Value>| {
+            let host = Rc::clone(&host);
+            lua.create_function(move |_, (a, b): (LuaValue, LuaValue)| {
+                let shared = host.shared.borrow();
+                if !shared.local_chat_enabled {
+                    return Err(mlua::Error::RuntimeError("Turn on Chat functions and Extended plugins in Match Tools > Chat first. If it is on, close Rocket League so Hebnix can finish installing them.".into()));
+                }
+                let socket = shared.local_chat_socket.as_ref().ok_or_else(|| {
+                    mlua::Error::RuntimeError("Rocket League StatsAPI is disconnected.".into())
+                })?;
+                crate::patcher::chat_test::send_bridge(socket, name, data(a, b)?).map_err(mlua::Error::RuntimeError)?;
+                Ok(true)
+            })
+        };
+        fn none(_: LuaValue, _: LuaValue) -> mlua::Result<serde_json::Value> { Ok(serde_json::json!({})) }
+        fn text(value: &LuaValue, what: &str) -> mlua::Result<String> {
+            match value {
+                LuaValue::String(s) => Ok(s.to_str()?.to_string()),
+                LuaValue::Integer(n) => Ok(n.to_string()),
+                LuaValue::Number(n) => Ok(n.to_string()),
+                LuaValue::Boolean(b) => Ok(b.to_string()),
+                _ => Err(mlua::Error::runtime(format!("{what} is required"))),
+            }
+        }
+        // a member's place, 1-based in Lua, 0-based in the game
+        fn member(n: LuaValue, _: LuaValue) -> mlua::Result<serde_json::Value> {
+            match n {
+                LuaValue::Integer(n) if (1..=4).contains(&n) => Ok(serde_json::json!({ "Index": n - 1 })),
+                _ => Err(mlua::Error::runtime("the member is a place in party.list(), 1 to 4")),
+            }
+        }
+        let queue = lua.create_table()?;
+        queue.set("start", bridge("HebnixQueue", |id, _| match id {
+            LuaValue::Nil => Ok(serde_json::json!({ "Id": -1 })),
+            LuaValue::Integer(id) if id >= 0 => Ok(serde_json::json!({ "Id": id })),
+            _ => Err(mlua::Error::runtime("queue.start takes a playlist id, or nothing for the Play menu's picks")),
+        })?)?;
+        queue.set("cancel", bridge("HebnixQueueCancel", none)?)?;
+        queue.set("eta", bridge("HebnixQueueEta", none)?)?;
+        hebnix.set("queue", queue)?;
+        let party = lua.create_table()?;
+        party.set("create", bridge("HebnixPartyCreate", none)?)?;
+        party.set("leave", bridge("HebnixPartyLeave", none)?)?;
+        party.set("list", bridge("HebnixPartyList", none)?)?;
+        party.set("kick", bridge("HebnixPartyKick", member)?)?;
+        party.set("join", bridge("HebnixPartyJoin", member)?)?;
+        hebnix.set("party", party)?;
+        let settings = lua.create_table()?;
+        settings.set("set", bridge("HebnixSettingSet", |id, value| {
+            Ok(serde_json::json!({ "Id": text(&id, "the setting id")?, "Value": text(&value, "the value")? }))
+        })?)?;
+        settings.set("get", bridge("HebnixSettingGet", |id, _| Ok(serde_json::json!({ "Id": text(&id, "the setting id")? })))?)?;
+        hebnix.set("settings", settings)?;
+    }
     install_screen_api(lua, &hebnix)?;
     {
         let host = Rc::clone(&host);
@@ -4029,7 +4179,6 @@ fn build_save_summary(
     Ok(t)
 }
 
-#[cfg(windows)]
 #[path = "lua_api/web_settings.rs"]
 pub(crate) mod web_settings;
 
@@ -4039,7 +4188,6 @@ fn build_ui_table(lua: &Lua, host: Rc<HostCtx>) -> mlua::Result<Table> {
     ui.set(
         "label",
         lua.create_function(|_, text: String| {
-            #[cfg(windows)]
             if web_settings::active() {
                 web_settings::widget("label", &text, serde_json::json!({"label": text}), false);
                 return Ok(());
@@ -4054,7 +4202,6 @@ fn build_ui_table(lua: &Lua, host: Rc<HostCtx>) -> mlua::Result<Table> {
     ui.set(
         "heading",
         lua.create_function(|_, text: String| {
-            #[cfg(windows)]
             if web_settings::active() {
                 web_settings::widget("heading", &text, serde_json::json!({"label": text}), false);
                 return Ok(());
@@ -4069,7 +4216,6 @@ fn build_ui_table(lua: &Lua, host: Rc<HostCtx>) -> mlua::Result<Table> {
     ui.set(
         "colored_label",
         lua.create_function(|_, (hex, text): (String, String)| {
-            #[cfg(windows)]
             if web_settings::active() {
                 web_settings::widget("colored_label", &text, serde_json::json!({"label": text, "color": hex}), false);
                 return Ok(());
@@ -4085,7 +4231,6 @@ fn build_ui_table(lua: &Lua, host: Rc<HostCtx>) -> mlua::Result<Table> {
     ui.set(
         "copy_to_clipboard",
         lua.create_function(|_, text: String| {
-            #[cfg(windows)]
             if web_settings::copy(&text) { return Ok(()); }
             with_current_ui(|ui| ui.ctx().copy_text(text));
             Ok(())
@@ -4107,7 +4252,6 @@ fn build_ui_table(lua: &Lua, host: Rc<HostCtx>) -> mlua::Result<Table> {
                         .unwrap_or(egui::Color32::WHITE);
                     let alpha = color.a();
                     let mut rgb = [color.r(), color.g(), color.b()];
-                    #[cfg(windows)]
                     if let Some(action) = web_settings::widget("color", &key, serde_json::json!({ "label": label, "value": format!("#{:02x}{:02x}{:02x}", rgb[0], rgb[1], rgb[2]) }), true) {
                         if let Some(hex) = action.as_ref().and_then(serde_json::Value::as_str).and_then(parse_hex_color) {
                             value = if had_alpha {
@@ -4148,7 +4292,6 @@ fn build_ui_table(lua: &Lua, host: Rc<HostCtx>) -> mlua::Result<Table> {
     ui.set(
         "separator",
         lua.create_function(|_, ()| {
-            #[cfg(windows)]
             if web_settings::widget("separator", "", serde_json::json!({}), false).is_some() {
                 return Ok(());
             }
@@ -4162,7 +4305,6 @@ fn build_ui_table(lua: &Lua, host: Rc<HostCtx>) -> mlua::Result<Table> {
     ui.set(
         "space",
         lua.create_function(|_, px: Option<f32>| {
-            #[cfg(windows)]
             if web_settings::widget("space", "", serde_json::json!({ "size": px.unwrap_or(8.0) }), false).is_some() {
                 return Ok(());
             }
@@ -4174,7 +4316,6 @@ fn build_ui_table(lua: &Lua, host: Rc<HostCtx>) -> mlua::Result<Table> {
     ui.set(
         "button",
         lua.create_function(|_, text: String| {
-            #[cfg(windows)]
             if let Some(action) = web_settings::widget("button", &text, serde_json::json!({ "label": text }), true) {
                 return Ok(action.is_some());
             }
@@ -4189,7 +4330,6 @@ fn build_ui_table(lua: &Lua, host: Rc<HostCtx>) -> mlua::Result<Table> {
             lua.create_function(
                 move |_, (key, label, min, max, default): (String, String, f32, f32, Option<f32>)| {
                     let mut value = host.store.borrow().get_number(&key, default.unwrap_or(min) as f64) as f32;
-                    #[cfg(windows)]
                     if let Some(action) = web_settings::widget("slider", &key, serde_json::json!({ "label": label, "value": value, "min": min, "max": max }), true) {
                         if let Some(number) = action.as_ref().and_then(serde_json::Value::as_f64).map(|number| number as f32).filter(|number| number.is_finite() && min <= max) {
                             value = number.clamp(min, max);
@@ -4235,7 +4375,6 @@ fn build_ui_table(lua: &Lua, host: Rc<HostCtx>) -> mlua::Result<Table> {
                     current_val = opts[0].clone();
                     changed = true;
                 }
-                #[cfg(windows)]
                 if let Some(action) = web_settings::widget("select", &key, serde_json::json!({ "label": label, "value": current_val, "options": opts }), true) {
                     if let Some(choice) = action.as_ref().and_then(serde_json::Value::as_str).filter(|choice| opts.iter().any(|option| option == *choice)) {
                         current_val = choice.to_owned();
@@ -4279,7 +4418,6 @@ fn build_ui_table(lua: &Lua, host: Rc<HostCtx>) -> mlua::Result<Table> {
             lua.create_function(
                 move |_, (key, label, default): (String, String, Option<bool>)| {
                     let mut value = host.store.borrow().get_bool(&key, default.unwrap_or(false));
-                    #[cfg(windows)]
                     if let Some(action) = web_settings::widget("checkbox", &key, serde_json::json!({ "label": label, "value": value }), true) {
                         if let Some(on) = action.as_ref().and_then(serde_json::Value::as_bool) {
                             value = on;
@@ -4390,7 +4528,6 @@ fn build_ui_table(lua: &Lua, host: Rc<HostCtx>) -> mlua::Result<Table> {
         ui.set(
             "readonly_textbox",
             lua.create_function(move |_, (text, height): (String, Option<f32>)| {
-                #[cfg(windows)]
                 if web_settings::widget("readonly", "", serde_json::json!({ "label": text, "height": height.unwrap_or(260.0).max(48.0) }), false).is_some() {
                     return Ok(());
                 }
@@ -4429,7 +4566,6 @@ fn build_ui_table(lua: &Lua, host: Rc<HostCtx>) -> mlua::Result<Table> {
                         None => return Ok(false),
                     }
                 };
-                #[cfg(windows)]
                 if web_settings::active() { return Ok(web_settings::image(&path, bytes.as_ref(), &opts)); }
                 let w = opt_num(&opts, "width");
                 let h = opt_num(&opts, "height");
@@ -4489,7 +4625,6 @@ fn build_ui_table(lua: &Lua, host: Rc<HostCtx>) -> mlua::Result<Table> {
                 return Ok(false);
             };
 
-            #[cfg(windows)]
             if web_settings::active() { return Ok(web_settings::image(&cache_key, bytes.as_ref(), &opts)); }
             let w = opt_num(&opts, "width");
             let h = opt_num(&opts, "height");
@@ -4536,7 +4671,6 @@ fn build_ui_table(lua: &Lua, host: Rc<HostCtx>) -> mlua::Result<Table> {
         "horizontal",
         lua.create_function(|lua, f: mlua::Function| {
             let ui_tbl: Table = ui_table(lua)?;
-            #[cfg(windows)]
             if web_settings::container("horizontal", "", serde_json::json!({}), || f.call::<()>(ui_tbl.clone()))? {
                 return Ok(());
             }
@@ -4558,7 +4692,6 @@ fn build_ui_table(lua: &Lua, host: Rc<HostCtx>) -> mlua::Result<Table> {
         "collapsing",
         lua.create_function(|lua, (label, f): (String, mlua::Function)| {
             let ui_tbl: Table = ui_table(lua)?;
-            #[cfg(windows)]
             if web_settings::container("collapsing", &label, serde_json::json!({"label": label}), || f.call::<()>(ui_tbl.clone()))? {
                 return Ok(());
             }
@@ -4585,7 +4718,6 @@ fn build_ui_table(lua: &Lua, host: Rc<HostCtx>) -> mlua::Result<Table> {
         lua.create_function(
             |lua, (left, right, right_width): (mlua::Function, mlua::Function, Option<f32>)| {
                 let ui_tbl: Table = ui_table(lua)?;
-                #[cfg(windows)]
                 if web_settings::container("columns", "", serde_json::json!({"width": right_width.unwrap_or(280.0)}), || {
                     web_settings::container("column", "left", serde_json::json!({}), || left.call::<()>(ui_tbl.clone()))?;
                     web_settings::container("column", "right", serde_json::json!({}), || right.call::<()>(ui_tbl.clone()))?;
@@ -4631,7 +4763,6 @@ fn build_ui_table(lua: &Lua, host: Rc<HostCtx>) -> mlua::Result<Table> {
         "scroll_area",
         lua.create_function(|lua, (max_height, f): (f32, mlua::Function)| {
             let ui_tbl: Table = ui_table(lua)?;
-            #[cfg(windows)]
             if web_settings::container("scroll", "", serde_json::json!({"height": max_height.max(20.0)}), || f.call::<()>(ui_tbl.clone()))? {
                 return Ok(());
             }
@@ -4655,7 +4786,6 @@ fn build_ui_table(lua: &Lua, host: Rc<HostCtx>) -> mlua::Result<Table> {
     Ok(ui)
 }
 
-#[cfg(windows)]
 fn web_text_input(host: &HostCtx, key: &str, placeholder: Option<&str>, buf: &str, password: bool) -> Option<String> {
     let kind = if password { "password" } else { "text" };
     let action = web_settings::widget(kind, key, serde_json::json!({

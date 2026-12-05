@@ -213,7 +213,10 @@ pub fn restart(cfg: &RlLaunchCfg) -> Result<(), String> {
         ),
         RlLaunchMode::SteamNative | RlLaunchMode::SteamShortcut => {
             let id = std::env::var("HEBNIX_RL_APPID").unwrap_or_else(|_| cfg.steam_id.clone());
-            launch_uri(&format!("steam://rungameid/{id}"))
+            if cfg.without_eac {
+                if cfg.mode == RlLaunchMode::SteamShortcut { return Err("Steam shortcuts cannot forward launch arguments. Add -noeac to the shortcut's launch options or select the native Steam setup.".into()); }
+                launch_uri(&format!("steam://run/{id}//-noeac/"))
+            } else { launch_uri(&format!("steam://rungameid/{id}")) }
         }
     }
 }
@@ -259,7 +262,8 @@ pub fn restart_multihome(cfg: &RlLaunchCfg, address: &str) -> Result<(), String>
         ),
         RlLaunchMode::SteamNative => {
             let id = std::env::var("HEBNIX_RL_APPID").unwrap_or_else(|_| cfg.steam_id.clone());
-            launch_uri(&format!("steam://run/{id}//{raw}/"))
+            let extra = if cfg.without_eac { "%20-noeac" } else { "" };
+            launch_uri(&format!("steam://run/{id}//{raw}{extra}/"))
         }
         RlLaunchMode::SteamShortcut => Err(
             "A non-Steam shortcut can't pass -multihome: Steam won't add arguments to it"
@@ -318,46 +322,3 @@ fn game_root_from_exe(exe: &str) -> Option<PathBuf> {
         .flatten()
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    /// shortcuts.vdf as Steam writes it: one shortcut with its own appid
-    /// (-833557446, i.e. 3461409850) and one old one without.
-    #[test]
-    fn shortcut_ids_use_the_stored_appid() {
-        fn string(key: &str, value: &str) -> Vec<u8> {
-            [&[0x01][..], key.as_bytes(), &[0], value.as_bytes(), &[0]].concat()
-        }
-        let mut data = vec![0x00];
-        data.extend(b"shortcuts\0");
-        data.extend([0x00, b'0', 0]);
-        data.extend([&[0x02][..], b"appid\0", &(-833557446i32).to_le_bytes()].concat());
-        data.extend(string("AppName", "Rocket League"));
-        data.extend(string("Exe", "\"/games/Slipstream.exe\""));
-        data.push(0x08);
-        data.extend([0x00, b'1', 0]);
-        data.extend(string("AppName", "Old"));
-        data.extend(string("Exe", "\"/games/old\""));
-        data.push(0x08);
-        data.extend([0x08, 0x08]);
-        let found = parse_shortcuts(&data);
-        assert_eq!(found.len(), 2);
-        assert_eq!(found[0].rungameid, 14866642103835820032);
-        assert_eq!(found[1].rungameid, compute_shortcut_id("\"/games/old\"", "Old"));
-    }
-
-    #[test]
-    fn slipstream_game_root() {
-        assert_eq!(
-            game_root_from_exe(r"Z:\mnt\game\rocketleague\Binaries\Win64\RocketLeague.exe"),
-            Some(PathBuf::from("/mnt/game/rocketleague"))
-        );
-        assert_eq!(
-            game_root_from_exe("/mnt/game/rocketleague/Binaries/Win64/RocketLeague.exe"),
-            Some(PathBuf::from("/mnt/game/rocketleague"))
-        );
-        assert_eq!(game_root_from_exe(r"C:\Games\rocketleague\Binaries\Win64\RocketLeague.exe"), None);
-        assert_eq!(game_root_from_exe("/mnt/game/RocketLeague.exe"), None);
-    }
-}

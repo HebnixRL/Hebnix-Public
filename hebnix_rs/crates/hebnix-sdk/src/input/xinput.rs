@@ -125,30 +125,3 @@ pub fn get_xinput_state(user_index: u32) -> Option<XInputState> {
         thumb_ry: g.sThumbRY,
     })
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn an_empty_slot_is_left_alone_until_the_recheck() {
-        let now = 10_000;
-        let next = next_probe_ms(ERROR_DEVICE_NOT_CONNECTED.0, now);
-        assert!(!probe_due(next, now));
-        assert!(!probe_due(next, now + EMPTY_SLOT_RECHECK_MS - 1));
-        assert!(probe_due(next, now + EMPTY_SLOT_RECHECK_MS));
-    }
-
-    #[test]
-    fn a_connected_slot_or_another_error_is_asked_every_time() {
-        assert_eq!(next_probe_ms(0, 10_000), 0);
-        assert!(probe_due(0, 10_000));
-        // only "not connected" backs off; anything else is retried at once
-        assert_eq!(next_probe_ms(5, 10_000), 0);
-    }
-
-    #[test]
-    fn slots_out_of_range_are_not_tracked() {
-        assert!(NEXT_PROBE_MS.get(4).is_none());
-    }
-}

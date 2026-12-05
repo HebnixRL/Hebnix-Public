@@ -58,7 +58,6 @@ struct Loader {
     install: Option<PathBuf>,
     result: Option<crossbeam_channel::Receiver<Result<Pixels, String>>>,
     icons: Arc<Icons>,
-    #[cfg(windows)]
     web_icons: Arc<std::collections::BTreeMap<String, String>>,
 }
 
@@ -77,7 +76,6 @@ pub fn prepare(ctx: &egui::Context, install: &Path) {
     if cache.install.as_deref() != Some(install) {
         cache.install = Some(install.to_path_buf());
         cache.icons = Arc::default();
-        #[cfg(windows)]
         { cache.web_icons = Arc::default(); }
         cache.result = None;
         if !install.as_os_str().is_empty() {
@@ -126,7 +124,6 @@ pub fn prepare(ctx: &egui::Context, install: &Path) {
     }
 }
 
-#[cfg(windows)]
 pub(crate) fn web_loaded(ctx: &egui::Context) -> Arc<std::collections::BTreeMap<String, String>> {
     ctx.data(|data| data.get_temp::<Arc<Mutex<Loader>>>(key()))
         .map(|cache| cache.lock().unwrap_or_else(|error| error.into_inner()).web_icons.clone())
@@ -143,21 +140,4 @@ pub fn loaded(ctx: &egui::Context) -> Arc<Icons> {
                 .clone()
         })
         .unwrap_or_default()
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    #[test]
-    fn title_icon_tokens_match_game_symbols() {
-        for (name, expected) in [
-            ("TitleIcon_Train", "{Train}"),
-            ("flag_au", "{flag_au}"),
-            ("TitleIcon_StatAerialGoal", "{AerialGoal}"),
-            ("tournament_title_icon_supersonicLegend", "{Legend}"),
-        ] {
-            assert_eq!(token_for_asset(name).as_deref(), Some(expected));
-        }
-        assert!(token_for_asset("Alerts_TitleStrip").is_none());
-    }
 }

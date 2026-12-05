@@ -49,18 +49,12 @@ impl HebnixApp {
             .collect();
         let mut pressed = None;
         let screen = ctx.viewport_rect();
-        egui::Area::new(egui::Id::new("global_dialog_scrim"))
-            .order(egui::Order::Foreground)
-            .fixed_pos(screen.min)
+        // an egui Modal, so anything that pops up inside the card opens above it
+        egui::Modal::new(egui::Id::new("global_dialog"))
+            .backdrop_color(egui::Color32::from_black_alpha(150))
+            .frame(egui::Frame::popup(&ctx.global_style()).inner_margin(egui::Margin::same(18)))
             .show(ctx, |ui| {
-                let (rect, _) = ui.allocate_exact_size(screen.size(), egui::Sense::click_and_drag());
-                ui.painter().rect_filled(rect, 0.0, egui::Color32::from_black_alpha(150));
-            });
-        egui::Area::new(egui::Id::new("global_dialog"))
-            .order(egui::Order::Tooltip)
-            .anchor(egui::Align2::CENTER_CENTER, egui::Vec2::ZERO)
-            .show(ctx, |ui| {
-                egui::Frame::popup(ui.style()).inner_margin(egui::Margin::same(18)).show(ui, |ui| {
+                {
                     ui.set_width(420.0f32.min(screen.width() - 40.0));
                     ui.label(egui::RichText::new(data["title"].as_str().unwrap_or_default()).size(18.0).strong());
                     ui.add_space(8.0);
@@ -103,12 +97,16 @@ impl HebnixApp {
                             }
                         }
                     });
-                });
+                }
             });
         if pressed.is_none() && ctx.input(|input| input.key_pressed(egui::Key::Escape))
             && buttons.iter().any(|(key, _)| key == "dismiss")
         {
             pressed = Some("dismiss".to_owned());
+        }
+        // a plugin zip picked from this dialog arrives on a later frame
+        if pressed.is_none() && id == "install-plugin" && crate::file_pick::ready("ui/dialogs:531") {
+            pressed = Some("zip".to_owned());
         }
         if let Some(key) = pressed {
             self.handle_global_dialog(&id, &key, ctx);
@@ -251,6 +249,14 @@ impl HebnixApp {
                     ("dismiss", t("item-action-prompt-close-prompt"), true),
                 ],
             ));
+        }
+        if let Some(error) = &self.console.patch_error {
+            let mut buttons = Vec::new();
+            if error.fixable {
+                buttons.push(("primary", "How to fix / Troubleshooting guide".to_string(), true));
+            }
+            buttons.push(ok());
+            return Some(prompt("patch-error", "Hebnix".into(), vec![error.text.clone()], &buttons));
         }
         let items = self.spoofer_mgr.item_status();
         if items.clearing && !self.item_clear_prompt_dismissed {
@@ -478,6 +484,11 @@ impl HebnixApp {
                 }
             }
             ("close-game", "dismiss") => self.item_action_prompt_open = false,
+            ("patch-error", "primary") => {
+                self.console.patch_error = None;
+                super::home::open_troubleshooting();
+            }
+            ("patch-error", "dismiss") => self.console.patch_error = None,
             ("clear-items", "primary") => self.check_item_clear(),
             ("clear-items", "dismiss") => {
                 if self.spoofer_mgr.item_status().can_cancel {
@@ -521,7 +532,7 @@ impl HebnixApp {
             ("install-plugin", "zip") => {
                 let picker =
                     rfd::FileDialog::new().add_filter(t("install-modal-plugin-archives"), &["zip"]);
-                if let Some(file) = crate::winutil::parent_file_dialog(picker).pick_file() {
+                if let Some(file) = crate::file_pick::file("ui/dialogs:531", picker) {
                     match super::install_zip(&file, &self.plugin_dir) {
                         Ok(()) => {
                             self.plugin_mgr.refresh(&mut self.config, true);

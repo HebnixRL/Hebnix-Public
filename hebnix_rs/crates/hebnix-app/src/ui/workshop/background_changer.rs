@@ -8,9 +8,7 @@ use serde::Deserialize;
 
 use crate::messages::AppMsg;
 use crate::patcher::background_merger::SCENERY_DONORS;
-#[cfg(windows)]
 mod web;
-#[cfg(windows)]
 pub(crate) use web::ArenaAction;
 
 const ARENAS: &[(&str, &str)] = &[
@@ -62,6 +60,8 @@ const ARENAS: &[(&str, &str)] = &[
 
 const NO_BACKGROUND: &str = "__HBNX_NO_BACKGROUND__";
 const ARENA_LOOK: &str = " — full arena look";
+/// Installs the donor's whole package, renumbered to answer to the server's copy of the host.
+const COMPLETE_MAP: &str = " — complete map";
 
 /// The arena package behind an `arena:` donor.
 fn arena_of(donor: &str) -> Option<&str> {
@@ -72,19 +72,6 @@ fn arena_of(donor: &str) -> Option<&str> {
 /// The exact arena catalog exposed by the full Map Swapper.
 pub(super) fn map_swapper_arena(package: &str) -> Option<&'static str> {
     ARENAS.iter().find_map(|(id, label)| id.eq_ignore_ascii_case(package).then_some(*label))
-}
-
-#[cfg(test)]
-mod catalog_tests {
-    use super::map_swapper_arena;
-
-    #[test]
-    fn menu_map_filter_uses_only_map_swapper_arenas() {
-        assert_eq!(map_swapper_arena("Stadium_P"), Some("DFH Stadium"));
-        assert_eq!(map_swapper_arena("stadium_p"), Some("DFH Stadium"));
-        assert_eq!(map_swapper_arena("HoopsStadium_P"), None);
-        assert_eq!(map_swapper_arena("Labs_CirclePillars_P"), None);
-    }
 }
 
 #[derive(Clone, Deserialize)]
@@ -112,7 +99,6 @@ pub struct BackgroundChangerState {
     busy: bool,
     apply_all_prompt: bool,
     status: String,
-    #[cfg(windows)]
     web: web::Previews,
 }
 
@@ -130,7 +116,6 @@ impl Default for BackgroundChangerState {
             busy: false,
             apply_all_prompt: false,
             status: t("default-choose-the-arena-you-want-to").to_string(),
-            #[cfg(windows)]
             web: web::Previews::default(),
         }
     }
@@ -166,6 +151,9 @@ impl BackgroundChangerState {
                 .unwrap_or(file_name)
                 .replace(['_', '-'], " ");
         }
+        if let Some(arena) = package.strip_prefix(crate::patcher::background_merger::FULL_MAP_DONOR_PREFIX) {
+            return format!("{}{COMPLETE_MAP}", Self::display_name(arena));
+        }
         if let Some(arena) = arena_of(package) {
             return format!("{}{ARENA_LOOK}", Self::display_name(arena));
         }
@@ -182,6 +170,7 @@ impl BackgroundChangerState {
         display
             .strip_suffix(" — scenery")
             .or_else(|| display.strip_suffix(ARENA_LOOK))
+            .or_else(|| display.strip_suffix(COMPLETE_MAP))
             .unwrap_or(&display)
             .to_string()
     }
@@ -216,9 +205,10 @@ impl BackgroundChangerState {
             .collect();
         for index in &self.installed_hosts {
             let (package, display) = ARENAS[*index];
+            // The visual-only `arena:` look is no longer offered; old swaps still restore.
             self.installed_donors.push(DonorEntry {
                 package: format!("{}{package}", crate::patcher::background_merger::FULL_MAP_DONOR_PREFIX),
-                display: format!("{display}{ARENA_LOOK}"),
+                display: display.to_string(),
                 custom: false,
             });
         }

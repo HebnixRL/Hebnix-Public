@@ -10,7 +10,62 @@ let requestedPreviews = "";
 let pickerSignature = "";
 let columns = 6;
 let mode = null;
+let spawnPaint = 0;
+let spawnSource = "";
+let spawnScope = "";
 const grid = field("picker");
+
+function openSpawnPicker() {
+  const item = state?.catalog?.items?.find(row => row.id === sourceId);
+  if (!item || choosingReplacement || mode === "active") return;
+  spawnSource = item.id;
+  spawnScope = state.spawn_scope || "";
+  spawnPaint = 0;
+  field("spawn-item-name").textContent = item.label;
+  field("spawn-colour-name").textContent = "None";
+  const paints = item.spawn_paintable ? (state.paint_swatches || []) : [];
+  const none = { index: 0, label: "None", rgb: null };
+  field("spawn-palette").replaceChildren(...[none, ...paints.filter(paint => paint.index > 1)].map(paint => {
+    const tile = document.createElement("button");
+    tile.type = "button";
+    tile.className = "items-spawn-swatch";
+    tile.title = paint.label;
+    tile.setAttribute("aria-label", paint.label);
+    tile.setAttribute("aria-pressed", String(paint.index === 0));
+    if (paint.rgb) {
+      tile.style.backgroundColor = `rgb(${paint.rgb.join(",")})`;
+    } else {
+      tile.classList.add("items-spawn-none");
+      const icon = document.createElementNS("http://www.w3.org/2000/svg", "svg");
+      icon.setAttribute("viewBox", "0 0 24 24");
+      icon.setAttribute("fill", "none");
+      icon.setAttribute("stroke", "currentColor");
+      icon.setAttribute("stroke-width", "2");
+      const circle = document.createElementNS(icon.namespaceURI, "circle");
+      circle.setAttribute("cx", "12"); circle.setAttribute("cy", "12"); circle.setAttribute("r", "9");
+      const line = document.createElementNS(icon.namespaceURI, "path");
+      line.setAttribute("d", "M5.6 18.4 18.4 5.6");
+      icon.append(circle, line);
+      icon.setAttribute("aria-hidden", "true");
+      tile.append(icon);
+    }
+    const selectedMark = document.createElement("span");
+    selectedMark.className = "items-spawn-selected";
+    selectedMark.textContent = "\u2713";
+    selectedMark.setAttribute("aria-hidden", "true");
+    tile.append(selectedMark);
+    tile.addEventListener("click", () => {
+      spawnPaint = paint.index;
+      for (const swatch of field("spawn-palette").children) swatch.setAttribute("aria-pressed", String(swatch === tile));
+      field("spawn-colour-name").textContent = paint.label;
+    });
+    return tile;
+  }));
+  field("spawn-confirm").disabled = !state.spawn_ready;
+  field("spawn-availability").hidden = !!state.spawn_ready;
+  field("spawn-availability").textContent = state.spawn_status || "Spawning is currently unavailable.";
+  field("spawn-dialog").showModal();
+}
 
 function options(select, rows, value, placeholder) {
   const list = placeholder ? [new Option(placeholder, "")] : [];
@@ -109,8 +164,16 @@ function renderEditor() {
   field("car-fields").hidden = !state.decals || choosingReplacement;
   field("match-car-label").hidden = !state.decals;
   field("back").hidden = !choosingReplacement;
-  field("choose-replacement").hidden = choosingReplacement;
+  field("choose-replacement").hidden = choosingReplacement || !source;
   field("choose-replacement").disabled = !source;
+  field("spawn").hidden = choosingReplacement || !source;
+  field("spawn").disabled = !source?.product || !state.spawn_ready;
+  if (field("spawn-dialog").open) {
+    if (spawnSource !== sourceId || spawnScope !== state.spawn_scope) field("spawn-dialog").close();
+    field("spawn-confirm").disabled = !state.spawn_ready;
+    field("spawn-availability").hidden = !!state.spawn_ready;
+    field("spawn-availability").textContent = state.spawn_status || "Spawning is currently unavailable.";
+  }
   field("paint-fields").hidden = !choosingReplacement || !state.paint;
   field("speed-fields").hidden = !choosingReplacement || !state.speed;
   field("apply").hidden = !choosingReplacement;
@@ -173,6 +236,13 @@ field("owned").addEventListener("change", () => window.ipc.postMessage(JSON.stri
 ["owned", "car", "match-car", "source-search", "target-search"].forEach(id =>
   field(id).addEventListener("input", () => { page = 0; renderEditor(); }));
 field("choose-replacement").addEventListener("click", () => { choosingReplacement = true; page = 0; renderEditor(); });
+field("spawn").addEventListener("click", openSpawnPicker);
+field("spawn-confirm").addEventListener("click", () => {
+  if (!state?.spawn_ready || field("spawn-confirm").disabled || spawnSource !== sourceId) return;
+  field("spawn-confirm").disabled = true;
+  send({ type: "spawn", source: spawnSource, paint: spawnPaint, scope: spawnScope });
+  field("spawn-dialog").close();
+});
 field("back").addEventListener("click", () => { choosingReplacement = false; page = 0; renderEditor(); });
 field("prev-page").addEventListener("click", () => { page--; renderCurrent(); });
 field("next-page").addEventListener("click", () => { page++; renderCurrent(); });
@@ -211,6 +281,8 @@ window.showSwapper = (snapshot) => {
   field("inventory").hidden = mode === "active";
   field("restore-all").hidden = mode !== "active";
   if (mode === "active") {
+    field("spawn").hidden = true;
+    if (field("spawn-dialog").open) field("spawn-dialog").close();
     for (const id of ["catalog-status", "reload", "category-title", "car-fields", "source-search", "target-search", "back", "paint-fields", "speed-fields", "choose-replacement", "apply"]) {
       field(id).hidden = true;
     }

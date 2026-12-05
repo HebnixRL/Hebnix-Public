@@ -235,6 +235,12 @@ impl WorkshopState {
             AddMapsAction::EnableMenu => self.enable_ingame_menu(rl_path, tx, ctx),
         }
     }
+    pub(crate) fn tick_features(&mut self, cooked: &Path, ctx: &egui::Context) {
+        self.ingame_menu.tick(cooked, ctx);
+    }
+    pub(crate) fn feature_enabled(&self) -> bool { self.ingame_menu.is_enabled().unwrap_or(false) }
+    pub(crate) fn feature_busy(&self) -> bool { self.ingame_menu.busy() }
+
     pub(crate) fn menu_web_snapshot(&mut self, cooked: &Path, ctx: &egui::Context) -> Value {
         self.ingame_menu.web_snapshot(cooked, self.panel_mode, ctx)
     }
@@ -341,6 +347,7 @@ impl WorkshopState {
         let (id, action) = match action {
             BrowseMapsAction::Filter { search, downloaded } => {
                 self.search = search.chars().take(512).collect();
+                self.merge_local_maps();
                 self.view_downloaded = downloaded;
                 self.execute_search(true);
                 if !downloaded && self.search.trim() != self.steam_query {

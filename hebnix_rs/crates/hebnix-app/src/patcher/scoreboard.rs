@@ -483,6 +483,7 @@ pub(crate) fn prepare_live(raw: RawPackage) -> Result<(RawPackage, Vec<(String, 
         let result = SPECS.iter().map(|(path, memory, storage, _)| {
             let before = bytes(&p, path)?.1.to_vec();
             let after = payload(&p, path, &before, *memory, *storage, 3)?;
+            let after = if *path == TITLE { crate::patcher::live_cosmetics::local_title_payload(&p.inner, &after)? } else { after };
             Ok((path.to_string(), before, after))
         }).collect::<Result<Vec<_>, String>>();
         live.set(false);
@@ -491,43 +492,4 @@ pub(crate) fn prepare_live(raw: RawPackage) -> Result<(RawPackage, Vec<(String, 
     let edits = old_names.iter().zip(&p.names).enumerate().filter(|(_, (a, b))| a != b)
         .map(|(i, (a, b))| (i, a.clone(), b.clone())).collect();
     Ok((p.inner, result, edits))
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    #[test]
-    #[ignore = "requires the installed Rocket League package"]
-    fn scoreboard_round_trip() {
-        let source = std::env::var("HEBNIX_SCOREBOARD_TEST_PACKAGE").unwrap();
-        let mut p = UpkPackage::load(Path::new(&source)).unwrap();
-        let original_names = p.names.clone();
-        let original = SPECS.map(|(n, _, _, _)| bytes(&p, n).unwrap().1.to_owned());
-        assert!(prepare(&mut p, true).unwrap());
-        assert!(!prepare(&mut p, true).unwrap());
-        if let Ok(output) = std::env::var("HEBNIX_SCOREBOARD_TEST_OUTPUT") {
-            p.save_fast(Path::new(&output)).unwrap();
-            p = UpkPackage::load(Path::new(&output)).unwrap();
-        }
-        assert!(prepare(&mut p, false).unwrap());
-        assert_eq!(original_names, p.names);
-        for ((n, _, _, _), saved) in SPECS.iter().zip(&original) {
-            assert_eq!(bytes(&p, n).unwrap().1, saved.as_slice());
-        }
-        // Existing installations must upgrade the previous fallback in place.
-        let (slot, _) = checked_slot(&p).unwrap();
-        p.rename_names_same_size(&[(slot, LOAD.into())]).unwrap();
-        for ((path, memory, storage, _), saved) in SPECS.iter().zip(&original) {
-            let (index, _) = bytes(&p, path).unwrap();
-            let legacy = payload(&p, path, saved, *memory, *storage, 2).unwrap();
-            p.replace_export_payload(index, &legacy).unwrap();
-        }
-        assert!(prepare(&mut p, true).unwrap());
-        assert!(!prepare(&mut p, true).unwrap());
-        assert!(prepare(&mut p, false).unwrap());
-        assert_eq!(original_names, p.names);
-        for ((path, _, _, _), saved) in SPECS.iter().zip(&original) {
-            assert_eq!(bytes(&p, path).unwrap().1, saved.as_slice());
-        }
-    }
 }

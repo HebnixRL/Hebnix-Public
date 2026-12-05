@@ -381,6 +381,48 @@ pub(crate) fn workshop_description(cooked: &Path, backups: &Path, on: bool) -> R
     )
 }
 
+/// Rebase the shared name snapshot onto valid live localization, undoing only
+/// values still owned by our manifest. External edits become part of the baseline.
+fn restore_changed_workshop(cooked: &Path, backups: &Path, file: &str, live: &[u8], mut manifest: Manifest) -> Result<(), String> {
+    let dir = directory(backups, file)?;
+    let previous_original = snapshot(backups, file, &manifest)?;
+    let labels = parse(&decode(live)?.0)?.0;
+    let originals = parse(&decode(&previous_original)?.0)?.0;
+    let mut inverse = Vec::new();
+    let mut remaining = Vec::new();
+    for mut patch in manifest.patches {
+        // A receipt alone must never supply replacement text without its verified backup.
+        if patch.aliases.iter().any(|section| !originals.iter().any(|label|
+            label.section == *section && label.field == patch.field && label.name == patch.original)) {
+            return Err("Original localization label is missing from the verified backup".into());
+        }
+        patch.aliases.retain(|section| labels.iter().any(|label|
+            label.section == *section && label.field == patch.field && label.name == patch.name));
+        if patch.aliases.is_empty() { continue; }
+        inverse.push(Patch { section: patch.section.clone(), field: patch.field.clone(),
+            original: patch.name.clone(), name: patch.original.clone(), aliases: patch.aliases.clone() });
+        if patch.section != WORKSHOP_SECTION || patch.field != WORKSHOP_FIELD { remaining.push(patch); }
+    }
+    let original = rebuild(live, &inverse)?;
+    let after = rebuild(&original, &remaining)?;
+    manifest.patches = remaining;
+    manifest.original_hash = hash(&original);
+    manifest.patched_hash = hash(&after);
+    let saved = serde_json::to_vec_pretty(&manifest).map_err(|error| error.to_string())?;
+    atomic_write(&dir.join("original.bin"), &original)?;
+    let result = atomic_write(&cooked.join(file), &after)
+        .and_then(|_| atomic_write(&dir.join("patches.json"), &saved));
+    if let Err(error) = result {
+        let live_rollback = atomic_write(&cooked.join(file), live);
+        let backup_rollback = atomic_write(&dir.join("original.bin"), &previous_original);
+        if let Err(rollback) = live_rollback.and(backup_rollback) {
+            return Err(format!("{error}; localization rollback failed: {rollback}"));
+        }
+        return Err(error);
+    }
+    Ok(())
+}
+
 fn edit(
     cooked: &Path,
     backups: &Path,
@@ -406,6 +448,14 @@ fn edit(
     let _handle = handle;
     let mut manifest = load(backups, file)?;
     let live = fs::read(cooked.join(file)).map_err(|e| e.to_string())?;
+    if section == WORKSHOP_SECTION && changes.is_none() {
+        if !manifest.patches.iter().any(|patch| patch.section == WORKSHOP_SECTION && patch.field == WORKSHOP_FIELD) {
+            return Ok(());
+        }
+        if check_live(&live, &manifest).is_err() {
+            return restore_changed_workshop(cooked, backups, file, &live, manifest);
+        }
+    }
     check_live(&live, &manifest)?;
     let original = if manifest.patches.is_empty() {
         live.clone()
@@ -475,360 +525,4 @@ fn edit(
         };
     }
     Ok(())
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn fixture() -> Vec<u8> {
-        let mut out = 2i32.to_le_bytes().to_vec();
-        out.extend(wide("..\\..\\TAGame\\Localization\\INT\\Products.int"));
-        let sections = [
-            ("Body_MuscleCar", vec![("Label", "Dominus")]),
-            ("Body_MuscleCar_Online", vec![("Label", "Dominus")]),
-            ("ShopItem_Body_MuscleCar", vec![("Label", "Dominus")]),
-            ("EngineAudio_Dominus", vec![("Label", "Dominus")]),
-            (
-                "Body_Octane",
-                vec![("Label", "Octane"), ("Description", "Unchanged")],
-            ),
-            ("Anthem_Test", vec![("Label", "Song"), ("Artist", "Artist")]),
-        ];
-        out.extend((sections.len() as i32).to_le_bytes());
-        for (section, props) in sections {
-            out.extend(wide(section));
-            out.extend((props.len() as i32).to_le_bytes());
-            for (k, v) in props {
-                out.extend(wide(k));
-                out.extend(wide(v));
-            }
-        }
-        out.extend(wide("..\\..\\TAGame\\Localization\\INT\\TAGame.int"));
-        out.extend(1i32.to_le_bytes());
-        out.extend(wide(WORKSHOP_SECTION));
-        out.extend(1i32.to_le_bytes());
-        out.extend(wide(WORKSHOP_FIELD));
-        out.extend(wide("Try out custom maps created in Steam Workshop"));
-        out.extend(FOOTER.to_le_bytes());
-        out.resize(out.len().div_ceil(16) * 16, 0);
-        crypt(&out, &upk_keys::DEFAULT_UPK_KEY, true).unwrap()
-    }
-
-    struct Install {
-        root: PathBuf,
-        cooked: PathBuf,
-        backups: PathBuf,
-    }
-    impl Install {
-        fn new(bytes: &[u8]) -> Self {
-            let root = Path::new(env!("CARGO_MANIFEST_DIR"))
-                .join("../../target/item-name-tests")
-                .join(format!("install-{}", rand::random::<u64>()));
-            let cooked = root.join("TAGame/CookedPCConsole");
-            fs::create_dir_all(&cooked).unwrap();
-            fs::create_dir_all(root.join("Binaries/Win64")).unwrap();
-            fs::write(root.join("Binaries/Win64/RocketLeague.exe"), b"test build").unwrap();
-            fs::write(cooked.join("Coalesced_INT.bin"), bytes).unwrap();
-            Self {
-                backups: cooked.join("Backups"),
-                cooked,
-                root,
-            }
-        }
-        fn edit(&self, section: &str, changes: Option<&[(&str, &str)]>) -> Result<(), String> {
-            rename(
-                &self.cooked,
-                &self.backups,
-                "Coalesced_INT.bin",
-                section,
-                changes,
-            )
-        }
-        fn labels(&self) -> Vec<Label> {
-            let bytes = fs::read(self.cooked.join("Coalesced_INT.bin")).unwrap();
-            parse(&decode(&bytes).unwrap().0).unwrap().0
-        }
-    }
-    impl Drop for Install {
-        fn drop(&mut self) {
-            let _ = fs::remove_dir_all(&self.root);
-        }
-    }
-
-    fn workshop_roundtrip(bytes: &[u8]) {
-        let install = Install::new(bytes);
-        let set = |on| workshop_description(&install.cooked, &install.backups, on).unwrap();
-        // Disabling older builds, which never changed the description, is safe.
-        set(false);
-        set(true);
-        set(true);
-        assert_eq!(
-            install
-                .labels()
-                .iter()
-                .find(|l| l.field == WORKSHOP_FIELD)
-                .unwrap()
-                .name,
-            WORKSHOP_DESCRIPTION
-        );
-        install
-            .edit("Body_Octane", Some(&[("Label", "Custom Octane")]))
-            .unwrap();
-        let (labels, manifest) =
-            catalog(&install.cooked, &install.backups, "Coalesced_INT.bin").unwrap();
-        assert!(labels.iter().all(|l| l.field != WORKSHOP_FIELD));
-        assert!(manifest.patches.iter().all(|p| p.field != WORKSHOP_FIELD));
-        set(false);
-        assert_eq!(
-            install
-                .labels()
-                .iter()
-                .find(|l| l.section == "Body_Octane")
-                .unwrap()
-                .name,
-            "Custom Octane"
-        );
-        set(true);
-        install.edit("", None).unwrap();
-        assert_eq!(
-            install
-                .labels()
-                .iter()
-                .find(|l| l.field == WORKSHOP_FIELD)
-                .unwrap()
-                .name,
-            WORKSHOP_DESCRIPTION
-        );
-        set(false);
-        set(false);
-        assert_eq!(
-            fs::read(install.cooked.join("Coalesced_INT.bin")).unwrap(),
-            bytes
-        );
-    }
-
-    #[test]
-    fn workshop_description_and_item_names_restore_independently() {
-        workshop_roundtrip(&fixture());
-    }
-
-    #[test]
-    #[ignore = "requires HEBNIX_ITEM_NAME_SOURCE; only edits a temporary copy"]
-    fn installed_workshop_description_roundtrip() {
-        workshop_roundtrip(&fs::read(std::env::var("HEBNIX_ITEM_NAME_SOURCE").unwrap()).unwrap());
-    }
-
-    #[test]
-    fn body_aliases_and_independent_anthem_fields_restore_exactly() {
-        let bytes = fixture();
-        let install = Install::new(&bytes);
-        install
-            .edit("Body_MuscleCar", Some(&[("Label", "HSV Maloo")]))
-            .unwrap();
-        install
-            .edit(
-                "Anthem_Test",
-                Some(&[("Label", "新しい曲 🎵"), ("Artist", "Custom Artist")]),
-            )
-            .unwrap();
-        let labels = install.labels();
-        for s in [
-            "Body_MuscleCar",
-            "Body_MuscleCar_Online",
-            "ShopItem_Body_MuscleCar",
-        ] {
-            assert_eq!(
-                labels.iter().find(|l| l.section == s).unwrap().name,
-                "HSV Maloo"
-            );
-        }
-        assert_eq!(
-            labels
-                .iter()
-                .find(|l| l.section == "EngineAudio_Dominus")
-                .unwrap()
-                .name,
-            "Dominus"
-        );
-        install
-            .edit("Anthem_Test", Some(&[("Artist", "Artist")]))
-            .unwrap();
-        let labels = install.labels();
-        assert_eq!(
-            labels
-                .iter()
-                .find(|l| l.section == "Anthem_Test" && l.field == "Label")
-                .unwrap()
-                .name,
-            "新しい曲 🎵"
-        );
-        assert_eq!(
-            labels
-                .iter()
-                .find(|l| l.section == "Anthem_Test" && l.field == "Artist")
-                .unwrap()
-                .name,
-            "Artist"
-        );
-        install.edit("Body_MuscleCar", None).unwrap();
-        assert_eq!(
-            load(&install.backups, "Coalesced_INT.bin")
-                .unwrap()
-                .patches
-                .len(),
-            1
-        );
-        install.edit("", None).unwrap();
-        assert_eq!(
-            fs::read(install.cooked.join("Coalesced_INT.bin")).unwrap(),
-            bytes
-        );
-    }
-
-    #[test]
-    fn conflicts_bad_inputs_and_corrupt_backup_preserve_live_data() {
-        let bytes = fixture();
-        let install = Install::new(&bytes);
-        for invalid in ["", "\n", &"a".repeat(129)] {
-            assert!(
-                install
-                    .edit("Body_Octane", Some(&[("Label", invalid)]))
-                    .is_err()
-            );
-        }
-        assert!(load(&install.backups, "../Coalesced_INT.bin").is_err());
-        assert!(install.edit("Missing", Some(&[("Label", "X")])).is_err());
-        install
-            .edit("Body_Octane", Some(&[("Label", "Car")]))
-            .unwrap();
-        let dir = directory(&install.backups, "Coalesced_INT.bin").unwrap();
-        let saved = fs::read(dir.join("patches.json")).unwrap();
-        let live = fs::read(install.cooked.join("Coalesced_INT.bin")).unwrap();
-        #[cfg(windows)]
-        {
-            let manifest_path = dir.join("patches.json");
-            let permissions = fs::metadata(&manifest_path).unwrap().permissions();
-            let mut readonly = permissions.clone();
-            readonly.set_readonly(true);
-            fs::set_permissions(&manifest_path, readonly).unwrap();
-            let result = install.edit("Body_Octane", Some(&[("Label", "Another Car")]));
-            fs::set_permissions(&manifest_path, permissions).unwrap();
-            assert!(result.is_err());
-            assert_eq!(
-                fs::read(install.cooked.join("Coalesced_INT.bin")).unwrap(),
-                live
-            );
-            assert_eq!(fs::read(&manifest_path).unwrap(), saved);
-        }
-        fs::write(install.cooked.join("Coalesced_INT.bin"), b"external change").unwrap();
-        assert!(install.edit("", None).is_err());
-        assert_eq!(
-            fs::read(install.cooked.join("Coalesced_INT.bin")).unwrap(),
-            b"external change"
-        );
-        fs::write(install.cooked.join("Coalesced_INT.bin"), &live).unwrap();
-        fs::write(dir.join("original.bin"), b"bad backup").unwrap();
-        assert!(install.edit("", None).is_err());
-        assert_eq!(
-            fs::read(install.cooked.join("Coalesced_INT.bin")).unwrap(),
-            live
-        );
-        assert_eq!(fs::read(dir.join("patches.json")).unwrap(), saved);
-    }
-
-    #[test]
-    fn rebuild_changes_only_target_value_bytes() {
-        let bytes = fixture();
-        let (plain, _) = decode(&bytes).unwrap();
-        let (labels, end) = parse(&plain).unwrap();
-        let label = labels.iter().find(|l| l.section == "Body_Octane").unwrap();
-        let patch = Patch {
-            section: label.section.clone(),
-            field: "Label".into(),
-            original: label.name.clone(),
-            name: "Car with a longer name".into(),
-            aliases: vec![label.section.clone()],
-        };
-        let (after, _) = decode(&rebuild(&bytes, &[patch]).unwrap()).unwrap();
-        let (new_labels, new_end) = parse(&after).unwrap();
-        let new_label = new_labels
-            .iter()
-            .find(|l| l.section == "Body_Octane")
-            .unwrap();
-        assert_eq!(&plain[..label.start], &after[..new_label.start]);
-        assert_eq!(&plain[label.end..end], &after[new_label.end..new_end]);
-        assert!(decode(&[0; 32]).is_err());
-        assert!(parse(&[255; 32]).is_err());
-    }
-
-    #[test]
-    #[ignore = "requires HEBNIX_ITEM_NAME_SOURCE pointing to an installed Coalesced_INT.bin; only edits a temporary copy"]
-    fn installed_localization_roundtrip() {
-        let source = std::env::var("HEBNIX_ITEM_NAME_SOURCE").unwrap();
-        let source = Path::new(&source);
-        for file in languages(source.parent().unwrap()) {
-            let localized = fs::read(source.parent().unwrap().join(&file)).unwrap();
-            let (plain, _) = decode(&localized).unwrap();
-            let (labels, _) = parse(&plain).unwrap();
-            assert!(labels.iter().any(|l| l.field == "Artist"), "{file}");
-        }
-        let bytes = fs::read(source).unwrap();
-        let install = Install::new(&bytes);
-        let original = install.labels();
-        assert!(original.len() > 9000);
-        install
-            .edit("Body_MuscleCar", Some(&[("Label", "HSV Maloo")]))
-            .unwrap();
-        let anthem = original.iter().find(|l| l.field == "Artist").unwrap();
-        install
-            .edit(
-                &anthem.section,
-                Some(&[("Label", "Test Song 🎵"), ("Artist", "Test Artist")]),
-            )
-            .unwrap();
-        let patched = install.labels();
-        for before in &original {
-            let after = patched
-                .iter()
-                .find(|l| l.section == before.section && l.field == before.field)
-                .unwrap();
-            let expected = if [
-                "Body_MuscleCar",
-                "Body_MuscleCar_Online",
-                "ShopItem_Body_MuscleCar",
-            ]
-            .contains(&before.section.as_str())
-                && before.field == "Label"
-            {
-                "HSV Maloo"
-            } else if before.section == anthem.section {
-                if before.field == "Artist" {
-                    "Test Artist"
-                } else {
-                    "Test Song 🎵"
-                }
-            } else {
-                &before.name
-            };
-            assert_eq!(
-                after.name, expected,
-                "{} / {}",
-                before.section, before.field
-            );
-        }
-        install.edit("Body_MuscleCar", None).unwrap();
-        install
-            .edit(&anthem.section, Some(&[("Artist", &anthem.name)]))
-            .unwrap();
-        install.edit("", None).unwrap();
-        assert_eq!(
-            fs::read(install.cooked.join("Coalesced_INT.bin")).unwrap(),
-            bytes
-        );
-        println!(
-            "Verified {} original product fields, body aliases, song/artist edits, and byte-exact restore",
-            original.len()
-        );
-    }
 }

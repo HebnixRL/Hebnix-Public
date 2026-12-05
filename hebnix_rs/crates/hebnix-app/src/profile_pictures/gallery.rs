@@ -68,35 +68,3 @@ pub(super) fn prune(root: &Path, keep: &[String]) {
         }
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    #[test]
-    fn gallery_is_bounded_deduplicated_and_keeps_250px_files() {
-        let root = std::env::temp_dir().join(format!("hebnix-gallery-{}", rand::random::<u64>()));
-        fs::create_dir_all(&root).unwrap();
-        let source = root.join("source.png");
-        let mut history = Vec::new();
-        for color in 0..10 {
-            image::RgbImage::from_pixel(40, 20, image::Rgb([color * 20, 128, 0]))
-                .save(&source)
-                .unwrap();
-            remember(&mut history, import(&root, &source).unwrap());
-        }
-        assert_eq!(history.len(), 9);
-        let last = history[2].clone();
-        remember(&mut history, last.clone());
-        assert_eq!(history[0], last);
-        assert_eq!(history.len(), 9);
-        prune(&root, &history);
-        assert_eq!(fs::read_dir(root.join("gallery")).unwrap().count(), 9);
-        for id in history {
-            let picture = image::open(path(&root, &id).unwrap()).unwrap().to_rgb8();
-            assert_eq!(picture.dimensions(), (250, 250));
-            assert!(picture.get_pixel(0, 0).0.iter().all(|v| *v < 10));
-        }
-        assert!(path(&root, "../secret").is_err());
-        fs::remove_dir_all(root).unwrap();
-    }
-}

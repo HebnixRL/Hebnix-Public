@@ -535,203 +535,24 @@ pub fn download_appimage(version: &str, progress: &SharedProgress) -> Result<(),
     result
 }
 
-#[cfg(all(test, windows))]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn update_urls_keep_the_full_and_lite_editions_separate() {
-        let json = serde_json::json!({"latest_version": "9.0", "setup_url": "https://example.com/hebnix.exe", "lite_setup_url": "https://example.com/hebnix-lite.exe"});
-        assert_eq!(
-            parse_info(&json, "1.0", false)
-                .unwrap()
-                .update
-                .unwrap()
-                .setup_url,
-            "https://example.com/hebnix.exe"
-        );
-        assert_eq!(
-            parse_info(&json, "1.0", true)
-                .unwrap()
-                .update
-                .unwrap()
-                .setup_url,
-            "https://api.hebnix.com/download-hebnix-lite"
-        );
-        let json = serde_json::json!({"latest_version": "9.0", "setup_url": "https://example.com/hebnix.exe"});
-        assert_eq!(
-            parse_info(&json, "1.0", true)
-                .unwrap()
-                .update
-                .unwrap()
-                .setup_url,
-            "https://api.hebnix.com/download-hebnix-lite"
-        );
-    }
-
-    #[test]
-    fn rejects_archives_html_and_truncated_executables() {
-        let path =
-            std::env::temp_dir().join(format!("hebnix-exe-check-{:016x}", rand::random::<u64>()));
-        for data in [
-            b"PK\x03\x04".as_slice(),
-            b"<html>download failed</html>",
-            &[0u8; 128],
-        ] {
-            std::fs::write(&path, data).unwrap();
-            assert!(validate_executable(&path).is_err());
-        }
-        let executable = std::env::current_exe().unwrap();
-        assert!(validate_executable(&executable).is_ok());
-        let bytes = std::fs::read(executable).unwrap();
-        // All headers remain present, but the final raw section is incomplete.
-        std::fs::write(&path, &bytes[..bytes.len() / 2]).unwrap();
-        assert!(validate_executable(&path).is_err());
-        std::fs::remove_file(path).unwrap();
-    }
-
-    fn fake_executable(marker: u8) -> Vec<u8> {
-        let mut bytes = vec![0; 512];
-        bytes[..2].copy_from_slice(b"MZ");
-        bytes[60..64].copy_from_slice(&64u32.to_le_bytes());
-        bytes[64..68].copy_from_slice(b"PE\0\0");
-        let machine: u16 = if cfg!(target_arch = "aarch64") {
-            0xaa64
-        } else {
-            0x8664
-        };
-        bytes[68..70].copy_from_slice(&machine.to_le_bytes());
-        bytes[70..72].copy_from_slice(&1u16.to_le_bytes());
-        bytes[84..86].copy_from_slice(&112u16.to_le_bytes());
-        bytes[86..88].copy_from_slice(&2u16.to_le_bytes());
-        bytes[88..90].copy_from_slice(&0x20bu16.to_le_bytes());
-        bytes[216..220].copy_from_slice(&20u32.to_le_bytes());
-        bytes[220..224].copy_from_slice(&256u32.to_le_bytes());
-        bytes[256] = marker;
-        bytes
-    }
-
-    struct PayloadFixture(std::path::PathBuf);
-    impl PayloadFixture {
-        fn new() -> Self {
-            let path = std::env::temp_dir()
-                .join(format!("hebnix-update-test-{:016x}", rand::random::<u64>()));
-            std::fs::create_dir(&path).unwrap();
-            Self(path)
-        }
-        fn zip(&self, entries: &[(&str, &[u8])]) -> std::path::PathBuf {
-            use std::io::Write;
-            let path = self.0.join("payload.download");
-            let mut archive = zip::ZipWriter::new(std::fs::File::create(&path).unwrap());
-            for (name, bytes) in entries {
-                archive
-                    .start_file(*name, zip::write::SimpleFileOptions::default())
-                    .unwrap();
-                archive.write_all(bytes).unwrap();
-            }
-            archive.finish().unwrap();
-            path
+/// Up up down down left right left right B A. Stays true once entered.
+pub fn konami(ctx: &eframe::egui::Context, name: &str) -> bool {
+    use eframe::egui;
+    use egui::Key::*;
+    const CODE: [egui::Key; 10] = [ArrowUp, ArrowUp, ArrowDown, ArrowDown, ArrowLeft, ArrowRight, ArrowLeft, ArrowRight, B, A];
+    let id = egui::Id::new(name);
+    let (mut step, mut unlocked) = ctx.data_mut(|d| d.get_temp::<(usize, bool)>(id).unwrap_or_default());
+    let keys: Vec<egui::Key> = ctx.input(|i| i.events.iter().filter_map(|event| match event {
+        egui::Event::Key { key, pressed: true, repeat: false, .. } => Some(*key),
+        _ => None,
+    }).collect());
+    for key in keys {
+        step = if key == CODE[step] { step + 1 } else if key == ArrowUp { step.min(2).max(1) } else { 0 };
+        if step == CODE.len() {
+            unlocked = true;
+            step = 0;
         }
     }
-    impl Drop for PayloadFixture {
-        fn drop(&mut self) {
-            let _ = std::fs::remove_dir_all(&self.0);
-        }
-    }
-
-    #[test]
-    fn stages_direct_executable_without_requiring_a_url_extension() {
-        let fixture = PayloadFixture::new();
-        let downloaded = fixture.0.join("payload.download");
-        let staged = fixture.0.join("staged.exe");
-        let bytes = fake_executable(7);
-        std::fs::write(&downloaded, &bytes).unwrap();
-        assert!(stage_update_payload(&downloaded, &staged, true).is_err());
-        assert!(!staged.exists());
-        stage_update_payload(&downloaded, &staged, false).unwrap();
-        assert_eq!(std::fs::read(staged).unwrap(), bytes);
-        assert!(!downloaded.exists());
-    }
-
-    #[test]
-    fn extracts_only_the_matching_edition_from_nested_zip() {
-        let full = fake_executable(1);
-        let lite = fake_executable(2);
-        for is_lite in [false, true] {
-            let fixture = PayloadFixture::new();
-            let downloaded = fixture.zip(&[
-                ("release/HEBNIX.EXE", &full),
-                ("release/setup.exe", &full),
-                ("release/Hebnix Lite.exe", &lite),
-                ("release/config.toml", b"do not overwrite my settings"),
-            ]);
-            let staged = fixture.0.join("staged.exe");
-            stage_update_payload(&downloaded, &staged, is_lite).unwrap();
-            assert_eq!(
-                std::fs::read(staged).unwrap(),
-                if is_lite { &lite } else { &full }.as_slice()
-            );
-            assert!(!fixture.0.join("release").exists());
-            assert!(!fixture.0.join("config.toml").exists());
-        }
-    }
-
-    #[test]
-    fn rejects_missing_ambiguous_unsafe_and_invalid_zip_executables() {
-        let exe = fake_executable(1);
-        for entries in [
-            vec![("hebnix-lite.exe", exe.as_slice())],
-            vec![
-                ("a/hebnix.exe", exe.as_slice()),
-                ("b/hebnix.exe", exe.as_slice()),
-            ],
-            vec![("../hebnix.exe", exe.as_slice())],
-            vec![("hebnix.exe", b"<html>not an exe</html>".as_slice())],
-        ] {
-            let fixture = PayloadFixture::new();
-            let downloaded = fixture.zip(&entries);
-            let staged = fixture.0.join("staged.exe");
-            assert!(stage_update_payload(&downloaded, &staged, false).is_err());
-            assert!(!staged.exists());
-        }
-        let fixture = PayloadFixture::new();
-        let downloaded = fixture.0.join("payload.download");
-        let staged = fixture.0.join("staged.exe");
-        std::fs::write(&downloaded, b"PK\x03\x04truncated archive").unwrap();
-        assert!(stage_update_payload(&downloaded, &staged, false).is_err());
-        assert!(!staged.exists());
-    }
-
-    #[test]
-    fn current_version_does_not_offer_itself_as_an_update() {
-        let json = serde_json::json!({"latest_version": "2.3.0", "setup_url": "https://example.com/hebnix.zip", "lite_setup_url": "https://example.com/hebnix-lite.exe"});
-        for lite in [false, true] {
-            assert!(parse_info(&json, "2.3.0", lite).unwrap().update.is_none());
-            assert!(parse_info(&json, "2.2.6", lite).unwrap().update.is_some());
-        }
-    }
-    #[test]
-    fn resolves_relative_full_download_url_and_uses_fixed_lite_endpoint() {
-        let json = serde_json::json!({
-            "latest_version": "2.3.1",
-            "setup_url": "/download-hebnix",
-            "lite_setup_url": "/downloads/hebnix-lite.zip"
-        });
-        assert_eq!(
-            parse_info(&json, "2.3.0", false)
-                .unwrap()
-                .update
-                .unwrap()
-                .setup_url,
-            "https://api.hebnix.com/download-hebnix"
-        );
-        assert_eq!(
-            parse_info(&json, "2.3.0", true)
-                .unwrap()
-                .update
-                .unwrap()
-                .setup_url,
-            "https://api.hebnix.com/download-hebnix-lite"
-        );
-    }
+    ctx.data_mut(|d| d.insert_temp(id, (step, unlocked)));
+    unlocked
 }

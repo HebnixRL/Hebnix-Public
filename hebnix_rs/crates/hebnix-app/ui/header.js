@@ -227,7 +227,7 @@ function renderPanel() {
     picker.setAttribute("aria-label", "Account");
     if (!data.accounts.length) picker.append(new Option(data.loading ? "Loading saves…" : "No saves found", ""));
     data.accounts.forEach(account => picker.append(new Option(account.label, account.id, false, account.selected)));
-    picker.disabled = data.loading || !data.accounts.length;
+    picker.disabled = !data.accounts.length;
     picker.addEventListener("change", () => send({type: "owned_account", account: picker.value}));
     const refresh=button("↻",()=>send({type:"refresh_save"}),data.loading,"btn btn-sm btn-outline-secondary ui-icon-button flex-shrink-0");
     refresh.title="Refresh save";refresh.setAttribute("aria-label","Refresh save");

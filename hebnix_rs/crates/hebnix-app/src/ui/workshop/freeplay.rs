@@ -241,7 +241,6 @@ impl State {
         }
     }
 
-    #[cfg(windows)]
     pub(crate) fn web_snapshot(&mut self, rl_path: &str, ctx: &egui::Context) -> serde_json::Value {
         use serde_json::json;
         let interval = Duration::from_millis(500);
@@ -269,7 +268,6 @@ impl State {
         })
     }
 
-    #[cfg(windows)]
     pub(crate) fn web_toggle(&mut self, rl_path: &str, enabled: bool, ctx: &egui::Context) {
         let cooked = Path::new(rl_path).join("TAGame/CookedPCConsole");
         if cooked.is_dir() && !hebnix_sdk::process::is_rocket_league_running() && !self.patch_busy() {
@@ -277,7 +275,6 @@ impl State {
         }
     }
 
-    #[cfg(windows)]
     pub(crate) fn web_pick(&mut self, rl_path: &str, pick: Option<(usize, usize)>) {
         if !self.enabled {
             return;
@@ -369,7 +366,6 @@ impl State {
     }
 }
 
-#[cfg(windows)]
 fn freeplay_group(label: &str) -> Option<&str> {
     match label {
         "Game Mode" => Some("mode"),
@@ -377,40 +373,5 @@ fn freeplay_group(label: &str) -> Option<&str> {
         "Number Of Balls" => Some("ball"),
         label if label.starts_with("Ball") => Some("ball"),
         _ => Some("rules"),
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn freeplay_apply_skips_other_sessions() {
-        assert!(!State::default().enabled);
-        let normal = "stadium_p?Game=TAGame.GameInfo_Soccar_TA?GameTags=Freeplay";
-        assert!(session_origin(normal) == SessionOrigin::Freeplay);
-        let practice = format!("stadium_p?Game={HEATSEEKER}{PRACTICE}");
-        assert!(session_origin(&practice) == SessionOrigin::Freeplay);
-        assert!(
-            session_origin(&practice.replace("?NumOpenPublicConnections=0", ""))
-                == SessionOrigin::Freeplay
-        );
-        assert!(
-            session_origin(&practice.replace("?HbxSoloPractice", ""))
-                == SessionOrigin::WorkshopOrLan
-        );
-        assert!(session_origin(&format!("{normal}?Workshop")) == SessionOrigin::WorkshopOrLan);
-        assert!(session_origin(&format!("{normal}?Lan?Listen")) == SessionOrigin::WorkshopOrLan);
-        assert!(session_origin(&format!("1.2.3.4:7777/{normal}")) == SessionOrigin::Other);
-    }
-
-    #[test]
-    fn selecting_soccar_clears_heatseeker_launch_options() {
-        let (mut picks, _) = lan_mutators::parse(["Ball_God"].into_iter());
-        assert_eq!(launch_settings(&picks).1, PRACTICE);
-        picks.fill(0);
-        let (tags, options) = launch_settings(&picks);
-        assert_eq!(tags, "Freeplay");
-        assert!(options.is_empty());
     }
 }

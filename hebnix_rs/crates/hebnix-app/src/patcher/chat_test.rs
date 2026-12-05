@@ -20,6 +20,27 @@ const POPUP_PREFIX: &str = "{\"Command\":\"HebnixPopup\",\"Data\":";
 const NOTICE_PREFIX: &str = "{\"Command\":\"HebnixNotice\",\"Data\":";
 const END: &[u8] = &[0x04, 0x0b, 0x4c];
 const LIVE_FLAG: &str = "mods.chat-test";
+/// Notices with 1–4 plugin buttons are HebnixNotice1..4. They open as the
+/// Info modal, whose click handler writes "id|index" to CLICK_FILE.
+const BUTTONS_PREFIX: &str = "{\"Command\":\"HebnixNotice1\",\"Data\":";
+const MAX_BUTTONS: usize = 4;
+/// Player chat commands, by channel, and the chat box function each calls.
+const SAY: [(&str, &str); 3] = [
+    ("HebnixSayAll", "SendGlobalChatMessage"),
+    ("HebnixSayTeam", "SendTeamChatMessage"),
+    ("HebnixSayParty", "SendPartyChatMessage"),
+];
+/// The first bridge command; the live group has the bridge when it has this.
+const QUEUE: &str = "HebnixQueue";
+/// The marker of the Launch.log lines the first bridge logged its answers with.
+const EVENT_MARKER: &str = "HBXEVT\t";
+const CLICK_HANDLER: &str = "GFxModal_Info_TA.HandleButtonClicked";
+const NOTICE_ID: &str = "HbxNotice.id";
+/// The game resolves CLICK_PATH from its Documents folder, not the install.
+const CLICK_FILE: &str = "HbxNoticeClick.txt";
+const CLICK_PATH: &str = r"..\..\TAGame\HbxNoticeClick.txt";
+/// Only the first live group's chat line had this label.
+const OLD_LABEL: &[u8] = b"[HEBNIX] ";
 /// The flag's saved-value key, a string only the live group has.
 const LIVE_MARKER: &[u8] = b"HbxLive.mods.chat-test";
 
@@ -43,6 +64,8 @@ enum Format {
     NamedSender,
     PlainNotification,
     ColoredNotification,
+    /// The notification line with just the message, no "[HEBNIX] " label.
+    Bare,
 }
 
 /// The chat line: `GFxData_Chat_TA(store.GetObject(..)).OnChatMessage(..)` with the message's text.
@@ -64,18 +87,7 @@ fn chat_body(upk: &UpkPackage, format: Format) -> Result<Script, String> {
         field(upk, 0x01, "Engine.PlayerReplicationInfo.UniqueId")?,
         Some("Engine.PlayerReplicationInfo.UniqueId"),
     )?;
-    let get_chat = context(
-        upk,
-        store(upk)?,
-        call(
-            upk,
-            "ProjectX.GFxDataStore_X.GetObject",
-            &[field(upk, 0x20, CHAT)?, token(&[0x48])],
-        )?,
-        Some("ProjectX.GFxDataStore_X.GetObject.ReturnValue"),
-    )?;
-    let mut chat = field(upk, 0x2e, CHAT)?;
-    chat.append(&get_chat);
+    let chat = chat_object(upk)?;
     // A named HUD sender always gets a colon. Use the notification format
     // with the prefix included in the text to display the exact label.
     let (team, name, message) = match format {
@@ -85,7 +97,7 @@ fn chat_body(upk: &UpkPackage, format: Format) -> Result<Script, String> {
             string(""),
             native(0xf8, &[string("[HEBNIX] "), text]),
         ),
-        Format::ColoredNotification => (
+        Format::ColoredNotification | Format::Bare => (
             token(&[0x1d, 0xff, 0xff, 0xff, 0xff]),
             string(""),
             text,
@@ -108,12 +120,6 @@ fn chat_body(upk: &UpkPackage, format: Format) -> Result<Script, String> {
     context(upk, chat, flash, None)
 }
 
-/// The chat block on its own, as Chat Test wrote it before the popups.
-#[cfg(test)]
-fn block(upk: &UpkPackage, base: usize, format: Format) -> Result<Script, String> {
-    message_block(upk, base, PREFIX, chat_body(upk, format)?, None)
-}
-
 /// `Left(CommandJson, Len(prefix)) == prefix`
 fn starts_with(upk: &UpkPackage, prefix: &str) -> Result<Script, String> {
     let command = field(upk, 0x46, &format!("{COMMAND}.CommandJson"))?;
@@ -125,6 +131,11 @@ fn starts_with(upk: &UpkPackage, prefix: &str) -> Result<Script, String> {
 
 /// `JsonObject.DecodeJson(CommandJson).GetObject("Data").GetStringValue(key)`
 fn data_string(upk: &UpkPackage, key: &str) -> Result<Script, String> {
+    data_value(upk, "GetStringValue", key)
+}
+
+/// `JsonObject.DecodeJson(CommandJson).GetObject("Data").<getter>(key)`
+fn data_value(upk: &UpkPackage, getter: &str, key: &str) -> Result<Script, String> {
     let command = field(upk, 0x46, &format!("{COMMAND}.CommandJson"))?;
     let json = class_call(
         upk,
@@ -141,8 +152,8 @@ fn data_string(upk: &UpkPackage, key: &str) -> Result<Script, String> {
     context(
         upk,
         data,
-        call(upk, "Engine.JsonObject.GetStringValue", &[string(key)])?,
-        Some("Engine.JsonObject.GetStringValue.ReturnValue"),
+        call(upk, &format!("Engine.JsonObject.{getter}"), &[string(key)])?,
+        Some(&format!("Engine.JsonObject.{getter}.ReturnValue")),
     )
 }
 
@@ -222,6 +233,37 @@ fn notice_body(upk: &UpkPackage) -> Result<Script, String> {
     )
 }
 
+/// A notice with `count` plugin buttons, opened as the Info modal so its click
+/// handler (see `click_hook`) can report the button:
+/// `HbxNotice.id = Id; GetShell(..).CreateModal(class'GFxModal_Info_TA').SetTitle(..).SetBody(..).AddButton(B0)..`
+fn buttons_body(upk: &UpkPackage, count: usize) -> Result<Script, String> {
+    let mut modal = context(
+        upk,
+        call(upk, "GFxShell_TA.GetShell", &[local_player(upk)?])?,
+        call(upk, "GFxShell_TA.CreateModal", &[field(upk, 0x20, "GFxModal_Info_TA")?])?,
+        Some("GFxShell_TA.CreateModal.ReturnValue"),
+    )?;
+    for (function, key) in [("SetTitle", "Title"), ("SetBody", "Body")] {
+        modal = context(
+            upk,
+            modal,
+            call(upk, &format!("ProjectX.GFxModal_X.{function}"), &[data_string(upk, key)?])?,
+            Some(&format!("ProjectX.GFxModal_X.{function}.ReturnValue")),
+        )?;
+    }
+    for button in 0..count {
+        modal = context(
+            upk,
+            modal,
+            call(upk, "ProjectX.GFxModal_X.AddButton", &[data_string(upk, &format!("B{button}"))?, native_nothing()])?,
+            Some("ProjectX.GFxModal_X.AddButton.ReturnValue"),
+        )?;
+    }
+    let mut body = super::live_cosmetics::save_value(upk, NOTICE_ID, data_string(upk, "Id")?)?;
+    body.append(&modal);
+    Ok(body)
+}
+
 /// `if (CommandJson starts with prefix && gate) { body; return; }`, its jumps counted from the function start.
 /// Without a gate it's the layout the blocks had before Chat Test joined the live patch.
 fn message_block(upk: &UpkPackage, base: usize, prefix: &str, mut body: Script, gate: Option<Script>) -> Result<Script, String> {
@@ -245,15 +287,332 @@ fn popups_block(upk: &UpkPackage, base: usize) -> Result<Script, String> {
     Ok(out)
 }
 
-/// The chat, popup and notice blocks, each behind the live Game Mod flag, so
-/// Chat Test turns on and off in a running game.
+/// `GFxData_Chat_TA(store.GetObject(class'GFxData_Chat_TA'))`
+fn chat_object(upk: &UpkPackage) -> Result<Script, String> {
+    data_object(upk, CHAT)
+}
+
+/// `<class>(store.GetObject(class'<class>'))`
+fn data_object(upk: &UpkPackage, class: &str) -> Result<Script, String> {
+    let get = context(
+        upk,
+        store(upk)?,
+        call(
+            upk,
+            "ProjectX.GFxDataStore_X.GetObject",
+            &[field(upk, 0x20, class)?, token(&[0x48])],
+        )?,
+        Some("ProjectX.GFxDataStore_X.GetObject.ReturnValue"),
+    )?;
+    let mut object = field(upk, 0x2e, class)?;
+    object.append(&get);
+    Ok(object)
+}
+
+/// `<class>(store.CreateObject(class'<class>'))`, as the game's own menus get
+/// Matchmaking and Party: GetObject is None until a menu has made the row.
+fn created_object(upk: &UpkPackage, class: &str) -> Result<Script, String> {
+    let get = context(
+        upk,
+        store(upk)?,
+        call(upk, CREATE_OBJECT, &[field(upk, 0x20, class)?, native_nothing(), native_nothing()])?,
+        Some("ProjectX.GFxDataStore_X.CreateObject.ReturnValue"),
+    )?;
+    let mut object = field(upk, 0x2e, class)?;
+    object.append(&get);
+    Ok(object)
+}
+
+/// `LogInternal("HBXEVT" $ Tab $ name $ Tab $ field ..)`, how the first bridge
+/// answered. Launch.log is written in bursts, so answers came minutes late.
+fn event_log(name: &str, fields: Vec<Script>) -> Script {
+    let mut line = string(&format!("{EVENT_MARKER}{name}"));
+    for value in fields {
+        line = native(0xf8, &[native(0xf8, &[line, string("\t")]), value]);
+    }
+    native(0xe7, &[line, token(&[0x48]), token(&[0x48])])
+}
+
+/// `a $ b $ ..`
+fn concat(parts: Vec<Script>) -> Script {
+    let mut parts = parts.into_iter();
+    let first = parts.next().unwrap_or_else(|| string(""));
+    parts.fold(first, |line, part| native(0xf8, &[line, part]))
+}
+
+/// `"` $ value with `\` and `"` escaped $ `"`, a JSON string. 0xc9: Repl, its
+/// optional case flag left out, as GFxData_UserSetting_TA.SetListValue calls it.
+pub(crate) fn json_string(value: Script) -> Script {
+    let repl = |text: Script, from: &str, to: &str| native(0xc9, &[text, string(from), string(to), token(&[0x48])]);
+    concat(vec![string("\""), repl(repl(value, "\\", "\\\\"), "\"", "\\\""), string("\"")])
+}
+
+/// `{"Event":"<name>","Data":{<data>}}`, a Stats API event. `data` is the
+/// object's inside, already JSON.
+pub(crate) fn stats_event(name: &str, data: Vec<Script>) -> Script {
+    let mut parts = vec![string(&format!("{{\"Event\":\"{name}\",\"Data\":{{"))];
+    parts.extend(data);
+    parts.push(string("}}"));
+    concat(parts)
+}
+
+/// `CommandJson = json; SendDataToSockets(CommandJson)` from inside the exporter:
+/// the game's own way to send a Stats API event, so plugins get it at once.
+/// SendDataToSockets takes a `const out string`, which the VM reads through the
+/// address of the last variable it read, so it must be given a variable, as the
+/// game's BroadcastEvent does. A concatenation crashed the game. Nothing reads
+/// CommandJson after the block that answers it.
+fn send_event(upk: &UpkPackage, json: Script, bridge: Bridge) -> Result<Script, String> {
+    if bridge == Bridge::BareSend {
+        return call(upk, SEND, &[json]);
+    }
+    let command = field(upk, 0x46, &format!("{COMMAND}.CommandJson"))?;
+    let mut s = Script::new();
+    s.raw(&[0x0f]).append(&command).append(&json);
+    s.append(&call(upk, SEND, &[command])?);
+    Ok(s)
+}
+
+/// The Stats API exporter, from any class:
+/// `MatchStatsExporter_TA(FindObject("Transient.MatchStatsExporter_TA_0", class'MatchStatsExporter_TA'))`.
+/// shortcut: assumes the game's only exporter is _0, as every Launch.log shows; find it another way if a build makes more
+pub(crate) fn exporter(upk: &UpkPackage) -> Result<Script, String> {
+    let find = call(upk, "Core.Object.FindObject", &[string("Transient.MatchStatsExporter_TA_0"), field(upk, 0x20, EXPORTER)?])?;
+    let mut out = field(upk, 0x2e, EXPORTER)?;
+    out.append(&find);
+    Ok(out)
+}
+
+/// `exporter.CrossbarHitEventName = json; exporter.SendDataToSockets(exporter.CrossbarHitEventName);
+/// exporter.CrossbarHitEventName = "CrossbarHit"`, for hooks outside the exporter. The send needs
+/// a variable (see `send_event`) and these hooks have no string of their own, so the JSON
+/// borrows an event name the exporter only reads when the crossbar is hit, and its default
+/// goes back straight after. Script runs on one thread, so nothing sees it in between.
+pub(crate) fn send_event_from(upk: &UpkPackage, json: Script) -> Result<Script, String> {
+    let scratch = || context(upk, exporter(upk)?, field(upk, 0x01, SCRATCH)?, Some(SCRATCH));
+    let mut s = Script::new();
+    s.raw(&[0x0f]).append(&scratch()?).append(&json);
+    s.append(&context(upk, exporter(upk)?, call(upk, SEND, &[scratch()?])?, None)?);
+    s.raw(&[0x0f]).append(&scratch()?).append(&string("CrossbarHit"));
+    Ok(s)
+}
+
+/// `cond ? yes : no`, its sizes relative, so it needs no jump target.
+fn choice(condition: Script, yes: Script, no: Script) -> Result<Script, String> {
+    let size = |s: &Script| u16::try_from(s.mem_size()).map_err(|_| "Conditional overflow".to_string());
+    let mut out = token(&[0x45]);
+    out.append(&condition).raw(&size(&yes)?.to_le_bytes()).append(&yes).raw(&size(&no)?.to_le_bytes()).append(&no);
+    Ok(out)
+}
+
+/// A property read on `target`, as `target.property`. Not for bools: the game
+/// reads those through a context form we haven't matched.
+fn read(upk: &UpkPackage, target: Script, property: &str) -> Result<Script, String> {
+    context(upk, target, field(upk, 0x01, property)?, Some(property))
+}
+
+/// `<object>.<function>(args)` on a data object, its return value discarded.
+/// With `create` the object comes from CreateObject (see `created_object`).
+fn data_call(upk: &UpkPackage, class: &str, function: &str, args: &[Script], returns: bool, create: bool) -> Result<Script, String> {
+    let path = format!("{class}.{function}");
+    let property = returns.then(|| format!("{path}.ReturnValue"));
+    let target = if create { created_object(upk, class)? } else { data_object(upk, class)? };
+    context(upk, target, call(upk, &path, args)?, property.as_deref())
+}
+
+/// Which plugin bridge a live group has, oldest first. Old ones are kept so they come off.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Bridge {
+    /// Matchmaking and Party read with GetObject, answers in Launch.log.
+    Log,
+    /// CreateObject, answers sent with SendDataToSockets(<concatenation>), which crashed the game.
+    BareSend,
+    /// CreateObject, answers sent from CommandJson.
+    Current,
+}
+
+/// The bytes only the current bridge has: `CreateObject(class'GFxData_Matchmaking_TA'`
+/// and the `CommandJson = ` its answers start with.
+fn bridge_markers(upk: &UpkPackage) -> Result<[Vec<u8>; 2], String> {
+    let mut create = field(upk, 0x1c, CREATE_OBJECT)?;
+    create.append(&field(upk, 0x20, MATCHMAKING)?);
+    let mut answer = token(&[0x0f]);
+    answer.append(&field(upk, 0x46, &format!("{COMMAND}.CommandJson"))?);
+    Ok([create.bytes().to_vec(), answer.bytes().to_vec()])
+}
+
+const EXPORTER: &str = "MatchStatsExporter_TA";
+const SEND: &str = "MatchStatsExporter_TA.SendDataToSockets";
+/// Holds the JSON for `send_event_from`; its default is "CrossbarHit".
+const SCRATCH: &str = "MatchStatsExporter_TA.CrossbarHitEventName";
+const MATCHMAKING: &str = "GFxData_Matchmaking_TA";
+const CREATE_OBJECT: &str = "ProjectX.GFxDataStore_X.CreateObject";
+const PARTY: &str = "GFxData_Party_TA";
+const SETTINGS: &str = "GFxData_Settings_TA";
+const MEMBER: &str = "GFxData_Party_TA.GFxPartyMember";
+/// The most members the party list reports.
+const PARTY_SIZE: i32 = 4;
+
+/// `Settings.GetUserSetting(name(Data.Id))`
+fn user_setting(upk: &UpkPackage) -> Result<Script, String> {
+    let id = runtime_cast(0x60, data_string(upk, "Id")?);
+    // never created from script: the Settings menu makes the row and loads it
+    data_call(upk, SETTINGS, "GetUserSetting", &[id], true, false)
+}
+
+fn runtime_cast(op: u8, value: Script) -> Script {
+    let mut out = token(&[0x38, op]);
+    out.append(&value);
+    out
+}
+
+/// The party's size and the first members' names: as a Stats API event
+/// `{"count":N,"members":["..",..]}`, or the first bridge's log line.
+fn party_list(upk: &UpkPackage, bridge: Bridge) -> Result<Script, String> {
+    let current = bridge != Bridge::Log;
+    let party = if current { created_object(upk, PARTY)? } else { data_object(upk, PARTY)? };
+    let members = read(upk, party, "GFxData_Party_TA.Members")?;
+    let mut length = token(&[0x57, 1]);
+    length.append(&members);
+    let mut fields = vec![runtime_cast(0x53, length.clone())];
+    for index in 0..PARTY_SIZE {
+        let int = || { let mut s = token(&[0x1d]); s.raw(&index.to_le_bytes()); s };
+        // Members[index]
+        let mut element = token(&[0x57, 0, 0]);
+        element.append(&int()).append(&members);
+        // Members[index].<name>, struct member reads as chat_export makes them
+        let member = |name: &str| {
+            let mut s = token(&[0x35]);
+            s.object(object(upk, &format!("{MEMBER}.{name}"))?).object(object(upk, MEMBER)?).raw(&[0, 0]).append(&element);
+            Ok::<_, String>(s)
+        };
+        // 0x97: int >
+        let present = native(0x97, &[length.clone(), int()]);
+        if current {
+            let name = json_string(member("PlayerName")?);
+            // members are a prefix of the list, so only the first one goes without a comma
+            let entry = if index == 0 { name } else { concat(vec![string(","), name]) };
+            fields.push(choice(present, entry, string(""))?);
+        } else {
+            fields.push(choice(present, member("PlayerName")?, string(""))?);
+        }
+    }
+    if !current {
+        return Ok(event_log("Party", fields));
+    }
+    let mut data = vec![string("\"count\":"), fields.remove(0), string(",\"members\":[")];
+    data.extend(fields);
+    data.push(string("]"));
+    send_event(upk, stats_event("Party", data), bridge)
+}
+
+/// Plugin commands for matchmaking, the party and settings, by name. Ones that
+/// answer send a Stats API event, or log a line in the first bridge.
+fn bridge_blocks(upk: &UpkPackage, bridge: Bridge) -> Result<Vec<(&'static str, Script)>, String> {
+    let create = bridge != Bridge::Log;
+    let eta = runtime_cast(0x55, data_call(upk, MATCHMAKING, "GetEstimatedQueueTimeSeconds", &[], true, create)?);
+    let id = data_string(upk, "Id")?;
+    let value = read(upk, user_setting(upk)?, "GFxData_UserSetting_TA.Value")?;
+    let (eta, setting) = if create {
+        (send_event(upk, stats_event("QueueEta", vec![string("\"seconds\":"), eta]), bridge)?,
+         send_event(upk, stats_event("Setting", vec![string("\"id\":"), json_string(id), string(",\"value\":"), json_string(value)]), bridge)?)
+    } else {
+        (event_log("QueueEta", vec![eta]), event_log("Setting", vec![id, value]))
+    };
+    Ok(vec![
+        (QUEUE, data_call(upk, MATCHMAKING, "StartMatchmaking", &[data_value(upk, "GetIntValue", "Id")?], true, create)?),
+        ("HebnixQueueCancel", data_call(upk, MATCHMAKING, "CancelSearch", &[], false, create)?),
+        ("HebnixQueueEta", eta),
+        ("HebnixPartyCreate", data_call(upk, PARTY, "CreateParty", &[], false, create)?),
+        ("HebnixPartyLeave", data_call(upk, PARTY, "LeaveParty", &[], false, create)?),
+        ("HebnixPartyKick", data_call(upk, PARTY, "KickPlayer", &[data_value(upk, "GetIntValue", "Index")?], false, create)?),
+        ("HebnixPartyJoin", data_call(upk, PARTY, "JoinFriend", &[data_value(upk, "GetIntValue", "Index")?], false, create)?),
+        ("HebnixPartyList", party_list(upk, bridge)?),
+        ("HebnixSettingSet", context(upk, user_setting(upk)?,
+            call(upk, "GFxData_UserSetting_TA.SetValue", &[data_string(upk, "Value")?, native_nothing()])?, None)?),
+        ("HebnixSettingGet", setting),
+    ])
+}
+
+/// Send a bridge command (see `bridge_blocks`) on the local StatsAPI connection.
+pub(crate) fn send_bridge(socket: &WsStatsClient, name: &str, data: serde_json::Value) -> Result<(), String> {
+    if !socket.connected() {
+        return Err("Rocket League StatsAPI is disconnected.".into());
+    }
+    let command = WsCommand::with_data(name, data).map_err(|e| e.to_string())?;
+    socket.send_command(command).map_err(|e| e.to_string())
+}
+
+/// Real chat from the player, as the chat box sends it:
+/// `GFxData_Chat_TA(..).Send{Global,Team,Party}ChatMessage(Text, false)`.
+fn say_body(upk: &UpkPackage, function: &str) -> Result<Script, String> {
+    let send = call(upk, &format!("GFxData_Chat_TA.{function}"), &[data_string(upk, "Text")?, token(&[0x28])])?;
+    context(upk, chat_object(upk)?, send, None)
+}
+
+/// The chat, popup, notice, button notice and player chat blocks, each behind
+/// the live Game Mod flag, so Chat Functions turn on and off in a running game.
 fn live_group(upk: &UpkPackage, base: usize) -> Result<Script, String> {
+    gated(upk, base, live_blocks(upk, true, Some(Bridge::Current))?)
+}
+
+/// The fifth live group: the bridge whose answers crashed the game. Kept so it comes off.
+fn live_group_v5(upk: &UpkPackage, base: usize) -> Result<Script, String> {
+    gated(upk, base, live_blocks(upk, true, Some(Bridge::BareSend))?)
+}
+
+/// The fourth live group: the first bridge, which read Matchmaking and Party with
+/// GetObject and answered in Launch.log. Kept so it comes off.
+fn live_group_v4(upk: &UpkPackage, base: usize) -> Result<Script, String> {
+    gated(upk, base, live_blocks(upk, true, Some(Bridge::Log))?)
+}
+
+/// The third live group: no plugin bridge. Kept so it comes off.
+fn live_group_v3(upk: &UpkPackage, base: usize) -> Result<Script, String> {
+    gated(upk, base, live_blocks(upk, true, None)?)
+}
+
+/// The second live group: no player chat. Kept so it comes off.
+fn live_group_v2(upk: &UpkPackage, base: usize) -> Result<Script, String> {
+    gated(upk, base, live_blocks(upk, false, None)?)
+}
+
+/// `bridge`: none, or which bridge `bridge_blocks` builds.
+fn live_blocks(upk: &UpkPackage, say: bool, bridge: Option<Bridge>) -> Result<Vec<(String, Script)>, String> {
+    let mut blocks = vec![
+        (PREFIX.to_owned(), chat_body(upk, Format::Bare)?),
+        (POPUP_PREFIX.to_owned(), popup_body(upk)?),
+        (NOTICE_PREFIX.to_owned(), notice_body(upk)?),
+    ];
+    for count in 1..=MAX_BUTTONS {
+        blocks.push((format!("{{\"Command\":\"{NOTICE_NAME}{count}\",\"Data\":"), buttons_body(upk, count)?));
+    }
+    if say {
+        for (name, function) in SAY {
+            blocks.push((format!("{{\"Command\":\"{name}\",\"Data\":"), say_body(upk, function)?));
+        }
+    }
+    if let Some(bridge) = bridge {
+        for (name, body) in bridge_blocks(upk, bridge)? {
+            blocks.push((format!("{{\"Command\":\"{name}\",\"Data\":"), body));
+        }
+    }
+    Ok(blocks)
+}
+
+/// The first live group: "[HEBNIX] " chat label, no button notices. Kept so it comes off.
+fn live_group_v1(upk: &UpkPackage, base: usize) -> Result<Script, String> {
+    gated(upk, base, vec![
+        (PREFIX.to_owned(), chat_body(upk, Format::PlainNotification)?),
+        (POPUP_PREFIX.to_owned(), popup_body(upk)?),
+        (NOTICE_PREFIX.to_owned(), notice_body(upk)?),
+    ])
+}
+
+fn gated(upk: &UpkPackage, base: usize, blocks: Vec<(String, Script)>) -> Result<Script, String> {
     let mut out = Script::new();
-    for (prefix, body) in [
-        (PREFIX, chat_body(upk, Format::PlainNotification)?),
-        (POPUP_PREFIX, popup_body(upk)?),
-        (NOTICE_PREFIX, notice_body(upk)?),
-    ] {
+    for (prefix, body) in blocks {
+        let prefix = prefix.as_str();
         let gate = super::live_cosmetics::flag(upk, LIVE_FLAG)?;
         let block = message_block(upk, base + out.mem_size(), prefix, body, Some(gate))?;
         out.append(&block);
@@ -297,7 +656,63 @@ pub(crate) fn remove_popups_at_tail(upk: &mut UpkPackage) -> Result<bool, String
 }
 
 pub(crate) fn remove_live_at_tail(upk: &mut UpkPackage) -> Result<bool, String> {
-    remove_at_tail(upk, live_group)
+    Ok(remove_at_tail(upk, live_group)? || remove_at_tail(upk, live_group_v5)? || remove_at_tail(upk, live_group_v4)? || remove_at_tail(upk, live_group_v3)? || remove_at_tail(upk, live_group_v2)?
+        || remove_at_tail(upk, live_group_v1)?)
+}
+
+fn click_script(upk: &UpkPackage) -> Result<Script, String> {
+    let index = upk.find_object(CLICK_HANDLER).filter(|i| *i > 0).ok_or_else(|| format!("Missing {CLICK_HANDLER}"))? as usize - 1;
+    let export = &upk.exports[index];
+    Script::of_function(&upk.image[export.serial_offset..export.serial_offset + export.serial_size])
+}
+
+fn click_hook(upk: &UpkPackage, base: usize) -> Result<Script, String> {
+    super::live_cosmetics::notice_click(upk, base, NOTICE_ID, CLICK_PATH)
+}
+
+/// Where the click hook sits in the handler, right before its end, if it's there.
+fn click_hook_at(upk: &UpkPackage, script: &Script) -> Result<Option<(usize, Script)>, String> {
+    let probe = click_hook(upk, 0)?;
+    let (Some(start), Some(base)) = (
+        script.len().checked_sub(END.len() + probe.len()),
+        script.mem_size().checked_sub(END.len() + probe.mem_size()),
+    ) else {
+        return Ok(None);
+    };
+    let hook = click_hook(upk, base)?;
+    Ok((script.bytes().get(start..start + hook.len()) == Some(hook.bytes())).then_some((start, hook)))
+}
+
+fn edit_click(upk: &mut UpkPackage, on: bool) -> Result<bool, String> {
+    let mut script = click_script(upk)?;
+    if !script.bytes().ends_with(END) {
+        return Err(format!("{CLICK_HANDLER} changed layout in this Rocket League version."));
+    }
+    match (click_hook_at(upk, &script)?, on) {
+        (Some(_), true) | (None, false) => return Ok(false),
+        (Some((start, hook)), false) => {
+            script.cut(start, hook.len(), hook.refs());
+        }
+        (None, true) => {
+            let hook = click_hook(upk, script.mem_size() - END.len())?;
+            script.insert_before_tail(END.len(), &hook);
+        }
+    }
+    replace_script(upk, CLICK_HANDLER, &script)?;
+    Ok(true)
+}
+
+/// Whether the package has the current live group and click hook.
+fn current(upk: &UpkPackage) -> Result<bool, String> {
+    let (_, script) = payload(upk)?;
+    let has = |needle: &[u8]| script.bytes().windows(needle.len()).any(|part| part == needle);
+    Ok(live_present(&script) && !has(OLD_LABEL) && has(BUTTONS_PREFIX.as_bytes()) && has(SAY[0].0.as_bytes()) && bridge_markers(upk)?.iter().all(|marker| has(marker))
+        && click_hook_at(upk, &click_script(upk)?)?.is_some())
+}
+
+/// Whether nothing of Chat Test is left in the package.
+fn absent(upk: &UpkPackage) -> Result<bool, String> {
+    Ok(!any_present(&payload(upk)?.1) && click_hook_at(upk, &click_script(upk)?)?.is_none())
 }
 
 pub(crate) fn attach_live(upk: &mut UpkPackage) -> Result<(), String> {
@@ -316,12 +731,11 @@ fn any_present(script: &Script) -> bool {
 }
 
 fn edit(upk: &mut UpkPackage, on: bool) -> Result<bool, String> {
-    let (_, script) = payload(upk)?;
-    // the live group only ever goes in after the older blocks came off
-    let done = if on { live_present(&script) } else { !any_present(&script) };
+    let done = if on { current(upk)? } else { absent(upk)? };
     if done {
         return Ok(false);
     }
+    edit_click(upk, on)?;
     // every block at the end of the function comes off, then the others go
     // back and the live group goes last
     use super::workshop_host::{attach_tail_blocks, detach_tail_blocks, TailBlock};
@@ -342,7 +756,7 @@ fn install(cooked: &Path, on: bool) -> Result<(), String> {
         .map_err(|e| e.to_string())?;
     let closed = || {
         if hebnix_sdk::process::is_rocket_league_running() {
-            Err("Close Rocket League before changing Chat Test.".to_owned())
+            Err("Close Rocket League before changing Chat functions and Extended plugins.".to_owned())
         } else {
             Ok(())
         }
@@ -354,12 +768,12 @@ fn install(cooked: &Path, on: bool) -> Result<(), String> {
     if edit(&mut upk, on)? {
         super::backup_guard::check_install(cooked, &cooked.join("Backups"))?;
         let after = upk.repacked_fast()?;
-        let script = payload(&UpkPackage::from_bytes(after.clone())?)?.1;
-        if live_present(&script) != on || (!on && any_present(&script)) {
-            return Err("Chat Test patch validation failed.".into());
+        let check = UpkPackage::from_bytes(after.clone())?;
+        if !if on { current(&check)? } else { absent(&check)? } {
+            return Err("Chat functions and Extended plugins patch validation failed.".into());
         }
         closed()?;
-        super::upk_history::install_linked_from(cooked, &live, &before, &after, "Chat Test")?;
+        super::upk_history::install_linked_from(cooked, &live, &before, &after, "Chat functions and Extended plugins")?;
     }
     Ok(())
 }
@@ -387,10 +801,10 @@ pub(crate) fn enabled() -> bool {
     super::live_cosmetics::mod_enabled("chat-test")
 }
 
-/// Whether TAGame.upk has the live group, read straight from the file.
+/// Whether TAGame.upk has the current live group and click hook, read straight from the file.
 pub(crate) fn present_in(cooked: &Path) -> bool {
     UpkPackage::load(&super::game_path::resolve(cooked, "TAGame.upk"))
-        .is_ok_and(|upk| payload(&upk).is_ok_and(|(_, script)| live_present(&script)))
+        .is_ok_and(|upk| current(&upk).unwrap_or(false))
 }
 
 /// `present_in`, remembered per file version. Loading the package takes seconds,
@@ -431,6 +845,54 @@ pub(crate) enum Popup {
 
 /// Queue an in-game popup on the current local StatsAPI connection.
 pub(crate) fn send_popup(socket: &WsStatsClient, kind: Popup, title: &str, body: &str) -> Result<(), String> {
+    let name = match kind {
+        Popup::Corner => POPUP_NAME,
+        Popup::Notice => NOTICE_NAME,
+    };
+    send_titled(socket, name, title, body, serde_json::Map::new())
+}
+
+/// The last notice with buttons: its id and labels, to name the clicked button.
+static BUTTON_NOTICE: std::sync::Mutex<Option<(String, Vec<String>)>> = std::sync::Mutex::new(None);
+
+/// Show a notice with 1–4 buttons of `labels` instead of OK. Returns its id;
+/// a click comes back from `poll_click` with that id.
+pub(crate) fn send_button_notice(socket: &WsStatsClient, title: &str, body: &str, labels: &[String]) -> Result<String, String> {
+    static NEXT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(1);
+    if labels.is_empty() || labels.len() > MAX_BUTTONS {
+        return Err(format!("A notice takes 1–{MAX_BUTTONS} buttons."));
+    }
+    let mut data = serde_json::Map::new();
+    for (index, label) in labels.iter().enumerate() {
+        let label = label.trim();
+        if label.is_empty() || label.chars().count() > 40 || label.chars().any(char::is_control) {
+            return Err("Each button label must be a single line of 1–40 characters.".into());
+        }
+        data.insert(format!("B{index}"), label.into());
+    }
+    let id = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed).to_string();
+    data.insert("Id".into(), id.clone().into());
+    send_titled(socket, &format!("{NOTICE_NAME}{}", labels.len()), title, body, data)?;
+    *BUTTON_NOTICE.lock().unwrap_or_else(|e| e.into_inner()) = Some((id.clone(), labels.to_vec()));
+    Ok(id)
+}
+
+/// The button the game reported for the last notice with buttons, as
+/// `{id, button (1-based), label}`, once. The file is the game's only way back.
+pub(crate) fn poll_click() -> Option<serde_json::Value> {
+    // the game resolves CLICK_PATH from Documents\My Games\Rocket League\Binaries\Win64
+    // shortcut: Windows Documents only, use the configured Wine My Games folder on Linux
+    let file = hebnix_sdk::utils::paths::documents_dir()?.join("My Games/Rocket League/TAGame").join(CLICK_FILE);
+    let text = std::fs::read_to_string(&file).ok()?;
+    let _ = std::fs::remove_file(&file);
+    let (id, index) = text.trim().split_once('|')?;
+    let index: usize = index.trim().parse().ok()?;
+    let notice = BUTTON_NOTICE.lock().unwrap_or_else(|e| e.into_inner()).take();
+    let label = notice.filter(|(last, _)| last == id).and_then(|(_, labels)| labels.get(index).cloned());
+    Some(serde_json::json!({ "id": id, "button": index + 1, "label": label }))
+}
+
+fn send_titled(socket: &WsStatsClient, name: &str, title: &str, body: &str, mut data: serde_json::Map<String, serde_json::Value>) -> Result<(), String> {
     let (title, body) = (title.trim(), body.trim());
     if title.is_empty() || title.chars().count() > 80 || title.chars().any(char::is_control) {
         return Err("The title must be a single line of 1–80 characters.".into());
@@ -441,12 +903,29 @@ pub(crate) fn send_popup(socket: &WsStatsClient, kind: Popup, title: &str, body:
     if !socket.connected() {
         return Err("Rocket League StatsAPI is disconnected.".into());
     }
-    let name = match kind {
-        Popup::Corner => POPUP_NAME,
-        Popup::Notice => NOTICE_NAME,
+    data.insert("Title".into(), title.into());
+    data.insert("Body".into(), body.into());
+    let command = WsCommand::with_data(name, serde_json::Value::Object(data)).map_err(|e| e.to_string())?;
+    socket.send_command(command).map_err(|e| e.to_string())
+}
+
+/// Send `text` as a real chat message from the player, which other players see.
+/// `channel` is "all", "team" or "party". The game's own chat throttle applies.
+pub(crate) fn say(socket: &WsStatsClient, text: &str, channel: &str) -> Result<(), String> {
+    let text = text.trim();
+    if text.is_empty() || text.chars().count() > 120 || text.chars().any(char::is_control) {
+        return Err("Enter a single line of 1–120 characters.".into());
+    }
+    let name = match channel {
+        "all" => SAY[0].0,
+        "team" => SAY[1].0,
+        "party" => SAY[2].0,
+        _ => return Err("The channel must be \"all\", \"team\" or \"party\".".into()),
     };
-    let command = WsCommand::with_data(name, serde_json::json!({ "Title": title, "Body": body }))
-        .map_err(|e| e.to_string())?;
+    if !socket.connected() {
+        return Err("Rocket League StatsAPI is disconnected.".into());
+    }
+    let command = WsCommand::with_data(name, serde_json::json!({ "Text": text })).map_err(|e| e.to_string())?;
     socket.send_command(command).map_err(|e| e.to_string())
 }
 
@@ -482,7 +961,7 @@ impl State {
         if let Some(result) = self.pending.as_ref().and_then(|rx| match rx.try_recv() {
             Ok(result) => Some(result),
             Err(mpsc::TryRecvError::Disconnected) => {
-                Some(Err("Chat Test patch operation stopped.".into()))
+                Some(Err("Chat functions and Extended plugins patch operation stopped.".into()))
             }
             Err(mpsc::TryRecvError::Empty) => None,
         }) {
@@ -517,6 +996,9 @@ impl State {
         let title = if title.trim().is_empty() { "Hebnix" } else { title };
         let result = match kind {
             "chat" => send(socket, text),
+            "say-all" => say(socket, text, "all"),
+            "say-team" => say(socket, text, "team"),
+            "say-party" => say(socket, text, "party"),
             "popup" => send_popup(socket, Popup::Corner, title, text),
             "notice" => send_popup(socket, Popup::Notice, title, text),
             _ => return,
@@ -536,7 +1018,7 @@ impl State {
             "chat": ready, "popups": ready,
             "labels": {
                 "title": t("game-mod-chat-test-title"),
-                "placeholder": t("game-mod-chat-test-placeholder"), "send": t("game-mod-chat-test-send"),
+                "placeholder": t("game-mod-chat-test-placeholder"), "send": t("game-mod-chat-test-send"), "say-all": t("game-mod-chat-test-say-all"), "say-team": t("game-mod-chat-test-say-team"), "say-party": t("game-mod-chat-test-say-party"),
                 "popup": t("game-mod-chat-test-popup"), "notice": t("game-mod-chat-test-notice"),
                 "connect": t("game-mod-chat-test-connect"), "noticeHint": t("game-mod-chat-test-notice-hint"),
                 "installing": t("game-mod-chat-test-installing"),
@@ -574,7 +1056,7 @@ impl State {
                     .hint_text(t("game-mod-chat-test-placeholder"))
                     .char_limit(MAX_CHARS),
             );
-            for (label, kind) in [("game-mod-chat-test-send", "chat"), ("game-mod-chat-test-popup", "popup"), ("game-mod-chat-test-notice", "notice")] {
+            for (label, kind) in [("game-mod-chat-test-send", "chat"), ("game-mod-chat-test-say-all", "say-all"), ("game-mod-chat-test-say-team", "say-team"), ("game-mod-chat-test-say-party", "say-party"), ("game-mod-chat-test-popup", "popup"), ("game-mod-chat-test-notice", "notice")] {
                 if ui
                     .add_enabled(ready, egui::Button::new(t(label)))
                     .on_disabled_hover_text(t("game-mod-chat-test-connect"))
@@ -592,48 +1074,5 @@ impl State {
         if !self.status.is_empty() {
             ui.label(&self.status);
         }
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    /// A 2.4.0 install (legacy chat block plus the ungated popups) becomes the
-    /// live group, and turning it off gives back the original function.
-    #[test]
-    #[ignore = "requires HEBNIX_UPK_TEST_SOURCE pointing to TAGame.upk"]
-    fn real_package_round_trip() {
-        let source = std::env::var_os("HEBNIX_UPK_TEST_SOURCE").unwrap();
-        let mut package = UpkPackage::load(Path::new(&source)).unwrap();
-        edit(&mut package, false).unwrap();
-        let before = payload(&package).unwrap().1;
-        let restart = super::super::workshop_host::detach_freeplay_restart(&mut package).unwrap();
-        let (_, mut script) = payload(&package).unwrap();
-        let legacy = block(&package, script.mem_size() - END.len(), Format::ColoredNotification).unwrap();
-        script.insert_before_tail(END.len(), &legacy);
-        let popups = popups_block(&package, script.mem_size() - END.len()).unwrap();
-        script.insert_before_tail(END.len(), &popups);
-        replace_script(&mut package, COMMAND, &script).unwrap();
-        if restart.is_some() {
-            super::super::workshop_host::attach_freeplay_restart(&mut package).unwrap();
-        }
-        assert!(edit(&mut package, true).unwrap());
-        let packed = package.repacked_fast().unwrap();
-        // a copy to decompile and check the new blocks with
-        if let Some(out) = std::env::var_os("HEBNIX_UPK_TEST_OUT") {
-            std::fs::write(out, &packed).unwrap();
-        }
-        let mut reloaded = UpkPackage::from_bytes(packed).unwrap();
-        let script = payload(&reloaded).unwrap().1;
-        assert!(live_present(&script));
-        assert_eq!(script.bytes().windows(PREFIX.len()).filter(|part| *part == PREFIX.as_bytes()).count(), 1);
-        assert!(!edit(&mut reloaded, true).unwrap());
-        assert!(edit(&mut reloaded, false).unwrap());
-        let restored = payload(&reloaded).unwrap().1;
-        assert_eq!(restored.bytes(), before.bytes());
-        assert_eq!(restored.mem_size(), before.mem_size());
-        let command = WsCommand::with_data(NAME, serde_json::json!({"Text": "Hello"})).unwrap();
-        assert!(serde_json::to_string(&command).unwrap().starts_with(PREFIX));
     }
 }

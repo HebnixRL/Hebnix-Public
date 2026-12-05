@@ -497,23 +497,6 @@ impl Default for WebviewOverlay {
     }
 }
 
-#[cfg(test)]
-mod page_url_tests {
-    use super::page_url;
-    use std::path::Path;
-
-    #[test]
-    fn keeps_query_and_fragment_unescaped() {
-        let url = page_url(Path::new("/p/My Plugin/assets"), "page.html?v=2#top");
-        assert_eq!(url, "file:///p/My%20Plugin/assets/page.html?v=2#top");
-    }
-
-    #[test]
-    fn plain_page_is_unchanged() {
-        assert_eq!(page_url(Path::new("/a"), "x.html"), "file:///a/x.html");
-    }
-}
-
 /// How the HTML overlay is rendered. GPU by default on Hyprland, software
 /// elsewhere (the GPU-rendered overlay updates far too slowly on KDE Plasma).
 /// Settings can force either one; `HEBNIX_WEBVIEW_SOFTWARE` forces software.

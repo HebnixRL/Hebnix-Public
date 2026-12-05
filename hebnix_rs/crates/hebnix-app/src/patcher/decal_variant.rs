@@ -33,6 +33,8 @@ fn retire_carriers(
     game_dir: &Path,
     backups: &Path,
 ) {
+    // A loaded revision can still stream mips after the product is replaced.
+    if hebnix_sdk::process::is_rocket_league_running() { return; }
     let mut used = HashSet::new();
     for export in &package.exports {
         if strip(&package.class_of(export)) != "ProductAsset_Skin_TA" {
@@ -178,6 +180,15 @@ fn collect_fields(
                     return Err("Unsupported decal array count".into());
                 }
                 let end = value.checked_add(prop.size).ok_or("Decal array overflow")?;
+                // Plain object arrays (e.g. Attributes) carry bare refs, not tagged structs.
+                // shortcut: any 4-byte-element array is read as refs, so an int array would
+                // be misread; tighten once a decal ships one.
+                if prop.size == 4 + 4 * count as usize {
+                    result
+                        .objects
+                        .extend((0..count as usize).map(|i| value + 4 + 4 * i - origin));
+                    continue;
+                }
                 let mut at = value + 4;
                 for _ in 0..count {
                     let (fields, next) = package.nested_props(at, end)?;

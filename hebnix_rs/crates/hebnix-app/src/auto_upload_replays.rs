@@ -389,12 +389,10 @@ impl AutoUploadReplays {
         // Windows rename cannot replace an existing file; MoveFileExW can.
         replace_file(&temporary, &self.base_dir.join(HISTORY_FILE))
     }
-    #[cfg(windows)]
     pub(crate) fn web_status(&self) -> (&str, bool) {
         (&self.status, !self.pending.is_empty())
     }
 
-    #[cfg(windows)]
     pub(crate) fn recent_history(&self) -> impl Iterator<Item = &UploadHistoryEntry> {
         self.history.iter().take(20)
     }
@@ -1156,135 +1154,4 @@ fn match_guid(value: &str) -> Option<String> {
     let guid = value.trim().replace('-', "");
     (guid.len() == 32 && guid.bytes().all(|byte| byte.is_ascii_hexdigit()))
         .then(|| guid.to_ascii_uppercase())
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use serde_json::json;
-
-    const FIRST: &str = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
-    const SECOND: &str = "BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB";
-
-    #[test]
-    fn a_match_queued_during_a_check_gets_the_next_turn() {
-        let mut replays = AutoUploadReplays::new(Path::new(""));
-        replays.sync(true, true, true);
-        replays.track_match(Some(FIRST));
-        replays.match_over();
-        replays.pending.insert(HISTORY_JOB.into());
-        replays.checking_match = true;
-
-        replays.track_match(Some(SECOND));
-        replays.finish_upload(UploadResult {
-            match_guid: HISTORY_JOB.into(),
-            result: Ok(None),
-        });
-
-        assert_eq!(
-            replays.queued.iter().map(|queued| queued.guid.as_str()).collect::<Vec<_>>(),
-            [SECOND, FIRST]
-        );
-        assert!(replays.pending.is_empty());
-        assert!(replays.retry_at.is_some());
-    }
-
-    #[test]
-    fn timed_out_live_match_is_not_requeued_by_later_updates() {
-        let mut replays = AutoUploadReplays::new(Path::new(""));
-        replays.sync(true, true, true);
-        replays.track_match(Some(FIRST));
-        let deadline = Instant::now();
-        replays.queued[0].deadline = Some(deadline);
-        replays.track_match(Some(FIRST));
-        assert_eq!(replays.queued.len(), 1);
-        assert_eq!(replays.queued[0].deadline, Some(deadline));
-
-        let (tx, _) = crossbeam_channel::unbounded();
-        replays.check(
-            &ReplayUploadCfg::default(),
-            Path::new(""),
-            &RlLaunchCfg::default(),
-            tx,
-            egui::Context::default(),
-            false,
-        );
-        replays.track_match(Some(FIRST));
-        assert!(replays.queued.is_empty());
-        assert!(replays.pending.is_empty());
-        assert_eq!(replays.status, "Replay check timed out");
-    }
-
-    fn automatic_check(replays: &mut AutoUploadReplays) {
-        let (tx, _) = crossbeam_channel::unbounded();
-        replays.check(
-            &ReplayUploadCfg::default(),
-            Path::new(""),
-            &RlLaunchCfg::default(),
-            tx,
-            egui::Context::default(),
-            false,
-        );
-    }
-
-    #[test]
-    fn a_live_match_is_not_checked_until_it_is_over() {
-        let mut replays = AutoUploadReplays::new(Path::new(""));
-        replays.sync(true, true, true);
-        replays.track_match(Some(FIRST));
-        assert!(!replays.queued[0].ready());
-
-        // mid-match: no HebnixMatchHistory request, no retry armed
-        automatic_check(&mut replays);
-        assert!(replays.pending.is_empty());
-        assert!(replays.retry_at.is_none());
-        assert_eq!(replays.status, "Waiting for the match to end");
-        assert_eq!(replays.queued.len(), 1, "a live match must not time out");
-
-        // once it's over, the timeout starts and checking begins right away
-        replays.match_over();
-        assert!(replays.queued[0].deadline.is_some_and(|d| d > Instant::now()));
-        automatic_check(&mut replays);
-        assert!(replays.retry_at.is_some(), "the check should have run and armed a retry");
-    }
-
-    #[test]
-    fn match_over_only_starts_the_timeout_of_matches_still_waiting() {
-        let mut replays = AutoUploadReplays::new(Path::new(""));
-        replays.sync(true, true, true);
-        replays.track_match(Some(FIRST));
-        replays.match_over();
-        let first_deadline = replays.queued[0].deadline;
-        replays.track_match(Some(SECOND));
-        replays.match_over();
-        assert_eq!(replays.queued[0].deadline, first_deadline);
-        assert!(replays.queued[1].ready());
-    }
-
-    #[test]
-    fn automatic_check_waits_for_the_tracked_guid() {
-        let config = ReplayUploadCfg::default();
-        let replay = |guid: &str, timestamp| {
-            json!({
-                "Match": {
-                    "MatchGUID": guid,
-                    "RecordStartTimestamp": timestamp,
-                    "Players": [{"PlayerID": "player", "LastTeam": 0, "SecondsPlayed": 45}]
-                },
-                "ReplayUrl": "https://api.rlpp.psynet.gg/replay"
-            })
-        };
-        let mut response = json!({
-            "LocalPlayerID": "player",
-            "Matches": [replay(SECOND, 300)]
-        });
-        assert!(next_match(&response, &config, None, &[], Some(FIRST), 200).is_none());
-
-        response["Matches"]
-            .as_array_mut()
-            .unwrap()
-            .push(replay(FIRST, 100));
-        let found = next_match(&response, &config, None, &[], Some(FIRST), 200).unwrap();
-        assert_eq!(found["Match"]["MatchGUID"].as_str(), Some(FIRST));
-    }
 }

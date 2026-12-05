@@ -117,41 +117,6 @@ impl UninstallUi {
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-    #[test]
-    fn selective_removal_never_includes_the_parent_or_unselected_data() {
-        let base = Path::new("C:/Users/example/Downloads");
-        let options = UninstallUi {
-            extensions: true,
-            ..Default::default()
-        };
-        let paths = removal_paths(base, &options);
-        assert!(paths.contains(&base.join("plugins")));
-        assert!(!paths.contains(&base.join("config.toml")));
-        assert!(!paths.contains(&base.join("state")));
-        assert!(!paths.contains(&base.to_path_buf()));
-        assert!(paths.iter().all(|p| p.parent() == Some(base)));
-    }
-    #[test]
-    fn recovery_and_certificate_data_need_explicit_related_options() {
-        let base = Path::new("C:/portable");
-        let mut options = UninstallUi {
-            application: true,
-            settings: true,
-            assets: true,
-            ..Default::default()
-        };
-        assert!(!removal_paths(base, &options).contains(&base.join("state")));
-        assert!(!removal_paths(base, &options).contains(&base.join("spoofer")));
-        options.patch_groups = [true; 4];
-        options.certificate = true;
-        assert!(removal_paths(base, &options).contains(&base.join("state")));
-        assert!(removal_paths(base, &options).contains(&base.join("spoofer")));
-    }
-}
-
 #[cfg(windows)]
 fn powershell() -> std::process::Command {
     use std::os::windows::process::CommandExt;

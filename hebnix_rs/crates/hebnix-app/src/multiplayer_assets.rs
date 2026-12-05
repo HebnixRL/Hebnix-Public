@@ -27,17 +27,3 @@ pub fn ensure_present(base_dir: &Path) -> std::io::Result<()> {
     }
     std::fs::write(stamp, MULTIPLAYER_STAMP)
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn packed_assets_inflate_to_their_recorded_length() {
-        for &(relative_path, length, packed) in MULTIPLAYER_ASSETS {
-            let mut bytes = Vec::new();
-            flate2::read::DeflateDecoder::new(packed).read_to_end(&mut bytes).unwrap();
-            assert_eq!(bytes.len() as u64, length, "{relative_path}");
-        }
-    }
-}

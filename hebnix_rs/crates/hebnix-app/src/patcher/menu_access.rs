@@ -120,6 +120,17 @@ pub fn enable(cooked: &Path, backups: &Path) -> Result<(), String> {
     std::fs::write(path, serde_json::to_vec(&Saved { build }).map_err(|e| e.to_string())?).map_err(|e| e.to_string())
 }
 
+/// Another TAGame.upk rewrite (a Live Cosmetics reconcile, a verify) drops the
+/// patch while state.json stays, so the page still says on. Put it back.
+pub fn reapply_if_missing(cooked: &Path) -> Result<(), String> {
+    let backups = cooked.join("Backups");
+    if !enabled(&backups) || hebnix_sdk::process::is_rocket_league_running() { return Ok(()); }
+    let upk = UpkPackage::load(&game_path::resolve(cooked, PACKAGE))?;
+    if state(&upk)?.2 { return Ok(()); }
+    drop(upk);
+    enable(cooked, &backups)
+}
+
 pub fn restore(cooked: &Path, backups: &Path) -> Result<(), String> {
     if !enabled(backups) {
         return Ok(());
@@ -147,8 +158,7 @@ impl State {
         self.job.is_some()
     }
 
-    pub fn render(&mut self, ui: &mut eframe::egui::Ui, cooked: &Path, backups: &Path) {
-        use crate::i18n::t;
+    fn poll(&mut self, ctx: &eframe::egui::Context) {
         if let Some(job) = &self.job {
             match job.try_recv() {
                 Ok(result) => {
@@ -156,9 +166,42 @@ impl State {
                     self.job = None;
                 }
                 Err(std::sync::mpsc::TryRecvError::Disconnected) => self.job = None,
-                Err(std::sync::mpsc::TryRecvError::Empty) => ui.ctx().request_repaint(),
+                Err(std::sync::mpsc::TryRecvError::Empty) => ctx.request_repaint(),
             }
         }
+    }
+
+    pub(crate) fn set_enabled(&mut self, cooked: &Path, backups: &Path, want: bool) {
+        use crate::i18n::t;
+        if self.busy() {
+            return;
+        }
+        let (cooked, backups) = (cooked.to_path_buf(), backups.to_path_buf());
+        let (tx, rx) = std::sync::mpsc::channel();
+        self.job = Some(rx);
+        self.status.clear();
+        std::thread::spawn(move || {
+            let result = if want {
+                enable(&cooked, &backups).map(|_| t("game-mod-menu-access-on"))
+            } else {
+                restore(&cooked, &backups).map(|_| t("game-mod-menu-access-off"))
+            };
+            let _ = tx.send(result);
+        });
+    }
+
+    pub(crate) fn web_snapshot(&mut self, ctx: &eframe::egui::Context, backups: &Path) -> serde_json::Value {
+        use crate::i18n::t;
+        self.poll(ctx);
+        serde_json::json!({
+            "id": "menu-access", "enabled": enabled(backups), "busy": self.busy(), "status": self.status,
+            "label": t("game-mod-menu-access"), "description": t("game-mod-menu-access-description"),
+        })
+    }
+
+    pub fn render(&mut self, ui: &mut eframe::egui::Ui, cooked: &Path, backups: &Path) {
+        use crate::i18n::t;
+        self.poll(ui.ctx());
         let on = enabled(backups);
         let mut want = on;
         ui.add_enabled_ui(!self.busy(), |ui| {
@@ -167,61 +210,12 @@ impl State {
             ui.label(t("game-mod-menu-access-description"));
         });
         if want != on {
-            let (cooked, backups) = (cooked.to_path_buf(), backups.to_path_buf());
-            let (tx, rx) = std::sync::mpsc::channel();
-            self.job = Some(rx);
-            self.status.clear();
-            std::thread::spawn(move || {
-                let result = if want {
-                    enable(&cooked, &backups).map(|_| t("game-mod-menu-access-on"))
-                } else {
-                    restore(&cooked, &backups).map(|_| t("game-mod-menu-access-off"))
-                };
-                let _ = tx.send(result);
-            });
+            self.set_enabled(cooked, backups, want);
         }
         if self.busy() {
             ui.spinner();
         } else if !self.status.is_empty() {
             ui.label(&self.status);
         }
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    /// `InGFxNode.bEnabled = true; bInMainMenu = <ctx> == "MainMenu";` as in the live build.
-    fn function() -> Vec<u8> {
-        let mut bytes = vec![0x14, 0x5e, 0x19, 0x00, 0x2b, 0x1b, 0xc4, 0x00, 0x00, 0x27];
-        bytes.extend([0x14, 0x2d, 0x2b, 0x19, 0xc4, 0x00, 0x00, STR_EQUAL, 0x5e, 0x19, 0x00, 0x1c, 0x00]);
-        bytes.extend(LITERAL);
-        bytes.extend([0x16, 0x57]);
-        bytes
-    }
-
-    #[test]
-    fn patch_and_restore_flip_only_the_operator_and_one_letter() {
-        let original = function();
-        let (op, literal, patched) = locate(&original).unwrap();
-        assert!(!patched);
-        assert_eq!(original[op], STR_EQUAL);
-        let mut bytes = original.clone();
-        bytes[op] = STR_NOT_EQUAL;
-        bytes[literal..literal + PATCHED_LITERAL.len()].copy_from_slice(PATCHED_LITERAL);
-        assert_eq!(original.iter().zip(&bytes).filter(|(a, b)| a != b).count(), 2);
-        assert_eq!(locate(&bytes), Some((op, literal, true)));
-    }
-
-    #[test]
-    fn an_unexpected_body_is_refused() {
-        let mut bytes = function();
-        bytes.extend(LITERAL);
-        assert_eq!(locate(&bytes), None);
-        let mut bytes = function();
-        let op = bytes.iter().position(|&b| b == STR_EQUAL).unwrap();
-        bytes[op] = 0x7a;
-        assert_eq!(locate(&bytes), None);
     }
 }

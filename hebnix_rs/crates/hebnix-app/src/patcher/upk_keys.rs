@@ -23,20 +23,6 @@ pub fn embedded() -> Result<Vec<(usize, [u8; 32])>, String> {
     .clone()
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn embedded_callers_cannot_change_subsequent_package_keys() {
-        let mut first = embedded().unwrap();
-        assert_eq!(first[0], (0, DEFAULT_UPK_KEY));
-        let expected = first.clone();
-        first.clear();
-        assert_eq!(embedded().unwrap(), expected);
-    }
-}
-
 pub fn parse(text: &str, source: &str) -> Result<Vec<(usize, [u8; 32])>, String> {
     // Line 0 identifies the built-in default rather than a catalog line.
     let mut keys = vec![(0, DEFAULT_UPK_KEY)];

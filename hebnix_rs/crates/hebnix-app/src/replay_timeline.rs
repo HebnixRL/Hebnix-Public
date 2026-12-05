@@ -11,7 +11,6 @@ use std::{
     time::{Duration, Instant},
 };
 
-#[cfg(windows)]
 #[derive(Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub(crate) enum WebAction {
@@ -123,7 +122,6 @@ pub struct ReplayTimeline {
     last_attach_check: Option<Instant>,
 }
 impl ReplayTimeline {
-    #[cfg(windows)]
     pub(crate) fn web_snapshot(&mut self, folder: Result<PathBuf, String>, ws: &WsStatsClient, ctx: &egui::Context) -> serde_json::Value {
         let mut error = None;
         match folder {
@@ -165,7 +163,6 @@ impl ReplayTimeline {
         })
     }
 
-    #[cfg(windows)]
     pub(crate) fn web_action(&mut self, action: WebAction, ws: &WsStatsClient, ctx: &egui::Context) {
         let ready = self.ready(ws);
         let editing = ready && !self.playing;

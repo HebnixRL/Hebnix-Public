@@ -81,7 +81,7 @@ const groups = tabs.map(({ label, children, descendants }, tab) => {
     list.className = "subnav";
     list.hidden = true;
     leaves.push(list);
-    const childButton = buttonFor(name, () => {
+    const childButton = buttonFor(name === "Swapper" ? "Items" : name, () => {
       if (options.length && selectedTab === tab && selectedChild === child &&
           expandedChildren.get(tab) === child) {
         expandedChildren.delete(tab);

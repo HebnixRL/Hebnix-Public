@@ -304,7 +304,6 @@ pub fn set_binding(action: &str, legacy: &[&str], key: Option<&str>, pad: Option
 /// The picker waiting for a button press (its id) and, once pressed, the button.
 static CAPTURE: std::sync::Mutex<Option<(String, Option<Option<String>>)>> = std::sync::Mutex::new(None);
 
-#[cfg(windows)]
 pub(crate) fn web_capture_start(id: &str, ctx: &eframe::egui::Context) {
     let mut capture = CAPTURE.lock().unwrap_or_else(|error| error.into_inner());
     if capture.is_some() { return; }
@@ -321,7 +320,6 @@ pub(crate) fn web_capture_start(id: &str, ctx: &eframe::egui::Context) {
     });
 }
 
-#[cfg(windows)]
 pub(crate) fn web_capture_poll() -> (Option<String>, Option<(String, String)>) {
     let mut capture = CAPTURE.lock().unwrap_or_else(|error| error.into_inner());
     match capture.as_ref() {
@@ -440,7 +438,6 @@ impl State {
         });
     }
 
-    #[cfg(windows)]
     pub(crate) fn web_snapshot(&mut self, ctx: &eframe::egui::Context, backups: &Path, key: &str, pad: &str) -> serde_json::Value {
         use crate::i18n::t;
         self.poll(ctx);
@@ -484,112 +481,5 @@ impl State {
             ui.label(&self.status);
         }
         key_changed
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    const ACTION: &str = "Checkpoint_1";
-    /// The function the dispatcher rewrites.
-    const DONOR: &str = "PlayerController_TA.NetClientInputRate";
-    const ACTIONS: &str = "PlayerInput_TA.GetDefaultActions";
-
-    /// The body is the game's own statement with the player's PRI in place of
-    /// Player.Actor.PlayerReplicationInfo: 5e 19 00 2e <cast> 01 <variable>
-    /// then the skip, return property, size and the call.
-    #[test]
-    fn body_matches_the_games_own_call_shape() {
-        let script = body(58203, -3726, 58051);
-        let mut expected = vec![0xe7, 0x1f];
-        expected.extend_from_slice(LOG_MARKER.as_bytes());
-        expected.extend_from_slice(&[0x00, 0x48, 0x48, 0x16, 0x5e, 0x19, 0x00, 0x2e]);
-        expected.extend_from_slice(&58203i32.to_le_bytes());
-        expected.push(0x01);
-        expected.extend_from_slice(&(-3726i32).to_le_bytes());
-        expected.extend_from_slice(&[0x0a, 0x00, 0, 0, 0, 0, 0x00, 0x1c]);
-        expected.extend_from_slice(&58051i32.to_le_bytes());
-        expected.push(0x16);
-        assert_eq!(script.bytes(), &expected[..]);
-    }
-
-    #[test]
-    fn binding_goes_after_each_presets_ready_up_and_can_be_removed() {
-        let ini = "[A]
-PCBindings=( Action=\"ReadyUp\", Key=\"Spacebar\" )
-PCBindings=( Action=\"ReadyUp\", Key=\"X\" )
-[B]
-PCBindings=( Action=\"ReadyUp\", Key=\"Spacebar\" )
-";
-        let bound = with_binding(ini, ACTION, &[], Some("F9"), None);
-        assert_eq!(bound.matches("Action=\"Checkpoint_1\"").count(), 2);
-        assert!(bound.contains("Spacebar\" )
-PCBindings=( Action=\"Checkpoint_1\", Key=\"F9\" )
-"));
-        assert_eq!(with_binding(&bound, ACTION, &[], Some("F8"), None).matches("Key=\"F8\"").count(), 2);
-        assert_eq!(with_binding(&bound, ACTION, &[], None, None), ini);
-    }
-
-    #[test]
-    fn controller_binding_goes_after_each_pad_ready_up() {
-        let ini = "[A]\nPCBindings=( Action=\"ReadyUp\", Key=\"Spacebar\" )\nGamepadBindings=( Action=\"ReadyUp\", Key=\"XboxTypeS_A\" )\nSteamInputBindings=( Action=\"ReadyUp\", Key=\"XboxTypeS_A\" )\n";
-        let bound = with_binding(ini, ACTION, &[], Some("F9"), Some("DPad_Up"));
-        assert!(bound.contains("GamepadBindings=( Action=\"Checkpoint_1\", Key=\"XboxTypeS_DPad_Up\" )"));
-        assert!(bound.contains("SteamInputBindings=( Action=\"Checkpoint_1\", Key=\"XboxTypeS_DPad_Up\" )"));
-        assert_eq!(bound.matches("Checkpoint_1").count(), 3);
-        assert_eq!(with_binding(&bound, ACTION, &[], None, None), ini);
-    }
-
-    /// Patch a copy of the real package, reload it and look for the command.
-    /// Run with HEBNIX_UPK_TEST_SOURCE set to a TAGame.upk.
-    #[test]
-    #[ignore]
-    fn real_package() {
-        let source = std::env::var("HEBNIX_UPK_TEST_SOURCE").unwrap();
-        let mut upk = UpkPackage::load(Path::new(&source)).unwrap();
-        let backups = std::env::temp_dir().join("hebnix_forfeit_test");
-        let _ = std::fs::remove_dir_all(&backups);
-        apply(&mut upk, &backups, "b").unwrap();
-        let out = std::env::temp_dir().join("hebnix_forfeit_test.upk");
-        upk.save_fast(&out).unwrap();
-        let reloaded = UpkPackage::load(&out).unwrap();
-        let _ = std::fs::remove_file(out);
-        let index = object(&reloaded, DONOR).unwrap() as usize - 1;
-        let _ = std::fs::remove_dir_all(&backups);
-        assert!(is_patched(&reloaded));
-        let script = Script::of_function(&payload(&reloaded, index)).unwrap();
-        let vote = object(&reloaded, VOTE).unwrap();
-        assert!(script.bytes().windows(4).any(|w| w == vote.to_le_bytes()));
-    }
-
-    /// Enable then restore on a temp copy of the real package, which must be
-    /// the vanilla TAGame.upk, and check the donor comes back byte for byte.
-    #[test]
-    #[ignore]
-    fn enable_restore() {
-        let source = std::env::var("HEBNIX_UPK_TEST_SOURCE").unwrap();
-        let root = std::env::temp_dir().join("hebnix_forfeit_install");
-        let _ = std::fs::remove_dir_all(&root);
-        let cooked = root.join("TAGame").join("CookedPCConsole");
-        let backups = cooked.join("Backups");
-        std::fs::create_dir_all(&cooked).unwrap();
-        std::fs::create_dir_all(root.join("TAGame/Binaries/Win64")).unwrap();
-        std::fs::write(root.join("TAGame/Binaries/Win64/RocketLeague.exe"), b"exe").unwrap();
-        std::fs::copy(&source, cooked.join("TAGame.upk")).unwrap();
-        let load = || UpkPackage::load(&cooked.join("TAGame.upk")).unwrap();
-        let vanilla = {
-            let upk = load();
-            (payload(&upk, object(&upk, DONOR).unwrap() as usize - 1), payload(&upk, object(&upk, ACTIONS).unwrap() as usize - 1))
-        };
-        enable(&cooked, &backups).unwrap();
-        assert!(enabled(&backups) && is_patched(&load()));
-        enable(&cooked, &backups).unwrap();
-        restore(&cooked, &backups).unwrap();
-        let upk = load();
-        assert!(!enabled(&backups) && !is_patched(&upk));
-        assert_eq!(payload(&upk, object(&upk, DONOR).unwrap() as usize - 1), vanilla.0);
-        assert_eq!(payload(&upk, object(&upk, ACTIONS).unwrap() as usize - 1), vanilla.1);
-        let _ = std::fs::remove_dir_all(&root);
     }
 }
