@@ -8444,6 +8444,23 @@ impl HebnixApp {
         self.overlay.commit();
     }
 
+    /// Exclusive fullscreen hides the overlay window, so the game draws the plugin
+    /// overlay itself through Chat functions' `HebnixDraw`.
+    fn send_game_drawn_overlay(&mut self) {
+        use crate::overlay::native;
+        if !self.ws_stats.connected() || !self.plugin_mgr.shared.borrow().local_chat_enabled {
+            // a game or Chat functions that comes back starts with no list
+            native::game_list_forget();
+            return;
+        }
+        let fullscreen = self.last_rl_open && self.window_mode == Some(WindowMode::Fullscreen);
+        let Some(list) = native::game_list_due(fullscreen) else { return };
+        match crate::patcher::chat_test::send_bridge(&self.ws_stats, crate::patcher::chat_test::DRAW_NAME, serde_json::json!({ "List": list })) {
+            Ok(()) => native::game_list_sent(list),
+            Err(e) => tracing::debug!("game drawn overlay: {e}"),
+        }
+    }
+
     fn render_game_overlay(&mut self) {
         if !self.last_rl_open {
             self.toasts.update(false);
@@ -9239,6 +9256,7 @@ impl eframe::App for HebnixApp {
         }
         self.plugin_mgr.flush_window_positions();
         self.render_game_overlay();
+        self.send_game_drawn_overlay();
 
         let fast = self.last_rl_open
             && (self.plugin_mgr.has_tick_plugins()

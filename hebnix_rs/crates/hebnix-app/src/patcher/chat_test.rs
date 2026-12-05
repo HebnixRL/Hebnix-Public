@@ -455,12 +455,12 @@ const PARTY_SIZE: i32 = 4;
 
 /// `Settings.GetUserSetting(name(Data.Id))`
 fn user_setting(upk: &UpkPackage) -> Result<Script, String> {
-    let id = runtime_cast(0x60, data_string(upk, "Id")?);
+    let id = cast(0x60, data_string(upk, "Id")?);
     // never created from script: the Settings menu makes the row and loads it
     data_call(upk, SETTINGS, "GetUserSetting", &[id], true, false)
 }
 
-fn runtime_cast(op: u8, value: Script) -> Script {
+fn cast(op: u8, value: Script) -> Script {
     let mut out = token(&[0x38, op]);
     out.append(&value);
     out
@@ -474,7 +474,7 @@ fn party_list(upk: &UpkPackage, bridge: Bridge) -> Result<Script, String> {
     let members = read(upk, party, "GFxData_Party_TA.Members")?;
     let mut length = token(&[0x57, 1]);
     length.append(&members);
-    let mut fields = vec![runtime_cast(0x53, length.clone())];
+    let mut fields = vec![cast(0x53, length.clone())];
     for index in 0..PARTY_SIZE {
         let int = || { let mut s = token(&[0x1d]); s.raw(&index.to_le_bytes()); s };
         // Members[index]
@@ -510,7 +510,7 @@ fn party_list(upk: &UpkPackage, bridge: Bridge) -> Result<Script, String> {
 /// answer send a Stats API event, or log a line in the first bridge.
 fn bridge_blocks(upk: &UpkPackage, bridge: Bridge) -> Result<Vec<(&'static str, Script)>, String> {
     let create = bridge != Bridge::Log;
-    let eta = runtime_cast(0x55, data_call(upk, MATCHMAKING, "GetEstimatedQueueTimeSeconds", &[], true, create)?);
+    let eta = cast(0x55, data_call(upk, MATCHMAKING, "GetEstimatedQueueTimeSeconds", &[], true, create)?);
     let id = data_string(upk, "Id")?;
     let value = read(upk, user_setting(upk)?, "GFxData_UserSetting_TA.Value")?;
     let (eta, setting) = if create {
@@ -543,6 +543,218 @@ pub(crate) fn send_bridge(socket: &WsStatsClient, name: &str, data: serde_json::
     socket.send_command(command).map_err(|e| e.to_string())
 }
 
+/// The plugin overlay drawn by the game itself, for exclusive fullscreen where the overlay
+/// window can't show. `HebnixDraw` {List} keeps the list in a debug string's default, which
+/// lasts the session and is never saved. DrawHUD makes a camera state each frame and calls
+/// its GetZAngleFromLocation, whose start paints the list with that function's own
+/// parameters as scratch.
+pub(crate) const DRAW_NAME: &str = "HebnixDraw";
+const DRAW_CLASS: &str = "CrowdSoundManagerBase_TA";
+const DRAW_LIST: &str = "CrowdSoundManagerBase_TA.DebugLastExcitementSoundValue";
+const DRAW_FUNCTION: &str = "HUDBase_TA.DrawHUD";
+const PAINTER: &str = "CameraState_ReplayAutoCam_TA";
+const PAINT_FUNCTION: &str = "CameraState_ReplayAutoCam_TA.GetZAngleFromLocation";
+/// GetZAngleFromLocation's size in the file and in memory. It has no jumps, so the paint
+/// hook can go at its start; any other size means the game changed it.
+const PAINT_STOCK: (usize, usize) = (77, 125);
+/// The list is a 4 digit count, then that many records this long, then the text they draw:
+/// kind (R rect, T text, L line), a, b, c, d (6 digits each), red, green, blue, alpha and
+/// e (3 digits each). A rect is at (a, b), c by d. A text is at (a, b), the c..c+d of the
+/// list, e tenths of the font's size. A line is from (a, b) to (c, d), e tenths wide.
+pub(crate) const DRAW_RECORD: usize = 40;
+/// The dots a line is drawn with: the game's Canvas has no line.
+const LINE_DOTS: f32 = 12.0;
+
+/// Bytecode with jumps to labels, their targets counted from the function start.
+struct Asm {
+    out: Script,
+    base: usize,
+    labels: Vec<Option<usize>>,
+    fixups: Vec<(usize, usize)>,
+}
+
+impl Asm {
+    fn new(base: usize) -> Self {
+        Self { out: Script::new(), base, labels: Vec::new(), fixups: Vec::new() }
+    }
+    fn label(&mut self) -> usize {
+        self.labels.push(None);
+        self.labels.len() - 1
+    }
+    fn here(&mut self, label: usize) {
+        self.labels[label] = Some(self.base + self.out.mem_size());
+    }
+    fn add(&mut self, code: &Script) {
+        self.out.append(code);
+    }
+    fn target(&mut self, label: usize) {
+        self.fixups.push((self.out.len(), label));
+        self.out.raw(&[0, 0]);
+    }
+    fn jump(&mut self, label: usize) {
+        self.out.raw(&[0x06]);
+        self.target(label);
+    }
+    fn jump_unless(&mut self, label: usize, condition: &Script) {
+        self.out.raw(&[0x07]);
+        self.target(label);
+        self.out.append(condition);
+    }
+    fn finish(mut self) -> Result<Script, String> {
+        for (at, label) in self.fixups {
+            let target = self.labels[label].ok_or("Unplaced label")?;
+            self.out.set_word(at, u16::try_from(target).map_err(|_| "Jump past the script limit".to_string())?);
+        }
+        Ok(self.out)
+    }
+}
+
+fn int(value: i32) -> Script {
+    let mut s = token(&[0x1d]);
+    s.raw(&value.to_le_bytes());
+    s
+}
+
+fn float(value: f32) -> Script {
+    let mut s = token(&[0x1e]);
+    s.raw(&value.to_le_bytes());
+    s
+}
+
+fn assign(target: Script, value: Script) -> Script {
+    let mut s = token(&[0x0f]);
+    s.append(&target).append(&value);
+    s
+}
+
+fn draw_list(upk: &UpkPackage) -> Result<Script, String> {
+    super::live_cosmetics::default_value(upk, DRAW_CLASS, DRAW_LIST)
+}
+
+/// Reads the list for the paint hook into the hooked function's own vectors, each record
+/// once, as every Mid copies the whole list. DirectionToTestLocation holds the record
+/// counter (X), a line's dot counter (Y) and the record count (Z). ActorLocation holds a,
+/// b and c, TestLocation d (X) and e in whole units (Y).
+struct Paint<'a> {
+    upk: &'a UpkPackage,
+    canvas: Script,
+}
+
+impl Paint<'_> {
+    /// `<vector>.<axis>`, as written to when `write`
+    fn axis(&self, vector: &str, axis: &str, write: bool) -> Result<Script, String> {
+        let mut s = token(&[0x35]);
+        s.object(object(self.upk, &format!("Core.Object.Vector.{axis}"))?).object(object(self.upk, "Core.Object.Vector")?).raw(&[0, u8::from(write)]);
+        s.append(&field(self.upk, 0x2b, &format!("{PAINT_FUNCTION}.{vector}"))?);
+        Ok(s)
+    }
+    fn counter(&self, axis: &str, write: bool) -> Result<Script, String> {
+        self.axis("DirectionToTestLocation", axis, write)
+    }
+    /// a to e as decoded: a b c in ActorLocation, d e in TestLocation
+    fn value(&self, which: char) -> Result<Script, String> {
+        match which {
+            'a' => self.axis("ActorLocation", "X", false),
+            'b' => self.axis("ActorLocation", "Y", false),
+            'c' => self.axis("ActorLocation", "Z", false),
+            'd' => self.axis("TestLocation", "X", false),
+            _ => self.axis("TestLocation", "Y", false),
+        }
+    }
+    /// `Mid(List, int(4 + record * DRAW_RECORD + offset), len)`
+    fn field(&self, offset: usize, len: i32) -> Result<Script, String> {
+        let at = native(0xae, &[float(4.0 + offset as f32), native(0xab, &[self.counter("X", false)?, float(DRAW_RECORD as f32)])]);
+        Ok(native(0xd0, &[draw_list(self.upk)?, cast(0x44, at), int(len)]))
+    }
+    fn number(&self, offset: usize) -> Result<Script, String> {
+        Ok(cast(0x4c, self.field(offset, 6)?))
+    }
+    fn byte(&self, offset: usize) -> Result<Script, String> {
+        Ok(cast(0x49, self.field(offset, 3)?))
+    }
+    /// Reads the record's a to e into their vectors.
+    fn decode(&self) -> Result<Vec<Script>, String> {
+        Ok(vec![
+            assign(self.axis("ActorLocation", "X", true)?, self.number(1)?),
+            assign(self.axis("ActorLocation", "Y", true)?, self.number(7)?),
+            assign(self.axis("ActorLocation", "Z", true)?, self.number(13)?),
+            assign(self.axis("TestLocation", "X", true)?, self.number(19)?),
+            assign(self.axis("TestLocation", "Y", true)?, native(0xac, &[cast(0x4c, self.field(37, 3)?), float(10.0)])),
+        ])
+    }
+    fn kind(&self, kind: &str) -> Result<Script, String> {
+        Ok(native(0xcc, &[self.field(0, 1)?, string(kind)]))
+    }
+    fn canvas(&self, function: &str, args: &[Script]) -> Result<Script, String> {
+        context(self.upk, self.canvas.clone(), call(self.upk, &format!("Engine.Canvas.{function}"), args)?, None)
+    }
+}
+
+/// The start of GetZAngleFromLocation: when a HUD made the camera state, paint the list.
+/// The stock body still runs after it, on the changed parameters; DrawHUD drops its result.
+fn paint_hook(upk: &UpkPackage, base: usize) -> Result<Script, String> {
+    let mut hud = field(upk, 0x2e, "Engine.HUD")?;
+    hud.append(&field(upk, 0x01, "Core.Object.Outer")?);
+    let p = Paint { upk, canvas: read(upk, hud.clone(), "Engine.HUD.Canvas")? };
+    let mut asm = Asm::new(base);
+    let (done, top, not_rect, not_text, next, dots) = (asm.label(), asm.label(), asm.label(), asm.label(), asm.label(), asm.label());
+    asm.jump_unless(done, &native(0xce, &[hud, token(&[0x2a])]));
+    asm.add(&assign(p.counter("Z", true)?, cast(0x4c, native(0xd0, &[draw_list(upk)?, int(0), int(4)]))));
+    asm.add(&assign(p.counter("X", true)?, float(0.0)));
+    asm.here(top);
+    asm.jump_unless(done, &native(0xb0, &[p.counter("X", false)?, p.counter("Z", false)?]));
+    for step in p.decode()? {
+        asm.add(&step);
+    }
+    asm.add(&p.canvas("SetDrawColor", &[p.byte(25)?, p.byte(28)?, p.byte(31)?, p.byte(34)?])?);
+    asm.jump_unless(not_rect, &p.kind("R")?);
+    asm.add(&p.canvas("SetPos", &[p.value('a')?, p.value('b')?, native_nothing()])?);
+    asm.add(&p.canvas("DrawRect", &[p.value('c')?, p.value('d')?, native_nothing()])?);
+    asm.jump(next);
+    asm.here(not_rect);
+    asm.jump_unless(not_text, &p.kind("T")?);
+    asm.add(&p.canvas("SetPos", &[p.value('a')?, p.value('b')?, native_nothing()])?);
+    let words = native(0xd0, &[draw_list(upk)?, cast(0x44, p.value('c')?), cast(0x44, p.value('d')?)]);
+    asm.add(&p.canvas("DrawText", &[words, token(&[0x28]), p.value('e')?, p.value('e')?, native_nothing()])?);
+    asm.jump(next);
+    asm.here(not_text);
+    asm.jump_unless(next, &p.kind("L")?);
+    asm.add(&assign(p.counter("Y", true)?, float(0.0)));
+    asm.here(dots);
+    asm.jump_unless(next, &native(0xb0, &[p.counter("Y", false)?, float(LINE_DOTS + 0.5)]));
+    // from + (to - from) * dot / LINE_DOTS - width / 2
+    let along = |from: char, to: char| -> Result<Script, String> {
+        let share = native(0xac, &[p.counter("Y", false)?, float(LINE_DOTS)]);
+        let point = native(0xae, &[p.value(from)?, native(0xab, &[native(0xaf, &[p.value(to)?, p.value(from)?]), share])]);
+        Ok(native(0xaf, &[point, native(0xac, &[p.value('e')?, float(2.0)])]))
+    };
+    asm.add(&p.canvas("SetPos", &[along('a', 'c')?, along('b', 'd')?, native_nothing()])?);
+    asm.add(&p.canvas("DrawRect", &[p.value('e')?, p.value('e')?, native_nothing()])?);
+    asm.add(&native(0xb8, &[p.counter("Y", true)?, float(1.0)]));
+    asm.jump(dots);
+    asm.here(next);
+    asm.add(&native(0xb8, &[p.counter("X", true)?, float(1.0)]));
+    asm.jump(top);
+    asm.here(done);
+    asm.finish()
+}
+
+/// Before DrawHUD's end: `if (List != "") new(self) CameraState.GetZAngleFromLocation(Location, Rotation, Location);`
+fn draw_hook(upk: &UpkPackage, base: usize) -> Result<Script, String> {
+    let mut painter = field(upk, 0x2e, PAINTER)?;
+    painter.append(&token(&[0x11, 0x17, 0x0b, 0x0b])).append(&field(upk, 0x20, PAINTER)?).append(&token(&[0x0b]));
+    let location = field(upk, 0x01, "Engine.Actor.Location")?;
+    let args = [location.clone(), field(upk, 0x01, "Engine.Actor.Rotation")?, location];
+    let result = format!("{PAINT_FUNCTION}.ReturnValue");
+    let property = upk.find_object(&result).filter(|i| *i > 0).map(|_| result.as_str());
+    let mut asm = Asm::new(base);
+    let skip = asm.label();
+    asm.jump_unless(skip, &native(0xc0, &[draw_list(upk)?, string("")]));
+    asm.add(&context(upk, painter, call(upk, PAINT_FUNCTION, &args)?, property)?);
+    asm.here(skip);
+    asm.finish()
+}
+
 /// Real chat from the player, as the chat box sends it:
 /// `GFxData_Chat_TA(..).Send{Global,Team,Party}ChatMessage(Text, false)`.
 fn say_body(upk: &UpkPackage, function: &str) -> Result<Script, String> {
@@ -553,32 +765,37 @@ fn say_body(upk: &UpkPackage, function: &str) -> Result<Script, String> {
 /// The chat, popup, notice, button notice and player chat blocks, each behind
 /// the live Game Mod flag, so Chat Functions turn on and off in a running game.
 fn live_group(upk: &UpkPackage, base: usize) -> Result<Script, String> {
-    gated(upk, base, live_blocks(upk, true, Some(Bridge::Current))?)
+    gated(upk, base, live_blocks(upk, true, Some(Bridge::Current), true)?)
+}
+
+/// The sixth live group: the bridge without the game drawn overlay. Kept so it comes off.
+fn live_group_v6(upk: &UpkPackage, base: usize) -> Result<Script, String> {
+    gated(upk, base, live_blocks(upk, true, Some(Bridge::Current), false)?)
 }
 
 /// The fifth live group: the bridge whose answers crashed the game. Kept so it comes off.
 fn live_group_v5(upk: &UpkPackage, base: usize) -> Result<Script, String> {
-    gated(upk, base, live_blocks(upk, true, Some(Bridge::BareSend))?)
+    gated(upk, base, live_blocks(upk, true, Some(Bridge::BareSend), false)?)
 }
 
 /// The fourth live group: the first bridge, which read Matchmaking and Party with
 /// GetObject and answered in Launch.log. Kept so it comes off.
 fn live_group_v4(upk: &UpkPackage, base: usize) -> Result<Script, String> {
-    gated(upk, base, live_blocks(upk, true, Some(Bridge::Log))?)
+    gated(upk, base, live_blocks(upk, true, Some(Bridge::Log), false)?)
 }
 
 /// The third live group: no plugin bridge. Kept so it comes off.
 fn live_group_v3(upk: &UpkPackage, base: usize) -> Result<Script, String> {
-    gated(upk, base, live_blocks(upk, true, None)?)
+    gated(upk, base, live_blocks(upk, true, None, false)?)
 }
 
 /// The second live group: no player chat. Kept so it comes off.
 fn live_group_v2(upk: &UpkPackage, base: usize) -> Result<Script, String> {
-    gated(upk, base, live_blocks(upk, false, None)?)
+    gated(upk, base, live_blocks(upk, false, None, false)?)
 }
 
-/// `bridge`: none, or which bridge `bridge_blocks` builds.
-fn live_blocks(upk: &UpkPackage, say: bool, bridge: Option<Bridge>) -> Result<Vec<(String, Script)>, String> {
+/// `bridge`: none, or which bridge `bridge_blocks` builds. `draw`: the game drawn overlay's list.
+fn live_blocks(upk: &UpkPackage, say: bool, bridge: Option<Bridge>, draw: bool) -> Result<Vec<(String, Script)>, String> {
     let mut blocks = vec![
         (PREFIX.to_owned(), chat_body(upk, Format::Bare)?),
         (POPUP_PREFIX.to_owned(), popup_body(upk)?),
@@ -596,6 +813,9 @@ fn live_blocks(upk: &UpkPackage, say: bool, bridge: Option<Bridge>) -> Result<Ve
         for (name, body) in bridge_blocks(upk, bridge)? {
             blocks.push((format!("{{\"Command\":\"{name}\",\"Data\":"), body));
         }
+    }
+    if draw {
+        blocks.push((format!("{{\"Command\":\"{DRAW_NAME}\",\"Data\":"), assign(draw_list(upk)?, data_string(upk, "List")?)));
     }
     Ok(blocks)
 }
@@ -656,12 +876,12 @@ pub(crate) fn remove_popups_at_tail(upk: &mut UpkPackage) -> Result<bool, String
 }
 
 pub(crate) fn remove_live_at_tail(upk: &mut UpkPackage) -> Result<bool, String> {
-    Ok(remove_at_tail(upk, live_group)? || remove_at_tail(upk, live_group_v5)? || remove_at_tail(upk, live_group_v4)? || remove_at_tail(upk, live_group_v3)? || remove_at_tail(upk, live_group_v2)?
+    Ok(remove_at_tail(upk, live_group)? || remove_at_tail(upk, live_group_v6)? || remove_at_tail(upk, live_group_v5)? || remove_at_tail(upk, live_group_v4)? || remove_at_tail(upk, live_group_v3)? || remove_at_tail(upk, live_group_v2)?
         || remove_at_tail(upk, live_group_v1)?)
 }
 
-fn click_script(upk: &UpkPackage) -> Result<Script, String> {
-    let index = upk.find_object(CLICK_HANDLER).filter(|i| *i > 0).ok_or_else(|| format!("Missing {CLICK_HANDLER}"))? as usize - 1;
+fn function_script(upk: &UpkPackage, path: &str) -> Result<Script, String> {
+    let index = upk.find_object(path).filter(|i| *i > 0).ok_or_else(|| format!("Missing {path}"))? as usize - 1;
     let export = &upk.exports[index];
     Script::of_function(&upk.image[export.serial_offset..export.serial_offset + export.serial_size])
 }
@@ -670,52 +890,105 @@ fn click_hook(upk: &UpkPackage, base: usize) -> Result<Script, String> {
     super::live_cosmetics::notice_click(upk, base, NOTICE_ID, CLICK_PATH)
 }
 
-/// Where the click hook sits in the handler, right before its end, if it's there.
-fn click_hook_at(upk: &UpkPackage, script: &Script) -> Result<Option<(usize, Script)>, String> {
-    let probe = click_hook(upk, 0)?;
+type Hook = fn(&UpkPackage, usize) -> Result<Script, String>;
+
+/// Where a hook goes: right before the function's `return;` end, or at its start when the
+/// function is still the stock size (file, memory) that has no jumps to move.
+#[derive(Clone, Copy)]
+enum At {
+    Tail,
+    Start(usize, usize),
+}
+
+/// The functions Chat Test hooks besides the exporter's, and what each hook is.
+const HOOKS: [(&str, Hook, At); 3] = [
+    (CLICK_HANDLER, click_hook, At::Tail),
+    (DRAW_FUNCTION, draw_hook, At::Tail),
+    (PAINT_FUNCTION, paint_hook, At::Start(PAINT_STOCK.0, PAINT_STOCK.1)),
+];
+
+/// Where `build`'s hook sits in `script`, if it's there.
+fn hook_at(upk: &UpkPackage, script: &Script, build: Hook, at: At) -> Result<Option<(usize, Script)>, String> {
+    if let At::Start(..) = at {
+        let hook = build(upk, 0)?;
+        return Ok(script.bytes().starts_with(hook.bytes()).then_some((0, hook)));
+    }
+    if !script.bytes().ends_with(END) {
+        return Ok(None);
+    }
+    let probe = build(upk, 0)?;
     let (Some(start), Some(base)) = (
         script.len().checked_sub(END.len() + probe.len()),
         script.mem_size().checked_sub(END.len() + probe.mem_size()),
     ) else {
         return Ok(None);
     };
-    let hook = click_hook(upk, base)?;
+    let hook = build(upk, base)?;
     Ok((script.bytes().get(start..start + hook.len()) == Some(hook.bytes())).then_some((start, hook)))
 }
 
-fn edit_click(upk: &mut UpkPackage, on: bool) -> Result<bool, String> {
-    let mut script = click_script(upk)?;
-    if !script.bytes().ends_with(END) {
-        return Err(format!("{CLICK_HANDLER} changed layout in this Rocket League version."));
-    }
-    match (click_hook_at(upk, &script)?, on) {
-        (Some(_), true) | (None, false) => return Ok(false),
-        (Some((start, hook)), false) => {
-            script.cut(start, hook.len(), hook.refs());
+/// All hooks or none: every function is checked before any is rewritten.
+fn edit_hooks(upk: &mut UpkPackage, on: bool) -> Result<bool, String> {
+    let mut edits = Vec::new();
+    for (path, build, at) in HOOKS {
+        let mut script = function_script(upk, path)?;
+        match (hook_at(upk, &script, build, at)?, on) {
+            (Some(_), true) | (None, false) => continue,
+            (Some((start, hook)), false) => {
+                script.cut(start, hook.len(), hook.refs());
+            }
+            (None, true) => match at {
+                At::Tail if script.bytes().ends_with(END) => {
+                    let hook = build(upk, script.mem_size() - END.len())?;
+                    script.insert_before_tail(END.len(), &hook);
+                }
+                At::Start(len, mem) if (script.len(), script.mem_size()) == (len, mem) => {
+                    let mut hooked = build(upk, 0)?;
+                    hooked.append(&script);
+                    script = hooked;
+                }
+                _ => return Err(format!("{path} changed layout in this Rocket League version.")),
+            },
         }
-        (None, true) => {
-            let hook = click_hook(upk, script.mem_size() - END.len())?;
-            script.insert_before_tail(END.len(), &hook);
+        // the game's jump targets are 16 bit
+        if script.mem_size() > usize::from(u16::MAX) {
+            return Err(format!("{path} is too big for the game with its Chat functions hook."));
+        }
+        edits.push((path, script));
+    }
+    for (path, script) in &edits {
+        replace_script(upk, path, script)?;
+    }
+    Ok(!edits.is_empty())
+}
+
+/// Whether every hook is in its function (`present`) or none is.
+fn all_hooks(upk: &UpkPackage, present: bool) -> Result<bool, String> {
+    for (path, build, at) in HOOKS {
+        if hook_at(upk, &function_script(upk, path)?, build, at)?.is_some() != present {
+            return Ok(false);
         }
     }
-    replace_script(upk, CLICK_HANDLER, &script)?;
     Ok(true)
 }
 
-/// Whether the package has the current live group and click hook.
+/// Whether the package has the current live group and hooks.
 fn current(upk: &UpkPackage) -> Result<bool, String> {
     let (_, script) = payload(upk)?;
     let has = |needle: &[u8]| script.bytes().windows(needle.len()).any(|part| part == needle);
     Ok(live_present(&script) && !has(OLD_LABEL) && has(BUTTONS_PREFIX.as_bytes()) && has(SAY[0].0.as_bytes()) && bridge_markers(upk)?.iter().all(|marker| has(marker))
-        && click_hook_at(upk, &click_script(upk)?)?.is_some())
+        && has(DRAW_NAME.as_bytes()) && all_hooks(upk, true)?)
 }
 
 /// Whether nothing of Chat Test is left in the package.
 fn absent(upk: &UpkPackage) -> Result<bool, String> {
-    Ok(!any_present(&payload(upk)?.1) && click_hook_at(upk, &click_script(upk)?)?.is_none())
+    Ok(!any_present(&payload(upk)?.1) && all_hooks(upk, false)?)
 }
 
 pub(crate) fn attach_live(upk: &mut UpkPackage) -> Result<(), String> {
+    // the live patch can be the only thing that rewrites the package, and the group needs its hooks
+    // shortcut: a layout change in a new Rocket League version skips the hooks here, `edit` reports it
+    let _ = edit_hooks(upk, true);
     let (_, mut script) = payload(upk)?;
     if !script.bytes().ends_with(END) {
         return Err(format!("{COMMAND} changed layout in this Rocket League version."));
@@ -735,7 +1008,7 @@ fn edit(upk: &mut UpkPackage, on: bool) -> Result<bool, String> {
     if done {
         return Ok(false);
     }
-    edit_click(upk, on)?;
+    edit_hooks(upk, on)?;
     // every block at the end of the function comes off, then the others go
     // back and the live group goes last
     use super::workshop_host::{attach_tail_blocks, detach_tail_blocks, TailBlock};

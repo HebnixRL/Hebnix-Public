@@ -375,6 +375,8 @@ pub(super) fn local_title_payload(package: &super::upk_package::UpkPackage, orig
 pub(super) fn flag(package: &super::upk_package::UpkPackage, key: &str) -> Result<super::script_patch::Script, String> { runtime::flag(package, key) }
 /// The string HbxLive.<key> holds in the game: "" without live features, "0" when the file lacks it.
 pub(super) fn live_value(package: &super::upk_package::UpkPackage, key: &str) -> Result<super::script_patch::Script, String> { runtime::get(package, &format!("HbxLive.{key}")) }
+/// `class'<class>'.default.<property>`
+pub(super) fn default_value(package: &super::upk_package::UpkPackage, class: &str, property: &str) -> Result<super::script_patch::Script, String> { runtime::default_value(package, class, property) }
 pub(super) fn save_value(package: &super::upk_package::UpkPackage, key: &str, value: super::script_patch::Script) -> Result<super::script_patch::Script, String> { runtime::set(package, key, value) }
 /// Appended to GFxModal_Info_TA.HandleButtonClicked at `base`: while a Hebnix
 /// notice with buttons is open (`id_key` saved), write "id|index" to `path`,

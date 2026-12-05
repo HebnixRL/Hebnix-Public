@@ -304,6 +304,112 @@ pub fn capture_image(
     });
 }
 
+/// The overlay as the game draws it itself, for exclusive fullscreen where this window
+/// can't show: the list `patcher::chat_test`'s `HebnixDraw` takes. Rects (gradients as
+/// their first colour), text and lines; the rest has no game equivalent yet.
+#[derive(Default)]
+struct GameList {
+    latest: String,
+    sent: Option<String>,
+    at: Option<std::time::Instant>,
+}
+
+thread_local! {
+    static GAME: RefCell<GameList> = RefCell::new(GameList::default());
+}
+
+const GAME_RECORDS: usize = 64;
+/// UTF-16 units of text, as the game's Mid counts them.
+const GAME_TEXT: usize = 1500;
+/// The game's Canvas font is about this tall at scale 1.
+const GAME_FONT: f32 = 12.0;
+/// At most one list every this long: each one goes through the Stats API socket.
+const GAME_INTERVAL: std::time::Duration = std::time::Duration::from_millis(66);
+
+fn game_list(cmds: &[Cmd]) -> String {
+    let number = |v: f32| format!("{:06}", (v.round() as i64).clamp(-99_999, 999_999));
+    let mut records: Vec<(char, [f32; 4], Rgba, f32, Option<usize>)> = Vec::new();
+    let mut text: Vec<u16> = Vec::new();
+    let rect = |records: &mut Vec<_>, x: f32, y: f32, w: f32, h: f32, color: Rgba| records.push(('R', [x, y, w, h], color, 0.0, None));
+    for cmd in cmds {
+        match cmd {
+            Cmd::Rect { x, y, w, h, fill, border, width, filled, .. } => {
+                if *filled {
+                    rect(&mut records, *x, *y, *w, *h, *fill);
+                }
+                if *width > 0.0 && (!*filled || border != fill) {
+                    let b = width.min(*w / 2.0).min(*h / 2.0);
+                    rect(&mut records, *x, *y, *w, b, *border);
+                    rect(&mut records, *x, *y + *h - b, *w, b, *border);
+                    rect(&mut records, *x, *y, b, *h, *border);
+                    rect(&mut records, *x + *w - b, *y, b, *h, *border);
+                }
+            }
+            Cmd::Gradient(x, y, w, h, c1, ..) => rect(&mut records, *x, *y, *w, *h, *c1),
+            // straight ones are exact as a rect, the game draws the rest as dots
+            Cmd::Line(x1, y1, x2, y2, color, width) if x1 == x2 || y1 == y2 => {
+                let half = width.max(1.0) / 2.0;
+                let (x, y) = (x1.min(*x2) - half, y1.min(*y2) - half);
+                rect(&mut records, x, y, (x1 - x2).abs() + 2.0 * half, (y1 - y2).abs() + 2.0 * half, *color);
+            }
+            Cmd::Line(x1, y1, x2, y2, color, width) => records.push(('L', [*x1, *y1, *x2, *y2], *color, width.max(1.0), None)),
+            Cmd::Text { x, y, s, color, size, halign, .. } => {
+                let units: Vec<u16> = s.encode_utf16().collect();
+                if text.len() + units.len() > GAME_TEXT {
+                    continue;
+                }
+                // shortcut: the width is a guess from the size, the game's font isn't measured
+                let width = units.len() as f32 * size * 0.55;
+                let x = match halign.as_str() {
+                    "center" => x - width / 2.0,
+                    "right" => x - width,
+                    _ => *x,
+                };
+                records.push(('T', [x, *y, 0.0, units.len() as f32], *color, size / GAME_FONT, Some(text.len())));
+                text.extend(units);
+            }
+            _ => {}
+        }
+    }
+    records.truncate(GAME_RECORDS);
+    let start = 4 + records.len() * crate::patcher::chat_test::DRAW_RECORD;
+    let mut list = format!("{:04}", records.len());
+    for (kind, [a, b, mut c, d], Rgba(red, green, blue, alpha), e, at) in records {
+        if let Some(at) = at {
+            c = (start + at) as f32;
+        }
+        let e = (e * 10.0).round().clamp(0.0, 999.0) as u16;
+        list.push_str(&format!("{kind}{}{}{}{}{red:03}{green:03}{blue:03}{alpha:03}{e:03}", number(a), number(b), number(c), number(d)));
+    }
+    list.push_str(&String::from_utf16_lossy(&text));
+    if list == "0000" { String::new() } else { list }
+}
+
+/// The game drawn list to send now: the latest frame's, or none when `fullscreen` is off.
+/// None when the game already has it or one went too recently. Call `game_list_sent` once
+/// it went, and `game_list_forget` when the game restarts with nothing.
+pub fn game_list_due(fullscreen: bool) -> Option<String> {
+    GAME.with(|g| {
+        let g = g.borrow();
+        let wanted = if fullscreen { g.latest.clone() } else { String::new() };
+        let recent = g.at.is_some_and(|at| at.elapsed() < GAME_INTERVAL);
+        // never sent counts as unknown: the game can still hold an old Hebnix's list
+        (g.sent.as_deref() != Some(wanted.as_str()) && !recent).then_some(wanted)
+    })
+}
+
+pub fn game_list_sent(list: String) {
+    GAME.with(|g| {
+        let mut g = g.borrow_mut();
+        g.sent = Some(list);
+        g.at = Some(std::time::Instant::now());
+    });
+}
+
+pub fn game_list_forget() {
+    GAME.with(|g| g.borrow_mut().sent = None);
+}
+
 /// the overlay window, whichever backend the machine supports
 pub enum NativeOverlay {
     Dcomp(dcomp::DcompOverlay),
@@ -347,6 +453,7 @@ impl NativeOverlay {
         let cmds = RECORDING
             .with(|r| r.borrow_mut().take())
             .unwrap_or_default();
+        GAME.with(|g| g.borrow_mut().latest = game_list(&cmds));
 
         if cmds.is_empty() {
             self.hide();
@@ -399,5 +506,6 @@ impl NativeOverlay {
         }
         // force a repaint next time it shows
         SHOWN.with(|s| *s.borrow_mut() = Shown::default());
+        GAME.with(|g| g.borrow_mut().latest.clear());
     }
 }

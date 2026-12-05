@@ -163,6 +163,10 @@ pub(super) fn static_call(p: &UpkPackage, class: &str, body: Script, property: O
     let mut s = raw(&[0x5e, 0x12, 0, 0x20]); s.object(obj(p, class)?).raw(&u16::try_from(body.mem_size()).map_err(|_| "Static context overflow")?.to_le_bytes());
     s.object(property.map(|path| obj(p, path)).transpose()?.unwrap_or(0)).raw(&[0]).append(&body); Ok(s)
 }
+// 0x02: default variable, as DrawHUD reads GameData_TA's
+pub(super) fn default_value(p: &UpkPackage, class: &str, property: &str) -> R<Script> {
+    let mut body = raw(&[0x02]); body.object(obj(p, property)?); static_call(p, class, body, Some(property))
+}
 pub(super) fn dynamic(p: &UpkPackage, class: &str, target: Script) -> R<Script> { let mut s = var(p, 0x2e, class)?; s.append(&target); Ok(s) }
 pub(super) fn assign(left: Script, right: Script) -> Script { let mut s = raw(&[0x0f]); s.append(&left).append(&right); s }
 fn set_bool(p: &UpkPackage, target: Script, property: &str, enabled: bool) -> R<Script> {
