@@ -485,7 +485,7 @@ rl-launch-setup-rocket-league-launch-setup = Rocket League Launch Setup
 install-modal-install-from-hebnix = ☁
     
     Install from Hebnix
-install-modal-install-from-zip = 📁 Install from .ZIP
+install-modal-install-from-zip = Install from .ZIP
 plugins-fullscreen-compat = Fullscreen compatibility mode
 plugins-fullscreen-compat-hover = When Rocket League is in exclusive Fullscreen, the game draws plugin overlays itself (shapes, text and images). It looks simpler than the normal overlay. Needs Chat functions and Extended plugins.
 hebnix-install-no-plugins-found = No plugins found.

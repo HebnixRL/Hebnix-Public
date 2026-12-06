@@ -15,6 +15,8 @@
 //!   old_script(path)          the function's current script as a piece
 //!   replace(path, p)          the function's body becomes p (it may grow)
 //!   insert_before_tail(path, p, tail)   p goes before the last `tail` bytes
+//!   data(path)                an export's bytes, as a string (offsets count from 0)
+//!   write(path, offset, bytes)          overwrite bytes inside an export; its size never changes
 //!
 //! Only `string`, `table` and `math` are loaded: a patch can't touch files or the OS.
 use super::script_patch::{Script, replace_script};
@@ -34,6 +36,7 @@ impl UserData for Ref {}
 pub enum Op {
     Replace { path: String, script: Script },
     InsertBeforeTail { path: String, script: Script, tail: usize },
+    Write { path: String, offset: usize, bytes: Vec<u8> },
 }
 
 fn lua_err(text: impl Into<String>) -> mlua::Error {
@@ -176,6 +179,13 @@ pub fn run(upk: &UpkPackage, source: &str) -> Result<Vec<Op>, String> {
                 .map(Piece)
                 .map_err(lua_err)
         })?)?;
+        globals.set("data", scope.create_function(|lua, path: String| {
+            lua.create_string(export_bytes(upk, &path).map_err(lua_err)?)
+        })?)?;
+        globals.set("write", scope.create_function(|_, (path, offset, bytes): (String, usize, mlua::String)| {
+            ops.borrow_mut().push(Op::Write { path, offset, bytes: bytes.as_bytes().to_vec() });
+            Ok(())
+        })?)?;
         globals.set("replace", scope.create_function(|_, (path, p): (String, mlua::UserDataRef<Piece>)| {
             ops.borrow_mut().push(Op::Replace { path, script: p.0.clone() });
             Ok(())
@@ -205,9 +215,29 @@ pub fn apply(upk: &mut UpkPackage, ops: &[Op]) -> Result<(), String> {
                 old.insert_before_tail(*tail, script);
                 replace_script(upk, path, &old)?;
             }
+            Op::Write { path, offset, bytes } => {
+                let at = export_range(upk, path, *offset, bytes.len())?;
+                upk.patch(at.start, bytes)?;
+            }
         }
     }
     Ok(())
+}
+
+/// The bytes `len` long at `offset` inside `path`'s export, as a range of the package image.
+fn export_range(upk: &UpkPackage, path: &str, offset: usize, len: usize) -> Result<std::ops::Range<usize>, String> {
+    let index = upk.find_object(path).filter(|i| *i > 0).ok_or_else(|| format!("{path} was not found"))? as usize - 1;
+    let entry = &upk.exports[index];
+    if offset.checked_add(len).is_none_or(|end| end > entry.serial_size) {
+        return Err(format!("{path} is {} bytes, a write at {offset} of {len} doesn't fit", entry.serial_size));
+    }
+    Ok(entry.serial_offset + offset..entry.serial_offset + offset + len)
+}
+
+fn export_bytes<'a>(upk: &'a UpkPackage, path: &str) -> Result<&'a [u8], String> {
+    let index = upk.find_object(path).filter(|i| *i > 0).ok_or_else(|| format!("{path} was not found"))? as usize - 1;
+    let entry = &upk.exports[index];
+    Ok(&upk.image[entry.serial_offset..entry.serial_offset + entry.serial_size])
 }
 
 // ---- installing -------------------------------------------------------------
@@ -238,11 +268,27 @@ struct Changed {
     after_refs: usize,
 }
 
+/// Bytes a patch overwrote inside an export: what was there and what it wrote.
+#[derive(Clone, Serialize, Deserialize)]
+struct Written {
+    path: String,
+    offset: usize,
+    before: Vec<u8>,
+    after: Vec<u8>,
+}
+
 #[derive(Serialize, Deserialize)]
 struct Receipt {
     id: String,
     source_hash: u64,
     functions: Vec<Changed>,
+    #[serde(default)]
+    data: Vec<Written>,
+}
+
+fn bytes_at(upk: &UpkPackage, w: &Written) -> Option<Vec<u8>> {
+    let at = export_range(upk, &w.path, w.offset, w.after.len()).ok()?;
+    Some(upk.image[at].to_vec())
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -326,11 +372,22 @@ fn revert(upk: &mut UpkPackage, receipt: &Receipt) -> Result<bool, String> {
             return Err(format!("{} was changed by something else. Verify the game files, then apply the patch again.", f.path));
         }
     }
+    for w in receipt.data.iter().rev() {
+        let now = bytes_at(upk, w).ok_or_else(|| format!("{} was not found", w.path))?;
+        if now == w.after {
+            let at = export_range(upk, &w.path, w.offset, w.before.len())?;
+            upk.patch(at.start, &w.before)?;
+            changed = true;
+        } else if now != w.before {
+            return Err(format!("{} was changed by something else. Verify the game files, then apply the patch again.", w.path));
+        }
+    }
     Ok(changed)
 }
 
 fn status_in(upk: &UpkPackage, receipt: &Receipt, source: Option<&str>) -> Status {
-    let all = receipt.functions.iter().all(|f| script_at(upk, &f.path).is_ok_and(|s| is(&s, &f.after, f.after_refs)));
+    let all = receipt.functions.iter().all(|f| script_at(upk, &f.path).is_ok_and(|s| is(&s, &f.after, f.after_refs)))
+        && receipt.data.iter().all(|w| bytes_at(upk, w).as_deref() == Some(w.after.as_slice()));
     match (all, source) {
         (false, _) => Status::Damaged,
         (true, Some(text)) if hash(text) != receipt.source_hash => Status::Outdated,
@@ -399,17 +456,25 @@ pub fn install(cooked: &Path, id: &str, source: &str) -> Result<String, String> 
     ledger.release_owner(&owner(id));
     let ops = run(&upk, source)?;
     if ops.is_empty() {
-        return Err("The patch did not call replace or insert_before_tail.".into());
+        return Err("The patch did not call replace, insert_before_tail or write.".into());
     }
     let mut functions: Vec<Changed> = Vec::new();
+    let mut data: Vec<Written> = Vec::new();
     for op in &ops {
         let path = match op {
-            Op::Replace { path, .. } | Op::InsertBeforeTail { path, .. } => path,
+            Op::Replace { path, .. } | Op::InsertBeforeTail { path, .. } | Op::Write { path, .. } => path,
         };
         if RESERVED.contains(&path.as_str()) {
             return Err(format!("{path} holds one of Hebnix's own hooks, a patch can't replace it."));
         }
         ledger.claim_export(path, &owner(id))?;
+        if let Op::Write { offset, bytes, .. } = op {
+            let at = export_range(&upk, path, *offset, bytes.len())?;
+            let before = upk.image[at].to_vec();
+            apply(&mut upk, std::slice::from_ref(op))?;
+            data.push(Written { path: path.clone(), offset: *offset, before, after: bytes.clone() });
+            continue;
+        }
         let was = script_at(&upk, path)?;
         apply(&mut upk, std::slice::from_ref(op))?;
         let now = script_at(&upk, path)?;
@@ -424,7 +489,7 @@ pub fn install(cooked: &Path, id: &str, source: &str) -> Result<String, String> 
             }),
         }
     }
-    let receipt = Receipt { id: id.into(), source_hash: hash(source), functions };
+    let receipt = Receipt { id: id.into(), source_hash: hash(source), functions, data };
     commit(cooked, &live, &before, &upk, &format!("External patch {id}"), |staged| {
         status_in(staged, &receipt, None) == Status::Installed
     })?;
@@ -432,7 +497,7 @@ pub fn install(cooked: &Path, id: &str, source: &str) -> Result<String, String> 
     let dir = receipts(cooked);
     std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
     upk_history::replace(&dir.join(format!("{id}.json")), &serde_json::to_vec(&receipt).map_err(|e| e.to_string())?)?;
-    Ok(format!("{id}: {} function(s) patched", receipt.functions.len()))
+    Ok(format!("{id}: {} function(s), {} data write(s) patched", receipt.functions.len(), receipt.data.len()))
 }
 
 /// Put the original functions back and forget the patch.
@@ -447,6 +512,7 @@ pub fn remove(cooked: &Path, id: &str) -> Result<String, String> {
     if revert(&mut upk, &receipt)? {
         commit(cooked, &live, &before, &upk, &format!("Remove external patch {id}"), |staged| {
             receipt.functions.iter().all(|f| script_at(staged, &f.path).is_ok_and(|s| is(&s, &f.before, f.before_refs)))
+                && receipt.data.iter().all(|w| bytes_at(staged, w).as_deref() == Some(w.before.as_slice()))
         })?;
     }
     let mut ledger = slot_ledger::open(cooked, &upk)?;

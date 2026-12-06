@@ -130,6 +130,8 @@ const BROWSE_MAPS_URL: &str = "https://hebnix-ui.app/browse-maps.html";
 
 #[derive(serde::Serialize)]
 pub(crate) struct TabLabels {
+    /// the tab's untranslated config key, which picks its icon
+    pub(crate) key: &'static str,
     pub(crate) label: String,
     pub(crate) children: Vec<String>,
     pub(crate) descendants: Vec<Vec<(usize, String)>>,

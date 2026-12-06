@@ -433,6 +433,14 @@ pub fn game_list_forget() {
     GAME.with(|g| g.borrow_mut().sent = None);
 }
 
+/// what `draw_fn` draws over `rect`, given the overlay size in pixels
+fn recorded(rect: (i32, i32, i32, i32), draw_fn: impl FnOnce(f32, f32)) -> Vec<Cmd> {
+    let (left, top, right, bottom) = rect;
+    RECORDING.with(|r| *r.borrow_mut() = Some(Vec::new()));
+    draw_fn((right - left).max(1) as f32, (bottom - top).max(1) as f32);
+    RECORDING.with(|r| r.borrow_mut().take()).unwrap_or_default()
+}
+
 /// the overlay window, whichever backend the machine supports
 pub enum NativeOverlay {
     Dcomp(dcomp::DcompOverlay),
@@ -468,16 +476,7 @@ impl NativeOverlay {
     /// the frame changed. nothing drawn hides the window. draw_fn gets the
     /// overlay size in pixels.
     pub fn frame(&mut self, rect: (i32, i32, i32, i32), draw_fn: impl FnOnce(f32, f32)) {
-        let (left, top, right, bottom) = rect;
-        let (w, h) = ((right - left).max(1) as f32, (bottom - top).max(1) as f32);
-
-        RECORDING.with(|r| *r.borrow_mut() = Some(Vec::new()));
-        draw_fn(w, h);
-        let cmds = RECORDING
-            .with(|r| r.borrow_mut().take())
-            .unwrap_or_default();
-        GAME.with(|g| g.borrow_mut().latest = game_list(&cmds));
-
+        let cmds = recorded(rect, draw_fn);
         if cmds.is_empty() {
             self.hide();
             return;
@@ -513,6 +512,16 @@ impl NativeOverlay {
             Shown::default()
         };
         SHOWN.with(|s| *s.borrow_mut() = shown);
+    }
+
+    /// Exclusive fullscreen with Fullscreen compatibility mode: the window can't show over
+    /// the game, so the frame is only recorded for the game to draw, never painted.
+    pub fn frame_for_game(&mut self, rect: (i32, i32, i32, i32), draw_fn: impl FnOnce(f32, f32)) {
+        let cmds = recorded(rect, draw_fn);
+        if self.is_visible() {
+            self.hide();
+        }
+        GAME.with(|g| g.borrow_mut().latest = game_list(&cmds));
     }
 
     fn is_visible(&self) -> bool {

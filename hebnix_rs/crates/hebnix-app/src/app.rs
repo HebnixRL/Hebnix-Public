@@ -56,7 +56,7 @@ use crate::ui::console::ConsoleState;
 use crate::ui::workshop::{ImageState, WorkshopState};
 use crate::winutil;
 
-pub const APP_VERSION: &str = "2.4.5";
+pub const APP_VERSION: &str = "2.4.6";
 
 pub const DEFAULT_WIDTH: f32 = 1250.0;
 pub const DEFAULT_HEIGHT: f32 = 700.0;
@@ -5248,11 +5248,19 @@ impl HebnixApp {
     }
 
     fn render_installed_plugins(&mut self, ui: &mut egui::Ui) {
+        // Lucide icons (lucide-static 0.469.0, ISC), the sidebar's set
+        let icon = |ui: &egui::Ui, source: egui::ImageSource<'static>| {
+            egui::Image::new(source).fit_to_exact_size(egui::vec2(14.0, 14.0)).tint(ui.visuals().text_color())
+        };
         ui.horizontal(|ui| {
-            if ui.button(t("action-open-plugins-folder")).clicked() {
+            let folder = icon(ui, egui::include_image!("../assets/icons/folder-open.svg"));
+            if ui.add(egui::Button::image_and_text(folder, t("action-open-plugins-folder"))).clicked() {
                 let _ = open::that(&self.plugin_dir);
             }
-            if ui.button(t("install-modal-install-from-zip")).clicked() || crate::file_pick::ready("app:5084") {
+            let zip = icon(ui, egui::include_image!("../assets/icons/folder-down.svg"));
+            if ui.add(egui::Button::image_and_text(zip, t("install-modal-install-from-zip"))).clicked()
+                || crate::file_pick::ready("app:5084")
+            {
                 let dialog = rfd::FileDialog::new().add_filter(t("install-modal-plugin-archives"), &["zip"]);
                 if let Some(file) = crate::file_pick::file("app:5084", dialog) {
                     match install_zip(&file, &self.plugin_dir) {
@@ -5269,9 +5277,11 @@ impl HebnixApp {
                 self.save_config();
             }
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                let reload = egui::Image::new(egui::include_image!("../assets/icons/refresh-cw.svg"))
+                    .fit_to_exact_size(egui::vec2(14.0, 14.0));
                 if ui
                     .add(
-                        egui::Button::new(t("plugins-reload"))
+                        egui::Button::image_and_text(reload, t("plugins-reload"))
                             .fill(egui::Color32::from_rgb(0xd3, 0x54, 0x00)),
                     )
                     .clicked()
@@ -8495,10 +8505,15 @@ impl HebnixApp {
             return;
         }
 
+        // the window can't show over exclusive fullscreen, so with Fullscreen compatibility
+        // mode the frame is only recorded for the game and HTML pages aren't run
+        let game_drawn = cfg!(windows)
+            && self.config.settings.fullscreen_compat
+            && self.window_mode == Some(WindowMode::Fullscreen);
         let layers = self.plugin_mgr.overlay_layers(&self.config.overlay_order);
         let html_layers = layers
             .iter()
-            .filter(|(_, page, _, _)| page.is_some())
+            .filter(|(_, page, _, _)| page.is_some() && !game_drawn)
             .cloned()
             .collect::<Vec<_>>();
         self.ensure_webview(!html_layers.is_empty());
@@ -8516,10 +8531,11 @@ impl HebnixApp {
             .map(|(slug, _, _, _)| slug.clone())
             .filter(|slug| draws.contains(slug))
             .collect::<Vec<_>>();
-        let webview_wants = self
-            .webview
-            .as_ref()
-            .is_some_and(|webview| webview.wants_overlay());
+        let webview_wants = !game_drawn
+            && self
+                .webview
+                .as_ref()
+                .is_some_and(|webview| webview.wants_overlay());
         crate::overlay::set_allow_draw_on_hebnix_focus(
             self.config.settings.allow_draw_on_hebnix_focus,
         );
@@ -8589,14 +8605,19 @@ impl HebnixApp {
             let plugin_manager = &mut self.plugin_mgr;
             let toasts = &mut self.toasts;
             let toast_pos = self.config.settings.toast_position;
-            self.native_overlay.frame(rect, |width, height| {
+            let draw = |width, height| {
                 for slug in &slugs {
                     if let Err(error) = plugin_manager.render_overlay_gdi(slug, width, height) {
                         errors.push(format!("[Core] Overlay error in '{slug}': {error}"));
                     }
                 }
                 toasts.draw(width, height, toast_pos);
-            });
+            };
+            if game_drawn {
+                self.native_overlay.frame_for_game(rect, draw);
+            } else {
+                self.native_overlay.frame(rect, draw);
+            }
         }
         for error in errors {
             self.console.write(error);

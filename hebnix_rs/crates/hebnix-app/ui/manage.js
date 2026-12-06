@@ -34,8 +34,22 @@ function button(text, action, disabled = false, style = "outline-secondary") {
   return node;
 }
 
+// emoji render in colour, so these draw as Lucide icons (lucide-static 0.469.0, ISC) instead
+const lucide = {
+  "⚙": '<path d="M12.22 2h-.44a2 2 0 0 0-2 2v.18a2 2 0 0 1-1 1.73l-.43.25a2 2 0 0 1-2 0l-.15-.08a2 2 0 0 0-2.73.73l-.22.38a2 2 0 0 0 .73 2.73l.15.1a2 2 0 0 1 1 1.72v.51a2 2 0 0 1-1 1.74l-.15.09a2 2 0 0 0-.73 2.73l.22.38a2 2 0 0 0 2.73.73l.15-.08a2 2 0 0 1 2 0l.43.25a2 2 0 0 1 1 1.73V20a2 2 0 0 0 2 2h.44a2 2 0 0 0 2-2v-.18a2 2 0 0 1 1-1.73l.43-.25a2 2 0 0 1 2 0l.15.08a2 2 0 0 0 2.73-.73l.22-.39a2 2 0 0 0-.73-2.73l-.15-.08a2 2 0 0 1-1-1.74v-.5a2 2 0 0 1 1-1.74l.15-.09a2 2 0 0 0 .73-2.73l-.22-.38a2 2 0 0 0-2.73-.73l-.15.08a2 2 0 0 1-2 0l-.43-.25a2 2 0 0 1-1-1.73V4a2 2 0 0 0-2-2z"/><circle cx="12" cy="12" r="3"/>',
+  "🗑": '<path d="M3 6h18"/><path d="M19 6v14c0 1-1 2-2 2H7c-1 0-2-1-2-2V6"/><path d="M8 6V4c0-1 1-2 2-2h4c1 0 2 1 2 2v2"/><line x1="10" x2="10" y1="11" y2="17"/><line x1="14" x2="14" y1="11" y2="17"/>',
+};
+
 function icon(symbol, label, action, disabled = false, style) {
-  const node = button(symbol, action, disabled, style);
+  const node = button(lucide[symbol] ? "" : symbol, action, disabled, style);
+  if (lucide[symbol]) {
+    const svg = document.createElementNS("http://www.w3.org/2000/svg", "svg");
+    svg.setAttribute("viewBox", "0 0 24 24");
+    svg.setAttribute("aria-hidden", "true");
+    svg.classList.add("ui-lucide");
+    svg.innerHTML = lucide[symbol];
+    node.append(svg);
+  }
   node.classList.add("ui-icon-button");
   node.title = label;
   node.setAttribute("aria-label", label);
@@ -2966,7 +2980,7 @@ function liveCosmeticEditor(kind, settings = structuredClone(state.live.settings
   } else {
     for (const [key, label] of [["primary", "Primary paint"], ["secondary", "Secondary paint"], ["trim", "Body / trim"], ["decal", "Decal"], ["wheels", "Wheels"],
       // ["antenna", "Antenna"],
-      ["topper", "Topper"], ["boost", "Boost"], ["trail", "Trail"], ["goal_explosion", "Goal explosion"], ["banner", "Player banner"], ["avatar_border", "Avatar border"], ["heatseeker", "Heatseeker ball"]]) {
+      ["topper", "Topper"], ["boost", "Boost"], ["trail", "Trail"], ["goal_explosion", "Goal explosion"], ["flip_reset", "Flip reset"], ["banner", "Player banner"], ["avatar_border", "Avatar border"], ["heatseeker", "Heatseeker ball"]]) {
       if ((key === "heatseeker") !== (kind === "heatseeker")) continue;
       if (key === "primary") section.append(element("h3", "h6 mt-3 mb-3", "Car Colours"));
       if (key === "boost") section.append(element("hr", "my-4"), element("h3", "h6 mb-3", "Effects"));
@@ -2976,13 +2990,13 @@ function liveCosmeticEditor(kind, settings = structuredClone(state.live.settings
       input.type = "color";
       input.value = "#" + settings[key].rgb.map(b => b.toString(16).padStart(2, "0")).join("");
       input.setAttribute("aria-label", label);
-      if (["goal_explosion", "boost", "trail"].includes(key)) settings[key].rainbow = false;
+      if (["goal_explosion", "boost", "trail", "flip_reset"].includes(key)) settings[key].rainbow = false;
       input.disabled = !!settings[key].rainbow;
       input.addEventListener("input", () => { settings[key].rgb = input.value.slice(1).match(/../g).map(b => parseInt(b, 16)); save(); });
       row.append(toggle(label, settings[key].enabled, on => { settings[key].enabled = on; save(); }), input);
       // Rainbow goal explosions rebuild FX state and are disabled.
       // Rainbow goal explosions rebuild FX state; Boost and Trail rainbow are disabled.
-      if (!["goal_explosion", "boost", "trail"].includes(key)) row.append(toggle("Rainbow", !!settings[key].rainbow, on => { settings[key].rainbow = on; input.disabled = on; save(); }));
+      if (!["goal_explosion", "boost", "trail", "flip_reset"].includes(key)) row.append(toggle("Rainbow", !!settings[key].rainbow, on => { settings[key].rainbow = on; input.disabled = on; save(); }));
       section.append(row);
       if (key === "goal_explosion") {
         row.classList.remove("mb-3");
@@ -3878,8 +3892,16 @@ function renderContent() {
     return;
   }
   if (state.page === "installed") {
+    const compat = element("label", "form-check d-inline-flex align-items-center gap-2 mb-0 small plugin-fullscreen-compat");
+    compat.title = state.fullscreen_compat_hover;
+    const compatBox = element("input", "form-check-input mt-0");
+    compatBox.type = "checkbox";
+    compatBox.checked = !!state.fullscreen_compat;
+    compatBox.addEventListener("change", () => command("fullscreen_compat"));
+    compat.append(compatBox, element("span", "", state.fullscreen_compat_label));
     controls.append(pluginAction("folder", "Plugins Folder", () => command("folder")),
       pluginAction("zip", "Install from ZIP", () => command("zip")),
+      compat,
       pluginAction("reload", "Reload", () => command("reload")));
     const tools = [...controls.children];
     controls.replaceChildren();

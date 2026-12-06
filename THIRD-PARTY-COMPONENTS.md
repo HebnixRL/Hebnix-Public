@@ -18,3 +18,15 @@ the application data folder. See [vgmstream](https://github.com/vgmstream/vgmstr
 
 The anthem bank reader follows the inspected Wwise 150 layout documented by
 [wwiser](https://github.com/bnnm/wwiser/blob/master/wwiser/parser/wparser.py).
+
+## Lucide
+
+Interface icons in `hebnix_rs/crates/hebnix-app/assets/onboarding/icons`,
+`hebnix_rs/crates/hebnix-app/assets/icons` and the `ui` pages are from
+[Lucide](https://lucide.dev) (lucide-static 0.469.0), ISC licence.
+
+## Tabler Icons
+
+`hebnix_rs/crates/hebnix-app/assets/icons/sandbox.svg` and its copy in
+`ui/navigation.js` are from [Tabler Icons](https://tabler.io/icons) 3.19.0,
+MIT licence.

@@ -70,8 +70,10 @@ After a game update or a file verify, Hebnix reapplies every patch that has a re
 | `old_script(path)` | The function's current script, as a piece. |
 | `replace(path, p)` | The function's body becomes `p`. It may grow. |
 | `insert_before_tail(path, p, tail)` | Inserts `p` before the last `tail` bytes of the function. |
+| `data(path)` | Any export's bytes, as a string. Use `string.find` on it to locate what `write` should change. |
+| `write(path, offset, bytes)` | Overwrites `bytes` inside any export (not only functions), starting `offset` bytes in (0 is the first byte). The export's size never changes; a write past its end errors. Remove puts the old bytes back. Example: `flipreset.lua` (the flip reset indicator's colour). |
 
-A patch must call `replace` or `insert_before_tail` at least once.
+A patch must call `replace`, `insert_before_tail` or `write` at least once.
 
 **Memory size vs file size.** Jump targets and skip lengths count memory size, where each
 object reference takes 8 bytes, not the 4 it takes on disk. Use `mem(p)` for them,

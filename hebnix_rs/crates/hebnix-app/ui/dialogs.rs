@@ -290,7 +290,7 @@ impl HebnixApp {
             let mut model = prompt(
                 "fullscreen",
                 t("fullscreen-notice-overlay-unavailable"),
-                vec![t("fullscreen-notice-rocket-league-is-set-to-fullscreen")],
+                vec![t("fullscreen-notice-rocket-league-is-set-to-fullscreen"), t("fullscreen-notice-compat-mode")],
                 &[close()],
             );
             model["toggle"] = json!({"label": t("fullscreen-notice-never-show-again"), "checked": self.config.settings.suppress_fullscreen_warning});

@@ -309,7 +309,7 @@ impl HebnixApp {
                         let ease = egui::emath::easing::cubic_out;
                         let openness = ui.ctx().animate_bool_with_time_and_easing(egui::Id::new(("nav_open", index)), open, duration, ease);
                         let chevron = (!pages.is_empty()).then_some(openness);
-                        if paint.button(ui, &tab.label(), index == tab_index, chevron).clicked() {
+                        if paint.button_with_icon(ui, &tab.label(), Some(nav_icon(*tab)), index == tab_index, chevron).clicked() {
                             if open {
                                 expanded = None;
                             } else {
@@ -986,6 +986,7 @@ impl HebnixApp {
 
     pub(super) fn modern_tab_labels() -> [crate::modern_ui::TabLabels; Tab::ALL.len()] {
         Tab::ALL.map(|tab| crate::modern_ui::TabLabels {
+            key: tab.config_key(),
             label: tab.label(),
             children: subtabs(tab).iter().map(|(_, key)| t(key)).collect(),
             descendants: subtabs(tab).iter().map(|(page, _)| Self::modern_leaf_options(*page)).collect(),
@@ -1144,6 +1145,17 @@ impl NavPaint {
 
     /// One full-width row. `chevron` is Some(openness) for rows that open a sub-menu.
     fn button(&self, ui: &mut egui::Ui, label: &str, selected: bool, chevron: Option<f32>) -> egui::Response {
+        self.button_with_icon(ui, label, None, selected, chevron)
+    }
+
+    fn button_with_icon(
+        &self,
+        ui: &mut egui::Ui,
+        label: &str,
+        icon: Option<egui::ImageSource<'static>>,
+        selected: bool,
+        chevron: Option<f32>,
+    ) -> egui::Response {
         let (rect, response) = ui.allocate_exact_size(egui::vec2(ui.available_width(), self.height), egui::Sense::click());
         let animation_time = ui.style().animation_time;
         let hover = ui.ctx().animate_bool_with_time(response.id.with("hover"), response.hovered(), animation_time.min(0.12));
@@ -1158,8 +1170,14 @@ impl NavPaint {
         let border = egui::Color32::TRANSPARENT.lerp_to_gamma(self.text.gamma_multiply(0.4), hover * (1.0 - pick));
         let painter = ui.painter();
         painter.rect(rect, egui::CornerRadius::same(self.radius.max(9)), fill, egui::Stroke::new(1.0, border), egui::StrokeKind::Inside);
+        let mut text_left = rect.left() + 11.0;
+        if let Some(icon) = icon {
+            let glyph = egui::Rect::from_center_size(egui::pos2(text_left + 8.0, rect.center().y), egui::vec2(16.0, 16.0));
+            egui::Image::new(icon).tint(ink.gamma_multiply(0.85)).paint_at(ui, glyph);
+            text_left += 25.0;
+        }
         painter.text(
-            egui::pos2(rect.left() + 11.0, rect.center().y),
+            egui::pos2(text_left, rect.center().y),
             egui::Align2::LEFT_CENTER,
             label,
             egui::FontId::proportional(14.0),
@@ -1177,6 +1195,25 @@ impl NavPaint {
             painter.add(egui::Shape::line(points, egui::Stroke::new(1.4, ink)));
         }
         response
+    }
+}
+
+/// A main tab's Lucide icon (lucide-static 0.469.0, ISC), the same set as onboarding's and
+/// the web sidebar's; Freeplay's sandbox is Tabler's (Tabler Icons 3.19.0, MIT).
+fn nav_icon(tab: Tab) -> egui::ImageSource<'static> {
+    match tab {
+        Tab::Home => egui::include_image!("../assets/icons/house.svg"),
+        Tab::Workshop => egui::include_image!("../assets/icons/map.svg"),
+        Tab::Items => egui::include_image!("../assets/icons/car.svg"),
+        Tab::Patcher | Tab::LiveEditor => egui::include_image!("../assets/icons/palette.svg"),
+        Tab::Freeplay => egui::include_image!("../assets/icons/sandbox.svg"),
+        Tab::GameMods => egui::include_image!("../assets/icons/settings-2.svg"),
+        Tab::Spoofer => egui::include_image!("../assets/icons/circle-user-round.svg"),
+        Tab::Replays => egui::include_image!("../assets/icons/video.svg"),
+        Tab::Plugins => egui::include_image!("../assets/icons/plug.svg"),
+        Tab::Settings => egui::include_image!("../assets/icons/settings.svg"),
+        Tab::Console => egui::include_image!("../assets/icons/terminal.svg"),
+        Tab::About => egui::include_image!("../assets/icons/info.svg"),
     }
 }
 

@@ -64,6 +64,7 @@ pub struct Settings {
     pub topper: Paint,
     pub trail: Paint,
     pub goal_explosion: Paint,
+    pub flip_reset: Paint,
     pub banner: Paint,
     pub avatar_border: Paint,
     pub scoreboard_mmr: bool,
@@ -123,10 +124,10 @@ impl Settings {
         text.push_str(&format!("HbxLive.decal-assets.enabled={}\n", u8::from(!self.decal_assets.is_empty())));
         text.push_str(&format!("HbxLive.player-name={}\n", self.player_name));
         text.push_str(&format!("HbxLive.goal-explosion.enabled={}\nHbxLive.goal-explosion.scale={}\n", u8::from(self.goal_explosion_scale != 0.), self.goal_explosion_scale));
-        for (key, paint) in [("primary", &self.primary), ("secondary", &self.secondary), ("heatseeker", &self.heatseeker), ("trim", &self.trim), ("wheels", &self.wheels), ("boost", &self.boost), ("decal", &self.decal), ("antenna", &self.antenna), ("topper", &self.topper), ("trail", &self.trail), ("goal_explosion", &self.goal_explosion), ("banner", &self.banner), ("avatar_border", &self.avatar_border)] {
+        for (key, paint) in [("primary", &self.primary), ("secondary", &self.secondary), ("heatseeker", &self.heatseeker), ("trim", &self.trim), ("wheels", &self.wheels), ("boost", &self.boost), ("decal", &self.decal), ("antenna", &self.antenna), ("topper", &self.topper), ("trail", &self.trail), ("goal_explosion", &self.goal_explosion), ("flip_reset", &self.flip_reset), ("banner", &self.banner), ("avatar_border", &self.avatar_border)] {
             text.push_str(&format!("HbxLive.{key}.enabled={}\n", u8::from(paint.enabled)));
             // Goal FX rebuild particle state when repainted. Keep rainbow disabled.
-            text.push_str(&format!("HbxLive.{key}.rainbow={}\n", u8::from(paint.rainbow && !matches!(key, "goal_explosion" | "boost" | "trail"))));
+            text.push_str(&format!("HbxLive.{key}.rainbow={}\n", u8::from(paint.rainbow && !matches!(key, "goal_explosion" | "boost" | "trail" | "flip_reset"))));
             for (channel, value) in ["r", "g", "b"].into_iter().zip(paint.rgb) {
                 // Material parameters use linear RGB.
                 let srgb = value as f32 / 255.;
@@ -178,6 +179,7 @@ fn values() -> Settings {
     settings.goal_explosion.rainbow = false;
     settings.boost.rainbow = false;
     settings.trail.rainbow = false;
+    settings.flip_reset.rainbow = false;
     settings.clone()
 }
 pub fn snapshot() -> serde_json::Value {
@@ -404,6 +406,7 @@ pub fn update(cooked: &Path, mut settings: Settings) -> Result<(), String> {
     settings.goal_explosion.rainbow = false;
     settings.boost.rainbow = false;
     settings.trail.rainbow = false;
+    settings.flip_reset.rainbow = false;
     settings.validate()?;
     for value in [&mut settings.alignment.camber, &mut settings.alignment.vertical, &mut settings.alignment.lateral] { *value = (*value * 2.).round() / 2.; }
     let text = settings.encode()?;
@@ -431,7 +434,7 @@ pub fn render(ui: &mut eframe::egui::Ui, cooked: &Path, alignment: bool) {
             ui.strong("Car Colours");
             for (label, paint) in [("Primary paint", &mut settings.primary), ("Secondary paint", &mut settings.secondary), ("Body / trim", &mut settings.trim), ("Decal", &mut settings.decal), ("Wheels", &mut settings.wheels),
                 // ("Antenna", &mut settings.antenna),
-                ("Topper", &mut settings.topper), ("Boost", &mut settings.boost), ("Trail", &mut settings.trail), ("Goal explosion", &mut settings.goal_explosion), ("Player banner", &mut settings.banner), ("Avatar border", &mut settings.avatar_border), ("Heatseeker ball", &mut settings.heatseeker)] {
+                ("Topper", &mut settings.topper), ("Boost", &mut settings.boost), ("Trail", &mut settings.trail), ("Goal explosion", &mut settings.goal_explosion), ("Flip reset", &mut settings.flip_reset), ("Player banner", &mut settings.banner), ("Avatar border", &mut settings.avatar_border), ("Heatseeker ball", &mut settings.heatseeker)] {
                 if label == "Boost" { ui.separator(); ui.strong("Effects"); }
                 if label == "Player banner" { ui.separator(); ui.strong("Player Colours"); }
                 if label == "Heatseeker ball" { ui.separator(); ui.strong("Heatseeker Ball"); }
@@ -439,7 +442,7 @@ pub fn render(ui: &mut eframe::egui::Ui, cooked: &Path, alignment: bool) {
                     changed |= ui.checkbox(&mut paint.enabled, label).changed();
                     ui.add_enabled_ui(!paint.rainbow, |ui| { changed |= ui.color_edit_button_srgb(&mut paint.rgb).changed(); });
                     // Rainbow only applies to an enabled paint, so ticking it enables the paint too.
-                    if matches!(label, "Goal explosion" | "Boost" | "Trail") {
+                    if matches!(label, "Goal explosion" | "Boost" | "Trail" | "Flip reset") {
                         // Rainbow goal explosions are disabled: repeated FX setup stutters.
                         paint.rainbow = false;
                     } else if ui.checkbox(&mut paint.rainbow, "Rainbow").changed() { paint.enabled |= paint.rainbow; changed = true; }

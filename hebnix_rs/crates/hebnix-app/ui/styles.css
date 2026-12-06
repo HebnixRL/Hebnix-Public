@@ -49,6 +49,25 @@
   outline-offset: -2px;
 }
 
+.nav-icon-label {
+  display: inline-flex;
+  align-items: center;
+  gap: .55rem;
+  min-width: 0;
+}
+
+.nav-icon-label svg {
+  flex: 0 0 auto;
+  width: 1rem;
+  height: 1rem;
+  fill: none;
+  stroke: currentColor;
+  stroke-width: 2;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+  opacity: .85;
+}
+
 .main-tab[aria-expanded] {
   display: flex;
   align-items: center;
@@ -474,6 +493,8 @@
 }
 .header-icon { flex-shrink: 0; }
 .header-icon img { width: 16px; height: 16px; vertical-align: text-bottom; }
+.ui-lucide { width: 16px; height: 16px; fill: none; stroke: currentColor; stroke-width: 2; stroke-linecap: round; stroke-linejoin: round; }
+.header-icon .ui-lucide { vertical-align: text-bottom; }
 .header-icon .badge { margin-inline-start: .25rem; }
 .header-panel {
   position: absolute;

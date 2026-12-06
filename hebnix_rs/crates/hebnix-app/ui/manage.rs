@@ -1412,7 +1412,12 @@ impl HebnixApp {
                 "version": plugin.manifest.version, "author": plugin.manifest.author,
                 "enabled": plugin.enabled, "settings": plugin.has_settings(), "error": plugin.load_error,
             })).collect();
-            return json!({ "page": "installed", "rows": rows, "overlay": self.web_overlay_order() });
+            return json!({
+                "page": "installed", "rows": rows, "overlay": self.web_overlay_order(),
+                "fullscreen_compat": self.config.settings.fullscreen_compat,
+                "fullscreen_compat_label": t("plugins-fullscreen-compat"),
+                "fullscreen_compat_hover": t("plugins-fullscreen-compat-hover"),
+            });
         }
         let banners: Vec<_> = self
             .install_modal
@@ -2042,6 +2047,10 @@ impl HebnixApp {
                     self.save_config();
                 }
                 "refresh" => self.fetch_hebnix_plugin(),
+                "fullscreen_compat" => {
+                    self.config.settings.fullscreen_compat = !self.config.settings.fullscreen_compat;
+                    self.save_config();
+                }
                 "refresh_installed" => {
                     self.plugin_mgr.refresh(&mut self.config, true);
                     self.save_config();
@@ -4903,7 +4912,7 @@ impl HebnixApp {
             web_heading(ui, if game_only { "Heatseeker Ball" } else { "Colours" });
             let sections: [(&str, &[(&str, &str)]); 4] = [
                 ("Car Colours", &[("primary", "Primary paint"), ("secondary", "Secondary paint"), ("trim", "Body / trim"), ("decal", "Decal"), ("wheels", "Wheels"), ("topper", "Topper")]),
-                ("Effects", &[("boost", "Boost"), ("trail", "Trail"), ("goal_explosion", "Goal explosion")]),
+                ("Effects", &[("boost", "Boost"), ("trail", "Trail"), ("goal_explosion", "Goal explosion"), ("flip_reset", "Flip reset")]),
                 ("Player Colours", &[("banner", "Player banner"), ("avatar_border", "Avatar border")]),
                 ("Heatseeker Ball", &[("heatseeker", "Heatseeker ball")]),
             ];
@@ -4915,7 +4924,7 @@ impl HebnixApp {
                     if !settings[*key].is_object() {
                         continue;
                     }
-                    let disabled_rainbow = matches!(*key, "goal_explosion" | "boost" | "trail");
+                    let disabled_rainbow = matches!(*key, "goal_explosion" | "boost" | "trail" | "flip_reset");
                     let rainbow = !disabled_rainbow && settings[*key]["rainbow"].as_bool().unwrap_or(false);
                     ui.horizontal(|ui| {
                         let mut on = settings[*key]["enabled"].as_bool().unwrap_or(false);

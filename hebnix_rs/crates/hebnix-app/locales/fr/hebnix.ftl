@@ -287,7 +287,6 @@ install-modal-install-from-hebnix =
     ☁
     Installer depuis Hebnix
 install-modal-install-from-zip =
-    📁
     Installer depuis un .ZIP
 hebnix-install-no-plugins-found = Aucun plugin trouvé.
 hebnix-install-enable = Activer

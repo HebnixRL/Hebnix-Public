@@ -659,6 +659,10 @@ impl NativeOverlay {
         }
     }
 
+    pub fn frame_for_game(&mut self, rect: (i32, i32, i32, i32), draw_fn: impl FnOnce(f32, f32)) {
+        self.frame(rect, draw_fn);
+    }
+
     /// paint one frame. `rect` is the RL window (left, top, right, bottom):
     /// the overlay always covers the whole monitor, and on Wayland `rect`
     /// picks which monitor that is (see wayland.rs).

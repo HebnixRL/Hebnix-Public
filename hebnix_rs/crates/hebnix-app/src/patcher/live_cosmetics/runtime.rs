@@ -2,7 +2,7 @@
 use super::super::{script_patch::{Script, function_payload}, upk_package::UpkPackage};
 use super::super::slot_ledger::{LIVE_COSMETICS, Ledger, is_hebnix_name, referenced_names};
 // Bump whenever generated hooks or their Game Mods/scoreboard dependencies change.
-pub const REVISION: u32 = 72;
+pub const REVISION: u32 = 73;
 #[path = "inventory.rs"]
 mod inventory;
 #[path = "animation.rs"]
@@ -44,6 +44,7 @@ pub const TARGETS: &[&str] = &[
     "CarMeshComponentBase_TA.AddCarInheritedObject",
     "SaveData_TA.ValidateLoadouts",
     "CarPreviewActor_TA.Tick",
+    "FXActor_FlipReset_TA.HandleFlipReset",
 ];
 type R<T> = Result<T, String>;
 /// Import records are just names: assembling a valid reference does not prove
@@ -57,7 +58,8 @@ pub(super) fn verify_dependencies(cooked: &std::path::Path) -> R<()> {
             ("Object.TimeStamp", "Function"), ("Object.TimeStamp.ReturnValue", "StrProperty"),
             ("Object.DynamicLoadObject", "Function"),
             ("FileSystem.SaveStringToFile", "Function"), ("Object.Color.R", "ByteProperty"),
-            ("Object.Color.G", "ByteProperty"), ("Object.Color.B", "ByteProperty"), ("Object.Color.A", "ByteProperty")][..]),
+            ("Object.Color.G", "ByteProperty"), ("Object.Color.B", "ByteProperty"), ("Object.Color.A", "ByteProperty"),
+            ("Object.RawDistribution", "ScriptStruct"), ("Object.RawDistribution.LookupTable", "ArrayProperty")][..]),
         ("Engine.upk", &[("ObjectReferencer", "Class"), ("ObjectReferencer.ReferencedObjects", "ArrayProperty"),
             ("GameEngine", "Class"), ("GameEngine.ObjectReferencers", "ArrayProperty"),
             ("ActorComponent.Owner", "ObjectProperty"), ("Actor.bDeleteMe", "BoolProperty"),
@@ -73,7 +75,8 @@ pub(super) fn verify_dependencies(cooked: &std::path::Path) -> R<()> {
             ("MaterialInstanceConstant.TextureParameterValues", "ArrayProperty"),
             ("MaterialInstanceConstant.FontParameterValues", "ArrayProperty"),
             ("MeshComponent.CreateAndSetMaterialInstanceConstant.ReturnValue", "ObjectProperty"),
-            ("MeshComponent.SetLinearColorParameter", "Function")][..]),
+            ("MeshComponent.SetLinearColorParameter", "Function"),
+            ("ParticleModuleColor.StartColor", "StructProperty")][..]),
         ("ProjectX.upk", &[("FXActor_X.AttachmentActor", "ObjectProperty"),
             ("FXActor_X.IsStateActive", "Function"), ("FXActor_X.IsStateActive.ReturnValue", "BoolProperty"),
             ("FXActor_X.RemoveStateForceUpdate", "Function"), ("ParameterDispenser_X.FloatParams", "ArrayProperty"),
@@ -1104,7 +1107,23 @@ pub fn generate_with_paths(p: &UpkPackage, settings: &std::path::Path, report: &
         let apply = context(p, actor, call(p, "Engine.Actor.SetDrawScale", &[scale])?, None)?;
         guard(base, flag(p, "goal-explosion.enabled")?, apply)
     })?));
+    out.push(("FXActor_FlipReset_TA.HandleFlipReset".into(), prefix_original(p, "FXActor_FlipReset_TA.HandleFlipReset", flip_reset(p)?)?));
     Ok(out)
+}
+
+/// All flip reset emitters take their colour from one ParticleModuleColor. Its cooked
+/// StartColor lookup table is [min, max, r, g, b, r, g, b]; rewrite the colours before
+/// each reset plays, or put the stock light blue back while the paint is off.
+fn flip_reset(p: &UpkPackage) -> R<Script> {
+    let module = var(p, 0x20, "FX_FlipReset.FlipReset_P.ParticleModuleColor")?;
+    let enabled = flag(p, "flip_reset.enabled")?;
+    let mut s = Script::new();
+    // shortcut: min/max (entries 0 and 1) stay stock; particle colour never reads them.
+    for (index, (channel, stock)) in (2..).zip(["r", "g", "b"].into_iter().zip([0x3f13_0eb5_u32, 0x3f18_0f35, 0x3f7f_1983]).cycle().take(6)) {
+        let table = member(p, "Core.Object.RawDistribution", "LookupTable", field(p, module.clone(), "Engine.ParticleModuleColor.StartColor")?, true)?;
+        s.append(&assign(element(index, table), items::choose(enabled.clone(), value(p, &format!("flip_reset.{channel}"), 0., 1.)?, float(f32::from_bits(stock)))?));
+    }
+    Ok(s)
 }
 
 fn size_donor(p: &UpkPackage, ledger: &Ledger, used: &[bool], skip: usize, delta: isize) -> Option<usize> {
@@ -1138,7 +1157,7 @@ pub(super) fn release_reserved_names(p: &mut UpkPackage, ledger: &Ledger, names:
 /// Every name the live hooks call.
 pub(crate) fn wanted_names() -> Vec<&'static str> {
     let wanted = ["GetVectorParameterValue", "SetVectorParameterValue", "VectorParameterValues", "ScalarParameterValues", "TextureParameterValues", "FontParameterValues", "GameEngine", "ObjectReferencers", "SaveStringToFile", "AttachmentActor", "ObjectReferencer", "ReferencedObjects", "IsPendingKill", "FindObject", "PathName", "ParticleSysParam", "ParamType", "InstanceParameters", "FXAttachment", "CreationTime", "ColorParams", "VectorParams", "ColorParamPair", "VectorParamPair", "Value", "Key", "Parameters", "SetLinearColorParameter", "SetVectorParameter", "Caps", "LoadFileToString", "InStr", "Left", "Mid", "FClamp", "SetBind", "GetBind", "GetPrimaryPlayer", "SetPlayerName", "bApplyRotation", "bAddRotation", "bApplyTranslation", "bAddTranslation", "BoneRotationSpace", "BoneTranslationSpace", "BoneRotation", "BoneTranslation"];
-    wanted.into_iter().chain(["DynamicLoadObject"]).chain(inventory::IMPORTS.iter().map(|(_, _, name)| *name)).collect()
+    wanted.into_iter().chain(["DynamicLoadObject", "RawDistribution"]).chain(inventory::IMPORTS.iter().map(|(_, _, name)| *name)).collect()
 }
 
 pub fn prepare_names(p: &mut UpkPackage, ledger: &mut Ledger) -> R<Vec<(usize, String, String)>> {
@@ -1193,6 +1212,15 @@ pub fn prepare_imports(p: &mut UpkPackage) -> R<Vec<(usize, Vec<u8>, Vec<u8>)>> 
         if p.find_object(&format!("{parent}.{name}")).is_some() { continue; }
         let outer = p.find_object(parent).ok_or("Missing live decal loader owner")?;
         let slot = p.empty_import_slots().into_iter().next().ok_or("No live decal loader import slot")?;
+        let (before, after) = p.bind_native_field(slot, outer, kind, name)?;
+        edits.push((slot, before, after));
+    }
+    // In order: LookupTable's owner is the struct bound just before it.
+    for (parent, kind, name) in [("Core.Object", "ScriptStruct", "RawDistribution"), ("Core.Object.RawDistribution", "ArrayProperty", "LookupTable"),
+        ("Engine.ParticleModuleColor", "StructProperty", "StartColor")] {
+        if p.find_object(&format!("{parent}.{name}")).is_some() { continue; }
+        let outer = p.find_object(parent).ok_or_else(|| format!("Missing flip reset colour owner {parent}"))?;
+        let slot = p.empty_import_slots().into_iter().next().ok_or("No flip reset colour import slot")?;
         let (before, after) = p.bind_native_field(slot, outer, kind, name)?;
         edits.push((slot, before, after));
     }

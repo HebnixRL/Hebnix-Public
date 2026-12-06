@@ -43,11 +43,15 @@ impl SecretSequenceListener {
                         }
                     }
 
+                    // Ctrl + the arrows opens the Dev patches window instead.
+                    let ctrl = hebnix_sdk::input::is_key_pressed("ctrl");
                     const KEYS: [&str; 6] = ["up", "down", "left", "right", "b", "a"];
                     for (i, key) in KEYS.iter().enumerate() {
                         let is_down = hebnix_sdk::input::is_key_pressed(key);
                         if is_down && !was_down[i] {
-                            if *key == SEQUENCE[progress] {
+                            if ctrl {
+                                progress = 0;
+                            } else if *key == SEQUENCE[progress] {
                                 progress += 1;
                                 last_key_at = Some(Instant::now());
                                 if progress == SEQUENCE.len() {
