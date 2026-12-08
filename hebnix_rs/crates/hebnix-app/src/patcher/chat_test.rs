@@ -896,7 +896,10 @@ const PAINT_STOCK: (usize, usize) = (77, 125);
 /// alpha and e (3 digits each), f and g (6 digits each). A rect is at (a, b), c by d. A
 /// text is at (a, b), the c..c+d of the list, e tenths of the font's size. A line is from
 /// (a, b) to (c, d), e tenths wide. An image is at (a, b), c by d, tinted by the colour;
-/// at f the list has its IMAGE_KEY long key, then its URL, g long.
+/// at f the list has its IMAGE_KEY long key, then its URL, g long. K, S and B draw from the
+/// game's own input each frame (see `input_section`): a K rect is at (a, b), c by d, while
+/// the key named at f, g long, is held; an S rect moves with the left stick, g pixels at
+/// full tilt; a B bar is c wide at full throttle, reverse (LT) for g 0, forward (RT) for 1.
 pub(crate) const DRAW_RECORD: usize = 52;
 /// The image's object name, `Transient.<key>`: one DynamicLogosConfig_TA per image, made
 /// on its first frame, takes the texture the game's web image cache downloads through its
@@ -1038,7 +1041,16 @@ impl Paint<'_> {
 /// The start of GetZAngleFromLocation: when a HUD made the camera state, paint the list.
 /// The stock body still runs after it, on the changed parameters; DrawHUD drops its result.
 fn paint_hook(upk: &UpkPackage, base: usize) -> Result<Script, String> {
-    paint_with(upk, base, DRAW_RECORD, Images::Named)
+    paint_with(upk, base, DRAW_RECORD, Images::Named, Inputs::Drawn)
+}
+
+/// Whether a paint hook draws K, S and B records.
+#[derive(Clone, Copy, PartialEq)]
+enum Inputs {
+    None,
+    /// the first input hook, which drew the stick upside down (Pitch is positive pulled back)
+    FlippedStick,
+    Drawn,
 }
 
 /// How a paint hook draws I records.
@@ -1051,13 +1063,13 @@ enum Images {
 }
 
 /// The paint hook for records `record` long.
-fn paint_with(upk: &UpkPackage, base: usize, record: usize, images: Images) -> Result<Script, String> {
+fn paint_with(upk: &UpkPackage, base: usize, record: usize, images: Images, inputs: Inputs) -> Result<Script, String> {
     let mut hud = field(upk, 0x2e, "Engine.HUD")?;
     hud.append(&field(upk, 0x01, "Core.Object.Outer")?);
     let p = Paint { upk, canvas: read(upk, hud.clone(), "Engine.HUD.Canvas")?, record };
     let mut asm = Asm::new(base);
     let (done, top, not_rect, not_text, next, dots) = (asm.label(), asm.label(), asm.label(), asm.label(), asm.label(), asm.label());
-    asm.jump_unless(done, &native(0xce, &[hud, token(&[0x2a])]));
+    asm.jump_unless(done, &native(0xce, &[hud.clone(), token(&[0x2a])]));
     asm.add(&assign(p.counter("Z", true)?, cast(0x4c, native(0xd0, &[draw_list(upk)?, int(0), int(4)]))));
     asm.add(&assign(p.counter("X", true)?, float(0.0)));
     asm.here(top);
@@ -1079,6 +1091,9 @@ fn paint_with(upk: &UpkPackage, base: usize, record: usize, images: Images) -> R
     asm.here(not_text);
     if images != Images::None {
         image_section(&p, &mut asm, next, images == Images::Cast)?;
+    }
+    if inputs != Inputs::None {
+        input_section(&p, &mut asm, next, &hud, inputs == Inputs::FlippedStick)?;
     }
     asm.jump_unless(next, &p.kind("L")?);
     asm.add(&assign(p.counter("Y", true)?, float(0.0)));
@@ -1135,6 +1150,68 @@ fn image_section(p: &Paint, asm: &mut Asm, next: usize, name_cast: bool) -> Resu
     asm.add(&context(upk, cache, call(upk, &format!("{IMAGE_CACHE}.SyncImageURL"), &[url, callback])?, None)?);
     asm.jump(next);
     asm.here(not_image);
+    Ok(())
+}
+
+/// K, S and B records, drawn from the game's own input so a plugin's input display needs no
+/// Stats API round trip per change (see `DRAW_RECORD`). K reads `PlayerOwner.PlayerInput.PressedKeys`,
+/// S and B `PlayerController_TA(PlayerOwner).Car.Input`, and skip without a car. Other kinds fall through.
+fn input_section(p: &Paint, asm: &mut Asm, next: usize, hud: &Script, flipped: bool) -> Result<(), String> {
+    let upk = p.upk;
+    let none = || token(&[0x2a]);
+    let owner = || read(upk, hud.clone(), "Engine.HUD.PlayerOwner");
+    let input = || read(upk, owner()?, "Engine.PlayerController.PlayerInput");
+    let car = || {
+        let mut controller = field(upk, 0x2e, "PlayerController_TA")?;
+        controller.append(&owner()?);
+        read(upk, controller, "PlayerController_TA.Car")
+    };
+    // Car.Input.<name>, as the freeplay checkpoint patch reads it
+    let car_input = |name: &str| -> Result<Script, String> {
+        let mut s = token(&[0x5e, 0x35]);
+        s.object(object(upk, &format!("_Types_TA.VehicleInputs.{name}"))?).object(object(upk, "_Types_TA.VehicleInputs")?).raw(&[0, 0]);
+        s.append(&read(upk, car()?, "Vehicle_TA.Input")?);
+        Ok(s)
+    };
+    let draw = |asm: &mut Asm, x: Script, y: Script, w: Script| -> Result<(), String> {
+        asm.add(&p.canvas("SetPos", &[x, y, native_nothing()])?);
+        asm.add(&p.canvas("DrawRect", &[w, p.value('d')?, native_nothing()])?);
+        asm.jump(next);
+        Ok(())
+    };
+    let (not_key, not_stick, not_bar) = (asm.label(), asm.label(), asm.label());
+
+    // PressedKeys.Find(name(Mid(List, f, g))) != -1
+    asm.jump_unless(not_key, &p.kind("K")?);
+    asm.jump_unless(next, &native(0xce, &[owner()?, none()]));
+    asm.jump_unless(next, &native(0xce, &[input()?, none()]));
+    let key = cast(0x60, native(0xd0, &[draw_list(upk)?, cast(0x44, p.number(40)?), cast(0x44, p.number(46)?)]));
+    let skip = u16::try_from(key.mem_size() + 1).map_err(|_| "Key lookup too long".to_string())?;
+    let mut find = token(&[0x5e, 0x57, 0x04]);
+    find.append(&read(upk, input()?, "Engine.Input.PressedKeys")?).raw(&[0]).raw(&skip.to_le_bytes()).append(&key).raw(&[0x16]);
+    asm.jump_unless(next, &native(0x9b, &[find, int(-1)]));
+    draw(asm, p.value('a')?, p.value('b')?, p.value('c')?)?;
+    asm.here(not_key);
+
+    // (a + Steer * g, b + Pitch * g): Pitch is positive with the stick pulled back
+    asm.jump_unless(not_stick, &p.kind("S")?);
+    asm.jump_unless(next, &native(0xce, &[owner()?, none()]));
+    asm.jump_unless(next, &native(0xce, &[car()?, none()]));
+    let x = native(0xae, &[p.value('a')?, native(0xab, &[car_input("Steer")?, p.number(46)?])]);
+    let y = native(if flipped { 0xaf } else { 0xae }, &[p.value('b')?, native(0xab, &[car_input("Pitch")?, p.number(46)?])]);
+    draw(asm, x, y, p.value('c')?)?;
+    asm.here(not_stick);
+
+    // c * (g > 0.5 ? max(Throttle, 0) : max(-Throttle, 0))
+    asm.jump_unless(not_bar, &p.kind("B")?);
+    asm.jump_unless(next, &native(0xce, &[owner()?, none()]));
+    asm.jump_unless(next, &native(0xce, &[car()?, none()]));
+    let throttle = || car_input("Throttle");
+    let forward = choice(native(0xb1, &[throttle()?, float(0.0)]), throttle()?, float(0.0))?;
+    let reverse = choice(native(0xb0, &[throttle()?, float(0.0)]), native(0xaf, &[float(0.0), throttle()?]), float(0.0))?;
+    let amount = choice(native(0xb1, &[p.number(46)?, float(0.5)]), forward, reverse)?;
+    draw(asm, p.value('a')?, p.value('b')?, native(0xab, &[p.value('c')?, amount]))?;
+    asm.here(not_bar);
     Ok(())
 }
 
@@ -1325,23 +1402,34 @@ const HOOKS: [(&str, Hook, At); 4] = [
 
 /// Older hooks, taken off before the current one of the same function goes in: the
 /// seventh group's prediction, the first ball path's, the ball path alone in DrawHUD,
-/// the public build's DrawHUD hook, the first paint hook, before images, and the first
-/// image hook, which crashed the game.
-const OLD_HOOKS: [(&str, Hook, At); 6] = [
+/// the public build's DrawHUD hook, the first paint hook, before images, the first
+/// image hook, which crashed the game, the paint hook before input records, and the first
+/// input hook, whose stick was upside down.
+const OLD_HOOKS: [(&str, Hook, At); 8] = [
     (PREDICT_FUNCTION, predict_hook_v7, At::Tail),
     (PREDICT_FUNCTION, predict_hook_v8, At::Tail),
     (DRAW_FUNCTION, ball_draw_hook, At::Tail),
     (DRAW_FUNCTION, draw_hook, At::Tail),
     (PAINT_FUNCTION, paint_hook_v1, At::Start(PAINT_STOCK.0, PAINT_STOCK.1)),
     (PAINT_FUNCTION, paint_hook_v2, At::Start(PAINT_STOCK.0, PAINT_STOCK.1)),
+    (PAINT_FUNCTION, paint_hook_v3, At::Start(PAINT_STOCK.0, PAINT_STOCK.1)),
+    (PAINT_FUNCTION, paint_hook_v4, At::Start(PAINT_STOCK.0, PAINT_STOCK.1)),
 ];
 
 fn paint_hook_v1(upk: &UpkPackage, base: usize) -> Result<Script, String> {
-    paint_with(upk, base, 40, Images::None)
+    paint_with(upk, base, 40, Images::None, Inputs::None)
 }
 
 fn paint_hook_v2(upk: &UpkPackage, base: usize) -> Result<Script, String> {
-    paint_with(upk, base, DRAW_RECORD, Images::Cast)
+    paint_with(upk, base, DRAW_RECORD, Images::Cast, Inputs::None)
+}
+
+fn paint_hook_v3(upk: &UpkPackage, base: usize) -> Result<Script, String> {
+    paint_with(upk, base, DRAW_RECORD, Images::Named, Inputs::None)
+}
+
+fn paint_hook_v4(upk: &UpkPackage, base: usize) -> Result<Script, String> {
+    paint_with(upk, base, DRAW_RECORD, Images::Named, Inputs::FlippedStick)
 }
 
 /// The end of a function: `return;` or `return <ReturnValue>;` with its end marker.

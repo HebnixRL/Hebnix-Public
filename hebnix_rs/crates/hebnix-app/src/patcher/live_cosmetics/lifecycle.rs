@@ -439,6 +439,9 @@ pub fn reconcile_async() {
                     if let Err(error) = super::super::freeplay_checkpoint::reapply(&cooked) {
                         tracing::warn!("Freeplay checkpoint reapply: {error}");
                     }
+                    if let Err(error) = super::super::hebnix_settings::reapply(&cooked) {
+                        tracing::warn!("Hebnix Settings in game reapply: {error}");
+                    }
                     if installing { progress(0.98, "chat features"); }
                     // Always in, switched by the chat-test live flag.
                     if let Err(error) = super::super::chat_test::ensure(&cooked) {

@@ -93,6 +93,7 @@ impl HebnixApp {
             || self.celebration.busy()
             || self.bots_freeplay.busy()
             || self.freeplay_checkpoint.busy()
+            || self.hebnix_settings.busy()
             || self.menu_access.busy()
             || self.font_glyphs.busy()
             || self.freeplay.patch_busy()

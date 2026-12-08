@@ -160,10 +160,11 @@ impl Pad {
                     let now = held();
                     let rising = now & !previous;
                     previous = now;
-                    if now & CHORD == CHORD && rising & CHORD != 0 {
-                        crate::ui_work::send_control(&tx, &ctx, AppMsg::TogglePanel);
-                        continue;
-                    }
+                    // the L3 + R3 chord that docks the panel beside the game, off for now
+                    // if now & CHORD == CHORD && rising & CHORD != 0 {
+                    //     crate::ui_work::send_control(&tx, &ctx, AppMsg::TogglePanel);
+                    //     continue;
+                    // }
                     if !thread_active.load(Ordering::Relaxed) {
                         repeat = None;
                         continue;

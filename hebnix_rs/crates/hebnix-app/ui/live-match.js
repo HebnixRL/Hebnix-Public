@@ -58,7 +58,9 @@ window.showLiveMatch = (state) => {
     features.replaceChildren(...(state.features || []).map(feature => {
       const row = node("div", "feature-row");
       const info = node("div", "feature-info");
-      info.append(node("strong", "feature-name", feature.name), node("p", "feature-description", feature.description));
+      const name = node("strong", "feature-name", feature.name);
+      if (feature.revision) name.append(" ", node("span", "feature-revision", feature.revision));
+      info.append(name, node("p", "feature-description", feature.description));
       const actions = node("div", "feature-actions");
       const live = feature.key === "live_cosmetics";
       const status = live ? state.live_cosmetics.label : feature.enabled ? "Installed" : "Not installed";

@@ -72,8 +72,9 @@ After a game update or a file verify, Hebnix reapplies every patch that has a re
 | `insert_before_tail(path, p, tail)` | Inserts `p` before the last `tail` bytes of the function. |
 | `data(path)` | Any export's bytes, as a string. Use `string.find` on it to locate what `write` should change. |
 | `write(path, offset, bytes)` | Overwrites `bytes` inside any export (not only functions), starting `offset` bytes in (0 is the first byte). The export's size never changes; a write past its end errors. Remove puts the old bytes back. Example: `flipreset.lua` (the flip reset indicator's colour). |
+| `movie(package, export, file, sha256)` | Swaps a Scaleform movie in a `GFX_*_SF.upk` package, e.g. `movie("GFX_SettingsMenu_SF.upk", "GFX_SettingsMenu.SettingsMenu", "hebnix-menu.swf", "<sha256>")`. `file` is a `.swf` directly in the patches folder. It is only written over the vanilla movie whose sha256 is given (with the signature read as `FWS`/`CWS`, as Hebnix's Workshop menu pins movies; apply once with any 64 hex digits and the error names the installed movie's sha256). One movie per package. The vanilla movie is kept beside the receipt, and Remove puts it back. Editing the `.swf` marks the patch Outdated. |
 
-A patch must call `replace`, `insert_before_tail` or `write` at least once.
+A patch must call `replace`, `insert_before_tail`, `write` or `movie` at least once.
 
 **Memory size vs file size.** Jump targets and skip lengths count memory size, where each
 object reference takes 8 bytes, not the 4 it takes on disk. Use `mem(p)` for them,

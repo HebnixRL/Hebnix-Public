@@ -467,6 +467,13 @@ struct Decoded {
 }
 
 /// draws an image file scaled into the (x, y, w, h) box. decoded once per
+/// a rect the game draws from its own input on Windows; here only the overlay draws it, at `live`
+pub fn input_rect(_kind: char, _key: &str, _arg: f32, _game: (f32, f32, f32, f32), color: Rgba, live: Option<(f32, f32, f32, f32)>) {
+    if let Some((x, y, w, h)) = live {
+        rect(x, y, w, h, color, 0.0, true);
+    }
+}
+
 /// path and cached for the process lifetime (plugin overlays tend to draw
 /// the same handful of icons every frame). animated gifs pick their frame
 /// from a shared clock, so every copy on screen stays in step.

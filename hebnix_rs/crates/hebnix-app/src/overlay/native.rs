@@ -41,6 +41,19 @@ enum Cmd {
     },
     Polygon(Vec<(f32, f32)>, Rgba),
     Image(String, f32, f32, f32, f32, f32, f32),
+    /// A rect the game draws from its own input (K, S or B, see `chat_test::DRAW_RECORD`),
+    /// `arg` its g. `live` is where this window draws it, from the plugin's reading of the pad.
+    Input {
+        kind: char,
+        key: String,
+        arg: f32,
+        x: f32,
+        y: f32,
+        w: f32,
+        h: f32,
+        color: Rgba,
+        live: Option<(f32, f32, f32, f32)>,
+    },
     Capture {
         handle: u64,
         serial: u64,
@@ -172,6 +185,11 @@ impl Cmd {
             (Cmd::Image(path, x, y, w, h, opacity, radius), Canvas::D2d(c)) => {
                 return c.image(path, *x, *y, *w, *h, *opacity, *radius);
             }
+            (Cmd::Input { live: Some((x, y, w, h)), color, .. }, canvas) => {
+                let (x, y, w, h, fill) = (*x, *y, *w, *h, *color);
+                return Cmd::Rect { x, y, w, h, fill, border: fill, width: 0.0, filled: true, radius: 0.0 }.paint(canvas);
+            }
+            (Cmd::Input { live: None, .. }, _) => {}
             (
                 Cmd::Capture {
                     handle,
@@ -283,6 +301,11 @@ pub fn image(path: &str, x: f32, y: f32, w: f32, h: f32, opacity: f32, radius: f
     record(Cmd::Image(path.to_owned(), x, y, w, h, opacity, radius));
 }
 
+#[allow(clippy::too_many_arguments)]
+pub fn input_rect(kind: char, key: &str, arg: f32, (x, y, w, h): (f32, f32, f32, f32), color: Rgba, live: Option<(f32, f32, f32, f32)>) {
+    record(Cmd::Input { kind, key: key.to_owned(), arg, x, y, w, h, color, live });
+}
+
 pub fn capture_image(
     handle: u64,
     frame: Arc<CapturedFrame>,
@@ -306,7 +329,7 @@ pub fn capture_image(
 
 /// The overlay as the game draws it itself, for exclusive fullscreen where this window
 /// can't show: the list `patcher::chat_test`'s `HebnixDraw` takes. Rects (gradients as
-/// their first colour), text and lines; the rest has no game equivalent yet.
+/// their first colour), text, lines, images and input rects; the rest has no game equivalent yet.
 #[derive(Default)]
 struct GameList {
     latest: String,
@@ -318,7 +341,9 @@ thread_local! {
     static GAME: RefCell<GameList> = RefCell::new(GameList::default());
 }
 
-const GAME_RECORDS: usize = 64;
+/// Shared by every plugin's overlay. Each record re-reads the whole list in script, so
+/// more costs the game frame time.
+const GAME_RECORDS: usize = 128;
 /// UTF-16 units of text, as the game's Mid counts them.
 const GAME_TEXT: usize = 1500;
 /// The game's Canvas font is about this tall at scale 1.
@@ -360,18 +385,30 @@ fn game_list(cmds: &[Cmd]) -> String {
                 rect(&mut records, x, y, (x1 - x2).abs() + 2.0 * half, (y1 - y2).abs() + 2.0 * half, *color);
             }
             Cmd::Line(x1, y1, x2, y2, color, width) => records.push(('L', [*x1, *y1, *x2, *y2], *color, width.max(1.0), 0.0, None)),
-            Cmd::Text { x, y, s, color, size, halign, .. } => {
-                let units: Vec<u16> = s.encode_utf16().collect();
-                if text.len() + units.len() > GAME_TEXT {
-                    continue;
-                }
+            Cmd::Text { x, y, s, color, size, halign, clip, .. } => {
+                let mut units: Vec<u16> = s.encode_utf16().collect();
                 // shortcut: the width is a guess from the size, the game's font isn't measured
-                let width = units.len() as f32 * size * 0.55;
-                let x = match halign.as_str() {
+                let char_width = size * 0.55;
+                let width = units.len() as f32 * char_width;
+                let mut x = match halign.as_str() {
                     "center" => x - width / 2.0,
                     "right" => x - width,
                     _ => *x,
                 };
+                // the game's Canvas can't clip, so a clip window (a marquee, a karaoke fill)
+                // keeps only the characters wholly inside it
+                if let Some((clip_x, clip_w)) = clip {
+                    let first = ((clip_x - x) / char_width).ceil().max(0.0) as usize;
+                    let last = (((clip_x + clip_w - x) / char_width).floor().max(0.0) as usize).min(units.len());
+                    if first >= last {
+                        continue;
+                    }
+                    units = units[first..last].to_vec();
+                    x += first as f32 * char_width;
+                }
+                if text.len() + units.len() > GAME_TEXT {
+                    continue;
+                }
                 records.push(('T', [x, *y, 0.0, units.len() as f32], *color, size / GAME_FONT, 0.0, Some(text.len())));
                 text.extend(units);
             }
@@ -388,6 +425,16 @@ fn game_list(cmds: &[Cmd]) -> String {
                 records.push(('I', [*x, *y, *w, *h], Rgba(255, 255, 255, alpha), 0.0, url.len() as f32, Some(text.len())));
                 text.extend(key.encode_utf16().chain(url.encode_utf16()));
             }
+            // a K record's key name goes in the text, f where it starts and g its length
+            Cmd::Input { kind, key, arg, x, y, w, h, color, .. } => {
+                let units: Vec<u16> = key.encode_utf16().collect();
+                if text.len() + units.len() > GAME_TEXT {
+                    continue;
+                }
+                let (g, at) = if *kind == 'K' { (units.len() as f32, Some(text.len())) } else { (*arg, None) };
+                records.push((*kind, [*x, *y, *w, *h], *color, 0.0, g, at));
+                text.extend(units);
+            }
             _ => {}
         }
     }
@@ -397,7 +444,7 @@ fn game_list(cmds: &[Cmd]) -> String {
     for (kind, [a, b, mut c, d], Rgba(red, green, blue, alpha), e, g, at) in records {
         let mut f = 0.0;
         match (kind, at) {
-            ('I', Some(at)) => f = (start + at) as f32,
+            ('I' | 'K', Some(at)) => f = (start + at) as f32,
             (_, Some(at)) => c = (start + at) as f32,
             _ => {}
         }

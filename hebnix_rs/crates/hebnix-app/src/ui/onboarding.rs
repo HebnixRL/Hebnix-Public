@@ -17,6 +17,7 @@ const FEATURES: &[(&str, &str, &str, bool)] = &[
     ("lan-commands", "LAN chat commands", "Host a LAN match and use !map and !kick in chat.", true),
     ("chat-paste", "Chat paste", "Paste text into the match chat box with Ctrl+V.", true),
     ("freeplay-checkpoint", "Freeplay checkpoint", "Save, load and rewind your car and the ball in offline freeplay. Change the keys in Game Mods > Freeplay.", true),
+    ("hebnix-settings", "Hebnix Settings in game", "HEBNIX SETTINGS in the main menu and the pause menu: plugins and Hebnix options without leaving the game.", true),
 ];
 /// Group title and the index of its first feature.
 const GROUPS: &[(&str, usize)] = &[("Core", 0), ("Plugins", 3), ("Quality of life", 6)];
@@ -388,6 +389,7 @@ fn feature_icon(id: &str) -> egui::ImageSource<'static> {
         "font-glyphs" => egui::include_image!("../../assets/onboarding/icons/languages.svg"),
         "lan-commands" => egui::include_image!("../../assets/onboarding/icons/wrench.svg"),
         "freeplay-checkpoint" => egui::include_image!("../../assets/onboarding/icons/history.svg"),
+        "hebnix-settings" => egui::include_image!("../../assets/onboarding/icons/settings.svg"),
         _ => egui::include_image!("../../assets/onboarding/icons/clipboard-paste.svg"),
     }
 }

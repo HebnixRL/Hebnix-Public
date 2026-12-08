@@ -884,20 +884,6 @@ pub(in crate::patcher) fn append_calls(
 
 /// The embedded Workshop movie supplies this method. Leaving it as a
 /// no-op keeps the Workshop and LAN controls available without a downloader.
-pub(in crate::patcher) fn disable_workshop_downloader(data: &[u8]) -> Result<Option<(Vec<u8>, usize)>> {
-    let abc = Abc::parse(data)?;
-    let mut matches = abc.classes.iter().flat_map(|class| &class.fields).filter_map(|field| {
-        (abc.name(field.name).ok()?.local == "hbxToggleDl").then_some(field.method).flatten()
-    });
-    let Some(method) = matches.next() else { return Ok(None) };
-    if matches.next().is_some() {
-        return Err("Ambiguous Workshop downloader method".into());
-    }
-    let body = abc.bodies.iter().find(|body| body.id == method && body.exceptions == 0)
-        .ok_or("Missing Workshop downloader method body")?;
-    Ok(Some((replace_body_code(data, body, &[RETURN_VOID]), 1)))
-}
-
 /// Return the offset of the Instant Suite method's first instruction after
 /// its scope setup. Leaving the method in place preserves all ABC indexes.
 pub(in crate::patcher) fn instant_suite_hook(data: &[u8]) -> Result<Option<(usize, bool)>> {
