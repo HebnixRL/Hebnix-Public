@@ -178,6 +178,64 @@ pub fn rocket_league_running_checked() -> Result<bool, String> {
     Ok(false)
 }
 
+/// The game's own exe. Under Wine/Proton /proc/PID/exe is the loader
+/// (wine64-preloader), so fall back to the Windows path in argv[0], then to
+/// the working directory, which Wine sets to the exe's folder.
+fn game_exe_path(pid: u32, exe: Option<&Path>) -> Option<PathBuf> {
+    let is_game = |path: &Path| {
+        path.file_name()
+            .is_some_and(|name| name.to_string_lossy().to_lowercase().contains("rocketleague"))
+            && path.is_file()
+    };
+    if let Some(exe) = exe.filter(|exe| is_game(exe)) {
+        return Some(exe.to_path_buf());
+    }
+    let proc_dir = PathBuf::from(format!("/proc/{pid}"));
+    let cmdline = std::fs::read(proc_dir.join("cmdline")).ok()?;
+    let argv0 = String::from_utf8_lossy(cmdline.split(|b| *b == 0).next()?).into_owned();
+    if let Some(path) = wine_to_unix_path(&argv0, || wine_prefix_of(&proc_dir)) {
+        if is_game(&path) {
+            return Some(path);
+        }
+    }
+    let cwd = std::fs::read_link(proc_dir.join("cwd")).ok()?;
+    let name = argv0.rsplit(['\\', '/']).next().filter(|name| !name.is_empty())?;
+    Some(cwd.join(name)).filter(|path| is_game(path))
+}
+
+/// `Z:\games\RL.exe` to `/games/RL.exe`; other drive letters go through the
+/// prefix's dosdevices links. Unix paths pass through.
+fn wine_to_unix_path(path: &str, prefix: impl FnOnce() -> Option<PathBuf>) -> Option<PathBuf> {
+    if path.starts_with('/') {
+        return Some(PathBuf::from(path));
+    }
+    let bytes = path.as_bytes();
+    if bytes.len() < 3 || !bytes[0].is_ascii_alphabetic() || bytes[1] != b':' {
+        return None;
+    }
+    let rest = path[2..].replace('\\', "/");
+    let rest = rest.trim_start_matches('/');
+    let drive = bytes[0].to_ascii_lowercase();
+    let root = if drive == b'z' {
+        PathBuf::from("/")
+    } else {
+        prefix()?.join("dosdevices").join(format!("{}:", drive as char))
+    };
+    Some(root.join(rest))
+}
+
+fn wine_prefix_of(proc_dir: &Path) -> Option<PathBuf> {
+    let environ = std::fs::read(proc_dir.join("environ")).ok()?;
+    let vars: Vec<&[u8]> = environ.split(|b| *b == 0).collect();
+    let get = |key: &str| {
+        vars.iter().find_map(|var| {
+            let var = std::str::from_utf8(var).ok()?;
+            var.strip_prefix(key)?.strip_prefix('=').filter(|v| !v.is_empty()).map(PathBuf::from)
+        })
+    };
+    get("WINEPREFIX").or_else(|| get("STEAM_COMPAT_DATA_PATH").map(|data| data.join("pfx")))
+}
+
 /// find the running RL process + its info. None if not running or the exe
 /// path isn't readable (eac), use is_rocket_league_running for plain liveness.
 pub fn find_rocket_league() -> Option<RlProcessInfo> {
@@ -189,16 +247,20 @@ pub fn find_rocket_league() -> Option<RlProcessInfo> {
     );
 
     for (pid, proc_) in sys.processes() {
+        // sysinfo lists threads too, and Wine threads share the game's name.
+        // A thread id here changes from call to call, which made callers that
+        // key on the pid (the item spawner) restart their session every poll.
+        if proc_.thread_kind().is_some() {
+            continue;
+        }
         let name = proc_.name().to_string_lossy().to_lowercase();
         if !name.contains("rocketleague") {
             continue;
         }
-        let Some(exe) = proc_.exe() else {
+        let Some(exe) = game_exe_path(pid.as_u32(), proc_.exe()) else {
             continue;
         };
-        if !exe.exists() {
-            continue;
-        }
+        let exe = exe.as_path();
         let Some(root) = find_root_dir(exe) else {
             continue;
         };
@@ -239,11 +301,39 @@ pub fn find_process(name: &str) -> Option<u32> {
     sys.processes()
         .iter()
         .find(|(_, process)| {
-            process.name().to_string_lossy().to_lowercase().contains(&needle)
+            process.thread_kind().is_none() && (process.name().to_string_lossy().to_lowercase().contains(&needle)
                 || process
                     .exe()
                     .and_then(|exe| exe.file_name())
-                    .is_some_and(|exe| exe.to_string_lossy().to_lowercase().contains(&needle))
+                    .is_some_and(|exe| exe.to_string_lossy().to_lowercase().contains(&needle)))
         })
         .map(|(pid, _)| pid.as_u32())
+}
+
+#[cfg(test)]
+mod wine_path_tests {
+    use super::*;
+
+    #[test]
+    fn z_drive_maps_to_root() {
+        assert_eq!(
+            wine_to_unix_path(r"Z:\mnt\game\Binaries\Win64\RocketLeague.exe", || None),
+            Some(PathBuf::from("/mnt/game/Binaries/Win64/RocketLeague.exe"))
+        );
+    }
+
+    #[test]
+    fn other_drive_uses_prefix_dosdevices() {
+        assert_eq!(
+            wine_to_unix_path(r"C:\Games\RocketLeague.exe", || Some(PathBuf::from("/pfx"))),
+            Some(PathBuf::from("/pfx/dosdevices/c:/Games/RocketLeague.exe"))
+        );
+        assert_eq!(wine_to_unix_path(r"C:\Games\RocketLeague.exe", || None), None);
+    }
+
+    #[test]
+    fn unix_and_relative_paths() {
+        assert_eq!(wine_to_unix_path("/a/RocketLeague.exe", || None), Some(PathBuf::from("/a/RocketLeague.exe")));
+        assert_eq!(wine_to_unix_path("RocketLeague.exe", || None), None);
+    }
 }

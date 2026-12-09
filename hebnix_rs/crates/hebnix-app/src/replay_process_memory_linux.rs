@@ -26,10 +26,13 @@ pub fn find_process(name: &str) -> Option<u32> {
         .processes()
         .iter()
         .find(|(_, p)| {
-            p.name().to_string_lossy().to_lowercase().contains(needle)
-                || p.cmd()
-                    .iter()
-                    .any(|a| a.to_string_lossy().to_lowercase().contains(needle))
+            // sysinfo lists threads too, and Wine threads share the game's
+            // name; a thread's start time is not the game's
+            p.thread_kind().is_none()
+                && (p.name().to_string_lossy().to_lowercase().contains(needle)
+                    || p.cmd()
+                        .iter()
+                        .any(|a| a.to_string_lossy().to_lowercase().contains(needle)))
         })
         .map(|(pid, _)| pid.as_u32())
 }
