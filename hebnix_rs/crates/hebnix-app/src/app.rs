@@ -984,6 +984,10 @@ impl HebnixApp {
             config.settings.default_tab = "Home".to_string();
             config.settings.home_default_migrated = true;
         }
+        if !config.settings.fullscreen_compat_default_applied {
+            config.settings.fullscreen_compat = true;
+            config.settings.fullscreen_compat_default_applied = true;
+        }
 
         let error_file = base_dir.join("theme_errors.txt");
         match theme::apply_theme(
@@ -8512,9 +8516,8 @@ impl HebnixApp {
     /// Whether the game draws the plugin overlay instead of the overlay window: exclusive
     /// fullscreen with Fullscreen compatibility mode, or always when that's prioritized.
     fn game_drawn(&self) -> bool {
-        cfg!(windows)
-            && (self.config.settings.game_drawn_always
-                || self.config.settings.fullscreen_compat && self.window_mode == Some(WindowMode::Fullscreen))
+        self.config.settings.game_drawn_always
+            || self.config.settings.fullscreen_compat && self.window_mode == Some(WindowMode::Fullscreen)
     }
 
     fn render_game_overlay(&mut self) {
