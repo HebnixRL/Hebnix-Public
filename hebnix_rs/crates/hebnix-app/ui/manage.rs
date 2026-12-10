@@ -3304,10 +3304,19 @@ impl HebnixApp {
                 ui.add_space(6.0);
                 ui.label(lock["body"].as_str().unwrap_or_default());
                 ui.add_space(8.0);
-                let text = if menu_busy { lock["busy"].as_str() } else { lock["enable"].as_str() }.unwrap_or_default();
-                if web_primary(ui, text, !menu_busy) {
-                    actions.push(json!({ "type": "add_maps", "action": { "type": "enable_menu" } }));
+                if let Some(error) = lock["error"].as_str().filter(|_| !menu_busy) {
+                    ui.colored_label(ui.visuals().warn_fg_color, error);
+                    ui.add_space(8.0);
                 }
+                let text = if menu_busy { lock["busy"].as_str() } else { lock["enable"].as_str() }.unwrap_or_default();
+                ui.horizontal(|ui| {
+                    if web_primary(ui, text, !menu_busy) {
+                        actions.push(json!({ "type": "add_maps", "action": { "type": "enable_menu" } }));
+                    }
+                    if ui.add_enabled(!menu_busy, egui::Button::new(lock["dismiss"].as_str().unwrap_or_default())).clicked() {
+                        actions.push(json!({ "type": "add_maps", "action": { "type": "dismiss_menu" } }));
+                    }
+                });
             });
         }
         ui.ctx().data_mut(|d| d.insert_temp(buffer_id, buffer));

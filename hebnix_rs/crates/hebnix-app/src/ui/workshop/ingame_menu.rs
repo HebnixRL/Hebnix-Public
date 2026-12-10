@@ -50,6 +50,8 @@ pub struct InGameMenuState {
     enabled: Option<Result<bool, String>>,
     outdated: bool,
     status: String,
+    /// why the last enable/remove failed, cleared when the next one starts
+    last_error: Option<String>,
     pending: Option<Receiver<Job>>,
     lan: LanHost,
 }
@@ -633,6 +635,7 @@ impl InGameMenuState {
                     Ok(message) => crate::toast::console(format!("[Workshop Menu] {message}")),
                     Err(error) => crate::toast::console(format!("[Workshop Menu] Failed: {error}")),
                 }
+                self.last_error = result.as_ref().err().cloned();
                 self.status = result.unwrap_or_else(|e| e);
                 let cooked = cooked.to_path_buf();
                 self.spawn(ctx, move || status_job(&cooked));
@@ -673,6 +676,11 @@ impl InGameMenuState {
         self.pending.is_some()
     }
 
+    /// Why the last enable/remove failed, if it did.
+    pub(super) fn last_error(&self) -> Option<&str> {
+        self.last_error.as_deref()
+    }
+
     /// Patch the game to show the menu (or take it out again) and list the maps.
     pub(super) fn start(
         &mut self,
@@ -685,6 +693,7 @@ impl InGameMenuState {
             return;
         }
         self.status = "Patching TAGame.upk...".into();
+        self.last_error = None;
         crate::toast::console(if enable { "[Workshop Menu] Installing the in-game map menu (patches TAGame.upk)…" } else { "[Workshop Menu] Removing the in-game map menu…" });
         let (cooked, backups) = (cooked.to_path_buf(), cooked.join("Backups"));
         if enable {

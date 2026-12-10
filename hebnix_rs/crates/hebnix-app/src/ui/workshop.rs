@@ -1000,6 +1000,8 @@ pub struct WorkshopState {
     pub(crate) background_changer: BackgroundChangerState,
     menu_map: MenuMapState,
     ingame_menu: InGameMenuState,
+    /// the user closed the "Enable the in-game Workshop menu" prompt; installing a map shows it again
+    menu_lock_dismissed: bool,
     /// right-clicked map (catalog index) and where the menu opens
     /// connection state the LAN host file was last set for
     lan_synced: Option<bool>,
@@ -1102,6 +1104,7 @@ impl WorkshopState {
             background_changer: BackgroundChangerState::default(),
             menu_map: MenuMapState::default(),
             ingame_menu: InGameMenuState::default(),
+            menu_lock_dismissed: false,
             lan_synced: None,
             startup_done: false,
             join_mismatch: None,

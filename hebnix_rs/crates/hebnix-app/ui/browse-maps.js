@@ -62,6 +62,7 @@ field("search").addEventListener("keydown", (event) => {
 field("prev").addEventListener("click", () => send({ type: "page", index: state.page - 1 }));
 field("next").addEventListener("click", () => send({ type: "page", index: state.page + 1 }));
 field("enable-menu").addEventListener("click", () => send({ type: "enable_menu" }));
+field("dismiss-menu").addEventListener("click", () => send({ type: "dismiss_menu" }));
 
 function mapCard(map) {
   const card = node("article", "tracker-detail maps-card");
@@ -135,6 +136,10 @@ window.showBrowseMaps = (data) => {
   field("menu-lock-body").textContent = data.menu_lock.body;
   field("enable-menu").textContent = data.menu_busy ? data.menu_lock.busy : data.menu_lock.enable;
   field("enable-menu").disabled = data.menu_busy;
+  field("dismiss-menu").textContent = data.menu_lock.dismiss;
+  field("dismiss-menu").disabled = data.menu_busy;
+  field("menu-lock-error").hidden = data.menu_busy || !data.menu_lock.error;
+  field("menu-lock-error").textContent = data.menu_lock.error || "";
   window.patchProgress(field("menu-card"), !!data.menu_busy, null, "Updating Workshop in-game menu");
   field("count").textContent = data.steam_total
     ? data.steam_total.toLocaleString() + " maps on the Steam Workshop" + (data.loading ? " (loading...)" : "")

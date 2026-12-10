@@ -502,7 +502,13 @@ function addMaps() {
     const card = element("div", "menu-lock-card");
     const enable = button(state.menu_busy ? state.menu_lock.busy : state.menu_lock.enable,
       () => send({ type: "add_maps", action: { type: "enable_menu" } }), state.menu_busy, "primary");
-    card.append(element("h2", "h6", state.menu_lock.title), element("p", "", state.menu_lock.body), enable);
+    const dismiss = button(state.menu_lock.dismiss,
+      () => send({ type: "add_maps", action: { type: "dismiss_menu" } }), state.menu_busy);
+    const buttons = element("div", "d-flex flex-wrap gap-2");
+    buttons.append(enable, dismiss);
+    card.append(element("h2", "h6", state.menu_lock.title), element("p", "", state.menu_lock.body));
+    if (state.menu_lock.error && !state.menu_busy) card.append(element("p", "text-warning small text-break", state.menu_lock.error));
+    card.append(buttons);
     lock.append(card);
     document.body.append(lock);
     rows.inert = true;

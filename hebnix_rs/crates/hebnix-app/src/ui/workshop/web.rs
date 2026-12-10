@@ -20,6 +20,7 @@ pub(crate) enum BrowseMapsAction {
     Delete { id: String },
     Forget { id: String },
     EnableMenu,
+    DismissMenu,
 }
 
 #[derive(serde::Deserialize)]
@@ -27,6 +28,7 @@ pub(crate) enum BrowseMapsAction {
 pub(crate) enum AddMapsAction {
     Local { key: String, fields: Option<[String; 3]> },
     EnableMenu,
+    DismissMenu,
 }
 
 #[derive(serde::Deserialize)]
@@ -46,10 +48,12 @@ fn peer_token(ip: std::net::IpAddr) -> String {
     format!("{:016x}", KEY.get_or_init(RandomState::new).hash_one(ip))
 }
 
-fn menu_lock_labels() -> Value {
+fn menu_lock_labels(error: Option<&str>) -> Value {
     json!({
         "title": t("workshop-menu-lock-title"), "body": t("workshop-menu-lock-body"),
         "enable": t("workshop-menu-lock-enable"), "busy": t("workshop-menu-lock-busy"),
+        "dismiss": t("workshop-menu-lock-dismiss"),
+        "error": error.map(|error| t_args("workshop-menu-lock-failed", &[("error", error.into())])),
     })
 }
 
@@ -210,13 +214,30 @@ impl WorkshopState {
         let local = self.import_wizard.web_snapshot();
         json!({
             "page": "add-maps", "local": local,
-            "menu_disabled": self.ingame_menu.is_enabled() == Some(false), "menu_busy": self.ingame_menu.busy(),
-            "menu_lock": menu_lock_labels(),
+            "menu_disabled": self.menu_lock_shown() && self.ingame_menu.is_enabled() == Some(false),
+            "menu_busy": self.menu_lock_shown() && self.ingame_menu.busy(),
+            "menu_lock": menu_lock_labels(self.ingame_menu.last_error()),
         })
     }
 
-    /// Browse Maps and Add Maps stay locked behind a popup until Rocket League's Workshop menu is on.
+    /// The popup over Browse Maps and Add Maps can be closed to look around; it stays closed until
+    /// the user tries to install a map.
+    fn menu_lock_shown(&self) -> bool {
+        !self.menu_lock_dismissed
+    }
+
+    /// Installing a map needs the Workshop menu. If it is off, show the popup again and stop.
+    fn install_needs_menu(&mut self) -> bool {
+        let off = self.ingame_menu.is_enabled() == Some(false);
+        if off {
+            self.menu_lock_dismissed = false;
+        }
+        off
+    }
+
+    /// Browse Maps and Add Maps show a popup until Rocket League's Workshop menu is on.
     fn enable_ingame_menu(&mut self, rl_path: &str, tx: &Sender<AppMsg>, ctx: &egui::Context) {
+        self.menu_lock_dismissed = false;
         if !self.ingame_menu.busy() && self.ingame_menu.is_enabled() == Some(false) {
             let cooked = Path::new(rl_path).join("TAGame").join("CookedPCConsole");
             self.ingame_menu.start(ctx, &cooked, true, tx);
@@ -224,6 +245,9 @@ impl WorkshopState {
     }
 
     pub(crate) fn add_maps_web_action(&mut self, action: AddMapsAction, rl_path: &str, tx: &Sender<AppMsg>, ctx: &egui::Context) {
+        if matches!(&action, AddMapsAction::Local { key, .. } if key == "import") && self.install_needs_menu() {
+            return;
+        }
         let cache = &self.manager.cache_dir;
         let runtime = &self.manager.runtime_dir;
         match action {
@@ -233,6 +257,7 @@ impl WorkshopState {
                 }
             }
             AddMapsAction::EnableMenu => self.enable_ingame_menu(rl_path, tx, ctx),
+            AddMapsAction::DismissMenu => self.menu_lock_dismissed = true,
         }
     }
     pub(crate) fn tick_features(&mut self, cooked: &Path, ctx: &egui::Context) {
@@ -331,9 +356,9 @@ impl WorkshopState {
             "banner": if !self.view_downloaded && self.steam_query.is_empty() && self.search.trim().is_empty() { super::STEAM_SEARCH_BANNER } else { "" },
             "maps": maps,
             "empty": if self.catalog.is_empty() { self.catalog_status.clone() } else { t("handle-messages-no-maps-found") },
-            "menu_disabled": self.ingame_menu.is_enabled() == Some(false),
-            "menu_busy": self.ingame_menu.busy(),
-            "menu_lock": menu_lock_labels(),
+            "menu_disabled": self.menu_lock_shown() && self.ingame_menu.is_enabled() == Some(false),
+            "menu_busy": self.menu_lock_shown() && self.ingame_menu.busy(),
+            "menu_lock": menu_lock_labels(self.ingame_menu.last_error()),
         })
     }
 
@@ -377,6 +402,11 @@ impl WorkshopState {
                 self.enable_ingame_menu(rl_path, tx, ctx);
                 return;
             }
+            BrowseMapsAction::DismissMenu => {
+                self.menu_lock_dismissed = true;
+                return;
+            }
+            BrowseMapsAction::Load { .. } if self.install_needs_menu() => return,
             BrowseMapsAction::Load { id } => (id, CardAction::InstallOrDownload),
             BrowseMapsAction::Unload { id } => (id, CardAction::Unload),
             BrowseMapsAction::Delete { id } => (id, CardAction::DeleteCache),

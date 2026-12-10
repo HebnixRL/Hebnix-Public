@@ -1218,3 +1218,5 @@ workshop-menu-lock-title = Enable the in-game Workshop menu
 workshop-menu-lock-body = Browse Maps and Add Maps need Rocket League's in-game Workshop menu. Enable it to continue. Installed maps will then show up in the game's Workshop menu.
 workshop-menu-lock-enable = Enable in-game Workshop menu
 workshop-menu-lock-busy = Enabling…
+workshop-menu-lock-dismiss = Not now
+workshop-menu-lock-failed = Could not enable it: { $error }

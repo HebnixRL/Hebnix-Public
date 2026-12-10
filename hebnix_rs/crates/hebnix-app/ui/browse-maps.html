@@ -37,7 +37,11 @@
     <div class="menu-lock-card" id="menu-card">
       <h2 class="h6" id="menu-lock-title"></h2>
       <p id="menu-lock-body"></p>
-      <button type="button" class="btn btn-primary btn-sm" id="enable-menu"></button>
+      <p class="text-warning small text-break" id="menu-lock-error" hidden></p>
+      <div class="d-flex flex-wrap gap-2">
+        <button type="button" class="btn btn-primary btn-sm" id="enable-menu"></button>
+        <button type="button" class="btn btn-outline-secondary btn-sm" id="dismiss-menu"></button>
+      </div>
     </div>
   </div>
   <script src="/patch-progress.js"></script>
