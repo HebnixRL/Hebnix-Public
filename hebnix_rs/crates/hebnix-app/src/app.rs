@@ -578,6 +578,7 @@ enum ItemsSubTab {
     Presets,
     Loadouts,
     PresetCreator,
+    SaveFile,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -914,6 +915,7 @@ pub struct HebnixApp {
     plugin_delete_prompt: Option<String>,
     presets: crate::presets::PresetStore,
     loadouts: crate::ui::loadouts::LoadoutsPanel,
+    save_file_items: crate::ui::save_file_items::SaveFileItemsPanel,
 }
 
 /// load the overlay font picked in settings (bundled default when unset or
@@ -1578,6 +1580,7 @@ impl HebnixApp {
             plugin_delete_prompt: None,
             presets: crate::presets::PresetStore::new(&base_dir.clone()),
             loadouts: Default::default(),
+            save_file_items: Default::default(),
         };
 
         if hidden {
@@ -3034,6 +3037,7 @@ impl HebnixApp {
                     ItemsSubTab::Loadouts,
                     ItemsSubTab::PresetCreator,
                     ItemsSubTab::Presets,
+                    ItemsSubTab::SaveFile,
                 ],
                 &mut self.items_subtab,
                 step,
@@ -9365,6 +9369,7 @@ impl HebnixApp {
                     (ItemsSubTab::Loadouts, "loadouts-title"),
                     (ItemsSubTab::PresetCreator, "nav-preset-creator"),
                     (ItemsSubTab::Presets, "nav-swapper-presets"),
+                    (ItemsSubTab::SaveFile, "nav-save-file-items"),
                 ] {
                     ui.selectable_value(&mut self.items_subtab, value, t(key));
                 }
@@ -9393,6 +9398,15 @@ impl HebnixApp {
                         });
                     });
             });
+        }
+        if self.items_subtab == ItemsSubTab::SaveFile {
+            let cooked_pc = PathBuf::from(&self.config.settings.rl_path).join("TAGame").join("CookedPCConsole");
+            egui::ScrollArea::vertical().id_salt("save_file_items_scroll").auto_shrink([false; 2]).show(ui, |ui| {
+                crate::panel::followed(ui, |ui| {
+                    self.save_file_items.show(ui, &self.swapper, &cooked_pc, self.catalogs_loading);
+                });
+            });
+            return;
         }
         if matches!(self.items_subtab, ItemsSubTab::Loadouts | ItemsSubTab::PresetCreator) {
             if self.catalogs_loading {
@@ -9431,7 +9445,7 @@ impl HebnixApp {
             ItemsSubTab::Colours => ItemsMode::Recolour,
             ItemsSubTab::Active => ItemsMode::ItemsActive,
             ItemsSubTab::Presets => ItemsMode::Presets,
-            ItemsSubTab::Loadouts | ItemsSubTab::PresetCreator => unreachable!("Loadouts has its own editor"),
+            ItemsSubTab::Loadouts | ItemsSubTab::PresetCreator | ItemsSubTab::SaveFile => unreachable!("this page has its own editor"),
         };
         self.render_editor_content(ui, mode);
     }

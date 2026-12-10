@@ -93,6 +93,7 @@ pub fn restore_group(
             super::chat_export::restore(&cooked, &backups)?;
             super::chat_test::restore(&cooked, &backups)?;
             super::lan_commands::restore(&cooked, &backups)?;
+            super::sync_block::disable(&cooked, &backups)?;
             super::instant_suite::restore(&cooked, &backups)?;
             super::heatseeker::restore(&cooked, &backups)?;
             super::chat_paste::restore(&cooked, &backups)?;

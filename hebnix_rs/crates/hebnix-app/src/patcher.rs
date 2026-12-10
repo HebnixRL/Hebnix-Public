@@ -36,6 +36,7 @@ pub mod external_patch;
 pub mod chat_export;
 pub mod chat_test;
 pub mod lan_commands;
+pub mod sync_block;
 pub mod chat_paste;
 pub mod actions;
 pub mod dispatcher;
