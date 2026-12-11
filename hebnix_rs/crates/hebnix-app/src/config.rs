@@ -113,13 +113,6 @@ pub struct SettingsCfg {
     pub rl_path_confirmed: bool,
     pub statsapi_path: String,
     pub suppress_left_alerts: bool,
-    pub suppress_fullscreen_warning: bool,
-    /// in exclusive fullscreen the game draws plugin overlays itself (Plugins > Installed)
-    pub fullscreen_compat: bool,
-    /// One-time switch of Fullscreen compatibility mode to on for configs from before it
-    /// was on by default; turning it off afterwards sticks.
-    #[serde(default)]
-    pub fullscreen_compat_default_applied: bool,
     /// the game draws plugin overlays in every window mode and the overlay window stays off
     pub game_drawn_always: bool,
     pub suppress_statsapi_rate_warning: bool,
@@ -198,9 +191,6 @@ impl Default for SettingsCfg {
             rl_path_confirmed: false,
             statsapi_path: default_statsapi_path(),
             suppress_left_alerts: false,
-            suppress_fullscreen_warning: false,
-            fullscreen_compat: true,
-            fullscreen_compat_default_applied: true,
             game_drawn_always: false,
             suppress_statsapi_rate_warning: false,
             allow_draw_on_hebnix_focus: true,

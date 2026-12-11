@@ -1,10 +1,6 @@
 //! Keep current boost textures loaded while the nested HUD resolves img:// URLs.
 use super::*;
 
-pub(super) const IMPORTS: &[(&str, &str, &str)] = &[
-    ("Engine.PlayerController", "ObjectProperty", "myHUD"),
-];
-
 fn join(a: Script, b: Script) -> Script { native(0xf8, &[a, b]) }
 fn holder(p: &UpkPackage) -> R<Script> {
     let name = join(call(p, "Core.Object.PathName", &[items::engine(p)?])?, text(".HbxLiveColourReferences.HbxBoostMeterTextures"));
@@ -28,36 +24,37 @@ fn ensure_holder(p: &UpkPackage, base: usize) -> R<Script> {
     Ok(out)
 }
 
-pub(super) fn trigger(p: &UpkPackage, base: usize) -> R<Script> {
-    let hud = dynamic(p, "GFxHUD_TA", var(p, 0x01, "Engine.PlayerController.myHUD")?)?;
-    let present = native(0xce, &[hud.clone(), raw(&[0x2a])]);
-    let mut body = set(p, "HbxBoostTexturePass", text("1"))?;
-    body.append(&context(p, hud, call(p, "GFxHUD_TA.Tick", &[float(0.)])?, None)?);
-    body.append(&set(p, "HbxBoostTexturePass", text("0"))?);
-    guard(base, present, body)
+const PREFIX: &str = "HbxBoostLoad.";
+
+/// GetKeyForAction is near UE3's 16-bit branch limit, so it only forwards
+/// `HbxBoostLoad.<texture path>` to the Contains hook and echoes the path back
+/// when that texture is loaded and retained.
+pub(super) fn load_bridge(p: &UpkPackage, base: usize, action: Script) -> R<Script> {
+    let requested = native(0xcc, &[virtual_call(p, "Left", &[action.clone(), int(PREFIX.len() as i32)])?, text(PREFIX)]);
+    let loaded = context(p, saved(p)?, call(p, "UISavedValues_TA.Contains", &[cast(0x60, action.clone())])?,
+        Some("UISavedValues_TA.Contains.ReturnValue"))?;
+    let path = virtual_call(p, "Mid", &[action, int(PREFIX.len() as i32)])?;
+    guard(base, requested, ret(items::choose(loaded, path, text(""))?))
 }
 
-pub(super) fn dispatch(p: &UpkPackage) -> R<Script> {
-    let requested = native(0xcc, &[get(p, "HbxBoostTexturePass")?, text("1")]);
-    let base = 3 + requested.mem_size();
-    let ready = settings_ready(p)?;
-    let mut body = poll(p, base + 3 + ready.mem_size())?;
-    body = guard(base, ready, body)?;
-    body.append(&ret(raw(&[0x0b])));
-    guard(0, requested, body)
-}
-
-fn poll(p: &UpkPackage, base: usize) -> R<Script> {
-    let mut out = ensure_holder(p, base)?;
+/// Contains prefix: invoked by the HUD only when it needs an image for a new
+/// selection. Only stock boost-meter texture names are loaded, each into its
+/// own GC-rooted slot so a new selection releases the previous texture.
+pub(super) fn dispatch(p: &UpkPackage, base: usize) -> R<Script> {
+    let key = cast(0x57, var(p, 0x2b, "UISavedValues_TA.Contains.Key")?);
+    let requested = native(0xcc, &[virtual_call(p, "Left", &[key.clone(), int(PREFIX.len() as i32)])?, text(PREFIX)]);
+    let start = base + 3 + requested.mem_size();
+    let path = virtual_call(p, "Mid", &[key.clone(), int(PREFIX.len() as i32)])?;
+    let mut body = ensure_holder(p, start)?;
     for (index, layer) in ["Background", "Fill", "FillTintablePortion", "Glow"].into_iter().enumerate() {
-        let request = get(p, &format!("HbxLive.boost-meter.{layer}"))?;
+        let suffix = format!(".BoostMeter_{layer}");
+        let matches = native(0xcc, &[virtual_call(p, "Right", &[key.clone(), int(suffix.len() as i32)])?, text(&suffix)]);
         let slot = at(int(index as i32), refs(p)?);
-        let enabled = native(0xc0, &[request.clone(), text("0")]);
-        let current = call(p, "Core.Object.PathName", &[slot.clone()])?;
-        let changed = items::choose(enabled, native(0xc0, &[current, request.clone()]), raw(&[0x28]))?;
-        let load = dynamic(p, "Engine.Texture2D", call(p, "Core.Object.DynamicLoadObject", &[
-            request, var(p, 0x20, "Engine.Texture2D")?, raw(&[0x28])])?)?;
-        out.append(&guard(base + out.mem_size(), changed, assign(slot, load))?);
+        let load = call(p, "Core.Object.DynamicLoadObject", &[path.clone(), var(p, 0x20, "Engine.Texture2D")?, raw(&[0x28])])?;
+        let mut store = assign(slot.clone(), dynamic(p, "Engine.Texture2D", load)?);
+        store.append(&ret(native(0xce, &[slot, raw(&[0x2a])])));
+        body.append(&guard(start + body.mem_size(), matches, store)?);
     }
-    Ok(out)
+    body.append(&ret(raw(&[0x28])));
+    guard(base, requested, body)
 }

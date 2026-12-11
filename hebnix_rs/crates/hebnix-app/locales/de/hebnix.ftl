@@ -97,8 +97,6 @@ system-p2p = P2P-Dateifreigabe:
 system-p2p-note = Wenn deaktiviert, können andere Spieler im Workshop-Multiplayer keine Maps von deinem PC herunterladen. Eigene Maps, die nicht im Hebnix-Workshop liegen, können dann nicht mehr von anderen Spielern geladen werden.
 system-suppress-left = "Hat verlassen"-Hinweise unterdrücken:
 system-console-timestamps = Zeitstempel in der Konsole anzeigen:
-system-fullscreen-warning = Vollbild-Warnung:
-system-fullscreen-note = Warnt, wenn das Spiel im Vollbild läuft und das Overlay nicht zeichnen kann.
 system-allow-draw-focus = Zeichnen bei Hebnix-Fokus erlauben:
 system-limit-hotkey = Hotkey auf Hebnix/Rocket League beschränken:
 system-statsapi-rate = StatsAPI-Raten-Warnung:
@@ -136,7 +134,6 @@ lite-update-required-heading = Hebnix Lite v{ $version } ist erforderlich
 lite-update-locked-note = Hebnix Lite ist gesperrt, bis das erforderliche Update installiert ist.
 lite-system-start-hidden = Versteckt starten:
 lite-system-start-hidden-hover = Startet minimiert. Mit dem Umschalt-Hotkey wieder anzeigen.
-lite-system-fullscreen-note = Warnt, wenn das Spiel im Vollbild läuft und Overlays nicht zeichnen können.
 lite-system-statsapi-note = Warnt, wenn PacketSendRate nicht 20 ist.
 lite-refresh-statsapi = StatsAPI-Werte aktualisieren
 
@@ -228,10 +225,6 @@ owned-proxy-prompt-hebnix-needs-its-local-proxy-to =
     Die Antwort wird nur lokal beobachtet und weder verändert noch hochgeladen.
 owned-proxy-prompt-the-hebnix-proxy-certificate-will-also = Das Hebnix-Proxy-Zertifikat wird ebenfalls installiert.
 owned-proxy-prompt-enable-proxy = Proxy aktivieren
-fullscreen-notice-rocket-league-is-set-to-fullscreen =
-    Rocket League steht auf Vollbild, daher kann das Overlay nicht darüber zeichnen.
-    Stelle die Videoeinstellungen des Spiels auf Rahmenlos oder Fenster.
-fullscreen-notice-never-show-again = Nie wieder anzeigen
 rl-launch-setup-how-do-you-actually-launch-rocket = Wie startest du Rocket League tatsächlich? Das bestimmt, wie die Neustart-Schaltfläche und Host/Beitreten im Workshop-LAN funktionieren. Automatisch erkennen (Standard) funktioniert bereits für echte Steam- und Epic-Games-Launcher-Installationen – wähle hier nur etwas anderes, wenn du es über eine Nicht-Steam-Verknüpfung startest.
 rl-launch-setup-auto-detect-steam-or-epic-games = Automatisch erkennen (Steam oder Epic Games Launcher)
 rl-launch-setup-steam-app-id-252950-is-rocket = Steam-App-ID (252950 ist der echte Eintrag von Rocket League):
@@ -294,7 +287,6 @@ admin-prompt-administrator-required = Administrator erforderlich
 plugin-delete-prompt-delete-plugin = Plugin löschen?
 item-action-prompt-rocket-league-is-open = Rocket League ist geöffnet
 owned-proxy-prompt-enable-owned-item-catalog = Katalog der eigenen Items aktivieren
-fullscreen-notice-overlay-unavailable = Overlay nicht verfügbar
 launch-path-notice-rocket-league = Rocket League
 rl-launch-setup-rocket-league-launch-setup = Rocket-League-Start einrichten
 install-modal-install-from-hebnix =
@@ -318,7 +310,6 @@ notices-don-t-show-again = Nicht mehr anzeigen
 notices-no-game-data-reaches-plugins-until = Bis das behoben ist, erhalten Plugins keine Spieldaten.
 notices-set-packetsendrate-to-20 = PacketSendRate auf 20 setzen
 notices-later = Später
-notices-fullscreen-warning = Vollbild-Warnung
 patch-source-selector-catalog = Katalog
 patch-source-selector-local = Lokal
 render-ball = Ball

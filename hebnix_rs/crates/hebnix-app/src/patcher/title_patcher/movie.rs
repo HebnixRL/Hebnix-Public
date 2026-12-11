@@ -24,13 +24,17 @@ pub(in crate::patcher) fn apply_template(
     original: &[u8],
     patched: &[u8],
 ) -> Result<Option<Vec<u8>>> {
-    if boost_block(live)?.is_some() || boost_block(original)?.is_some() || boost_block(patched)?.is_some() {
-        let enabled = boost_block(patched)?.is_some();
+    let live_block = boost_block(live)?;
+    let before_block = boost_block(original)?;
+    let after_block = boost_block(patched)?;
+    if live_block.is_some() || before_block.is_some() || after_block.is_some() {
+        // A template that only changes another feature must preserve the live meter.
+        let desired = if before_block == after_block { live_block } else { after_block };
         let current = live_boost(live, false)?;
         let original = live_boost(original, false)?;
         let patched = live_boost(patched, false)?;
         let merged = apply_code_template(&current, &original, &patched)?.unwrap_or(current);
-        let result = live_boost(&merged, enabled)?;
+        let result = set_boost_block(&merged, desired.as_deref())?;
         return Ok((result != live).then_some(result));
     }
     apply_code_template(live, original, patched)
@@ -119,6 +123,10 @@ fn boost_block(raw: &[u8]) -> Result<Option<Vec<u8>>> {
 /// Own the helper's named ABC block and constructor call, leaving every other
 /// movie block and display tag intact. Removal validates the helper first.
 pub(in crate::patcher) fn live_boost(raw: &[u8], enabled: bool) -> Result<Vec<u8>> {
+    set_boost_block(raw, enabled.then_some(BOOST_BLOCK))
+}
+
+fn set_boost_block(raw: &[u8], desired: Option<&[u8]>) -> Result<Vec<u8>> {
     // The block is named for Hebnix's helper, so an older build of it is
     // replaced with the current one. Anything lacking the helper class is not ours.
     let marker = b"HbxBoostMeter";
@@ -126,9 +134,9 @@ pub(in crate::patcher) fn live_boost(raw: &[u8], enabled: bool) -> Result<Vec<u8
         && !block.windows(marker.len()).any(|window| window == marker)) {
         return Err("Live boost code was changed outside Hebnix".into());
     }
-    let current = rewrite(raw, &|data| abc::live_boost(data, enabled))?
+    let current = rewrite(raw, &|data| abc::live_boost(data, desired.is_some()))?
         .map(|(movie, _)| movie).unwrap_or_else(|| raw.to_vec());
-    Ok(rewrite_layout(&current, &mut |_, _| Ok(None), Some(enabled.then_some(BOOST_BLOCK)))?
+    Ok(rewrite_layout(&current, &mut |_, _| Ok(None), Some(desired))?
         .map(|(movie, _)| movie).unwrap_or(current))
 }
 

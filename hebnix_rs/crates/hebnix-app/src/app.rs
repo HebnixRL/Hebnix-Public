@@ -807,8 +807,6 @@ pub struct HebnixApp {
     statsapi_apply_error: Option<String>,
     statsapi_checked: bool,
     web_port_notice: Option<WebPortNotice>,
-    fullscreen_notice: bool,
-    fullscreen_notice_dismissed: bool,
     startup_enabled: bool,
     quitting: bool,
     last_size: (u32, u32),
@@ -984,10 +982,6 @@ impl HebnixApp {
         if !config.settings.home_default_migrated {
             config.settings.default_tab = "Home".to_string();
             config.settings.home_default_migrated = true;
-        }
-        if !config.settings.fullscreen_compat_default_applied {
-            config.settings.fullscreen_compat = true;
-            config.settings.fullscreen_compat_default_applied = true;
         }
 
         let error_file = base_dir.join("theme_errors.txt");
@@ -1473,8 +1467,6 @@ impl HebnixApp {
             statsapi_apply_error: None,
             statsapi_checked: false,
             web_port_notice: None,
-            fullscreen_notice: false,
-            fullscreen_notice_dismissed: false,
             startup_enabled,
             quitting: false,
             last_size,
@@ -2944,7 +2936,11 @@ impl HebnixApp {
             // A maximized native frame can remain on screen when only the
             // client surface is made transparent and parked. Minimize the
             // viewport as well so Windows removes its non-client title bar.
-            ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(true));
+            // Only then: eframe repaints a minimized window at most every
+            // 100ms, which drops the plugin overlay to 10 fps.
+            if ctx.input(|i| i.viewport().maximized) == Some(true) {
+                ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(true));
+            }
             self.topmost = false;
             winutil::set_main_window_topmost(false);
             winutil::restore_foreground();
@@ -3666,16 +3662,6 @@ impl HebnixApp {
                 }
                 AppMsg::WindowMode(mode) => {
                     self.window_mode = Some(mode);
-                    if mode == WindowMode::Fullscreen {
-                        if !self.config.settings.suppress_fullscreen_warning
-                            && !self.fullscreen_notice_dismissed
-                        {
-                            self.fullscreen_notice = true;
-                        }
-                    } else {
-                        self.fullscreen_notice = false;
-                        self.fullscreen_notice_dismissed = false;
-                    }
                 }
                 AppMsg::StatsApiInitialised => {
                     self.restart_notice = true;
@@ -5308,13 +5294,6 @@ impl HebnixApp {
                 }
             }
             if ui
-                .checkbox(&mut self.config.settings.fullscreen_compat, t("plugins-fullscreen-compat"))
-                .on_hover_text(t("plugins-fullscreen-compat-hover"))
-                .changed()
-            {
-                self.save_config();
-            }
-            if ui
                 .checkbox(&mut self.config.settings.game_drawn_always, t("plugins-game-drawn-always"))
                 .on_hover_text(t("plugins-game-drawn-always-hover"))
                 .changed()
@@ -6630,7 +6609,6 @@ impl HebnixApp {
                                             t("system-p2p"),
                                             t("system-suppress-left"),
                                             t("system-console-timestamps"),
-                                            t("system-fullscreen-warning"),
                                             t("system-allow-draw-focus"),
                                             t("system-limit-hotkey"),
                                             t("system-statsapi-rate"),
@@ -6729,23 +6707,6 @@ impl HebnixApp {
                                             self.save_config();
                                         }
                                     });
-                                    ui.horizontal(|ui| {
-                                        crate::i18n::layout::settings_label(ui, label_w, t("system-fullscreen-warning"));
-                                        let mut show =
-                                            !self.config.settings.suppress_fullscreen_warning;
-                                        if ui.checkbox(&mut show, "").changed() {
-                                            self.config.settings.suppress_fullscreen_warning = !show;
-                                            self.fullscreen_notice_dismissed = false;
-                                            self.fullscreen_notice = show
-                                                && self.window_mode == Some(WindowMode::Fullscreen);
-                                            self.save_config();
-                                        }
-                                    });
-                                    ui.label(
-                                        egui::RichText::new(t("system-fullscreen-note"))
-                                            .size(11.0)
-                                            .color(egui::Color32::GRAY),
-                                    );
                                     ui.horizontal(|ui| {
                                         crate::i18n::layout::settings_label(ui, label_w, t("system-allow-draw-focus"));
                                         if ui
@@ -7599,45 +7560,6 @@ impl HebnixApp {
             self.install_spoofer_certificate();
         } else if close {
             self.spoofer_certificate_prompt_open = false;
-        }
-    }
-
-    fn render_fullscreen_notice(&mut self, ctx: &egui::Context) {
-        if !self.fullscreen_notice || self.statsapi_notice.is_some() {
-            return;
-        }
-        let mut close = false;
-        let mut never = self.config.settings.suppress_fullscreen_warning;
-
-        egui::Window::new(t("fullscreen-notice-overlay-unavailable"))
-            .id(egui::Id::new("fullscreen-notice-overlay-unavailable"))
-            .collapsible(false)
-            .resizable(false)
-            .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
-            .show(ctx, |ui| {
-                ui.label(t("fullscreen-notice-rocket-league-is-set-to-fullscreen"));
-                ui.add_space(4.0);
-                ui.label(t("fullscreen-notice-compat-mode"));
-                ui.add_space(8.0);
-                ui.horizontal(|ui| {
-                    if ui
-                        .checkbox(&mut never, t("fullscreen-notice-never-show-again"))
-                        .changed()
-                    {
-                        self.config.settings.suppress_fullscreen_warning = never;
-                        self.save_config();
-                    }
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if ui.button(t("tray-close")).clicked() {
-                            close = true;
-                        }
-                    });
-                });
-            });
-
-        if close {
-            self.fullscreen_notice = false;
-            self.fullscreen_notice_dismissed = true;
         }
     }
 
@@ -8534,10 +8456,9 @@ impl HebnixApp {
     }
 
     /// Whether the game draws the plugin overlay instead of the overlay window: exclusive
-    /// fullscreen with Fullscreen compatibility mode, or always when that's prioritized.
+    /// fullscreen (detected automatically), or always when that's prioritized.
     fn game_drawn(&self) -> bool {
-        self.config.settings.game_drawn_always
-            || self.config.settings.fullscreen_compat && self.window_mode == Some(WindowMode::Fullscreen)
+        self.config.settings.game_drawn_always || self.window_mode == Some(WindowMode::Fullscreen)
     }
 
     fn render_game_overlay(&mut self) {
@@ -8555,8 +8476,8 @@ impl HebnixApp {
             return;
         }
 
-        // the window can't show over exclusive fullscreen, so with Fullscreen compatibility
-        // mode the frame is only recorded for the game and HTML pages aren't run
+        // the window can't show over exclusive fullscreen, so there the frame is only
+        // recorded for the game and HTML pages aren't run
         let game_drawn = self.game_drawn();
         let layers = self.plugin_mgr.overlay_layers(&self.config.overlay_order);
         let html_layers = layers
@@ -9030,6 +8951,7 @@ impl eframe::App for HebnixApp {
         if winutil::take_minimize_request() && !self.hidden {
             self.set_hidden(ctx, true);
         }
+        self.run_plugins_and_overlay(ctx);
     }
 
     fn clear_color(&self, _visuals: &egui::Visuals) -> [f32; 4] {
@@ -9277,7 +9199,6 @@ impl eframe::App for HebnixApp {
                 self.render_spoofer_certificate_prompt(ctx);
                 self.render_statsapi_notice(ctx);
                 self.render_web_port_notice(ctx);
-                self.render_fullscreen_notice(ctx);
                 self.render_launch_path_notice(ctx);
                 self.render_changelog_popup(ctx);
                 self.render_update_modal(ctx);
@@ -9321,12 +9242,6 @@ impl eframe::App for HebnixApp {
                 ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(true));
             }
         }
-        let fast_ms = 1000 / u64::from(self.config.settings.overlay_refresh_fps.clamp(20, 60));
-        let plugin_tick_interval = if self.last_rl_open {
-            Duration::from_millis(fast_ms)
-        } else {
-            Duration::from_millis(500)
-        };
         // peers' map names and the game's sync button need this on every tab, hidden or not
         let join_rl_path = self.config.settings.rl_path.clone();
         self.workshop.sync_lan_connection(&join_rl_path);
@@ -9336,13 +9251,6 @@ impl eframe::App for HebnixApp {
             self.workshop.poll_join_prompt(ctx, &join_rl_path);
         } else {
             self.workshop.render_join_prompt(ctx, &join_rl_path);
-        }
-        self.plugin_mgr.dispatch_tick_if_due(plugin_tick_interval);
-        if wry_ui {
-            #[cfg(windows)]
-            self.render_wry_plugin_windows(ctx);
-        } else {
-            self.render_plugin_windows(ctx);
         }
         if !self.hidden && !wry_ui
             && !crate::notifications::render_clock_warning(ctx, &mut self.req_clock_warning_open)
@@ -9356,6 +9264,38 @@ impl eframe::App for HebnixApp {
             if self.install_modal.themes {
                 self.render_install_modal(ctx);
             }
+        }
+    }
+}
+
+impl HebnixApp {
+    /// Plugin ticks, plugin windows and the game overlay. Called from `logic()`
+    /// because eframe skips `ui()` while the main window is minimized.
+    fn run_plugins_and_overlay(&mut self, ctx: &egui::Context) {
+        // the same screens that take over `ui()` also pause plugins
+        if self.recovery_running()
+            || self.maintenance_running
+            || self.update_info.is_some()
+            || (!self.hidden && !self.config.settings.onboarded)
+        {
+            return;
+        }
+        let fast_ms = 1000 / u64::from(self.config.settings.overlay_refresh_fps.clamp(20, 60));
+        let plugin_tick_interval = if self.last_rl_open {
+            Duration::from_millis(fast_ms)
+        } else {
+            Duration::from_millis(500)
+        };
+        self.plugin_mgr.dispatch_tick_if_due(plugin_tick_interval);
+        #[cfg(windows)]
+        let wry_ui = self.modern_navigation.is_some() && !self.config.settings.legacy_ui;
+        #[cfg(not(windows))]
+        let wry_ui = false;
+        if wry_ui {
+            #[cfg(windows)]
+            self.render_wry_plugin_windows(ctx);
+        } else {
+            self.render_plugin_windows(ctx);
         }
         self.plugin_mgr.flush_window_positions();
         self.render_game_overlay();
@@ -9374,9 +9314,7 @@ impl eframe::App for HebnixApp {
         };
         ctx.request_repaint_after(heartbeat);
     }
-}
 
-impl HebnixApp {
     fn render_items_tab(&mut self, ui: &mut egui::Ui, modern_navigation: bool) {
         if modern_navigation && self.render_modern_manager(ui) {
             return;

@@ -8,7 +8,8 @@ package {
     import flash.geom.Matrix;
     import flash.net.URLRequest;
     import flash.utils.getDefinitionByName;
-    import flash.utils.getTimer;
+    import flash.utils.Timer;
+    import flash.events.TimerEvent;
 
     // Runs in HudScreen's application domain, where the nested HUD is rendered.
     // The build inserts the stock fill-frame paths extracted from this movie.
@@ -22,20 +23,26 @@ package {
         private var loading:Object = {};
         private var rendered:Object = {};
         private var generation:int = 0;
-        private var nextPoll:int = 0;
+        private var timer:Timer = new Timer(500);
+        private var revision:String = "";
+        private var retryAt:Object = {};
+        private var attempts:Object = {};
+        private var hooks:Object;
         private var active:Boolean = true;
         private const layers:Array = ["Background", "Fill", "FillTintablePortion", "Glow"];
 
         public function HbxBoostMeter(screen:Object) {
             owner = screen;
             meter = owner.boostMeterView;
-            owner.addEventListener(Event.ENTER_FRAME, onFrame);
+            timer.addEventListener(TimerEvent.TIMER, poll);
+            if (owner.stage) timer.start();
             owner.addEventListener(Event.REMOVED_FROM_STAGE, removed);
             owner.addEventListener(Event.ADDED_TO_STAGE, added);
         }
         private function removed(event:Event):void {
             if (event.target !== owner) return;
             active = false;
+            timer.stop();
             owner.removeEventListener(Event.ENTER_FRAME, onFrame);
             for (var key:String in loading) {
                 try { Loader(loading[key].loader).close(); } catch (error:Error) {}
@@ -43,10 +50,10 @@ package {
             loading = {};
         }
         private function added(event:Event):void {
-            if (event.target !== owner || active) return;
+            if (event.target !== owner) return;
             active = true;
-            nextPoll = 0;
-            owner.addEventListener(Event.ENTER_FRAME, onFrame);
+            timer.start();
+            for (var layer:String in images) { owner.addEventListener(Event.ENTER_FRAME, onFrame); break; }
         }
         private function bitmap(layer:String):Bitmap {
             var clip:Object = meter.getChildByName(layer == "Background" ? "backgroundMovieClip" : "glowMovieClip");
@@ -63,27 +70,48 @@ package {
             }
             return originals[layer] as BitmapData;
         }
-        private function poll():void {
-            var hooks:Object = getDefinitionByName("projectx.proxy.UIShellHooks");
-            for each (var layer:String in layers) {
-                var request:String = String(hooks.SHELL_CallUnrealFunction(
-                    "GFxShell_TA", "Shell", 0, "GetKeyForAction", "HbxLive.boost-meter." + layer, false));
-                if (request == "" || request == "0" || request == "null") {
-                    if (loading[layer]) {
-                        try { Loader(loading[layer].loader).close(); } catch (cancelError:Error) {}
-                        delete loading[layer];
+        private function query(key:String):String {
+            if (!hooks) hooks = getDefinitionByName("projectx.proxy.UIShellHooks");
+            return String(hooks.SHELL_CallUnrealFunction("GFxShell_TA", "Shell", 0, "GetKeyForAction", key, false));
+        }
+        private function poll(event:TimerEvent):void {
+            if (!active || !owner.stage) return;
+            if (!meter) meter = owner.boostMeterView;
+            if (!meter) return;
+            try {
+                var path:String = query("HbxLive.boost-meter.Background");
+                if (path != "0" && path.indexOf(".BoostMeter_Background") < 0) return;
+                if (revision != path) {
+                    revision = path;
+                    retryAt = {};
+                    attempts = {};
+                    for (var key:String in loading) {
+                        try { Loader(loading[key].loader).close(); } catch (cancelError:Error) {}
                     }
-                    if (applied[layer] && applied[layer] != "0") {
-                        images[layer] = stock(layer);
-                        applied[layer] = "0";
+                    loading = {};
+                    if (path == "0") {
+                        for (key in applied) images[key] = originals[key];
                         generation++;
+                        onFrame(null);
+                        owner.removeEventListener(Event.ENTER_FRAME, onFrame);
+                        images = {}; applied = {}; rendered = {};
                     }
-                    continue;
                 }
-                if (applied[layer] == request || loading[layer] && loading[layer].path == request) continue;
-                try { load(layer, request); }
-                catch (loadError:*) {}
-            }
+                if (path == "0") return;
+                var prefix:String = path.substring(0, path.lastIndexOf("_") + 1);
+                for each (var layer:String in layers) {
+                    var expected:String = prefix + layer;
+                    if (applied[layer] == expected || loading[layer] || timer.currentCount < int(retryAt[layer])) continue;
+                    // A layer that fails three times stays stock until the selection changes,
+                    // so a missing package cannot cause a synchronous load hitch every few seconds.
+                    if (int(attempts[layer]) >= 3) continue;
+                    attempts[layer] = int(attempts[layer]) + 1;
+                    // Space out package preparation and back off failed images for five seconds.
+                    retryAt[layer] = timer.currentCount + 10;
+                    if (query("HbxBoostLoad." + expected) == expected) load(layer, expected);
+                    break;
+                }
+            } catch (error:Error) {}
         }
         private function load(layer:String, request:String):void {
             stock(layer);
@@ -98,6 +126,7 @@ package {
                 if (image && image.bitmapData) {
                     images[layer] = image.bitmapData;
                     applied[layer] = request;
+                    owner.addEventListener(Event.ENTER_FRAME, onFrame);
                     generation++;
                 }
                 delete loading[layer];
@@ -139,20 +168,18 @@ package {
             g.endFill();
             rendered[layer] = {shape:shape, frame:clip.currentFrame, generation:generation};
         }
+        private function applyBitmap(layer:String):void {
+            if (!images[layer]) return;
+            var image:Bitmap = bitmap(layer);
+            if (image && image.bitmapData !== images[layer]) image.bitmapData = images[layer];
+        }
         private function onFrame(event:Event):void {
             if (!active || !owner.stage) return;
             if (!meter) meter = owner.boostMeterView;
             if (!meter) return;
-            var now:int = getTimer();
-            if (now >= nextPoll) {
-                nextPoll = now + 500;
-                try { poll(); } catch (error:Error) {}
-            }
             try {
-            for each (var layer:String in ["Background", "Glow"]) {
-                var image:Bitmap = bitmap(layer);
-                if (image && images[layer] && image.bitmapData !== images[layer]) image.bitmapData = images[layer];
-            }
+            applyBitmap("Background");
+            applyBitmap("Glow");
             draw("Fill", meter.getChildByName("fillProgressBar"));
             draw("FillTintablePortion", meter.getChildByName("fillProgressBarTinted"));
             } catch (drawError:Error) {}

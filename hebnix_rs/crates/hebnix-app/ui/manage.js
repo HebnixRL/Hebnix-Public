@@ -3911,7 +3911,6 @@ function renderContent() {
     };
     controls.append(pluginAction("folder", "Plugins Folder", () => command("folder")),
       pluginAction("zip", "Install from ZIP", () => command("zip")),
-      tick("fullscreen_compat"),
       tick("game_drawn_always"),
       pluginAction("reload", "Reload", () => command("reload")));
     const tools = [...controls.children];

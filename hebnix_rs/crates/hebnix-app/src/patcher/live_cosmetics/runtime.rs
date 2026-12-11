@@ -2,7 +2,7 @@
 use super::super::{script_patch::{Script, function_payload}, upk_package::UpkPackage};
 use super::super::slot_ledger::{LIVE_COSMETICS, Ledger, is_hebnix_name, referenced_names};
 // Bump whenever generated hooks or their Game Mods/scoreboard dependencies change.
-pub const REVISION: u32 = 98;
+pub const REVISION: u32 = 99;
 #[path = "inventory.rs"]
 mod inventory;
 #[path = "animation.rs"]
@@ -75,7 +75,6 @@ pub(super) fn verify_dependencies(cooked: &std::path::Path) -> R<()> {
         ("Engine.upk", &[("ObjectReferencer", "Class"), ("ObjectReferencer.ReferencedObjects", "ArrayProperty"),
             ("GameEngine", "Class"), ("GameEngine.ObjectReferencers", "ArrayProperty"),
             ("ActorComponent.Owner", "ObjectProperty"), ("Actor.bDeleteMe", "BoolProperty"),
-            ("PlayerController.myHUD", "ObjectProperty"),
             ("MeshComponent.GetNumElements", "Function"), ("MeshComponent.GetNumElements.ReturnValue", "IntProperty"),
             ("MeshComponent.CreateAndSetMaterialInstanceConstant", "Function"), ("MeshComponent.SetMaterial", "Function"),
             ("MeshComponent.ForceMipLevelsToBeResident", "Function"),
@@ -765,6 +764,7 @@ fn shell_bridge(p: &UpkPackage, inventory_path: &std::path::Path) -> R<Vec<u8>> 
     inventory_body.append(&ret(text("")));
     script.append(&guard(0, inventory_action, inventory_body)?);
     script.append(&guard(script.mem_size(), native(0xcc, &[virtual_call(p, "Left", &[action.clone(), int(8)])?, text("HbxLive.")]), ret(get_dynamic(p, action.clone())?))?);
+    script.append(&boost_textures::load_bridge(p, script.mem_size(), action.clone())?);
     let instant = native(0xcc, &[action, text("GetSCT")]);
     let base = script.mem_size() + 3 + instant.mem_size();
     let mut body = guard(base, native(0x81, &[flag(p, "mods.instant-suite")?]), ret(text("0")))?;
@@ -904,7 +904,6 @@ fn tick_ready(p: &UpkPackage, base: usize, menu: bool, _report: &std::path::Path
         let changed_body = guard(outer_base + 3 + ready.mem_size(), changed, update)?;
         poll.append(&guard(outer_base, ready, changed_body)?);
     }
-    poll.append(&boost_textures::trigger(p, poll_base + poll.mem_size())?);
     if menu {
         poll.append(&balls::menu_poll(p, poll_base + poll.mem_size())?);
     } else {
@@ -1172,13 +1171,17 @@ pub fn generate_with_paths(p: &UpkPackage, settings: &std::path::Path, report: &
     // Retire the earlier ball-context dispatch without changing stock gameplay.
     let retired = &p.exports[obj(p, balls::HOOK)? as usize - 1];
     out.push((balls::HOOK.into(), p.image[retired.serial_offset..retired.serial_offset + retired.serial_size].to_vec()));
-    out.push(("UISavedValues_TA.Contains".into(), prefix_original(p, "UISavedValues_TA.Contains", balls::dispatch(p)?)?));
+    let mut contains = balls::dispatch(p)?;
+    contains.append(&boost_textures::dispatch(p, contains.mem_size())?);
+    out.push(("UISavedValues_TA.Contains".into(), prefix_original(p, "UISavedValues_TA.Contains", contains)?));
     for path in ["Ball_TA.Reset", "Ball_TA.PostBeginPlay", "Ball_TA.SetBallMesh"] {
         out.push((path.into(), append_original(p, path, |base| balls::actor_ready(p, base))?));
     }
     out.push(("FXActor_Ball_TA.StartBallFadeIn".into(), append_original(p, "FXActor_Ball_TA.StartBallFadeIn", |base| balls::fade_ready(p, base))?));
     out.push(("Ball_TA.EnableOwnerTranslucency".into(), append_original(p, "Ball_TA.EnableOwnerTranslucency", |base| balls::translucent_ready(p, base))?));
-    out.push(("GFxHUD_TA.Tick".into(), prefix_original(p, "GFxHUD_TA.Tick", boost_textures::dispatch(p)?)?));
+    // Include the stock export so upgrading an older installation retires its HUD tick hook.
+    let hud = &p.exports[obj(p, "GFxHUD_TA.Tick")? as usize - 1];
+    out.push(("GFxHUD_TA.Tick".into(), p.image[hud.serial_offset..hud.serial_offset + hud.serial_size].to_vec()));
     Ok(out)
 }
 
@@ -1249,7 +1252,7 @@ pub(super) fn release_reserved_names(p: &mut UpkPackage, ledger: &Ledger, names:
 /// Every name the live hooks call.
 pub(crate) fn wanted_names() -> Vec<&'static str> {
     let wanted = ["GetVectorParameterValue", "SetVectorParameterValue", "VectorParameterValues", "ScalarParameterValues", "TextureParameterValues", "FontParameterValues", "GameEngine", "ObjectReferencers", "SaveStringToFile", "AttachmentActor", "ObjectReferencer", "ReferencedObjects", "IsPendingKill", "FindObject", "PathName", "ParticleSysParam", "ParamType", "InstanceParameters", "FXAttachment", "CreationTime", "ColorParams", "VectorParams", "ColorParamPair", "VectorParamPair", "Value", "Key", "Parameters", "SetLinearColorParameter", "SetVectorParameter", "Caps", "LoadFileToString", "InStr", "Left", "Mid", "FClamp", "SetBind", "GetBind", "GetPrimaryPlayer", "SetPlayerName", "bApplyRotation", "bAddRotation", "bApplyTranslation", "bAddTranslation", "BoneRotationSpace", "BoneTranslationSpace", "BoneRotation", "BoneTranslation"];
-    wanted.into_iter().chain(["DynamicLoadObject", "RawDistribution", "Right"]).chain(inventory::IMPORTS.iter().chain(balls::IMPORTS).chain(boost_textures::IMPORTS).map(|(_, _, name)| *name)).collect()
+    wanted.into_iter().chain(["DynamicLoadObject", "RawDistribution", "Right"]).chain(inventory::IMPORTS.iter().chain(balls::IMPORTS).map(|(_, _, name)| *name)).collect()
 }
 
 pub fn prepare_names(p: &mut UpkPackage, ledger: &mut Ledger) -> R<Vec<(usize, String, String)>> {
@@ -1291,7 +1294,7 @@ pub fn prepare_imports(p: &mut UpkPackage) -> R<Vec<(usize, Vec<u8>, Vec<u8>)>> 
         let (before, after) = p.bind_native_field(slot, parent, kind, name)?;
         edits.push((slot, before, after));
     }
-    for &(outer, kind, name) in inventory::IMPORTS.iter().chain(balls::IMPORTS).chain(boost_textures::IMPORTS) {
+    for &(outer, kind, name) in inventory::IMPORTS.iter().chain(balls::IMPORTS) {
         if p.find_object(&format!("{outer}.{name}")).is_some() { continue; }
         let parent = p.find_object(outer).ok_or_else(|| format!("Missing inventory import owner {outer}"))?;
         let slot = p.empty_import_slots().into_iter().next().ok_or("No native inventory import slot")?;

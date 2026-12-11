@@ -1074,7 +1074,6 @@ impl HebnixApp {
             ("close", "system-close-to-tray", cfg.close_to_tray, ""),
             ("p2p", "system-p2p", cfg.p2p_file_sharing, "system-p2p-note"),
             ("left", "system-suppress-left", cfg.suppress_left_alerts, ""),
-            ("fullscreen", "system-fullscreen-warning", !cfg.suppress_fullscreen_warning, "system-fullscreen-note"),
             ("focus", "system-allow-draw-focus", cfg.allow_draw_on_hebnix_focus, ""),
             ("hotkey", "system-limit-hotkey", cfg.restrict_hotkey_to_hebnix_or_rocket_league, ""),
             ("rate", "system-statsapi-rate", !cfg.suppress_statsapi_rate_warning, "system-statsapi-note"),
@@ -1127,12 +1126,6 @@ impl HebnixApp {
                 self.workshop.set_share_files(enabled);
             }
             "left" => cfg.suppress_left_alerts = enabled,
-            "fullscreen" => {
-                cfg.suppress_fullscreen_warning = !enabled;
-                self.fullscreen_notice_dismissed = false;
-                self.fullscreen_notice =
-                    enabled && self.window_mode == Some(super::WindowMode::Fullscreen);
-            }
             "focus" => cfg.allow_draw_on_hebnix_focus = enabled,
             "hotkey" => cfg.restrict_hotkey_to_hebnix_or_rocket_league = enabled,
             "rate" => cfg.suppress_statsapi_rate_warning = !enabled,
@@ -1426,9 +1419,6 @@ impl HebnixApp {
             })).collect();
             return json!({
                 "page": "installed", "rows": rows, "overlay": self.web_overlay_order(),
-                "fullscreen_compat": self.config.settings.fullscreen_compat,
-                "fullscreen_compat_label": t("plugins-fullscreen-compat"),
-                "fullscreen_compat_hover": t("plugins-fullscreen-compat-hover"),
                 "game_drawn_always": self.config.settings.game_drawn_always,
                 "game_drawn_always_label": t("plugins-game-drawn-always"),
                 "game_drawn_always_hover": t("plugins-game-drawn-always-hover"),
@@ -2076,10 +2066,6 @@ impl HebnixApp {
                     self.save_config();
                 }
                 "refresh" => self.fetch_hebnix_plugin(),
-                "fullscreen_compat" => {
-                    self.config.settings.fullscreen_compat = !self.config.settings.fullscreen_compat;
-                    self.save_config();
-                }
                 "game_drawn_always" => {
                     self.config.settings.game_drawn_always = !self.config.settings.game_drawn_always;
                     self.save_config();

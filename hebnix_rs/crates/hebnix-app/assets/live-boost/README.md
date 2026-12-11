@@ -6,20 +6,21 @@ its existing `ClassUtils.getClassDefinition` method. The helper runs inside
 the nested HUD, where the boost images actually live, rather than using
 `GFxMoviePlayer.SetExternalTexture` on the outer UIShell movie.
 
-`HbxBoostMeter.as` polls the existing read-only `HbxLive.boost-meter.*` bridge
-every 500 ms and loads immutable Texture2D revisions through `img://`.
-Background and glow retain their stock Bitmap transforms. The two fill
-layers retain all 101 stock frames; their shape paths and bitmap matrices
-are extracted from the bundled HUD and redrawn only when a frame or texture
-changes. The helper also handles the full frame's direct Bitmap.
+`HbxBoostMeter.as` reads the background revision every 500 ms while the HUD
+is on stage. Each revision identifies all four textures. When the selection
+changes, the HUD requests at most one new layer per timer tick through
+`HbxBoostLoad.<texture path>`. `GetKeyForAction` is near UE3's 16-bit branch
+limit, so it only forwards the request to the `UISavedValues_TA.Contains`
+hook, which accepts only `.BoostMeter_<layer>` names and resolves and retains
+that texture before the HUD requests its `img://` URL. A failed layer is retried after five seconds, at
+most three attempts per selection, then stays stock until the selection changes.
 
-Original textures remain available for disabling the override. Pending loads
-are cancelled when superseded or when the HUD leaves the stage. Loader errors
-leave the previous working texture visible and permit a later retry.
-
-The temporary `HbxBoostReport.*` bridge writes local request/load/render/error
-events to `state/live-cosmetics/boost-meter-diagnostic.txt`. It does not log on
-every frame. Remove this diagnostic after in-game verification.
+The stock HUD tick runs its original code. The helper attaches its frame
+listener when a custom image finishes loading. Background and glow retain
+their stock Bitmap transforms. The two fill layers use the stock 101-frame
+geometry and redraw on changes to the frame, shape or texture. Disabling
+the override restores the current frame and detaches the listener. Removing
+the HUD from the stage stops the timer and cancels pending loads.
 
 Rebuild with Python, JPEXS FFDec (including playerglobal), a Java runtime, and
 RABCDAsm 1.18:
