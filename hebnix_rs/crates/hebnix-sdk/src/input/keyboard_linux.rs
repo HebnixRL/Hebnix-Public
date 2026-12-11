@@ -74,7 +74,55 @@ fn named_keys() -> &'static [(&'static str, KeyCode)] {
         ("]", KeyCode::KEY_RIGHTBRACE),
         ("'", KeyCode::KEY_APOSTROPHE),
         ("+", KeyCode::KEY_EQUAL),
+        ("menu", KeyCode::KEY_COMPOSE),
+        ("num 0", KeyCode::KEY_KP0),
+        ("num 1", KeyCode::KEY_KP1),
+        ("num 2", KeyCode::KEY_KP2),
+        ("num 3", KeyCode::KEY_KP3),
+        ("num 4", KeyCode::KEY_KP4),
+        ("num 5", KeyCode::KEY_KP5),
+        ("num 6", KeyCode::KEY_KP6),
+        ("num 7", KeyCode::KEY_KP7),
+        ("num 8", KeyCode::KEY_KP8),
+        ("num 9", KeyCode::KEY_KP9),
+        ("num *", KeyCode::KEY_KPASTERISK),
+        ("num +", KeyCode::KEY_KPPLUS),
+        ("num -", KeyCode::KEY_KPMINUS),
+        ("num .", KeyCode::KEY_KPDOT),
+        ("num /", KeyCode::KEY_KPSLASH),
+        ("num enter", KeyCode::KEY_KPENTER),
+        ("f13", KeyCode::KEY_F13),
+        ("f14", KeyCode::KEY_F14),
+        ("f15", KeyCode::KEY_F15),
+        ("f16", KeyCode::KEY_F16),
+        ("f17", KeyCode::KEY_F17),
+        ("f18", KeyCode::KEY_F18),
+        ("f19", KeyCode::KEY_F19),
+        ("f20", KeyCode::KEY_F20),
+        ("f21", KeyCode::KEY_F21),
+        ("f22", KeyCode::KEY_F22),
+        ("f23", KeyCode::KEY_F23),
+        ("f24", KeyCode::KEY_F24),
     ]
+}
+
+// Mouse buttons, read from pointer devices. Kept out of named_keys so the
+// virtual keyboard never advertises them. Left and right are never captured
+// (they are how the Bind button gets clicked) but can still be bound by name.
+const MOUSE_BUTTONS: [(&str, KeyCode); 7] = [
+    ("mouse_left", KeyCode::BTN_LEFT),
+    ("left mouse button", KeyCode::BTN_LEFT),
+    ("mouse_right", KeyCode::BTN_RIGHT),
+    ("right mouse button", KeyCode::BTN_RIGHT),
+    ("mouse_middle", KeyCode::BTN_MIDDLE),
+    ("mouse_x1", KeyCode::BTN_SIDE),
+    ("mouse_x2", KeyCode::BTN_EXTRA),
+];
+
+/// true for a key a hotkey may use: it resolves, and it is not the left or
+/// right mouse button, which would fire on every click.
+pub fn is_bindable_key(key: &str) -> bool {
+    name_to_code(key).is_some_and(|code| code != KeyCode::BTN_LEFT && code != KeyCode::BTN_RIGHT)
 }
 
 fn letter_digit_code(c: char) -> Option<KeyCode> {
@@ -125,6 +173,9 @@ pub fn name_to_code(key: &str) -> Option<KeyCode> {
     if let Some((_, code)) = named_keys().iter().find(|(n, _)| *n == lower) {
         return Some(*code);
     }
+    if let Some((_, code)) = MOUSE_BUTTONS.iter().find(|(n, _)| *n == lower) {
+        return Some(*code);
+    }
     let mut chars = lower.chars();
     if let (Some(c), None) = (chars.next(), chars.next()) {
         return letter_digit_code(c);
@@ -146,12 +197,13 @@ pub fn code_to_name(code: KeyCode) -> Option<String> {
     }
     named_keys()
         .iter()
+        .chain(MOUSE_BUTTONS.iter().filter(|(_, cc)| *cc != KeyCode::BTN_LEFT && *cc != KeyCode::BTN_RIGHT))
         .find(|(_, cc)| *cc == code)
         .map(|(n, _)| n.to_string())
 }
 
-/// all keyboard-capable evdev devices (has EV_KEY + looks like a keyboard,
-/// not a mouse/joystick-only device).
+/// all keyboard and mouse evdev devices (has EV_KEY and either looks like a
+/// keyboard or has a left button), not joystick-only ones.
 ///
 /// `evdev::enumerate()` walks and opens every `/dev/input/event*` node,
 /// which in practice takes several hundred ms (confirmed live: a poller
@@ -174,7 +226,10 @@ fn with_keyboard_devices<T>(f: impl FnOnce(&mut Vec<Device>) -> T) -> T {
         for (_path, dev) in evdev::enumerate() {
             if dev
                 .supported_keys()
-                .map(|keys| keys.contains(KeyCode::KEY_ENTER) && keys.contains(KeyCode::KEY_A))
+                .map(|keys| {
+                    (keys.contains(KeyCode::KEY_ENTER) && keys.contains(KeyCode::KEY_A))
+                        || keys.contains(KeyCode::BTN_LEFT)
+                })
                 .unwrap_or(false)
             {
                 fresh.push(dev);

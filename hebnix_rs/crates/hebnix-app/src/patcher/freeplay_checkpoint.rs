@@ -5,7 +5,7 @@
 //! button from the live settings (HbxLive.bind.freeplay-checkpoint.<action>.<key|pad>),
 //! so they change while it runs; without live features the patch uses DEFAULTS.
 use super::external_patch;
-use super::forfeit_command::{KEYS, PAD_BUTTONS, pad_picker};
+use super::forfeit_command::{KEYS, PAD_BUTTONS, key_picker, pad_picker};
 use crate::config::GameModsCfg;
 use std::path::Path;
 
@@ -195,6 +195,8 @@ impl State {
         // "keys" without "bindings" would draw the page's single-binding picker, which has nothing to set here
         if live {
             row["keys"] = serde_json::json!(key_choices().collect::<Vec<_>>());
+            // the name for no key, so the page offers to clear one
+            row["noKey"] = serde_json::json!("None");
             row["bindings"] = serde_json::json!(rows);
         } else {
             row["output"] = serde_json::json!(t("game-mod-freeplay-checkpoint-needs-live"));
@@ -219,14 +221,12 @@ impl State {
             }
             ui.add_enabled_ui(live, |ui| {
                 for (action, key, pad) in slots(cfg) {
-                    ui.horizontal(|ui| {
-                        ui.label(t(&format!("game-mod-freeplay-checkpoint-{action}")));
-                        egui::ComboBox::from_id_salt(format!("checkpoint_{action}_key")).selected_text(key.as_str()).show_ui(ui, |ui| {
-                            for option in key_choices() {
-                                changed |= ui.selectable_value(key, option.to_string(), option).changed();
-                            }
-                        });
-                    });
+                    // empty is the patch's default key, shown as that key
+                    if key.is_empty() {
+                        if let Some((_, default, _)) = DEFAULTS.iter().find(|(a, _, _)| *a == action) { *key = (*default).to_owned(); }
+                    }
+                    let label = t(&format!("game-mod-freeplay-checkpoint-{action}"));
+                    changed |= key_picker(ui, &format!("{ID}.{action}"), &label, key, Some("None"));
                     changed |= pad_picker(ui, &format!("checkpoint_{action}_pad"), pad);
                 }
                 ui.horizontal(|ui| {

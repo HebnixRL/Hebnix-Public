@@ -145,6 +145,12 @@ function pluginWidget(widget) {
       return row;
     case "button": return button(widget.label, () => update(true));
     case "checkbox": return toggle(widget.label, widget.value, update);
+    case "keybind":
+      row.append(element("span", "", widget.label),
+        element("strong", "", widget.waiting ? "Press a key or button… (Esc cancels)" : widget.value || "None"),
+        button("Bind", () => update("bind"), widget.busy));
+      if (widget.value && !widget.waiting) row.append(button("Clear", () => update("clear")));
+      return row;
     case "select":
       row.append(element("span", "", widget.label),
         loadoutSelect(widget.label, widget.options.map(choice => [choice, choice]), widget.value, update));
@@ -750,14 +756,20 @@ function replayLibrary() {
 }
 
 // A key picker and a controller button binder for the binding `id` (a mod, or one of its actions).
-function bindingRows(card, id, label, keys, keyboard, padName, busy) {
+// A key and a controller button for one binding, each set by pressing it. `noKey` is the name
+// for no key where the binding may have none.
+function bindingRows(card, id, label, noKey, keyboard, padName, busy) {
   const update = (key, value = null) => send({ type: "game_mod", id, key, value });
-  const line = element("label", "d-flex align-items-center gap-2 mb-2");
-  const select = loadoutSelect(label, keys.map(key => [key, key]), keyboard, key => update("keyboard", key));
-  select.disabled = busy;
-  line.append(element("span", "", label), select);
+  const line = element("div", "d-flex flex-wrap align-items-center gap-2 mb-2");
+  const waitingKey = state.capturing === id && state.capturingKind === "keyboard";
+  const unset = !keyboard || keyboard === noKey;
+  line.append(element("span", "", label),
+    element("strong", "", waitingKey ? state.labels.pressKey : unset ? state.labels.noKey : keyboard),
+    button(state.labels.bindKey, () => update("bind_key"), busy || !!state.capturing));
+  if (noKey && !unset && !waitingKey) line.append(button(state.labels.clearKey, () => update("keyboard", noKey), busy));
+  if (!waitingKey && state.refusedKey === id) line.append(element("span", "small text-body-secondary", state.labels.refused));
   const pad = element("div", "d-flex flex-wrap align-items-center gap-2");
-  const waiting = state.capturing === id;
+  const waiting = state.capturing === id && state.capturingKind === "pad";
   pad.append(element("strong", "", state.labels.pad),
     element("span", "small text-body-secondary", waiting ? state.labels.press : padName || state.labels.none),
     button(state.labels.bind, () => update("bind"), busy || !!state.capturing));
@@ -798,11 +810,11 @@ function gameMods() {
           card.append(element("hr", "my-3"), element("h3", "h6 mb-1", binding.heading));
           if (binding.hint) card.append(element("p", "small text-body-secondary mb-2", binding.hint));
         }
-        bindingRows(card, binding.id, binding.label, mod.keys, binding.keyboard, binding.pad, mod.busy);
+        bindingRows(card, binding.id, binding.label, mod.noKey, binding.keyboard, binding.pad, mod.busy);
         if (binding.rewind) rewindOptions(card, binding.id, binding.rewind, mod.busy);
       }
     } else if (mod.keys) {
-      bindingRows(card, mod.id, mod.keyboardLabel, mod.keys, mod.keyboard, mod.pad, mod.busy);
+      bindingRows(card, mod.id, mod.keyboardLabel, mod.noKey, mod.keyboard, mod.pad, mod.busy);
     }
     if (mod.id === "instant-suite") {
       const options = element("div", "d-flex gap-3 flex-wrap");

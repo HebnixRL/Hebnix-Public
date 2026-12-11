@@ -482,6 +482,11 @@ struct Decoded {
 /// draws an image file scaled into the (x, y, w, h) box. decoded once per
 /// a rect the game draws from its own input (K, S or B, see `chat_test::DRAW_RECORD`) when
 /// it draws the overlay; otherwise the overlay draws it at `live`
+/// true while the frame being drawn goes to the game (Fullscreen compatibility mode)
+pub fn game_frame() -> bool {
+    game_list::recording()
+}
+
 pub fn input_rect(kind: char, key: &str, arg: f32, (x, y, w, h): (f32, f32, f32, f32), color: Rgba, live: Option<(f32, f32, f32, f32)>) {
     if game_list::recording() {
         record(|| GameCmd::Input { kind, key: key.to_owned(), arg, x, y, w, h, color });

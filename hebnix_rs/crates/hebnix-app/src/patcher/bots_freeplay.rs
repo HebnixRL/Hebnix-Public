@@ -2,7 +2,7 @@
 //! a block of the dispatcher (dispatcher.rs) with a key action of its own
 //! (actions.rs).
 use super::celebration::{call_of, context, jump, land, object};
-use super::forfeit_command::{KEYS, pad_picker, pad_setting, set_binding};
+use super::forfeit_command::{KEYS, key_picker, pad_picker, pad_setting, set_binding};
 use super::script_patch::Script;
 use super::upk_package::UpkPackage;
 use super::{actions, backup_guard, dispatcher, game_path};
@@ -237,7 +237,6 @@ impl State {
 
     pub fn render(&mut self, ui: &mut eframe::egui::Ui, cooked: &Path, backups: &Path, key: &mut String, pad: &mut String) -> bool {
         use crate::i18n::t;
-        use eframe::egui;
         self.poll(ui.ctx());
         if key.is_empty() {
             *key = DEFAULT_KEY.into();
@@ -249,14 +248,7 @@ impl State {
             ui.checkbox(&mut want, t("game-mod-bots-freeplay")).on_hover_text(t("game-mod-bots-freeplay-description"));
             ui.separator();
             ui.label(t("game-mod-bots-freeplay-description"));
-            ui.horizontal(|ui| {
-                ui.label(t("game-mod-bots-freeplay-key"));
-                egui::ComboBox::from_id_salt("bots_freeplay_key").selected_text(key.as_str()).show_ui(ui, |ui| {
-                    for option in KEYS {
-                        key_changed |= ui.selectable_value(key, option.to_string(), option).changed();
-                    }
-                });
-            });
+            key_changed |= key_picker(ui, "bots_freeplay_key", &t("game-mod-bots-freeplay-key"), key, None);
             key_changed |= pad_picker(ui, "bots_freeplay_pad", pad);
         });
         if want != on || (key_changed && on) {
