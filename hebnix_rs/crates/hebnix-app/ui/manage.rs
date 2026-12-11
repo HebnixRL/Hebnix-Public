@@ -2840,11 +2840,9 @@ impl HebnixApp {
                 if images.contains_key(id) {
                     continue;
                 }
-                let Some(uri) = value.as_str() else { continue };
-                let Some((_, encoded)) = uri.split_once(",") else { continue };
-                if let Ok(bytes) = base64::Engine::decode(&base64::engine::general_purpose::STANDARD, encoded) {
-                    images.insert(id.clone(), bytes.into());
-                }
+                // a thumbnail URL from the image cache, or an older data URI
+                let Some(bytes) = value.as_str().and_then(crate::image_cache::uri_bytes) else { continue };
+                images.insert(id.clone(), bytes.into());
             }
         }
         let busy = data["busy"].as_bool().unwrap_or(false);
