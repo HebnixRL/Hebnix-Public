@@ -15,6 +15,38 @@ pub fn resolve(dir: &Path, name: impl AsRef<Path>) -> PathBuf {
 #[cfg(target_os = "linux")]
 pub use linux::resolve;
 
+/// A path as the game sees it. Under Proton the game is a Windows program,
+/// so an absolute Linux path is handed over through Wine's Z: drive (which
+/// maps to /); the game cannot open a path that starts with '/'.
+#[cfg(target_os = "linux")]
+pub fn for_game(path: &Path) -> String {
+    let text = path.to_string_lossy();
+    if text.starts_with('/') {
+        format!("Z:{}", text.replace('/', "\\"))
+    } else {
+        text.into_owned()
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+pub fn for_game(path: &Path) -> String {
+    path.to_string_lossy().into_owned()
+}
+
+/// The file behind a path written for the game with [`for_game`].
+#[cfg(target_os = "linux")]
+pub fn from_game(path: &str) -> PathBuf {
+    match path.strip_prefix("Z:").or_else(|| path.strip_prefix("z:")) {
+        Some(rest) if rest.starts_with('\\') => PathBuf::from(rest.replace('\\', "/")),
+        _ => PathBuf::from(path),
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+pub fn from_game(path: &str) -> PathBuf {
+    PathBuf::from(path)
+}
+
 #[cfg(target_os = "linux")]
 mod linux {
     use std::collections::HashMap;

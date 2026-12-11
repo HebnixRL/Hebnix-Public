@@ -86,6 +86,8 @@ fn describe(hosted: &Path, cache_dir: &Path, list: &Path) -> Option<SlotMap> {
         .and_then(|text| serde_json::from_str::<serde_json::Value>(&text).ok())
         .and_then(|list| list["Items"].as_array()?.iter().find(|item| {
             let Some(path) = item["FullPath"].as_str() else { return false; };
+            let path = crate::patcher::game_path::from_game(path);
+            let path = path.as_path();
             match (std::fs::canonicalize(path), std::fs::canonicalize(hosted)) {
                 (Ok(a), Ok(b)) => a.to_string_lossy().eq_ignore_ascii_case(&b.to_string_lossy()),
                 _ => Path::new(path) == hosted,

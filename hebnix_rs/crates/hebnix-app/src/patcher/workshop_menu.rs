@@ -1058,7 +1058,7 @@ fn with_section(ini: &str, maps: &[WorkshopMap], lan: &[LanFields]) -> String {
                 quote(author),
                 quote(&lan.item_path),
                 quote(&lan.flags),
-                quote(&map.path.to_string_lossy()),
+                quote(&super::game_path::for_game(&map.path)),
                 quote(&map.preview_url),
             ));
         }
@@ -1104,7 +1104,7 @@ fn lan_fields(cooked: &Path, maps: &[WorkshopMap]) -> Vec<LanFields> {
             if map.path == next {
                 flags.push('n');
             }
-            LanFields { item_path: format!("{}?{HOST}", lan.display()), flags }
+            LanFields { item_path: format!("{}?{HOST}", super::game_path::for_game(&lan)), flags }
         })
         .collect()
 }
@@ -1122,7 +1122,7 @@ fn list_json(maps: &[WorkshopMap], lan: &[LanFields], downloads: &[Downloadable]
                 "AuthorName": if map.author.is_empty() { "Local" } else { &map.author },
                 "ItemPath": lan.item_path,
                 "Filename": lan.flags,
-                "FullPath": map.path.to_string_lossy(),
+                "FullPath": super::game_path::for_game(&map.path),
                 "PreviewURL": map.preview_url,
             })
         })

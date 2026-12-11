@@ -266,7 +266,7 @@ pub(crate) fn host_lan_path(cooked: &Path, path: &str) -> Result<String, String>
     let maps = all_maps(cooked);
     let map = maps
         .iter()
-        .find(|m| m.path.to_string_lossy() == path)
+        .find(|m| crate::patcher::game_path::for_game(&m.path) == path || m.path.to_string_lossy() == path)
         .ok_or("the game asked to host a map that is not in the Workshop folder")?;
     let dir = map
         .path
@@ -514,7 +514,7 @@ pub(super) fn host_lan(cooked: &Path, dir: &str) -> Result<(), String> {
     let host = workshop_menu::host_path(cooked);
     let text = format!(
         "{}?{}",
-        slot.display(),
+        crate::patcher::game_path::for_game(&slot),
         host.file_name().unwrap_or_default().to_string_lossy()
     );
     let run = crate::patcher::workshop_host::run_file(cooked);
