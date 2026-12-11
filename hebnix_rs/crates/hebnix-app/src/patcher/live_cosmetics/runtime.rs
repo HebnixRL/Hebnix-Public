@@ -848,6 +848,19 @@ fn apply_player_name(p: &UpkPackage, base: usize) -> R<Script> {
     let changed_body = guard(base + 3 + nonempty.mem_size(), changed, ready_body)?;
     guard(base, nonempty, changed_body)
 }
+/// UnrealScript branch targets are 16-bit, so a PlayerTick that is already large
+/// (another game build, or code left by an older patch) can't take every section.
+/// A section whose branches would pass 64K is left out instead of failing the install.
+fn fits(body: &mut Script, section: R<Script>, name: &str) -> R<()> {
+    match section {
+        Ok(section) => { body.append(&section); Ok(()) }
+        Err(error) if error.contains("overflow") => {
+            tracing::warn!("Live cosmetics: PlayerTick {name} left out, it doesn't fit: {error}");
+            Ok(())
+        }
+        Err(error) => Err(error),
+    }
+}
 fn tick_ready(p: &UpkPackage, base: usize, menu: bool, _report: &std::path::Path) -> R<Script> {
     let time = field(p, var(p, 0x01, "Engine.Actor.WorldInfo")?, "Engine.WorldInfo.RealTimeSeconds")?;
     // File IO runs synchronously on the game thread. Keep it independent of
@@ -855,6 +868,7 @@ fn tick_ready(p: &UpkPackage, base: usize, menu: bool, _report: &std::path::Path
     let next = cast(STRING_TO_FLOAT, get(p, "HbxLiveNextRead")?);
     let reset = context(p, saved(p)?, set_self(p, "HbxLiveNextRead", text("0"))?, None)?;
     let mut body = guard(base, native(0xb0, &[time.clone(), native(0xaf, &[next.clone(), float(1.)])]), reset)?;
+    let section = (|| -> R<Script> {
     let condition = native(0xb1, &[time.clone(), next]);
     let mut poll = context(p, saved(p)?, set_self(p, "HbxLiveNextRead", cast(FLOAT_TO_STRING, native(0xae, &[time, float(0.5)])))?, None)?;
     let mut refresh = raw(&[0x0e]); refresh.object(obj(p, "UISavedValues_TA.Get.ReturnValue")?).append(&get(p, "HbxLive.refresh")?);
@@ -928,13 +942,17 @@ fn tick_ready(p: &UpkPackage, base: usize, menu: bool, _report: &std::path::Path
     maintain.object(obj(p, "UISavedValues_TA.Get.ReturnValue")?).append(&get(p, "HbxRegistry.maintain")?);
     poll.append(&maintain);
     // No periodic runtime report writes: all gameplay file IO is read-only.
-    body.append(&guard(base + body.mem_size(), condition, poll)?);
+    guard(base + body.mem_size(), condition, poll)
+    })();
+    fits(&mut body, section, "settings poll")?;
     // A shared file poll must not prevent other local controllers from updating
     // their own car. Each controller gets an independent cosmetic refresh clock.
     let render_key = native(0xf8, &[text("HbxRenderNext."), cast(0x56, raw(&[0x17]))]);
     let render_time = field(p, var(p, 0x01, "Engine.Actor.WorldInfo")?, "Engine.WorldInfo.RealTimeSeconds")?;
     let render_next = cast(STRING_TO_FLOAT, get_dynamic(p, render_key.clone())?);
-    body.append(&guard(base + body.mem_size(), native(0xb0, &[render_time.clone(), native(0xaf, &[render_next.clone(), float(1.)])]), set_dynamic(p, render_key.clone(), text("0"))?)?);
+    let section = guard(base + body.mem_size(), native(0xb0, &[render_time.clone(), native(0xaf, &[render_next.clone(), float(1.)])]), set_dynamic(p, render_key.clone(), text("0"))?);
+    fits(&mut body, section, "render clock")?;
+    let section = (|| -> R<Script> {
     let render_condition = native(0xb1, &[render_time.clone(), render_next]);
     let mut render = set_dynamic(p, render_key, cast(FLOAT_TO_STRING, native(0xae, &[render_time.clone(), float(0.1)])))?;
     render.append(&set(p, "HbxRainbowTime", cast(FLOAT_TO_STRING, render_time))?);
@@ -1003,13 +1021,17 @@ fn tick_ready(p: &UpkPackage, base: usize, menu: bool, _report: &std::path::Path
     // fallback value that may have been captured after another paint pass.
     let item_base = base + body.mem_size() + 3 + render_condition.mem_size() + render.mem_size();
     render.append(&items::refresh_vanity(p, item_base)?);
-    body.append(&guard(base + body.mem_size(), render_condition, render)?);
+    guard(base + body.mem_size(), render_condition, render)
+    })();
+    fits(&mut body, section, "render pass")?;
     // Fast, bounded colour-only path. No stock paint, material creation, or
     // file IO is reachable from this branch.
     let clock = native(0xf8, &[text("HbxAnimationNext."), cast(0x56, raw(&[0x17]))]);
     let time = field(p, var(p, 0x01, "Engine.Actor.WorldInfo")?, "Engine.WorldInfo.RealTimeSeconds")?;
     let next = cast(STRING_TO_FLOAT, get_dynamic(p, clock.clone())?);
-    body.append(&guard(base + body.mem_size(), native(0xb0, &[time.clone(), native(0xaf, &[next.clone(), float(1.)])]), set_dynamic(p, clock.clone(), text("0"))?)?);
+    let section = guard(base + body.mem_size(), native(0xb0, &[time.clone(), native(0xaf, &[next.clone(), float(1.)])]), set_dynamic(p, clock.clone(), text("0"))?);
+    fits(&mut body, section, "animation clock")?;
+    let section = (|| -> R<Script> {
     let due = native(0xb1, &[time.clone(), next]);
     let ready = items::choose(flag(p, "materials.animated")?, due.clone(), items::choose(flag(p, "wheels.enabled")?, items::choose(flag(p, "wheels.rainbow")?, due, raw(&[0x28]))?, raw(&[0x28]))?)?;
     let mesh = dynamic(p, "CarMeshComponentBase_TA", local_mesh(p, menu)?)?;
@@ -1023,7 +1045,9 @@ fn tick_ready(p: &UpkPackage, base: usize, menu: bool, _report: &std::path::Path
         call(p, "CarMeshComponentBase_TA.GetPhysicsAsset", &[])?, Some("CarMeshComponentBase_TA.GetPhysicsAsset.ReturnValue"))?);
     fast.append(&discard);
     fast.append(&set(p, "HbxAnimationPass", text("0"))?);
-    body.append(&guard(base + body.mem_size(), ready, fast)?);
+    guard(base + body.mem_size(), ready, fast)
+    })();
+    fits(&mut body, section, "animation pass")?;
     Ok(body)
 }
 // Keep wheel iteration in its own dispatch branch. Both controller tick
@@ -1114,8 +1138,19 @@ pub fn generate_with_paths(p: &UpkPackage, settings: &std::path::Path, report: &
     });
     let control = report.parent().ok_or("Missing live-control directory")?.join("quit.request");
     let mut out = vec![(TARGETS[0].to_string(), getter(p, settings, &control)?)];
-    out.push((TARGETS[1].into(), append_original(p, TARGETS[1], |base| tick(p, base, false, report))?));
-    out.push((TARGETS[2].into(), append_original(p, TARGETS[2], |base| tick(p, base, true, report))?));
+    // A PlayerTick too large for even the smallest hook keeps its stock code, so the
+    // rest of Live Cosmetics still installs instead of failing on 16-bit branches.
+    for (path, menu) in [(TARGETS[1], false), (TARGETS[2], true)] {
+        let hooked = match append_original(p, path, |base| tick(p, base, menu, report)) {
+            Err(error) if error.contains("overflow") => {
+                tracing::warn!("Live cosmetics: {path} left stock, the hook doesn't fit: {error}");
+                let stock = &p.exports[obj(p, path)? as usize - 1];
+                p.image[stock.serial_offset..stock.serial_offset + stock.serial_size].to_vec()
+            }
+            result => result?,
+        };
+        out.push((path.into(), hooked));
+    }
     out.push(("CarPreviewActor_TA.Tick".into(), append_original(p, "CarPreviewActor_TA.Tick", |base| decals::preview_tick(p, base))?));
     out.push((TARGETS[3].into(), append_original(p, TARGETS[3], |base| wheel(p, base))?));
     out.push((TARGETS[4].into(), append_original(p, TARGETS[4], |base| materials(p, base))?));

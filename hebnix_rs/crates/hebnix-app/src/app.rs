@@ -6609,6 +6609,7 @@ impl HebnixApp {
                                             t("system-p2p"),
                                             t("system-suppress-left"),
                                             t("system-console-timestamps"),
+                                            t("system-fullscreen-override"),
                                             t("system-allow-draw-focus"),
                                             t("system-limit-hotkey"),
                                             t("system-statsapi-rate"),
@@ -6707,6 +6708,20 @@ impl HebnixApp {
                                             self.save_config();
                                         }
                                     });
+                                    ui.horizontal(|ui| {
+                                        crate::i18n::layout::settings_label(ui, label_w, t("system-fullscreen-override"));
+                                        if ui
+                                            .checkbox(&mut self.config.settings.fullscreen_override, "")
+                                            .changed()
+                                        {
+                                            self.save_config();
+                                        }
+                                    });
+                                    ui.label(
+                                        egui::RichText::new(t("system-fullscreen-override-note"))
+                                            .size(11.0)
+                                            .color(egui::Color32::GRAY),
+                                    );
                                     ui.horizontal(|ui| {
                                         crate::i18n::layout::settings_label(ui, label_w, t("system-allow-draw-focus"));
                                         if ui
@@ -8456,9 +8471,11 @@ impl HebnixApp {
     }
 
     /// Whether the game draws the plugin overlay instead of the overlay window: exclusive
-    /// fullscreen (detected automatically), or always when that's prioritized.
+    /// by default, off once the game is detected as Borderless or with Fullscreen Override,
+    /// or always when that's prioritized.
     fn game_drawn(&self) -> bool {
-        self.config.settings.game_drawn_always || self.window_mode == Some(WindowMode::Fullscreen)
+        self.config.settings.game_drawn_always
+            || !self.config.settings.fullscreen_override && self.window_mode != Some(WindowMode::Borderless)
     }
 
     fn render_game_overlay(&mut self) {
@@ -8476,7 +8493,7 @@ impl HebnixApp {
             return;
         }
 
-        // the window can't show over exclusive fullscreen, so there the frame is only
+        // outside Borderless the game draws the overlay, so the frame is only
         // recorded for the game and HTML pages aren't run
         let game_drawn = self.game_drawn();
         let layers = self.plugin_mgr.overlay_layers(&self.config.overlay_order);

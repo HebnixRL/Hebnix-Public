@@ -113,6 +113,9 @@ pub struct SettingsCfg {
     pub rl_path_confirmed: bool,
     pub statsapi_path: String,
     pub suppress_left_alerts: bool,
+    /// Settings > System: use the normal overlay window in every window mode, instead of
+    /// the game drawing plugin overlays whenever it isn't Borderless
+    pub fullscreen_override: bool,
     /// the game draws plugin overlays in every window mode and the overlay window stays off
     pub game_drawn_always: bool,
     pub suppress_statsapi_rate_warning: bool,
@@ -191,6 +194,7 @@ impl Default for SettingsCfg {
             rl_path_confirmed: false,
             statsapi_path: default_statsapi_path(),
             suppress_left_alerts: false,
+            fullscreen_override: false,
             game_drawn_always: false,
             suppress_statsapi_rate_warning: false,
             allow_draw_on_hebnix_focus: true,
