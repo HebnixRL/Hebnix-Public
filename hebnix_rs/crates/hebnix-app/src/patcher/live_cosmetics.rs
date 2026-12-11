@@ -1,6 +1,5 @@
 //! File-backed cosmetic values. Package changes are owned, reversible transactions.
 mod runtime;
-pub(crate) use runtime::REVISION;
 mod lifecycle;
 mod game_mods;
 mod movies;
