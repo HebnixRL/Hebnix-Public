@@ -220,24 +220,49 @@ pub fn install(base_dir: &Path) -> Result<(), String> {
     Ok(())
 }
 
-/// sha1 of the der, same as the cert thumbprint
-fn der_sha1(base_dir: &Path) -> Option<String> {
-    let out = certutil(&["-hashfile", &der_path(base_dir).to_string_lossy(), "SHA1"]).ok()?;
-    out.lines()
-        .map(str::trim)
-        .find(|l| l.len() == 40 && l.chars().all(|c| c.is_ascii_hexdigit()))
-        .map(|l| l.to_ascii_lowercase())
+/// is the CA on disk the one thats trusted. matches the whole cert not the CN,
+/// so an old cert reads false.
+///
+/// the proxy monitor polls this several times a second, so it asks the cert
+/// store directly. launching certutil here made the game stutter.
+pub fn is_current_installed(base_dir: &Path) -> bool {
+    std::fs::read(der_path(base_dir)).is_ok_and(|der| in_user_root_store(&der))
 }
 
-/// is the CA on disk the one thats trusted. goes by thumbprint not CN, so an
-/// old cert reads false.
-pub fn is_current_installed(base_dir: &Path) -> bool {
-    let Some(want) = der_sha1(base_dir) else {
-        return false;
+fn in_user_root_store(der: &[u8]) -> bool {
+    use windows::Win32::Security::Cryptography::{
+        CERT_FIND_EXISTING, CertCloseStore, CertCreateCertificateContext,
+        CertFindCertificateInStore, CertFreeCertificateContext, CertOpenSystemStoreW,
+        X509_ASN_ENCODING,
     };
-    match certutil(&["-user", "-store", "root"]) {
-        Ok(out) => out.to_ascii_lowercase().contains(&want),
-        Err(_) => false,
+
+    // an empty slice isnt a cert, and the api wants a non-empty one
+    if der.is_empty() {
+        return false;
+    }
+    unsafe {
+        let want = CertCreateCertificateContext(X509_ASN_ENCODING, der);
+        if want.is_null() {
+            return false;
+        }
+        let mut found = false;
+        if let Ok(store) = CertOpenSystemStoreW(None, windows::core::w!("ROOT")) {
+            let hit = CertFindCertificateInStore(
+                store,
+                X509_ASN_ENCODING,
+                0,
+                CERT_FIND_EXISTING,
+                Some(want.cast_const().cast()),
+                None,
+            );
+            if !hit.is_null() {
+                found = true;
+                let _ = CertFreeCertificateContext(Some(hit));
+            }
+            let _ = CertCloseStore(Some(store), 0);
+        }
+        let _ = CertFreeCertificateContext(Some(want));
+        found
     }
 }
 

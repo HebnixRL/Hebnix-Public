@@ -426,7 +426,11 @@ impl SpooferManager {
     pub fn remove_spawned_item(&self, id: &str) -> Result<(), String> { self.item_cleanup.begin_remove(id) }
     pub fn remove_spawned_account(&self, scope: &str, id: Option<&str>) -> Result<(), String> {
         if hebnix_sdk::process::detector::rocket_league_running_checked()? {
-            return Err("Close Rocket League before removing spawned items".into());
+            let native = self.item_cleanup.native_inventory_status();
+            if !native.ready { return Err(native.message); }
+            if native.scope != scope {
+                return Err("Select the account currently connected to Rocket League before removing items live".into());
+            }
         }
         self.item_cleanup.begin_remove_account(scope, id)
     }
@@ -614,6 +618,9 @@ impl SpooferManager {
             .name("proxy-lifecycle".into())
             .spawn(move || {
                 let mut last_error = None;
+                // opening the cert store 4 times a second is wasted work while
+                // the game runs; a removed certificate is still caught within 2s
+                let mut cert_checked: Option<std::time::Instant> = None;
                 loop {
                     let Some(manager) = manager.upgrade() else {
                         break;
@@ -622,7 +629,13 @@ impl SpooferManager {
                         hebnix_sdk::process::is_rocket_league_running(),
                         Ordering::Release,
                     );
-                    if manager.requested_http.load(Ordering::Acquire)
+                    let check_cert = cert_checked
+                        .is_none_or(|at| at.elapsed() >= std::time::Duration::from_secs(2));
+                    if check_cert && manager.requested_http.load(Ordering::Acquire) {
+                        cert_checked = Some(std::time::Instant::now());
+                    }
+                    if check_cert
+                        && manager.requested_http.load(Ordering::Acquire)
                         && !manager.certificate_blocked.load(Ordering::Acquire)
                         && !ca::is_current_installed(&manager.base_dir)
                     {

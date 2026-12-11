@@ -402,6 +402,26 @@ fn crypt(data: &[u8], key: &[u8; 32], encrypt: bool) -> Result<Vec<u8>, String> 
     }
     Ok(output)
 }
+/// Whether `key` turns the header's first block into the start of a name entry: a length
+/// `validate_names` accepts, then no control bytes. A cheap test before the full decryption;
+/// a wrong key passes it about once in billions of tries.
+fn first_name_plausible(encrypted: &[u8], key: &[u8; 32], header: &Header) -> bool {
+    let Some(block) = encrypted.get(..16) else {
+        // too short to test; leave it to the full check
+        return true;
+    };
+    let Ok(plain) = crypt_header(block, key, false, header) else {
+        return true;
+    };
+    let len = i32::from_le_bytes([plain[0], plain[1], plain[2], plain[3]]);
+    if len <= 0 || len > 512 {
+        return false;
+    }
+    // the name's characters before its terminating zero
+    let chars = (len as usize - 1).min(12);
+    plain[4..4 + chars].iter().all(|&byte| byte >= 0x20)
+}
+
 fn validate_names(data: &[u8], count: usize) -> bool {
     let mut r = Cursor::new(data);
     for _ in 0..count.min(5) {
@@ -566,6 +586,11 @@ impl UpkPackage {
         if selected.is_none() {
             for (id, key) in crate::upk_keys::embedded()? {
                 if only.is_some_and(|only| only != id) {
+                    continue;
+                }
+                // Most keys are wrong: rule them out on the first block before decrypting
+                // the whole header with them.
+                if !first_name_plausible(encrypted, &key, &header) {
                     continue;
                 }
                 let Ok(dec) = crypt_header(encrypted, &key, false, &header) else {
@@ -1290,6 +1315,18 @@ impl UpkPackage {
         } else {
             4
         }
+    }
+
+    /// FObjectExport flags follow the serial offset (64-bit in current RL).
+    /// These are distinct from the UObject flags earlier in the same record.
+    pub(crate) fn export_flags(&self, index: usize) -> Result<u32, String> {
+        let export = self.exports.get(index).ok_or("Invalid export index")?;
+        self.read_int(export.entry_offset + 36 + self.bulk_offset_width()).map(|flags| flags as u32)
+    }
+
+    pub(crate) fn set_export_flags(&mut self, index: usize, flags: u32) -> Result<(), String> {
+        let export = self.exports.get(index).ok_or("Invalid export index")?;
+        self.patch_i32(export.entry_offset + 36 + self.bulk_offset_width(), flags as i32)
     }
 
     /// Read a bounded nested tagged struct. Offsets are absolute in `image`.

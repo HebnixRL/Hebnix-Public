@@ -1563,11 +1563,27 @@ pub(crate) fn present_in(cooked: &Path) -> bool {
 pub(crate) fn installed(cooked: &Path) -> bool {
     type Key = (std::path::PathBuf, u64, std::time::SystemTime);
     static CACHE: std::sync::Mutex<Option<(Key, Option<bool>)>> = std::sync::Mutex::new(None);
+    // called every frame; stat the package at most once a second
+    static RECENT: std::sync::Mutex<Option<(std::path::PathBuf, std::time::Instant, bool)>> = std::sync::Mutex::new(None);
+    if let Some((path, at, answer)) = RECENT.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
+        if path == cooked && at.elapsed() < std::time::Duration::from_secs(1) {
+            return *answer;
+        }
+    }
+    let answer = installed_now(cooked, &CACHE);
+    *RECENT.lock().unwrap_or_else(|e| e.into_inner()) = Some((cooked.to_owned(), std::time::Instant::now(), answer));
+    answer
+}
+
+fn installed_now(
+    cooked: &Path,
+    cache_slot: &'static std::sync::Mutex<Option<((std::path::PathBuf, u64, std::time::SystemTime), Option<bool>)>>,
+) -> bool {
     let live = super::game_path::resolve(cooked, "TAGame.upk");
     let Some(key) = std::fs::metadata(&live).ok().and_then(|m| Some((live, m.len(), m.modified().ok()?))) else {
         return false;
     };
-    let mut cache = CACHE.lock().unwrap_or_else(|e| e.into_inner());
+    let mut cache = cache_slot.lock().unwrap_or_else(|e| e.into_inner());
     match cache.as_ref() {
         Some((cached, answer)) if *cached == key => return answer.unwrap_or(false),
         _ => *cache = Some((key.clone(), None)),
@@ -1575,7 +1591,7 @@ pub(crate) fn installed(cooked: &Path) -> bool {
     let cooked = cooked.to_owned();
     std::thread::spawn(move || {
         let answer = present_in(&cooked);
-        let mut cache = CACHE.lock().unwrap_or_else(|e| e.into_inner());
+        let mut cache = cache_slot.lock().unwrap_or_else(|e| e.into_inner());
         if let Some((cached, slot)) = cache.as_mut()
             && *cached == key
         {
@@ -1631,6 +1647,15 @@ pub(crate) fn send_button_notice(socket: &WsStatsClient, title: &str, body: &str
 /// The button the game reported for the last notice with buttons, as
 /// `{id, button (1-based), label}`, once. The file is the game's only way back.
 pub(crate) fn poll_click() -> Option<serde_json::Value> {
+    // called every frame; a click is still picked up within 250ms
+    static LAST: std::sync::Mutex<Option<std::time::Instant>> = std::sync::Mutex::new(None);
+    {
+        let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
+        if last.is_some_and(|at| at.elapsed() < std::time::Duration::from_millis(250)) {
+            return None;
+        }
+        *last = Some(std::time::Instant::now());
+    }
     // the game resolves CLICK_PATH from Documents\My Games\Rocket League\Binaries\Win64
     // shortcut: Windows Documents only, use the configured Wine My Games folder on Linux
     let file = hebnix_sdk::utils::paths::documents_dir()?.join("My Games/Rocket League/TAGame").join(CLICK_FILE);

@@ -16,6 +16,11 @@ pub(super) struct PluginSettingsState {
     inputs: HashSet<String>,
 }
 
+fn preview_ids_missing(data: &Value, requested: &[Value]) -> bool {
+    data["preview_ids"].as_array().is_none_or(|accepted|
+        accepted.len() != requested.len() || requested.iter().any(|id| !accepted.contains(id)))
+}
+
 pub(super) const STUDIO_APPEARANCE: &[(super::ItemsMode, &str)] = &[
     (super::ItemsMode::GameColours, "nav-game-colours"),
     (super::ItemsMode::BallAppearance, "nav-ball-shape"),
@@ -221,6 +226,9 @@ impl HebnixApp {
         data["liveDisabled"] = json!(!self.config.settings.live_cosmetics_enabled
             && (self.tab == Tab::GameMods || self.on_live_colours_page() || self.items_mode == super::ItemsMode::WheelAlignment || self.items_mode == super::ItemsMode::GoalExplosionScale));
         data["globalOwnedOnly"] = json!(self.config.settings.owned_items_only);
+        data["preview_ids"] = if data["page"] == "browse" {
+            json!(self.plugin_web_preview_ids)
+        } else { json!(self.swapper_preview_ids) };
         if self.egui_shell() {
             return ui.add_enabled_ui(!data["liveDisabled"].as_bool().unwrap_or(false), |ui| self.show_manage_egui(ui, &data)).inner;
         }
@@ -276,6 +284,7 @@ impl HebnixApp {
             self.patcher_boost.web_snapshot(ctx, &mut self.config, &self.tx, &self.swapper_preview_ids)
         };
         self.studio_custom_navigation(&mut model);
+        model["preview_ids"] = json!(self.swapper_preview_ids);
         model
     }
 
@@ -1548,6 +1557,9 @@ impl HebnixApp {
                 }};
                 let result = result.and_then(|_| {
                     if matches!(key.as_str(), "remove" | "remove-all") {
+                        // This page shows removal progress itself. Without this the
+                        // global prompt flashes until the game acknowledges.
+                        self.item_clear_prompt_dismissed = true;
                         self.spoofer_mgr.finish_item_clear().map(|_| ())
                     } else { Ok(()) }
                 });
@@ -1699,6 +1711,17 @@ impl HebnixApp {
                     && self.hebnix_settings_tab == HebnixSettingsTab::System =>
             {
                 match key.as_str() {
+                    "clear_thumbnail_cache" => {
+                        let (ctx, tx) = (ctx.clone(), self.tx.clone());
+                        std::thread::spawn(move || {
+                            let message = match crate::image_cache::clear() {
+                                Ok(()) => { ctx.forget_all_images(); "Thumbnail cache cleared. Images will be cached again as needed.".to_owned() }
+                                Err(error) => format!("Could not clear thumbnail cache: {error}"),
+                            };
+                            let _ = tx.send(crate::messages::AppMsg::Log(message));
+                            ctx.request_repaint();
+                        });
+                    }
                     "uninstall" => self.maintenance.tab = true,
                 "repair" if !self.epic_repair.running => {
                         self.epic_repair.begin(ctx);
@@ -2674,7 +2697,7 @@ impl HebnixApp {
     }
 }
 
-/// Selection, search and confirmation state of the arena editor while its page is open.
+/// Selection, search and dialog state of the arena pages while one is open.
 #[derive(Clone, Default)]
 struct ArenaView {
     full: bool,
@@ -2684,13 +2707,100 @@ struct ArenaView {
     host_search: String,
     bulk_confirm: bool,
     requested: String,
+    /// The import dialog's text, sent to the page as it changes
+    import_code: String,
 }
 
 type ArenaImages = std::collections::HashMap<String, std::sync::Arc<[u8]>>;
 
+/// A searchable grid of arena tiles with previews. Returns the id of a clicked tile.
+#[allow(clippy::too_many_arguments)]
+fn arena_tiles(
+    ui: &mut egui::Ui,
+    salt: &str,
+    rows: &[&Value],
+    selected: &str,
+    images: &ArenaImages,
+    previews: &Value,
+    visible: &mut Vec<String>,
+    height: f32,
+) -> Option<String> {
+    let muted = ui.visuals().weak_text_color();
+    let width = ui.available_width() - 10.0;
+    let columns = (((width + 8.0) / 128.0).floor() as usize).clamp(2, 6);
+    let tile_w = ((width - 8.0 * (columns as f32 - 1.0)) / columns as f32).floor();
+    let mut clicked = None;
+    egui::ScrollArea::vertical()
+        .id_salt(("arena_grid", salt))
+        .max_height(height)
+        .min_scrolled_height(height)
+        .auto_shrink([false, false])
+        .show(ui, |ui| {
+            ui.spacing_mut().item_spacing = egui::vec2(8.0, 8.0);
+            egui::Grid::new(("arena_tiles", salt)).spacing([8.0, 8.0]).show(ui, |ui| {
+                for (index, row) in rows.iter().enumerate() {
+                    let id = row["id"].as_str().unwrap_or_default();
+                    let name = row["name"].as_str().unwrap_or_default();
+                    let summary = row["summary"].as_str().unwrap_or_default();
+                    let (rect, response) = ui.allocate_exact_size(egui::vec2(tile_w, 116.0), egui::Sense::click());
+                    let on = selected == id;
+                    let hover = ui.ctx().animate_bool_with_time(response.id.with("h"), response.hovered(), 0.1);
+                    let base = ui.visuals().widgets.inactive.weak_bg_fill;
+                    let fill = base.lerp_to_gamma(ui.visuals().widgets.hovered.weak_bg_fill, hover);
+                    let accent = ui.visuals().selection.stroke.color;
+                    let line = ui.visuals().widgets.noninteractive.bg_stroke.color;
+                    let changed = row["changed"].as_bool().unwrap_or(false);
+                    let stroke = if on || changed { accent } else { line.lerp_to_gamma(accent, hover * 0.6) };
+                    ui.painter().rect(rect, 6.0, fill, egui::Stroke::new(if on { 2.0 } else { 1.0 }, stroke), egui::StrokeKind::Inside);
+                    let caption_h = 30.0;
+                    let art = egui::Rect::from_min_max(rect.min + egui::vec2(4.0, 4.0), egui::pos2(rect.right() - 4.0, rect.bottom() - caption_h - 6.0));
+                    if ui.is_rect_visible(rect) {
+                        visible.push(id.to_owned());
+                    }
+                    if let Some(bytes) = images.get(id) {
+                        let source = egui::ImageSource::Bytes { uri: format!("bytes://arena/{id}").into(), bytes: egui::load::Bytes::Shared(bytes.clone()) };
+                        egui::Image::new(source).fit_to_exact_size(art.size()).corner_radius(3.0).paint_at(ui, art);
+                    } else if previews.get(id).is_some_and(Value::is_null) {
+                        ui.painter().rect_stroke(egui::Rect::from_center_size(art.center(), egui::vec2(28.0, 22.0)), 3.0, egui::Stroke::new(1.5, muted), egui::StrokeKind::Inside);
+                    } else {
+                        ui.painter().text(art.center(), egui::Align2::CENTER_CENTER, "Loading preview…", egui::FontId::proportional(12.0), muted);
+                    }
+                    if changed {
+                        let dot = egui::pos2(art.right() - 8.0, art.top() + 8.0);
+                        ui.painter().circle_filled(dot, 5.0, accent);
+                    }
+                    let cap = egui::Rect::from_min_max(egui::pos2(rect.left() + 4.0, rect.bottom() - caption_h - 4.0), rect.max - egui::vec2(4.0, 4.0));
+                    ui.painter().rect_filled(cap, 3.0, ui.visuals().extreme_bg_color.gamma_multiply(0.8));
+                    let galley = ui.painter().layout(name.to_owned(), egui::FontId::proportional(12.0), ui.visuals().text_color(), cap.width() - 8.0);
+                    let pos = egui::pos2(cap.center().x - galley.size().x / 2.0, cap.center().y - galley.size().y / 2.0);
+                    ui.painter().with_clip_rect(cap).galley(pos, galley, ui.visuals().text_color());
+                    let hint = if summary.is_empty() { name.to_owned() } else { format!("{name}\n{summary}") };
+                    if response.on_hover_text(hint).clicked() {
+                        clicked = Some(id.to_owned());
+                    }
+                    if (index + 1) % columns == 0 {
+                        ui.end_row();
+                    }
+                }
+            });
+        });
+    clicked
+}
+
+/// A rounded label, one per layer of an arena change.
+fn arena_chip(ui: &mut egui::Ui, text: &str, warn: bool) {
+    let visuals = ui.visuals();
+    let color = if warn { visuals.warn_fg_color } else { visuals.text_color() };
+    let stroke = egui::Stroke::new(1.0, if warn { visuals.warn_fg_color } else { visuals.widgets.noninteractive.bg_stroke.color });
+    egui::Frame::NONE.stroke(stroke).corner_radius(10.0).inner_margin(egui::Margin::symmetric(8, 2)).show(ui, |ui| {
+        ui.label(egui::RichText::new(text).size(12.0).color(color));
+    });
+}
+
 impl HebnixApp {
-    /// The arena editor / map swapper as the web page lays it out: two searchable tile grids,
-    /// action buttons, a bulk confirmation and the active changes list.
+    /// The arena pages as the web page lays them out. The Map Swapper picks a map and the arena
+    /// it replaces from two tile grids; Arena Backgrounds opens a group editor for a clicked
+    /// arena. Both list the active changes, with share codes and an import dialog.
     pub(super) fn show_arena_egui(&mut self, ui: &mut egui::Ui, full: bool) {
         use crate::ui::workshop::background_changer::ArenaAction;
         let ctx = ui.ctx().clone();
@@ -2704,7 +2814,9 @@ impl HebnixApp {
         let mut images: ArenaImages = ctx.data(|d| d.get_temp(images_id)).unwrap_or_default();
         if let Some(previews) = data["previews"].as_object() {
             for (id, value) in previews {
-                if images.contains_key(id) { continue; }
+                if images.contains_key(id) {
+                    continue;
+                }
                 let Some(uri) = value.as_str() else { continue };
                 let Some((_, encoded)) = uri.split_once(",") else { continue };
                 if let Ok(bytes) = base64::Engine::decode(&base64::engine::general_purpose::STANDARD, encoded) {
@@ -2714,182 +2826,339 @@ impl HebnixApp {
         }
         let busy = data["busy"].as_bool().unwrap_or(false);
         let running = data["running"].as_bool().unwrap_or(false);
-        let no_background = "__HBNX_NO_BACKGROUND__";
+        let locked = busy || running;
         let muted = ui.visuals().weak_text_color();
+        let accent = ui.visuals().selection.stroke.color;
         let mut actions: Vec<Value> = Vec::new();
         let mut visible: Vec<String> = Vec::new();
+        let grid_height = (ui.ctx().content_rect().height() * 0.5).clamp(240.0, 512.0);
 
         egui::ScrollArea::vertical().id_salt("arena_page").auto_shrink([false, false]).show(ui, |ui| {
             ui.label(egui::RichText::new(if full {
                 "Choose the map you want to play, then choose the arena it will replace entirely."
             } else {
-                "Choose the arena you want to play, then choose the fog, sky, and background to borrow."
+                "Click an arena to choose where its sky, fog, trees and other scenery come from. Mix groups from different maps."
             }).color(muted));
+            let analysis = &data["analysis"];
+            if let Some(error) = analysis["error"].as_str() {
+                ui.colored_label(ui.visuals().warn_fg_color, format!("Could not read the maps: {error}"));
+            } else if analysis["running"].as_bool().unwrap_or(false) {
+                ui.horizontal(|ui| {
+                    ui.spinner();
+                    let (done, total) = (analysis["done"].as_u64().unwrap_or(0), analysis["total"].as_u64().unwrap_or(0));
+                    ui.label(egui::RichText::new(if total > 0 { format!("Reading maps ({done}/{total})…") } else { "Reading maps…".into() }).color(muted));
+                });
+            }
             ui.add_space(10.0);
-            let gap = 16.0;
-            let column = ((ui.available_width() - gap) / 2.0).floor();
-            let grid_height = (ui.ctx().content_rect().height() * 0.53).clamp(240.0, 512.0);
-            ui.horizontal_top(|ui| {
-                ui.spacing_mut().item_spacing.x = gap;
-                for side in ["donor", "host"] {
-                    let (title, placeholder) = if side == "donor" {
-                        if full { ("Map you want", "Search maps") } else { ("Background you want", "Search backgrounds") }
-                    } else {
-                        ("Map to apply it to", "Search maps")
-                    };
-                    ui.allocate_ui_with_layout(egui::vec2(column, 0.0), egui::Layout::top_down(egui::Align::Min), |ui| {
-                        web_card(ui, |ui| {
-                            ui.set_width(column - 34.0);
-                            web_heading(ui, title);
-                            ui.add_space(4.0);
-                            let search = if side == "donor" { &mut view.donor_search } else { &mut view.host_search };
-                            ui.add(egui::TextEdit::singleline(search).hint_text(placeholder).desired_width(f32::INFINITY).margin(egui::vec2(8.0, 5.0)));
-                            ui.add_space(6.0);
-                            let term = search.trim().to_lowercase();
-                            let rows: Vec<&Value> = data[format!("{side}s")].as_array().into_iter().flatten()
-                                .filter(|row| row["name"].as_str().unwrap_or_default().to_lowercase().contains(&term))
-                                .collect();
-                            let selected = if side == "donor" { &mut view.donor } else { &mut view.host };
-                            let width = ui.available_width() - 10.0;
-                            let columns = (((width + 8.0) / 128.0).floor() as usize).clamp(2, 5);
-                            let tile_w = ((width - 8.0 * (columns as f32 - 1.0)) / columns as f32).floor();
-                            egui::ScrollArea::vertical().id_salt(("arena_grid", side)).max_height(grid_height).min_scrolled_height(grid_height).auto_shrink([false, false]).show(ui, |ui| {
-                                ui.spacing_mut().item_spacing = egui::vec2(8.0, 8.0);
-                                egui::Grid::new(("arena_tiles", side)).spacing([8.0, 8.0]).show(ui, |ui| {
-                                    for (index, row) in rows.iter().enumerate() {
-                                        let id = row["id"].as_str().unwrap_or_default();
-                                        let name = row["name"].as_str().unwrap_or_default();
-                                        let (rect, response) = ui.allocate_exact_size(egui::vec2(tile_w, 116.0), egui::Sense::click());
-                                        let on = *selected == id;
-                                        let hover = ui.ctx().animate_bool_with_time(response.id.with("h"), response.hovered(), 0.1);
-                                        let base = ui.visuals().widgets.inactive.weak_bg_fill;
-                                        let fill = base.lerp_to_gamma(ui.visuals().widgets.hovered.weak_bg_fill, hover);
-                                        let accent = ui.visuals().selection.stroke.color;
-                                        let line = ui.visuals().widgets.noninteractive.bg_stroke.color;
-                                        ui.painter().rect(rect, 6.0, fill, egui::Stroke::new(1.0, if on { accent } else { line.lerp_to_gamma(accent, hover * 0.6) }), egui::StrokeKind::Inside);
-                                        let caption_h = 30.0;
-                                        let art = egui::Rect::from_min_max(rect.min + egui::vec2(4.0, 4.0), egui::pos2(rect.right() - 4.0, rect.bottom() - caption_h - 6.0));
-                                        if ui.is_rect_visible(rect) && id != no_background { visible.push(id.to_owned()); }
-                                        if id == no_background {
-                                            let c = art.center();
-                                            ui.painter().circle_stroke(c, 14.0, egui::Stroke::new(1.5, muted));
-                                            ui.painter().line_segment([c + egui::vec2(-9.0, -9.0), c + egui::vec2(9.0, 9.0)], egui::Stroke::new(1.5, muted));
-                                        } else if let Some(bytes) = images.get(id) {
-                                            let source = egui::ImageSource::Bytes { uri: format!("bytes://arena/{id}").into(), bytes: egui::load::Bytes::Shared(bytes.clone()) };
-                                            egui::Image::new(source).fit_to_exact_size(art.size()).corner_radius(3.0).paint_at(ui, art);
-                                        } else if data["previews"].get(id).is_some_and(Value::is_null) {
-                                            ui.painter().rect_stroke(egui::Rect::from_center_size(art.center(), egui::vec2(28.0, 22.0)), 3.0, egui::Stroke::new(1.5, muted), egui::StrokeKind::Inside);
-                                        } else {
-                                            ui.painter().text(art.center(), egui::Align2::CENTER_CENTER, "Loading preview…", egui::FontId::proportional(12.0), muted);
-                                        }
-                                        let cap = egui::Rect::from_min_max(egui::pos2(rect.left() + 4.0, rect.bottom() - caption_h - 4.0), rect.max - egui::vec2(4.0, 4.0));
-                                        ui.painter().rect_filled(cap, 3.0, ui.visuals().extreme_bg_color.gamma_multiply(0.8));
-                                        let galley = ui.painter().layout(name.to_owned(), egui::FontId::proportional(12.0), ui.visuals().text_color(), cap.width() - 8.0);
-                                        let pos = egui::pos2(cap.center().x - galley.size().x / 2.0, cap.center().y - galley.size().y / 2.0);
-                                        ui.painter().with_clip_rect(cap).galley(pos, galley, ui.visuals().text_color());
-                                        response.clone().on_hover_text(name);
-                                        if response.clicked() {
-                                            *selected = id.to_owned();
-                                        }
-                                        if (index + 1) % columns == 0 { ui.end_row(); }
-                                    }
-                                });
+            if full {
+                let gap = 16.0;
+                let column = ((ui.available_width() - gap) / 2.0).floor();
+                ui.horizontal_top(|ui| {
+                    ui.spacing_mut().item_spacing.x = gap;
+                    for side in ["donor", "host"] {
+                        let title = if side == "donor" { "Map you want" } else { "Arena it replaces" };
+                        ui.allocate_ui_with_layout(egui::vec2(column, 0.0), egui::Layout::top_down(egui::Align::Min), |ui| {
+                            web_card(ui, |ui| {
+                                ui.set_width(column - 34.0);
+                                web_heading(ui, title);
+                                ui.add_space(4.0);
+                                let search = if side == "donor" { &mut view.donor_search } else { &mut view.host_search };
+                                ui.add(egui::TextEdit::singleline(search).hint_text("Search maps").desired_width(f32::INFINITY).margin(egui::vec2(8.0, 5.0)));
+                                ui.add_space(6.0);
+                                let term = search.trim().to_lowercase();
+                                let rows: Vec<&Value> = data[format!("{side}s")].as_array().into_iter().flatten()
+                                    .filter(|row| row["name"].as_str().unwrap_or_default().to_lowercase().contains(&term))
+                                    .collect();
+                                let selected = if side == "donor" { view.donor.clone() } else { view.host.clone() };
+                                if let Some(id) = arena_tiles(ui, side, &rows, &selected, &images, &data["previews"], &mut visible, grid_height) {
+                                    if side == "donor" { view.donor = id } else { view.host = id }
+                                    view.bulk_confirm = false;
+                                }
                             });
+                        });
+                    }
+                });
+                for (side, selected) in [("donors", &mut view.donor), ("hosts", &mut view.host)] {
+                    if !data[side].as_array().into_iter().flatten().any(|row| row["id"].as_str() == Some(selected.as_str())) {
+                        selected.clear();
+                    }
+                }
+                let can_apply = !locked && !view.donor.is_empty() && !view.host.is_empty() && view.donor != view.host;
+                let can_bulk = !locked && !view.donor.is_empty() && data["bulk_targets"].as_u64().unwrap_or(0) > 0;
+                ui.add_space(12.0);
+                ui.horizontal(|ui| {
+                    ui.add_space(((ui.available_width() - 3.0 * 160.0) / 2.0).max(0.0));
+                    if ui.add(egui::Button::new("Refresh").min_size(egui::vec2(150.0, 28.0))).clicked() {
+                        images.clear();
+                        view.requested.clear();
+                        actions.push(json!({ "type": "refresh" }));
+                    }
+                    if ui.add_enabled(can_bulk, egui::Button::new("Swap every unchanged arena").min_size(egui::vec2(150.0, 28.0))).clicked() {
+                        view.bulk_confirm = true;
+                    }
+                    if ui.add_enabled(can_apply, egui::Button::new("Swap map").fill(accent.gamma_multiply(0.6)).min_size(egui::vec2(150.0, 28.0))).clicked() {
+                        actions.push(json!({ "type": "apply", "host": view.host, "donor": view.donor }));
+                    }
+                });
+                if view.bulk_confirm {
+                    ui.add_space(10.0);
+                    web_card(ui, |ui| {
+                        ui.label(data["bulk_warning"].as_str().unwrap_or_default());
+                        ui.add_space(6.0);
+                        ui.horizontal(|ui| {
+                            if ui.add_enabled(can_bulk, egui::Button::new("Swap every unchanged arena")).clicked() {
+                                actions.push(json!({ "type": "apply_all", "donor": view.donor }));
+                                view.bulk_confirm = false;
+                            }
+                            if ui.button("Cancel").clicked() {
+                                view.bulk_confirm = false;
+                            }
                         });
                     });
                 }
-            });
-            // selection must still exist after a refresh
-            for (side, selected) in [("donors", &mut view.donor), ("hosts", &mut view.host)] {
-                if !data[side].as_array().into_iter().flatten().any(|row| row["id"].as_str() == Some(selected.as_str())) {
-                    selected.clear();
-                }
-            }
-            let removal = view.donor == no_background;
-            let can_apply = !busy && !running && !view.donor.is_empty() && !view.host.is_empty()
-                && view.donor.trim_start_matches("arena:").trim_start_matches("full-map:") != view.host;
-            let can_bulk = !busy && !running && !view.donor.is_empty() && !removal && data["bulk_targets"].as_u64().unwrap_or(0) > 0;
-            ui.add_space(12.0);
-            ui.horizontal(|ui| {
-                let buttons = if full { 2.0 } else { 4.0 };
-                ui.add_space(((ui.available_width() - buttons * 150.0) / 2.0).max(0.0));
-                if ui.add(egui::Button::new("Refresh").min_size(egui::vec2(140.0, 28.0))).clicked() {
-                    images.clear();
-                    view.requested.clear();
-                    actions.push(json!({ "type": "refresh" }));
-                }
-                if !full {
-                    if ui.add(egui::Button::new("Background folder").min_size(egui::vec2(140.0, 28.0))).clicked() {
-                        actions.push(json!({ "type": "folder" }));
-                    }
-                    if ui.add_enabled(can_bulk, egui::Button::new("Apply to all unchanged maps").min_size(egui::vec2(140.0, 28.0))).clicked() {
-                        view.bulk_confirm = true;
-                    }
-                }
-                let accent = ui.visuals().selection.stroke.color;
-                let label = if removal { "Remove background" } else { "Apply" };
-                if ui.add_enabled(can_apply, egui::Button::new(label).fill(accent.gamma_multiply(0.6)).min_size(egui::vec2(140.0, 28.0))).clicked() {
-                    actions.push(json!({ "type": "apply", "host": view.host, "donor": view.donor }));
-                }
-            });
-            if view.bulk_confirm && !full {
-                ui.add_space(10.0);
+            } else {
                 web_card(ui, |ui| {
-                    ui.label(data["bulk_warning"].as_str().unwrap_or_default());
-                    ui.add_space(6.0);
                     ui.horizontal(|ui| {
-                        if ui.add_enabled(can_bulk, egui::Button::new("Apply to all unchanged maps")).clicked() {
-                            actions.push(json!({ "type": "apply_all", "donor": view.donor }));
-                            view.bulk_confirm = false;
-                        }
-                        if ui.button("Cancel").clicked() { view.bulk_confirm = false; }
+                        web_heading(ui, "Arenas");
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if ui.add_enabled(!locked, egui::Button::new("⭳ Import")).on_hover_text("Import a shared arena code").clicked() {
+                                view.import_code.clear();
+                                actions.push(json!({ "type": "import_open" }));
+                            }
+                            if ui.button("Background folder").on_hover_text("Custom .upk backgrounds placed here become sources").clicked() {
+                                actions.push(json!({ "type": "folder" }));
+                            }
+                            if ui.button("Refresh").clicked() {
+                                images.clear();
+                                view.requested.clear();
+                                actions.push(json!({ "type": "refresh" }));
+                            }
+                        });
                     });
+                    ui.add_space(4.0);
+                    ui.add(egui::TextEdit::singleline(&mut view.host_search).hint_text("Search arenas").desired_width(f32::INFINITY).margin(egui::vec2(8.0, 5.0)));
+                    ui.add_space(6.0);
+                    let term = view.host_search.trim().to_lowercase();
+                    let rows: Vec<&Value> = data["hosts"].as_array().into_iter().flatten()
+                        .filter(|row| row["name"].as_str().unwrap_or_default().to_lowercase().contains(&term))
+                        .collect();
+                    let editing = data["editor"]["host"].as_str().unwrap_or_default().to_owned();
+                    if let Some(id) = arena_tiles(ui, "background", &rows, &editing, &images, &data["previews"], &mut visible, grid_height) {
+                        if !locked {
+                            actions.push(json!({ "type": "edit", "host": id }));
+                        }
+                    }
                 });
             }
             if busy {
                 ui.add_space(8.0);
                 ui.horizontal(|ui| {
                     ui.spinner();
-                    ui.label(data["status"].as_str().unwrap_or("Updating arena patch"));
+                    ui.label("Updating arenas…");
                 });
             }
-            let status = if running {
-                "Close Rocket League before applying or restoring changes."
-            } else if !data["changed"].as_bool().unwrap_or(false) || data["status"].as_str().is_some_and(|s| s.starts_with("Restored ") && s.ends_with("original background.")) {
-                ""
-            } else {
-                data["status"].as_str().unwrap_or_default()
-            };
-            if !status.is_empty() && !busy {
-                ui.add_space(8.0);
-                ui.label(egui::RichText::new(status).color(muted));
-            }
+
             let active = data["active"].as_array().cloned().unwrap_or_default();
-            if !active.is_empty() {
-                ui.add_space(12.0);
-                web_card(ui, |ui| {
+            ui.add_space(12.0);
+            web_card(ui, |ui| {
+                ui.horizontal(|ui| {
+                    web_heading(ui, "Active changes");
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if !active.is_empty() && ui.add_enabled(!locked, egui::Button::new("Restore all")).clicked() {
+                            actions.push(json!({ "type": "restore_all" }));
+                        }
+                        let stale = data["stale"].as_u64().unwrap_or(0);
+                        if stale > 0
+                            && ui.add_enabled(!locked, egui::Button::new(format!("Apply {stale} again")))
+                                .on_hover_text("Rocket League was updated and put these arenas back to their originals")
+                                .clicked()
+                        {
+                            actions.push(json!({ "type": "reapply" }));
+                        }
+                    });
+                });
+                if active.is_empty() {
+                    ui.add_space(4.0);
+                    ui.label(egui::RichText::new("No arena is changed.").color(muted));
+                }
+                for entry in &active {
+                    let host = entry["host"].as_str().unwrap_or_default();
+                    let legacy = entry["legacy"].as_str();
+                    ui.separator();
                     ui.horizontal(|ui| {
-                        web_heading(ui, "Active changes");
+                        ui.label(egui::RichText::new(entry["name"].as_str().unwrap_or_default()).strong());
+                        if entry["stale"].as_bool().unwrap_or(false) {
+                            arena_chip(ui, "Needs applying again", true);
+                        }
+                        if entry["offline_only"].as_bool().unwrap_or(false) {
+                            arena_chip(ui, "Offline only", true);
+                        }
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            if ui.add_enabled(!running && !busy, egui::Button::new("Restore all")).clicked() {
-                                actions.push(json!({ "type": "restore_all" }));
+                            if ui.add_enabled(!locked, egui::Button::new("Restore")).clicked() {
+                                actions.push(json!({ "type": "restore", "host": host }));
+                            }
+                            if legacy.is_none() {
+                                if !full && ui.add_enabled(!locked, egui::Button::new("Edit")).clicked() {
+                                    actions.push(json!({ "type": "edit", "host": host }));
+                                }
+                                if ui.button("Copy code").on_hover_text("Copy a code others can import").clicked() {
+                                    actions.push(json!({ "type": "copy", "host": host }));
+                                }
+                                if !entry["map"].is_null() && !entry["background"].as_array().is_none_or(Vec::is_empty)
+                                    && ui.add_enabled(!locked, egui::Button::new("Remove map swap")).clicked()
+                                {
+                                    actions.push(json!({ "type": "remove_map", "host": host }));
+                                }
                             }
                         });
                     });
-                    for entry in &active {
-                        ui.separator();
-                        ui.horizontal(|ui| {
-                            ui.label(format!("{} → {}", entry[2].as_str().unwrap_or_default(), entry[1].as_str().unwrap_or_default()));
-                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                                if ui.add_enabled(!running && !busy, egui::Button::new("Restore")).clicked() {
-                                    actions.push(json!({ "type": "restore", "host": entry[0] }));
-                                }
-                            });
-                        });
-                    }
-                });
-            }
+                    ui.horizontal_wrapped(|ui| {
+                        for chip in entry["chips"].as_array().into_iter().flatten() {
+                            arena_chip(ui, chip.as_str().unwrap_or_default(), false);
+                        }
+                    });
+                }
+            });
         });
+
+        // background editor
+        if let Some(editor) = data["editor"].as_object() {
+            let mut close = false;
+            let modal = egui::Modal::new(egui::Id::new("arena_background_editor")).show(&ctx, |ui| {
+                ui.set_width(560.0_f32.min((ctx.content_rect().width() - 48.0).max(200.0)));
+                web_heading(ui, &format!("Background for {}", editor["name"].as_str().unwrap_or_default()));
+                if let Some(level) = editor["level"].as_str() {
+                    ui.label(egui::RichText::new(format!("This arena loads {level}; the background changes that map.")).color(muted));
+                }
+                ui.label(egui::RichText::new("Each group keeps the arena's own scenery unless you pick a map to take it from.").color(muted));
+                ui.add_space(8.0);
+                egui::ScrollArea::vertical().max_height((ctx.content_rect().height() * 0.55).max(160.0)).show(ui, |ui| {
+                    egui::Grid::new("arena_editor_groups").num_columns(2).spacing([12.0, 8.0]).show(ui, |ui| {
+                        for group in editor["groups"].as_array().into_iter().flatten() {
+                            let id = group["id"].as_str().unwrap_or_default();
+                            let selected = group["selected"].as_str();
+                            ui.label(group["label"].as_str().unwrap_or_default()).on_hover_text(group["hint"].as_str().unwrap_or_default());
+                            let options = group["options"].as_array().cloned().unwrap_or_default();
+                            let text = selected
+                                .and_then(|s| options.iter().find(|o| o["id"].as_str() == Some(s)))
+                                .and_then(|o| o["name"].as_str())
+                                .unwrap_or(if selected.is_some() { "Unavailable" } else { "Original" })
+                                .to_owned();
+                            let usable = group["available"].as_bool().unwrap_or(false) || selected.is_some();
+                            ui.add_enabled_ui(usable && !locked, |ui| {
+                                let _ = egui::ComboBox::from_id_salt(("arena_editor_group", id))
+                                    .selected_text(text)
+                                    .width(300.0)
+                                    .height(320.0)
+                                    .show_ui(ui, |ui| {
+                                        if ui.selectable_label(selected.is_none(), "Original").clicked() {
+                                            actions.push(json!({ "type": "edit_pick", "group": id, "source": null }));
+                                        }
+                                        for option in &options {
+                                            let option_id = option["id"].as_str().unwrap_or_default();
+                                            if ui.selectable_label(selected == Some(option_id), option["name"].as_str().unwrap_or_default()).clicked() {
+                                                actions.push(json!({ "type": "edit_pick", "group": id, "source": option_id }));
+                                            }
+                                        }
+                                    })
+                                    .response
+                                    .on_disabled_hover_text("No installed map can supply this here")
+                                    .on_hover_text(group["hint"].as_str().unwrap_or_default());
+                            });
+                            ui.end_row();
+                        }
+                    });
+                });
+                ui.add_space(8.0);
+                let used = editor["used"].as_u64().unwrap_or(0);
+                let room = editor["room"].as_u64().unwrap_or(0);
+                let over = used > room;
+                ui.add(
+                    egui::ProgressBar::new(if room == 0 { 1.0 } else { (used as f32 / room as f32).min(1.0) })
+                        .text(format!("Scenery packages: {used} / {room}"))
+                        .fill(if over { ui.visuals().warn_fg_color } else { ui.visuals().selection.bg_fill }),
+                );
+                if !over {
+                    ui.label(egui::RichText::new(format!(
+                        "Each map you take scenery from loads its own packages next to the arena, and {} has room for {room}. \
+                         Taking several groups from one map usually costs less. Colour grading is free.",
+                        editor["name"].as_str().unwrap_or("this arena")
+                    )).color(muted));
+                }
+                if let Some(problem) = editor["problem"].as_str() {
+                    ui.colored_label(ui.visuals().warn_fg_color, problem);
+                }
+                ui.add_space(8.0);
+                ui.horizontal(|ui| {
+                    let can = !locked && editor["problem"].is_null() && editor["dirty"].as_bool().unwrap_or(false);
+                    if ui.add_enabled(can, egui::Button::new("Apply").fill(accent.gamma_multiply(0.6))).clicked() {
+                        actions.push(json!({ "type": "edit_apply" }));
+                    }
+                    if editor["has_background"].as_bool().unwrap_or(false)
+                        && ui.add_enabled(!locked, egui::Button::new("Remove background")).clicked()
+                    {
+                        actions.push(json!({ "type": "edit_remove" }));
+                    }
+                    close |= ui.button("Cancel").clicked();
+                });
+            });
+            if close || modal.should_close() {
+                actions.push(json!({ "type": "edit_close" }));
+            }
+        }
+
+        // import dialog
+        if let Some(import) = data["import"].as_object() {
+            let mut close = false;
+            let modal = egui::Modal::new(egui::Id::new("arena_import")).show(&ctx, |ui| {
+                ui.set_width(480.0_f32.min((ctx.content_rect().width() - 48.0).max(200.0)));
+                web_heading(ui, "Import arena code");
+                ui.label(egui::RichText::new("Paste a code someone shared. You will see what changes before anything is applied.").color(muted));
+                ui.add_space(6.0);
+                if view.import_code.is_empty() {
+                    view.import_code = import["code"].as_str().unwrap_or_default().to_owned();
+                }
+                if ui.add(egui::TextEdit::singleline(&mut view.import_code).hint_text("HBX1.…").desired_width(f32::INFINITY)).changed() {
+                    actions.push(json!({ "type": "import_code", "code": view.import_code }));
+                }
+                ui.add_space(6.0);
+                let preview = &import["preview"];
+                let mut can = false;
+                if let Some(error) = preview["error"].as_str() {
+                    ui.colored_label(ui.visuals().warn_fg_color, error);
+                } else if preview.is_object() {
+                    ui.label(egui::RichText::new(preview["name"].as_str().unwrap_or_default()).strong());
+                    for line in preview["lines"].as_array().into_iter().flatten() {
+                        ui.label(line.as_str().unwrap_or_default());
+                    }
+                    for row in preview["rows"].as_array().into_iter().flatten() {
+                        let text = format!("{}: {}", row["label"].as_str().unwrap_or_default(), row["source_name"].as_str().unwrap_or_default());
+                        if row["works"].as_bool().unwrap_or(false) {
+                            ui.label(format!("✓ {text}"));
+                        } else {
+                            ui.label(egui::RichText::new(format!("✗ {text} (skipped: not available here)")).color(muted));
+                        }
+                    }
+                    if let Some(blocked) = preview["blocked"].as_str() {
+                        ui.colored_label(ui.visuals().warn_fg_color, blocked);
+                    } else {
+                        can = true;
+                    }
+                }
+                ui.add_space(8.0);
+                ui.horizontal(|ui| {
+                    if ui.add_enabled(can && !locked, egui::Button::new("Import").fill(accent.gamma_multiply(0.6))).clicked() {
+                        actions.push(json!({ "type": "import_apply" }));
+                        view.import_code.clear();
+                    }
+                    close |= ui.button("Cancel").clicked();
+                });
+            });
+            if close || modal.should_close() {
+                view.import_code.clear();
+                actions.push(json!({ "type": "import_close" }));
+            }
+        }
 
         visible.sort();
         visible.dedup();
@@ -3738,7 +4007,7 @@ impl HebnixApp {
                             if images.get(id).is_some_and(Option::is_some) {
                                 continue;
                             }
-                            let bytes = uri.as_str().and_then(|uri| uri.split_once(',')).and_then(|(_, encoded)| base64::Engine::decode(&base64::engine::general_purpose::STANDARD, encoded).ok());
+                            let bytes = uri.as_str().and_then(crate::image_cache::uri_bytes);
                             images.insert(id.clone(), bytes.map(Into::into));
                         }
                         ui.ctx().data_mut(|d| d.insert_temp(egui::Id::new("menu_map_images"), images.clone()));
@@ -4291,6 +4560,9 @@ impl HebnixApp {
                 if ui.button("Uninstall").clicked() {
                     actions.push(command("uninstall"));
                 }
+                if ui.button("Clear Thumbnail Cache").clicked() {
+                    actions.push(command("clear_thumbnail_cache"));
+                }
                 if ui.button(backups["label"].as_str().unwrap_or_default()).clicked() {
                     actions.push(backup("open"));
                 }
@@ -4411,6 +4683,10 @@ impl HebnixApp {
 
 /// Image from a web data URI (or bytes the page already holds), keyed by a short hash.
 fn web_image(ui: &mut egui::Ui, uri: &str, size: egui::Vec2) {
+    if uri.starts_with("https://hebnix-ui.app/thumbnail/") {
+        ui.add(egui::Image::from_uri(uri.to_owned()).fit_to_exact_size(size));
+        return;
+    }
     let Some((_, encoded)) = uri.split_once(',') else {
         ui.allocate_space(size);
         return;
@@ -5485,7 +5761,7 @@ impl HebnixApp {
         let visible: Vec<&Value> = items.iter().skip(view.page * page_size).take(page_size).collect();
         let ids: Vec<Value> = visible.iter().map(|item| item["id"].clone()).collect();
         let signature = json!(ids).to_string();
-        if view.requested != signature {
+        if view.requested != signature || preview_ids_missing(data, &ids) {
             view.requested = signature;
             actions.push(json!({ "type": "studio_asset_previews", "ids": ids }));
         }
@@ -5901,7 +6177,7 @@ impl HebnixApp {
         let visible: Vec<&Value> = items.iter().skip(view.page * size).take(size).copied().collect();
         let ids: Vec<Value> = visible.iter().map(|item| item["id"].clone()).collect();
         let signature = json!(ids).to_string();
-        if view.requested != signature {
+        if view.requested != signature || preview_ids_missing(data, &ids) {
             view.requested = signature;
             actions.push(json!({ "type": "studio_asset_previews", "ids": ids }));
         }
@@ -6110,7 +6386,7 @@ impl HebnixApp {
         let visible: Vec<&Value> = items.iter().skip(view.page * size).take(size).copied().collect();
         let ids: Vec<Value> = visible.iter().map(|item| item["id"].clone()).collect();
         let signature = json!(ids).to_string();
-        if view.requested != signature {
+        if view.requested != signature || preview_ids_missing(data, &ids) {
             view.requested = signature;
             actions.push(json!({ "type": "studio_asset_previews", "ids": ids }));
         }
@@ -7536,7 +7812,7 @@ impl HebnixApp {
         }
         if let Some(previews) = background.web_snapshot(&rl, true, ctx)["previews"].as_object() {
             for (id, value) in previews {
-                let bytes = value.as_str().and_then(|uri| uri.split_once(',')).and_then(|(_, encoded)| base64::Engine::decode(&base64::engine::general_purpose::STANDARD, encoded).ok());
+                let bytes = value.as_str().and_then(crate::image_cache::uri_bytes);
                 images.insert(id.clone(), bytes.map(Into::into));
             }
         }

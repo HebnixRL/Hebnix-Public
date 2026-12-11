@@ -1,7 +1,6 @@
 use super::{
     AppMsg, CardAction, ImageState, WorkshopState, id_of, is_local_entry, str_of, t, t_args,
 };
-use base64::Engine;
 use crossbeam_channel::Sender;
 use eframe::egui;
 use serde_json::{Value, json};
@@ -413,8 +412,5 @@ fn preview(bytes: &[u8]) -> Option<String> {
     image::codecs::jpeg::JpegEncoder::new_with_quality(&mut jpeg, 78)
         .encode_image(&image.to_rgb8())
         .ok()?;
-    Some(format!(
-        "data:image/jpeg;base64,{}",
-        base64::engine::general_purpose::STANDARD.encode(jpeg)
-    ))
+    crate::image_cache::web_url(&jpeg)
 }

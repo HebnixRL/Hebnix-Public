@@ -13,7 +13,23 @@ static FORCE: AtomicBool = AtomicBool::new(false);
 #[cfg(windows)]
 #[path = "operation_recovery.rs"]
 mod operation_recovery;
-pub fn managed() -> bool { COOKED.get().is_some() && crate::config::Config::load(&crate::config::base_dir()).settings.live_cosmetics_enabled }
+pub fn managed() -> bool { COOKED.get().is_some() && live_cosmetics_enabled() }
+/// several per-frame ticks ask this, and reading and parsing config.toml each
+/// time added disk work to every frame. the value is reread after any save,
+/// and at least every two seconds.
+fn live_cosmetics_enabled() -> bool {
+    static CACHE: Mutex<Option<(u64, std::time::Instant, bool)>> = Mutex::new(None);
+    let generation = crate::config::Config::save_generation();
+    let mut cache = CACHE.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some((seen, at, enabled)) = *cache {
+        if seen == generation && at.elapsed() < std::time::Duration::from_secs(2) {
+            return enabled;
+        }
+    }
+    let enabled = crate::config::Config::load(&crate::config::base_dir()).settings.live_cosmetics_enabled;
+    *cache = Some((generation, std::time::Instant::now(), enabled));
+    enabled
+}
 pub(super) fn runtime_report_path() -> Option<PathBuf> {
     Some(directory().join("runtime.ini"))
 }
@@ -391,11 +407,34 @@ pub fn reconcile_async() {
         }
         let began = std::time::Instant::now();
         let mut attempt = 0;
+        let mut backup_tried = false;
         loop {
             let outcome = if installing {
                 std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| reconcile(&cooked, true, std::process::id())))
                     .unwrap_or_else(|_| Err("Live recovery stopped unexpectedly; the saved journal was retained".into()))
             } else { Ok(()) };
+            // Once per run, retry from the game's own backup of TAGame.upk.
+            let outcome = match outcome {
+                Err(error) if installing && !backup_tried && !hebnix_sdk::process::is_rocket_league_running() => {
+                    backup_tried = true;
+                    crate::toast::console(format!("[Live Cosmetics] {error}. Trying the backed-up TAGame.upk"));
+                    progress(0.05, "patching the backed-up TAGame.upk");
+                    let fallback = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| install_from_backup(&cooked, std::process::id())))
+                        .unwrap_or_else(|_| Err("the backup install stopped unexpectedly".into()));
+                    match fallback {
+                        Ok(()) => {
+                            crate::toast::console("[Live Cosmetics] Patched the backed-up TAGame.upk and copied it in");
+                            Ok(())
+                        }
+                        Err(why) => {
+                            tracing::warn!("Live cosmetics backup fallback: {why}");
+                            crate::toast::console(format!("[Live Cosmetics] Backup not used: {why}"));
+                            Err(error)
+                        }
+                    }
+                }
+                other => other,
+            };
             match outcome {
                 Ok(()) => {
                     FORCE.store(false, Ordering::Release);
@@ -508,6 +547,49 @@ pub fn cleanup_after_exit(owner: u32) {
                 if attempt == 19 { return; }
                 std::thread::sleep(std::time::Duration::from_millis(250));
             }
+        }
+    }
+}
+
+/// Patching the installed TAGame.upk failed: patch the pristine copy in Backups
+/// instead, but only if it belongs to this exact game build and package
+/// version. The installed package is put back if that also fails.
+fn install_from_backup(cooked: &Path, owner: u32) -> Result<(), String> {
+    use super::super::backup_guard;
+    let backups = cooked.join("Backups");
+    let backup = backups.join("TAGame.upk.bak");
+    if !backup.is_file() { return Err("there is no TAGame.upk.bak in Backups".into()); }
+    let live = cooked.join("TAGame.upk");
+    // The backup's own build marker, else the install-wide one, must name this game build.
+    let build = backup_guard::build_id(cooked)?;
+    let recorded = fs::read_to_string(backups.join("colours-build.sha256")).ok()
+        .map(|saved| saved.trim().to_owned())
+        .or(backup_guard::recorded_build(&backups)?);
+    if recorded.as_deref() != Some(build.as_str()) {
+        return Err("TAGame.upk.bak was saved from a different Rocket League build".into());
+    }
+    if backup_guard::different_version(&backup, &live)? {
+        return Err("TAGame.upk.bak is a different package version from the installed TAGame.upk".into());
+    }
+    let bytes = fs::read(&backup).map_err(|e| format!("Could not read {}: {e}", backup.display()))?;
+    drop(UpkPackage::from_bytes(bytes.clone()).map_err(|e| format!("TAGame.upk.bak is unreadable: {e}"))?);
+    let original = fs::read(&live).map_err(|e| e.to_string())?;
+    // Keep the package being replaced until the patched copy is in place.
+    let kept = journal().join("before-backup-install.upk");
+    super::super::upk_history::replace(&kept, &original)?;
+    allowed(owner)?;
+    super::super::upk_history::replace(&live, &bytes)?;
+    drop(bytes);
+    match reconcile(cooked, true, owner) {
+        Ok(()) => {
+            let _ = fs::remove_file(&kept);
+            Ok(())
+        }
+        Err(error) => {
+            super::super::upk_history::replace(&live, &original)
+                .map_err(|why| format!("{error}; restoring the installed TAGame.upk also failed ({why}). It is saved at {}", kept.display()))?;
+            let _ = fs::remove_file(&kept);
+            Err(error)
         }
     }
 }
@@ -629,7 +711,11 @@ fn reconcile(cooked: &Path, install: bool, owner: u32) -> Result<(), String> {
                 _ => return Err("Live cosmetic name slots changed outside Hebnix. Recovery retained the journal".into()),
             }
         }
-        if !names.is_empty() { package.rename_names_same_size(&names)?; changed = true; }
+        if !names.is_empty() {
+            // Only part of the journal may need re-applying, so the size can differ.
+            if let Some(donor) = runtime::rename_balanced(&mut package, &ledger, &names)? { r.names.push(donor); }
+            changed = true;
+        }
         // Our hooks call LoadFileToString, but older journals left that slot to the
         // Workshop menu. After a verify nothing renames it and the game crashes at the menu.
         if !package.names.iter().any(|n| n == "LoadFileToString") {

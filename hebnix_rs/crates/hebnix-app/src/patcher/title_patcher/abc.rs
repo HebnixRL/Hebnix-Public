@@ -1150,6 +1150,60 @@ pub(in crate::patcher) fn has_chat_paste(data: &[u8]) -> Result<bool> {
         && c.fields.iter().any(|f| abc.name(f.name).is_ok_and(|n| n.local == "hbxPaste"))))
 }
 
+/// Start the independent boost helper from the nested HUD's own constructor.
+/// Only an append-only string and the constructor tail belong to this hook.
+pub(in crate::patcher) fn live_boost(data: &[u8], enable: bool) -> Result<Option<(Vec<u8>, usize)>> {
+    let abc = Abc::parse(data)?;
+    let Some(class) = abc.classes.iter().find(|c| abc.name(c.name).is_ok_and(|n| n.local == "HudScreen")) else { return Ok(None); };
+    let body = abc.bodies.iter().find(|b| b.id == class.init && b.exceptions == 0)
+        .ok_or("Unsupported boost HUD constructor")?;
+    let old = &data[body.code.clone()];
+    if old.last() != Some(&RETURN_VOID) { return Err("Boost HUD constructor ending changed".into()); }
+    let find = |name: &str| abc.names.iter().position(|n| n.full == name)
+        .ok_or_else(|| format!("Boost HUD is missing {name}"));
+    let utility = find("projectx.utils:ClassUtils")?;
+    let lookup = find(":getClassDefinition")?;
+    let mut strings = abc.strings.values.clone();
+    let existed = strings.iter().position(|s| s == "HbxBoostMeter");
+    if !enable && existed.is_none() { return Ok(None); }
+    let index = existed.unwrap_or_else(|| { strings.push("HbxBoostMeter".into()); strings.len() - 1 });
+    let mut hook = Vec::new();
+    op(&mut hook, 0x60, utility);
+    hook.push(0xd0);
+    op(&mut hook, 0x2c, index);
+    op(&mut hook, 0x46, lookup); put(&mut hook, 2);
+    hook.push(0x2a); // dup Class; retain a value for either branch
+    let absent = branch(&mut hook, 0x12);
+    hook.push(0xd0);
+    op(&mut hook, 0x42, 1); // new helper(this)
+    hook.push(0x29);
+    let done = branch(&mut hook, 0x10);
+    let missing = hook.len(); bind(&mut hook, absent, missing)?;
+    hook.push(0x29);
+    let end = hook.len(); bind(&mut hook, done, end)?;
+    let installed = old[..old.len() - 1].ends_with(&hook);
+    if installed == enable { return Ok(None); }
+    let mut code = if enable { old[..old.len() - 1].to_vec() }
+        else { old[..old.len() - 1 - hook.len()].to_vec() };
+    if enable { code.extend(&hook); }
+    code.push(RETURN_VOID);
+    let mut replacement = Vec::new();
+    for value in [body.id, body.stack.max(3), body.locals, body.init_scope, body.max_scope, code.len()] { put(&mut replacement, value); }
+    replacement.extend(code);
+    replacement.extend_from_slice(&data[body.code.end..body.span.end]);
+    // An unused trailing constant can be removed exactly. If another feature
+    // appended constants later, keep indexes stable and leave this inert string.
+    if !enable && index + 1 == strings.len() { strings.pop(); }
+    let mut pool = Vec::new(); put(&mut pool, strings.len());
+    for value in strings.iter().skip(1) { put(&mut pool, value.len()); pool.extend(value.as_bytes()); }
+    let mut edits = vec![(body.span.clone(), replacement), (abc.strings.span.clone(), pool)];
+    edits.sort_by_key(|(span, _)| span.start);
+    let mut out = data.to_vec();
+    for (span, bytes) in edits.into_iter().rev() { out.splice(span, bytes); }
+    Abc::parse(&out)?;
+    Ok(Some((out, 1)))
+}
+
 fn replace_body_code(data: &[u8], body: &Body, new_code: &[u8]) -> Vec<u8> {
     let mut rebuilt = Vec::new();
     put(&mut rebuilt, body.id);

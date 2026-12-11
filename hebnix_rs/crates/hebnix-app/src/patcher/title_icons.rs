@@ -42,7 +42,11 @@ pub fn extract(install: &Path) -> Result<Pixels, String> {
         if !package.class_of(export).starts_with("Texture2D") {
             continue;
         }
-        match cosmetic_thumbnail::texture(&package, export, &directory) {
+        let key = crate::image_cache::file_key(&directory.join("Startup.upk"), &format!("title-icon-v1|{token}"));
+        let pixels = crate::image_cache::cached(&key, || {
+            cosmetic_thumbnail::preview_png(cosmetic_thumbnail::texture(&package, export, &directory)?)
+        }).and_then(|bytes| image::load_from_memory(&bytes).map(|image| image.to_rgba8()).map_err(|e| e.to_string()));
+        match pixels {
             Ok(pixels) => icons.push((token, pixels)),
             Err(error) => tracing::debug!("Title icon {token}: {error}"),
         }
@@ -56,6 +60,7 @@ pub fn extract(install: &Path) -> Result<Pixels, String> {
 #[derive(Default)]
 struct Loader {
     install: Option<PathBuf>,
+    image_generation: u64,
     result: Option<crossbeam_channel::Receiver<Result<Pixels, String>>>,
     icons: Arc<Icons>,
     web_icons: Arc<std::collections::BTreeMap<String, String>>,
@@ -73,7 +78,8 @@ pub fn prepare(ctx: &egui::Context, install: &Path) {
             .clone()
     });
     let mut cache = cache.lock().unwrap_or_else(|e| e.into_inner());
-    if cache.install.as_deref() != Some(install) {
+    let invalidated = crate::image_cache::changed(&mut cache.image_generation);
+    if cache.install.as_deref() != Some(install) || invalidated {
         cache.install = Some(install.to_path_buf());
         cache.icons = Arc::default();
         { cache.web_icons = Arc::default(); }
@@ -95,11 +101,10 @@ pub fn prepare(ctx: &egui::Context, install: &Path) {
             Ok(images) => {
                 #[cfg(windows)]
                 {
-                    use base64::Engine;
                     cache.web_icons = Arc::new(images.iter().filter_map(|(token, image)| {
                         let pixels = image::imageops::thumbnail(image, 32, 32);
                         let png = cosmetic_thumbnail::preview_png(pixels).ok()?;
-                        Some((token.clone(), format!("data:image/png;base64,{}", base64::engine::general_purpose::STANDARD.encode(png))))
+                        Some((token.clone(), crate::image_cache::web_url(&png)?))
                     }).collect());
                 }
                 cache.icons = Arc::new(

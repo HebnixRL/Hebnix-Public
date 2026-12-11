@@ -166,6 +166,7 @@ impl LiteApp {
         crate::window_state::init(cc);
         hebnix_sdk::input::init_controllers();
         egui_extras::install_image_loaders(&cc.egui_ctx);
+        crate::image_cache::install(&cc.egui_ctx);
         let base_dir = crate::config::base_dir();
         let themes_dir = base_dir.join("themes");
         let fonts_dir = base_dir.join("fonts");
@@ -1865,27 +1866,8 @@ impl LiteApp {
         std::thread::spawn(move || {
             let normalized = key.replace('\\', "/");
             let url = format!("https://hebnix.com{normalized}");
-            let local_path = cache_dir.join(normalized.trim_start_matches('/'));
-            let bytes = if local_path.exists() {
-                std::fs::read(&local_path).ok()
-            } else {
-                ureq::AgentBuilder::new()
-                    .try_proxy_from_env(false)
-                    .build()
-                    .get(&url)
-                    .timeout(Duration::from_secs(10))
-                    .call()
-                    .ok()
-                    .and_then(|response| {
-                        let mut bytes = Vec::new();
-                        response.into_reader().read_to_end(&mut bytes).ok()?;
-                        if let Some(parent) = local_path.parent() {
-                            let _ = std::fs::create_dir_all(parent);
-                        }
-                        let _ = std::fs::write(&local_path, &bytes);
-                        Some(bytes)
-                    })
-            };
+            let _ = cache_dir;
+            let bytes = crate::image_cache::download(&url).ok();
             let _ = tx.send(AppMsg::PluginImage {
                 key,
                 bytes: bytes.unwrap_or_default(),

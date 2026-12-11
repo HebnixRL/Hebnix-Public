@@ -21,6 +21,7 @@ mod colours {
     pub use crate::patcher::colours::*;
 }
 mod config;
+mod image_cache;
 mod cosmetic_thumbnail {
     pub use crate::patcher::cosmetic_thumbnail::*;
 }

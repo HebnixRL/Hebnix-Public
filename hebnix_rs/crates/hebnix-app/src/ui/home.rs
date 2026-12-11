@@ -576,7 +576,14 @@ impl HebnixApp {
         let data = self.live_match_web_data();
         egui::Frame::group(ui.style()).inner_margin(16).show(ui, |ui| {
             ui.set_width(ui.available_width());
-            ui.heading("Installed Features");
+            ui.horizontal(|ui| {
+                ui.heading("Installed Features");
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    let checkbox = ui.checkbox(&mut self.config.settings.remove_patches_on_close, "Remove on close")
+                        .on_hover_text("Remove session patches when Hebnix closes. Turn off to keep them installed.");
+                    if checkbox.changed() { self.save_config(); }
+                });
+            });
             ui.label(egui::RichText::new("Manage the features installed in Rocket League.").weak());
             ui.add_space(12.0);
             if self.last_rl_open { ui.colored_label(egui::Color32::from_rgb(255, 190, 0), "Close Rocket League to install or uninstall features."); }
@@ -612,10 +619,6 @@ impl HebnixApp {
                 }
                 ui.add_space(6.0);
             }
-            ui.separator();
-            ui.add_space(8.0);
-            if ui.checkbox(&mut self.config.settings.remove_patches_on_close, "Remove on close").changed() { self.save_config(); }
-            ui.label(egui::RichText::new("Remove session patches when Hebnix closes. Turn off to keep them installed.").weak());
         });
     }
 

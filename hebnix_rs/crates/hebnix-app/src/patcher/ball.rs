@@ -75,6 +75,8 @@ pub struct PatcherState {
     local_tx: Sender<PatcherOp>,
     local_rx: Receiver<PatcherOp>,
     pub confirm_delete: Option<BallItem>,
+    pending_stock_check: Option<std::time::Instant>,
+    pending_stock_attempt: Option<std::time::SystemTime>,
 }
 
 impl PatcherState {
@@ -100,6 +102,8 @@ impl PatcherState {
             source: config.patcher.ball_source,
             catalog: PatchCatalog::new(base_dir, "ball"),
             confirm_delete: None,
+            pending_stock_check: None,
+            pending_stock_attempt: None,
             local_tx,
             local_rx,
         };
@@ -160,7 +164,7 @@ impl PatcherState {
                         }
 
                         let bytes = if img_path.exists() {
-                            fs::read(&img_path).ok().map(Arc::from)
+                            crate::image_cache::file(&img_path).ok().map(Arc::from)
                         } else {
                             None
                         };
@@ -187,22 +191,27 @@ impl PatcherState {
         tx: &Sender<AppMsg>,
         ctx: &egui::Context,
     ) {
-        if crate::messages::block_item_action_if_game_running(tx) {
-            return;
-        }
+        if self.processing_target.is_some() { return; }
         self.processing_target = Some("Global_Restore".to_string());
 
         let cooked_pc_clone = cooked_pc.to_path_buf();
+        let base = self.base_dir.clone();
         let backups_dir_clone = backups_dir.to_path_buf();
         let local_tx = self.local_tx.clone();
         let ctx_clone = ctx.clone();
 
-        let _ = tx.send(AppMsg::Log(
-            "[Patcher] Restoring original files...".to_string(),
-        ));
         let tx_clone = tx.clone();
 
         std::thread::spawn(move || {
+            super::job_progress::mute_this_thread();
+            let live = hebnix_sdk::process::is_rocket_league_running();
+            if live {
+                if let Err(error) = super::live_ball::require(&cooked_pc_clone) {
+                    let _ = local_tx.send(PatcherOp::Error(error));
+                    ctx_clone.request_repaint();
+                    return;
+                }
+            }
             if let Err(error) = crate::patcher::backup_guard::check(
                 &cooked_pc_clone,
                 &backups_dir_clone,
@@ -213,10 +222,23 @@ impl PatcherState {
                 ctx_clone.request_repaint();
                 return;
             }
+            if live {
+                let op = match super::live_ball::patch_live(&cooked_pc_clone, &backups_dir_clone, &base, None) {
+                    Ok(_) => {
+                        if let Err(error) = super::live_ball::queue_stock_patch(&base, &cooked_pc_clone, None, None) {
+                            let _ = local_tx.send(PatcherOp::Error(error)); ctx_clone.request_repaint(); return;
+                        }
+                        PatcherOp::Restored
+                    }
+                    Err(error) => PatcherOp::Error(error),
+                };
+                let _ = local_tx.send(op);
+                ctx_clone.request_repaint();
+                return;
+            }
             let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 let mut restored = 0usize;
                 let mut errors: Vec<String> = Vec::new();
-                let mut total = 0usize;
 
                 // The C# patcher touches every ball-bearing UPK, not only the
                 // mutator and Soccar packages. Restore all corresponding
@@ -260,16 +282,7 @@ impl PatcherState {
                         })
                         .collect();
 
-                    total = bin_entries.len();
-
-                    for (i, path) in bin_entries.into_iter().enumerate() {
-                        if total > 0 && (i % 25 == 0 || i + 1 == total) {
-                            let _ = tx_clone.send(AppMsg::Log(format!(
-                                "[Patcher] Restoring texture cache: {}/{total}...",
-                                i + 1
-                            )));
-                        }
-
+                    for path in bin_entries {
                         let Some(filename) = path.file_name().and_then(|name| name.to_str()) else {
                             continue;
                         };
@@ -304,10 +317,6 @@ impl PatcherState {
                     }
                 }
 
-                let _ = tx_clone.send(AppMsg::Log(format!(
-                    "[Patcher] Texture cache restore pass finished: {restored}/{total} entries restored.",
-                    total = total
-                )));
 
                 (restored, errors)
             }));
@@ -315,6 +324,9 @@ impl PatcherState {
             match outcome {
                 Ok((restored, errors)) => {
                     if restored > 0 {
+                        if errors.is_empty() {
+                            super::live_ball::finish_offline(&cooked_pc_clone, &base, &tx_clone);
+                        }
                         let _ = local_tx.send(PatcherOp::Restored);
                         if !errors.is_empty() {
                             let _ = tx_clone.send(AppMsg::Log(format!(
@@ -375,6 +387,7 @@ impl PatcherState {
     }
 
     pub fn poll_ops(&mut self, tx: &Sender<AppMsg>, ctx: &egui::Context, config: &mut Config) {
+        self.poll_pending_stock(tx, ctx, config);
         let mut received = false;
         while let Ok(op) = self.local_rx.try_recv() {
             received = true;
@@ -383,16 +396,10 @@ impl PatcherState {
                 PatcherOp::Applied(name) => {
                     self.active_ball = Some(name.clone());
                     config.patcher.active_ball = Some(name.clone());
-                    let _ = tx.send(AppMsg::Log(format!(
-                        "[Patcher] Successfully applied {name}!"
-                    )));
                 }
                 PatcherOp::Restored => {
                     self.active_ball = None;
                     config.patcher.active_ball = None;
-                    let _ = tx.send(AppMsg::Log(
-                        "[Patcher] Restored original ball successfully.".into(),
-                    ));
                 }
                 PatcherOp::Error(error) => {
                     if error.starts_with("Rocket League was updated") {
@@ -409,6 +416,45 @@ impl PatcherState {
         }
     }
 
+    fn poll_pending_stock(&mut self, tx: &Sender<AppMsg>, ctx: &egui::Context, config: &Config) {
+        if self.processing_target.is_some() || self.pending_stock_check.is_some_and(|at| at.elapsed().as_secs() < 1) { return; }
+        self.pending_stock_check = Some(std::time::Instant::now());
+        let path = super::live_ball::pending_path(&self.base_dir);
+        let Ok(meta) = fs::metadata(&path) else { return; };
+        ctx.request_repaint_after(std::time::Duration::from_secs(1));
+        let Ok(stamp) = meta.modified() else { return; };
+        if self.pending_stock_attempt == Some(stamp) || hebnix_sdk::process::is_rocket_league_running() { return; }
+        self.pending_stock_attempt = Some(stamp);
+        let result = (|| -> Result<(), String> {
+            if meta.len() > 64 * 1024 * 1024 { return Err("Pending ball image exceeds the supported size".into()); }
+            let pending: super::live_ball::PendingStockPatch = serde_json::from_slice(&fs::read(&path).map_err(|e| e.to_string())?).map_err(|e| e.to_string())?;
+            let cooked = Path::new(&config.settings.rl_path).join("TAGame/CookedPCConsole");
+            if cooked.canonicalize().ok().filter(|p| Some(p) == pending.cooked.canonicalize().ok().as_ref()).is_none() {
+                return Err("Pending ball patch belongs to another Rocket League installation".into());
+            }
+            let backups = cooked.join("Backups");
+            if let Some(name) = pending.name {
+                let image = pending.image.ok_or("Pending ball patch has no image")?;
+                let image_path = self.base_dir.join("state/pending-ball-stock.png");
+                super::upk_history::replace(&image_path, &image)?;
+                let item = BallItem { name, image_path, json_path: path, image_bytes: None };
+                self.spawn_apply_thread(&item, &cooked, &cooked.join("Mutators_Balls_SF.upk"), &backups, tx, ctx);
+            } else {
+                let has_backups = fs::read_dir(&backups).into_iter().flatten().flatten()
+                    .any(|entry| entry.file_name().to_str().is_some_and(is_ball_backup));
+                if has_backups {
+                    self.spawn_restore_thread(&cooked, &cooked.join("Mutators_Balls_SF.upk"), &backups, tx, ctx);
+                } else {
+                    // Live-only edits never touched stock bytes, so there is
+                    // nothing to restore when no older stock backups exist.
+                    super::live_ball::finish_offline(&cooked, &self.base_dir, tx);
+                }
+            }
+            Ok(())
+        })();
+        if let Err(error) = result { let _ = tx.send(AppMsg::Log(format!("[Ball] Could not save the pending stock texture: {error}"))); }
+    }
+
     fn spawn_apply_thread(
         &mut self,
         ball: &BallItem,
@@ -418,24 +464,29 @@ impl PatcherState {
         tx: &Sender<AppMsg>,
         ctx: &egui::Context,
     ) {
-        if crate::messages::block_item_action_if_game_running(tx) {
-            return;
-        }
+        if self.processing_target.is_some() { return; }
         self.processing_target = Some(ball.name.clone());
         let ball_name = ball.name.clone();
         let upk_clone = upk_path.to_path_buf();
         let cooked_clone = cooked_pc.to_path_buf();
+        let base = self.base_dir.clone();
+        let refresh_tx = tx.clone();
         let backups_clone = backups_dir.to_path_buf();
         let img_clone = ball.image_path.clone();
         let local_tx = self.local_tx.clone();
         let ctx_clone = ctx.clone();
-        let _ = tx.send(AppMsg::Log(format!("[Patcher] Patching {}...", ball.name)));
-        let _ = tx.send(AppMsg::Log(format!(
-            "[Patcher] Ball patch mode: standard textures and matching inline ball mips. Executable: {}",
-            std::env::current_exe().map(|p| p.display().to_string()).unwrap_or_else(|_| "unknown".into())
-        )));
         std::thread::spawn(move || {
+            super::job_progress::mute_this_thread();
+            let live = hebnix_sdk::process::is_rocket_league_running();
             let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                if live {
+                    super::live_ball::require(&cooked_clone)?;
+                    super::backup_guard::check(&cooked_clone, &backups_clone, "ball-build.sha256", is_ball_backup)?;
+                    let image = fs::read(&img_clone).map_err(|e| format!("Cannot read ball image {}: {e}", img_clone.display()))?;
+                    super::live_ball::patch_live(&cooked_clone, &backups_clone, &base, Some(&image))?;
+                    super::live_ball::queue_stock_patch(&base, &cooked_clone, Some(&ball_name), Some(&image))?;
+                    return Ok(());
+                }
                 if !upk_clone.exists() {
                     return Err("Mutators_Balls_SF.upk not found in game directory.".to_string());
                 }
@@ -465,6 +516,7 @@ impl PatcherState {
                 if patched_packages == 0 {
                     return Err(t("spawn-apply-thread-no-matching-inline-ball-mips-were").into());
                 }
+                super::live_ball::finish_offline(&cooked_clone, &base, &refresh_tx);
                 Ok(())
             }));
             let op = match outcome {
@@ -496,18 +548,11 @@ impl PatcherState {
                     self.active_ball = Some(name.clone());
                     config.patcher.active_ball = self.active_ball.clone();
                     let _ = config.save(&self.base_dir);
-                    let _ = tx.send(AppMsg::Log(format!(
-                        "[Patcher] Successfully applied {}!",
-                        name
-                    )));
                 }
                 PatcherOp::Restored => {
                     self.active_ball = None;
                     config.patcher.active_ball = None;
                     let _ = config.save(&self.base_dir);
-                    let _ = tx.send(AppMsg::Log(
-                        "[Patcher] Restored original ball successfully.".to_string(),
-                    ));
                 }
                 PatcherOp::Error(e) => {
                     if e.starts_with("Rocket League was updated") {
@@ -632,16 +677,9 @@ impl PatcherState {
                     ui.add_space(8.0);
                     ui.horizontal(|ui| {
                         if ui.button(t("plugin-delete-prompt-yes")).clicked() {
-                            let message = match self.delete_local_patch(&ball_to_delete) {
-                                Ok(()) => {
-                                    format!("[Patcher] Deleted ball '{}'", ball_to_delete.name)
-                                }
-                                Err(error) => format!(
-                                    "[Patcher] Could not delete ball '{}': {error}",
-                                    ball_to_delete.name
-                                ),
-                            };
-                            let _ = tx.send(AppMsg::Log(message));
+                            if let Err(error) = self.delete_local_patch(&ball_to_delete) {
+                                let _ = tx.send(AppMsg::Log(format!("[Patcher] Could not delete ball '{}': {error}", ball_to_delete.name)));
+                            }
                             close = true;
                         }
                         if ui.button(t("plugin-delete-prompt-no")).clicked() {
@@ -675,18 +713,11 @@ impl PatcherState {
                     self.active_ball = Some(name.clone());
                     config.patcher.active_ball = self.active_ball.clone();
                     let _ = config.save(&self.base_dir);
-                    let _ = tx.send(AppMsg::Log(format!(
-                        "[Patcher] Successfully applied {}!",
-                        name
-                    )));
                 }
                 PatcherOp::Restored => {
                     self.active_ball = None;
                     config.patcher.active_ball = None;
                     let _ = config.save(&self.base_dir);
-                    let _ = tx.send(AppMsg::Log(
-                        "[Patcher] Restored original ball successfully.".to_string(),
-                    ));
                 }
                 PatcherOp::Error(e) => {
                     if e.starts_with("Rocket League was updated") {
@@ -711,7 +742,6 @@ impl PatcherState {
                     self.catalog.refresh(ctx);
                 } else {
                     self.refresh_balls();
-                    let _ = tx.send(AppMsg::Log("[Patcher] Balls list refreshed.".to_string()));
                 }
             }
 
@@ -906,7 +936,6 @@ impl PatcherState {
     }
 
     fn import_zip(&mut self, zip_path: &Path, tx: &Sender<AppMsg>) -> bool {
-        let _ = tx.send(AppMsg::Log("[Patcher] Extracting ZIP...".to_string()));
 
         match (|| -> Result<(), String> {
             let file = fs::File::open(zip_path).map_err(|e| e.to_string())?;
@@ -934,7 +963,6 @@ impl PatcherState {
             Ok(())
         })() {
             Ok(_) => {
-                let _ = tx.send(AppMsg::Log("[Patcher] Imported successfully!".to_string()));
                 self.refresh_balls();
                 true
             }
@@ -1020,11 +1048,9 @@ impl PatcherState {
             "cancel" => self.confirm_delete = None,
             "confirm" if !busy => {
                 if let Some(item) = self.confirm_delete.take() {
-                    let message = match self.delete_local_patch(&item) {
-                        Ok(()) => format!("[Patcher] Deleted ball '{}'", item.name),
-                        Err(error) => format!("[Patcher] Could not delete ball '{}': {error}", item.name),
-                    };
-                    let _ = tx.send(AppMsg::Log(message));
+                    if let Err(error) = self.delete_local_patch(&item) {
+                        let _ = tx.send(AppMsg::Log(format!("[Patcher] Could not delete ball '{}': {error}", item.name)));
+                    }
                 }
             }
 

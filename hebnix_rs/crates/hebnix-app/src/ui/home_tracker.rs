@@ -1082,8 +1082,7 @@ fn web_avatar(image: &egui::ColorImage) -> Option<String> {
 }
 
 fn web_png(bytes: &[u8]) -> String {
-    use base64::Engine;
-    format!("data:image/png;base64,{}", base64::engine::general_purpose::STANDARD.encode(bytes))
+    crate::image_cache::web_url(bytes).unwrap_or_default()
 }
 
 fn web_rank(rank: &PlaylistRank) -> Option<&'static str> {

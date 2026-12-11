@@ -236,12 +236,13 @@ impl Document {
             return Err("save CRC mismatch; original left unchanged".into());
         }
         let dec = aes_decrypt(encrypted);
-        if u32_at(&dec, 0)? != 0xF005_BA11
-            || u32_at(&dec, 4)? != 0x7FFF_FFFF
-            || (u32_at(&dec, 8)?, u32_at(&dec, 12)?, u32_at(&dec, 16)?) != (868, 34, 0)
-        {
-            return Err("unsupported Rocket League save version".into());
+        if u32_at(&dec, 0)? != 0xF005_BA11 || u32_at(&dec, 4)? != 0x7FFF_FFFF {
+            return Err("unrecognized Rocket League save header; original left unchanged".into());
         }
+        // Version fields are opaque metadata, retained verbatim in `header`.
+        // Compatibility is established by the checked object/property layout
+        // below and the mandatory lossless round-trip in plan_cleanup. Pinning
+        // one account's (engine, licensee, type) tuple rejects compatible saves.
         let savedata_len = u32_at(&dec, 20)? as usize;
         if savedata_len < 8 {
             return Err("invalid savedata length".into());
@@ -364,26 +365,30 @@ impl Document {
             }
         }
         let (props, _) = fields(&self.root)?;
-        let f = field(&props, "OnlineProducts", "ArrayProperty")?;
-        let entries = int_array(&self.root[f.payload.clone()])?;
-        if entries.iter().any(|index| {
-            self.objects
-                .get(*index as usize)
-                .is_none_or(|o| o.kind != "TAGame.OnlineProduct_TA")
-        }) {
-            return Err("invalid root inventory object reference".into());
-        }
-        let kept: Vec<_> = entries
-            .iter()
-            .filter(|id| !removed_objects.contains(id))
-            .collect();
-        report.inventory_instances = entries.len() - kept.len();
-        if report.inventory_instances > 0 {
-            let mut payload = (kept.len() as u32).to_le_bytes().to_vec();
-            for id in kept {
-                payload.extend_from_slice(&id.to_le_bytes());
+        // Saves omit empty properties, so an account or rotating copy with no
+        // online inventory has no list to filter. Its other references still do.
+        if props.iter().any(|p| p.name == "OnlineProducts") {
+            let f = field(&props, "OnlineProducts", "ArrayProperty")?;
+            let entries = int_array(&self.root[f.payload.clone()])?;
+            if entries.iter().any(|index| {
+                self.objects
+                    .get(*index as usize)
+                    .is_none_or(|o| o.kind != "TAGame.OnlineProduct_TA")
+            }) {
+                return Err("invalid root inventory object reference".into());
             }
-            replace_field(&mut self.root, f, &payload);
+            let kept: Vec<_> = entries
+                .iter()
+                .filter(|id| !removed_objects.contains(id))
+                .collect();
+            report.inventory_instances = entries.len() - kept.len();
+            if report.inventory_instances > 0 {
+                let mut payload = (kept.len() as u32).to_le_bytes().to_vec();
+                for id in kept {
+                    payload.extend_from_slice(&id.to_le_bytes());
+                }
+                replace_field(&mut self.root, f, &payload);
+            }
         }
         // Keep an existing unaffected choice for each equipped slot when one
         // exists in another saved preset. Otherwise use the stock body/empty slot.
@@ -495,5 +500,4 @@ pub fn plan_cleanup(raw: &[u8], targets: &BTreeSet<String>) -> Result<CleanupPla
     }
     Ok(CleanupPlan { bytes, report })
 }
-
 

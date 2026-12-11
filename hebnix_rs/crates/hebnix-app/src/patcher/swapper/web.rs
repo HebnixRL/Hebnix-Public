@@ -2,7 +2,6 @@ use super::{
     SwapCategory, SwapPaint, SwapperState, browser::Preview, is_universal_car, item_identity,
     item_label, swap_compatible, t,
 };
-use base64::Engine;
 use serde_json::{Value, json};
 use std::{collections::HashSet, path::Path};
 
@@ -146,7 +145,7 @@ impl SwapperState {
         self.queue_thumbnail_for_context(ctx, category, &filename, cooked, &item);
         let resolved = super::ResolvedItem { thumbnail: Some(filename), available: true };
         match self.browser_preview(category, &item, &resolved) {
-            Preview::Ready(bytes) => Some(format!("data:image/png;base64,{}", base64::engine::general_purpose::STANDARD.encode(bytes.as_ref()))),
+            Preview::Ready(bytes) => Some(crate::image_cache::web_url(bytes.as_ref()).unwrap_or_default()),
             _ => None,
         }
     }
@@ -179,7 +178,7 @@ impl SwapperState {
                         self.queue_thumbnail_for_context(ctx, category, filename, cooked, item);
                     }
                     let preview = match self.browser_preview(category, item, resolved) {
-                        Preview::Ready(bytes) => json!({ "image": format!("data:image/png;base64,{}", base64::engine::general_purpose::STANDARD.encode(bytes.as_ref())) }),
+                        Preview::Ready(bytes) => json!({ "image": crate::image_cache::web_url(bytes.as_ref()).unwrap_or_default() }),
                         Preview::Loading => json!({ "status": t("items-browser-preview-loading") }),
                         Preview::Missing => json!({ "status": t("items-browser-preview-missing") }),
                         Preview::Failed(error) => json!({ "status": t("items-browser-preview-failed"), "error": error }),
@@ -311,7 +310,7 @@ impl SwapperState {
                     _ => Preview::Missing,
                 };
                 previews.insert(id.clone(), match preview {
-                    Preview::Ready(bytes) => json!({ "image": format!("data:image/png;base64,{}", base64::engine::general_purpose::STANDARD.encode(bytes.as_ref())) }),
+                    Preview::Ready(bytes) => json!({ "image": crate::image_cache::web_url(bytes.as_ref()).unwrap_or_default() }),
                     Preview::Loading => json!({ "status": t("items-browser-preview-loading") }),
                     Preview::Missing => json!({ "status": t("items-browser-preview-missing") }),
                     Preview::Failed(error) => json!({ "status": t("items-browser-preview-failed"), "error": error }),

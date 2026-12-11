@@ -21,7 +21,7 @@ pub(crate) fn frame(ui: &egui::Ui, selected: bool) -> egui::Frame {
 }
 
 pub(crate) fn fallback_image(base_dir: &std::path::Path) -> std::sync::Arc<[u8]> {
-    std::fs::read(base_dir.join("assets").join("hebnix.png"))
+    crate::image_cache::file(&base_dir.join("assets").join("hebnix.png"))
         .unwrap_or_else(|_| include_bytes!("../../assets/hebnix.png").to_vec())
         .into()
 }
@@ -197,16 +197,5 @@ pub(crate) fn search(ui: &mut egui::Ui, input: &mut String, hint: String) -> boo
 }
 
 pub(crate) fn image_url(bytes: &[u8]) -> Option<String> {
-    use base64::Engine;
-    let mime = match image::guess_format(bytes).ok()? {
-        image::ImageFormat::Png => "image/png",
-        image::ImageFormat::Jpeg => "image/jpeg",
-        image::ImageFormat::Gif => "image/gif",
-        image::ImageFormat::WebP => "image/webp",
-        _ => return None,
-    };
-    Some(format!(
-        "data:{mime};base64,{}",
-        base64::engine::general_purpose::STANDARD.encode(bytes)
-    ))
+    crate::image_cache::web_url(bytes)
 }

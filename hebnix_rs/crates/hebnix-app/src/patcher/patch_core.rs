@@ -1049,7 +1049,7 @@ pub mod standard_ball {
     use std::io::{Read, Seek, SeekFrom, Write};
     use std::path::Path;
 
-    const TFC_ENTRIES: [(&str, u64, usize, u32); 10] = [
+    pub(crate) const TFC_ENTRIES: [(&str, u64, usize, u32); 10] = [
         ("Textures2.tfc", 856931869, 686345, 2048),
         ("Textures2.tfc", 856758008, 173861, 1024),
         ("Textures2.tfc", 63510294, 47340, 512),
@@ -1148,6 +1148,15 @@ pub mod standard_ball {
         backup_dir: &str,
         png_bytes: &[u8],
     ) -> Result<(), String> {
+        patch_standard_tfcs_at(game_dir, backup_dir, png_bytes, &TFC_ENTRIES)
+    }
+
+    /// Same encoder and fallbacks, with alternate offsets for compact private
+    /// caches. The stock writer always supplies the original TFC_ENTRIES.
+    pub(crate) fn patch_standard_tfcs_at(
+        game_dir: &str, backup_dir: &str, png_bytes: &[u8],
+        entries: &[(&str, u64, usize, u32)],
+    ) -> Result<(), String> {
         let src_img = dxt::composite_over_white(
             image::load_from_memory(png_bytes)
                 .map_err(|e| format!("Failed to parse image bytes: {}", e))?
@@ -1167,7 +1176,7 @@ pub mod standard_ball {
         let mut quantized_dxt_cache: HashMap<(u32, u32), Vec<u8>> = HashMap::new();
         let mut flat_dxt_cache: HashMap<u32, Vec<u8>> = HashMap::new();
 
-        for (tfc_name, offset, slot_size, w) in TFC_ENTRIES {
+        for (tfc_name, offset, slot_size, w) in entries.iter().copied() {
             let tfc_path = Path::new(game_dir).join(tfc_name);
             if !tfc_path.exists() {
                 return Err(format!("Missing ball texture cache {}", tfc_path.display()));
@@ -1178,7 +1187,7 @@ pub mod standard_ball {
                 .read(true)
                 .write(true)
                 .open(&tfc_path)
-                .map_err(|e| e.to_string())?;
+                .map_err(|e| format!("Cannot open ball cache {} for patching: {e}", tfc_path.display()))?;
 
             if !backup_bin.exists() {
                 let mut old_data = vec![0u8; slot_size];
@@ -1569,6 +1578,23 @@ pub mod gameinfo {
             &target_path
         })
         .map_err(|e| e.to_string())?;
+        let Some(result) = patch_ball_mips(&vanilla, textures)? else { return Ok(false); };
+        if !bak_path.is_file() { fs::copy(&target_path, &bak_path).map_err(|e| e.to_string())?; }
+        let cooked = target_path.parent().ok_or("Missing ball package directory")?;
+        crate::patcher::upk_history::install_linked(cooked, &target_path, &result, "Ball textures")?;
+        Ok(true)
+    }
+
+    /// Run the identical inline mip encoder on a private copy, without a game
+    /// install or history write. The loaded source is opened read-only.
+    pub(crate) fn patch_soccar_ball_copy(source: &Path, destination: &Path, png: &[u8]) -> Result<(), String> {
+        let vanilla = fs::read(source).map_err(|e| format!("Cannot read {}: {e}", source.display()))?;
+        let textures = prepare_ball_textures(png)?;
+        let result = patch_ball_mips(&vanilla, &textures)?.ok_or("No matching inline ball mips in the private source")?;
+        fs::write(destination, result).map_err(|e| format!("Cannot write private ball {}: {e}", destination.display()))
+    }
+
+    fn patch_ball_mips(vanilla: &[u8], textures: &PreparedBallTextures) -> Result<Option<Vec<u8>>, String> {
         let mut offset = vanilla
             .get(8..12)
             .map(|b| u32::from_le_bytes(b.try_into().unwrap()) as usize)
@@ -1613,7 +1639,7 @@ pub mod gameinfo {
                             Some(end - offset),
                         ) {
                             Ok(chunk) => chunk,
-                            Err(upk::UpkError::OversizedChunk) => return Ok(false),
+                            Err(upk::UpkError::OversizedChunk) => return Ok(None),
                             Err(error) => {
                                 return Err(format!("Ball mip recompression failed: {error:?}"));
                             }
@@ -1622,26 +1648,21 @@ pub mod gameinfo {
                     if chunk.len() != end - offset {
                         return Err("Ball mip changed package size".into());
                     }
-                    let mut result = vanilla.clone();
+                    let mut result = vanilla.to_vec();
                     result[offset..end].copy_from_slice(&chunk);
                     let (verified, _, _) = upk::decomp_chunk_at(&result, offset)
                         .map_err(|e| format!("Ball mip validation failed: {e:?}"))?;
                     if verified != changed {
                         return Err("Ball mip validation mismatch".into());
                     }
-                    if !bak_path.is_file() {
-                        fs::copy(&target_path, &bak_path).map_err(|e| e.to_string())?;
-                    }
-                    let cooked = target_path.parent().ok_or("Missing ball package directory")?;
-                    crate::patcher::upk_history::install_linked(cooked, &target_path, &result, "Ball textures")?;
-                    return Ok(true);
+                    return Ok(Some(result));
                 }
                 offset = end;
             } else {
                 offset += 1;
             }
         }
-        Ok(false)
+        Ok(None)
     }
 
     pub fn patch_soccar_ball_upk(

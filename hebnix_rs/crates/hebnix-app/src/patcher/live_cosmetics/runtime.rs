@@ -2,7 +2,7 @@
 use super::super::{script_patch::{Script, function_payload}, upk_package::UpkPackage};
 use super::super::slot_ledger::{LIVE_COSMETICS, Ledger, is_hebnix_name, referenced_names};
 // Bump whenever generated hooks or their Game Mods/scoreboard dependencies change.
-pub const REVISION: u32 = 73;
+pub const REVISION: u32 = 98;
 #[path = "inventory.rs"]
 mod inventory;
 #[path = "animation.rs"]
@@ -13,6 +13,10 @@ mod boost;
 mod items;
 #[path = "decals.rs"]
 mod decals;
+#[path = "balls.rs"]
+mod balls;
+#[path = "boost_textures.rs"]
+mod boost_textures;
 // ECastToken values, distinct from the game's remapped expression tokens.
 const STRING_TO_FLOAT: u8 = 0x4c;
 const FLOAT_TO_STRING: u8 = 0x55;
@@ -45,6 +49,14 @@ pub const TARGETS: &[&str] = &[
     "SaveData_TA.ValidateLoadouts",
     "CarPreviewActor_TA.Tick",
     "FXActor_FlipReset_TA.HandleFlipReset",
+    "Ball_TA.IsRoundActive",
+    "UISavedValues_TA.Contains",
+    "Ball_TA.Reset",
+    "Ball_TA.PostBeginPlay",
+    "Ball_TA.SetBallMesh",
+    "Ball_TA.EnableOwnerTranslucency",
+    "FXActor_Ball_TA.StartBallFadeIn",
+    "GFxHUD_TA.Tick",
 ];
 type R<T> = Result<T, String>;
 /// Import records are just names: assembling a valid reference does not prove
@@ -63,8 +75,18 @@ pub(super) fn verify_dependencies(cooked: &std::path::Path) -> R<()> {
         ("Engine.upk", &[("ObjectReferencer", "Class"), ("ObjectReferencer.ReferencedObjects", "ArrayProperty"),
             ("GameEngine", "Class"), ("GameEngine.ObjectReferencers", "ArrayProperty"),
             ("ActorComponent.Owner", "ObjectProperty"), ("Actor.bDeleteMe", "BoolProperty"),
+            ("PlayerController.myHUD", "ObjectProperty"),
             ("MeshComponent.GetNumElements", "Function"), ("MeshComponent.GetNumElements.ReturnValue", "IntProperty"),
             ("MeshComponent.CreateAndSetMaterialInstanceConstant", "Function"), ("MeshComponent.SetMaterial", "Function"),
+            ("MeshComponent.ForceMipLevelsToBeResident", "Function"),
+            ("MaterialInterface.GetTextureParameterValue", "Function"),
+            ("MaterialInterface.GetTextureParameterValue.ReturnValue", "BoolProperty"),
+            ("MaterialInstanceConstant.SetTextureParameterValue", "Function"), ("Texture2D", "Class"),
+            ("StaticMeshComponent", "Class"),
+            ("MeshComponent", "Class"), ("SkeletalMeshComponent", "Class"),
+            ("Actor.AllActors", "Function"), ("Actor.AllComponents", "ArrayProperty"),
+            ("StaticMeshComponent.StaticMesh", "ObjectProperty"),
+            ("SkeletalMeshComponent.SkeletalMesh", "ObjectProperty"),
             ("MaterialInstanceConstant", "Class"), ("MaterialInstanceConstant.SetParent", "Function"),
             ("MaterialInstanceConstant.GetVectorParameterValue", "Function"),
             ("MaterialInstanceConstant.GetVectorParameterValue.ReturnValue", "BoolProperty"),
@@ -77,7 +99,10 @@ pub(super) fn verify_dependencies(cooked: &std::path::Path) -> R<()> {
             ("MeshComponent.CreateAndSetMaterialInstanceConstant.ReturnValue", "ObjectProperty"),
             ("MeshComponent.SetLinearColorParameter", "Function"),
             ("ParticleModuleColor.StartColor", "StructProperty")][..]),
-        ("ProjectX.upk", &[("FXActor_X.AttachmentActor", "ObjectProperty"),
+        ("GFxUI.upk", &[("GFxMoviePlayer", "Class"), ("GFxMoviePlayer.MovieInfo", "ObjectProperty"),
+            ("GFxMoviePlayer.SetExternalTexture", "Function"),
+            ("GFxMoviePlayer.SetExternalTexture.ReturnValue", "BoolProperty")][..]),
+        ("ProjectX.upk", &[("GFxShell_X.Movies", "ArrayProperty"), ("FXActor_X.AttachmentActor", "ObjectProperty"),
             ("FXActor_X.IsStateActive", "Function"), ("FXActor_X.IsStateActive.ReturnValue", "BoolProperty"),
             ("FXActor_X.RemoveStateForceUpdate", "Function"), ("ParameterDispenser_X.FloatParams", "ArrayProperty"),
             ("OnlineGame_X", "Class"), ("OnlineGame_X.GetPrimaryPlayer", "Function"),
@@ -230,6 +255,23 @@ fn append_original(p: &UpkPackage, path: &str, build: impl FnOnce(usize) -> R<Sc
 /// Resolve the owning row from its current profile on every update. The
 /// replicated PRI remains untouched, and remote/anonymized rows keep stock handling.
 pub(super) fn local_title_payload(p: &UpkPackage, original: &[u8]) -> R<Vec<u8>> {
+    let script = prepend_checked(Script::of_function(original)?, local_title_prefix(p)?)?;
+    function_payload(original, &script)
+}
+/// Undo `local_title_payload`. None unless `installed` is exactly that wrapper,
+/// which is checked by building the wrapper again.
+pub(super) fn strip_local_title(p: &UpkPackage, installed: &[u8]) -> Option<Vec<u8>> {
+    let prefix = local_title_prefix(p).ok()?;
+    let script = Script::of_function(installed).ok()?;
+    let rest = script.bytes().strip_prefix(prefix.bytes())?;
+    let mut original = Script::from_parts(rest.to_vec(), script.refs().checked_sub(prefix.refs())?);
+    for (offset, target) in checked_jumps(&original, prefix.mem_size()).ok()? {
+        original.set_word(offset, u16::try_from(target.checked_sub(prefix.mem_size())?).ok()?);
+    }
+    let candidate = function_payload(installed, &original).ok()?;
+    (local_title_payload(p, &candidate).ok()? == installed).then_some(candidate)
+}
+fn local_title_prefix(p: &UpkPackage) -> R<Script> {
     let shell = var(p, 0x01, "ProjectX.GFxDataRow_X.Shell")?;
     let player = dynamic(p, "LocalPlayer_TA", field(p, shell, "ProjectX.GFxShell_X.Player")?)?;
     // ProfileLoadoutSave is registered with the player's profile, not the
@@ -248,8 +290,7 @@ pub(super) fn local_title_payload(p: &UpkPackage, original: &[u8]) -> R<Vec<u8>>
     let condition = items::choose(local, valid, raw(&[0x28]))?;
     let update = assign(var(p, 0x2b, "GFxData_PRI_TA.SetPlayerTitle.TitleId")?,
         field(p, profile, "ProfileLoadoutSave_TA.PlayerTitle")?);
-    let script = prepend_checked(Script::of_function(original)?, guard(0, condition, update)?)?;
-    function_payload(original, &script)
+    guard(0, condition, update)
 }
 
 fn store_cache(p: &UpkPackage, output: &Script) -> R<Script> {
@@ -279,6 +320,14 @@ fn getter(p: &UpkPackage, settings_path: &std::path::Path, control_path: &std::p
     let mut initialize = items::ensure_holder(p, at + 3 + init.mem_size())?;
     initialize.append(&ret(text("")));
     s.append(&guard(at, init, initialize)?);
+    let ball_refresh = native(0xcc, &[key.clone(), text("HbxBall.refresh")]);
+    let at = s.mem_size();
+    // Get is near UE3's 16-bit branch limit. Keep only this forwarding call in
+    // it and run the material body in the separate Contains script function.
+    let mut ball = raw(&[0x0e]);
+    ball.object(obj(p, "UISavedValues_TA.Contains.ReturnValue")?).append(&call(p, "UISavedValues_TA.Contains", &[cast(0x60, text("HbxBall.run"))])?);
+    ball.append(&ret(text("")));
+    s.append(&guard(at, ball_refresh, ball)?);
     let binding = native(0xcc, &[key.clone(), text("HbxAnimation.bind")]);
     let at = s.mem_size();
     let mut bind = animation::register(p, at + 3 + binding.mem_size())?;
@@ -351,6 +400,12 @@ fn getter(p: &UpkPackage, settings_path: &std::path::Path, control_path: &std::p
     let key_name = cast(0x57, var(p, 0x2b, "UISavedValues_TA.Get.Key")?);
     let decal = native(0xcc, &[virtual_call(p, "Left", &[key_name.clone(), int(20)])?, text("HbxLive.decal-asset.")]);
     parse.append(&guard(body_base + parse.mem_size(), decal, ret(output.clone()))?);
+    // Asset paths are text, not numeric cosmetic parameters. Without this
+    // branch the carrier's first letter is rejected and the hook receives 0.
+    let ball_texture = native(0xcc, &[key_name.clone(), text("HbxLive.ball-texture")]);
+    parse.append(&guard(body_base + parse.mem_size(), ball_texture, ret(output.clone()))?);
+    let boost_texture = native(0xcc, &[virtual_call(p, "Left", &[key_name.clone(), int(20)])?, text("HbxLive.boost-meter.")]);
+    parse.append(&guard(body_base + parse.mem_size(), boost_texture, ret(output.clone()))?);
     let player_name = native(0xcc, &[key_name.clone(), text("HbxLive.player-name")]);
     let bounded_name = virtual_call(p, "Left", &[output.clone(), int(crate::spoofer::MAX_NAME_LENGTH as i32)])?;
     parse.append(&guard(body_base + parse.mem_size(), player_name, ret(bounded_name))?);
@@ -407,6 +462,13 @@ fn checked_jumps(script: &Script, base: usize) -> R<Vec<(usize, usize)>> {
                 0x0e => { self.reference()?; self.expr(depth + 1)?; },
                 0x06 => { let offset = self.at; let target = u16::from_le_bytes(self.take(2)?.try_into().unwrap()); self.branches.push((offset, target as usize)); },
                 0x07 => { let offset = self.at; let target = u16::from_le_bytes(self.take(2)?.try_into().unwrap()); self.branches.push((offset, target as usize)); self.expr(depth + 1)?; },
+                0x2f => {
+                    self.expr(depth + 1)?;
+                    let offset = self.at;
+                    let target = u16::from_le_bytes(self.take(2)?.try_into().unwrap());
+                    self.branches.push((offset, target as usize));
+                },
+                0x30 | 0x31 => {}, // IteratorPop / IteratorNext
                 0x12 | 0x19 => {
                     self.take(1)?; self.expr(depth + 1)?;
                     let skip = u16::from_le_bytes(self.take(2)?.try_into().unwrap()) as usize;
@@ -559,18 +621,6 @@ fn materials(p: &UpkPackage, base: usize) -> R<Script> {
     // item reconciliation and native paint replay.
     // Paint replay lives in ApplyColorsToCar, once per change rather than once
     // per material callback. This callback only binds existing MICs.
-    // Wheels/trim also have a direct material path, independent of inventory
-    // paint capture. Report that path after refresh_mesh resets its counters.
-    for key in ["trim", "wheels"] {
-        let wheel_pass = native(0xcc, &[get(p, "HbxWheelColourPass")?, text("1")]);
-        let pass = if key == "wheels" { wheel_pass } else { native(0x81, &[wheel_pass]) };
-        let material = var(p, 0x2b, "CarMeshComponentBase_TA.SetMaterialColors.MatInst")?;
-        let active = items::choose(flag(p, &format!("{key}.enabled"))?,
-            items::choose(pass, native(0xce, &[material, raw(&[0x2a])]), raw(&[0x28]))?, raw(&[0x28]))?;
-        let mut report = set(p, &format!("HbxNativeFound.{key}"), text("1"))?;
-        report.append(&set(p, &format!("HbxNativeApplied.{key}"), text("1"))?);
-        body.append(&guard(base + 3 + local.mem_size() + body.mem_size(), active, report)?);
-    }
     guard(base, local, body)
 }
 fn rgb(p: &UpkPackage, key: &str) -> R<Script> {
@@ -823,6 +873,8 @@ fn tick_ready(p: &UpkPackage, base: usize, menu: bool, _report: &std::path::Path
     poll.append(&update_name);
     poll.append(&inventory::trigger(p)?);
     if menu {
+        let clock = field(p, var(p, 0x01, "Engine.Actor.WorldInfo")?, "Engine.WorldInfo.RealTimeSeconds")?;
+        poll.append(&set(p, "HbxDecalTime", cast(FLOAT_TO_STRING, clock))?);
         poll.append(&decals::garage(p, poll_base + poll.mem_size())?);
     }
     if menu {
@@ -852,7 +904,12 @@ fn tick_ready(p: &UpkPackage, base: usize, menu: bool, _report: &std::path::Path
         let changed_body = guard(outer_base + 3 + ready.mem_size(), changed, update)?;
         poll.append(&guard(outer_base, ready, changed_body)?);
     }
-    if !menu {
+    poll.append(&boost_textures::trigger(p, poll_base + poll.mem_size())?);
+    if menu {
+        poll.append(&balls::menu_poll(p, poll_base + poll.mem_size())?);
+    } else {
+        poll.append(&balls::poll(p, poll_base + poll.mem_size())?);
+        poll.append(&decals::replay_poll(p, poll_base + poll.mem_size())?);
         let event = dynamic(p, "GameEvent_Soccar_TA", call(p, "PlayerController_TA.GetGameEvent", &[])?)?;
         let available = native(0xce, &[event.clone(), raw(&[0x2a])]);
         let balls = field(p, event, "GameEvent_Soccar_TA.GameBalls")?;
@@ -887,10 +944,9 @@ fn tick_ready(p: &UpkPackage, base: usize, menu: bool, _report: &std::path::Path
     // the in-match subclass suppressed the entire live render pass in menus.
     let mesh = dynamic(p, "CarMeshComponentBase_TA", mesh)?;
     let render_condition = items::choose(native(0xce, &[mesh.clone(), raw(&[0x2a])]), render_condition, raw(&[0x28]))?;
-    if !menu {
-        let decal_base = base + body.mem_size() + 3 + render_condition.mem_size() + render.mem_size();
-        render.append(&decals::refresh(p, decal_base, mesh.clone())?);
-    }
+    // The menu's local car can be the party preview while the garage row owns
+    // a different actor. Refresh both; neither actor is guaranteed to tick.
+    render.append(&decals::dispatch(p, mesh.clone())?);
     let boost_base = base + body.mem_size() + 3 + render_condition.mem_size() + render.mem_size();
     render.append(&boost::refresh(p, boost_base, mesh.clone(), menu)?);
     let alignment_key = native(0xf8, &[text("HbxAlignmentRefresh."), cast(0x56, mesh.clone())]);
@@ -1047,9 +1103,6 @@ fn local_mesh(p: &UpkPackage, menu: bool) -> R<Script> {
     items::choose(native(0xce, &[owner.clone(), raw(&[0x2a])]), field(p, owner, field_name)?, raw(&[0x2a]))
 }
 
-pub fn generate(p: &UpkPackage) -> R<Vec<(String, Vec<u8>)>> {
-    generate_with_paths(p, std::path::Path::new(r"..\..\TAGame\HbxLiveCosmetics.ini"), std::path::Path::new(r"..\..\TAGame\HbxLiveRuntime.ini"))
-}
 pub fn generate_with_paths(p: &UpkPackage, settings: &std::path::Path, report: &std::path::Path) -> R<Vec<(String, Vec<u8>)>> {
     LOOP_SLOTS.with(|slots| slots.borrow_mut().clear());
     OWNER.with(|owner| owner.set(p as *const UpkPackage as usize));
@@ -1081,7 +1134,9 @@ pub fn generate_with_paths(p: &UpkPackage, settings: &std::path::Path, report: &
     out.push((TARGETS[17].into(), append_original(p, TARGETS[17], |base| items::attributes(p, base))?));
     out.push((TARGETS[18].into(), append_original(p, TARGETS[18], |base| items::goal_preview(p, base))?));
     out.push((TARGETS[19].into(), items::particle_override_getter(p)?));
-    out.push((TARGETS[20].into(), prefix_original(p, TARGETS[20], items::reset_loadout(p, 0)?)?));
+    let loadout = append_original(p, TARGETS[20], |base| decals::loadout_ready(p, base))?;
+    let loadout_script = prepend_checked(Script::of_function(&loadout)?, items::reset_loadout(p, 0)?)?;
+    out.push((TARGETS[20].into(), function_payload(&loadout, &loadout_script)?));
     out.push((TARGETS[21].into(), append_original(p, TARGETS[21], |base| animation::capture_native(p, base))?));
     out.push((TARGETS[22].into(), append_original(p, TARGETS[22], |base| {
         let mut reset = items::materials_changed(p, base)?;
@@ -1092,10 +1147,16 @@ pub fn generate_with_paths(p: &UpkPackage, settings: &std::path::Path, report: &
     let mut replay = items::refresh_mesh(p, 3 + condition.mem_size())?;
     replay.append(&ret(raw(&[0x0b])));
     out.push((TARGETS[23].into(), prefix_original(p, TARGETS[23], guard(0, condition, replay)?)?));
+    let condition = native(0xcc, &[get(p, "HbxDecalPass")?, text("1")]);
+    let mut refresh = set(p, "HbxDecalPass", text("0"))?;
+    refresh.append(&decals::refresh(p, 3 + condition.mem_size() + refresh.mem_size(), raw(&[0x17]))?);
+    refresh.append(&ret(raw(&[0x2a])));
+    let mut dispatch = guard(0, condition, refresh)?;
     let condition = native(0xcc, &[get(p, "HbxAnimationPass")?, text("1")]);
-    let mut fast = animation::update(p, 3 + condition.mem_size())?;
+    let mut fast = animation::update(p, dispatch.mem_size() + 3 + condition.mem_size())?;
     fast.append(&ret(raw(&[0x2a])));
-    out.push((TARGETS[24].into(), prefix_original(p, TARGETS[24], guard(0, condition, fast)?)?));
+    dispatch.append(&guard(dispatch.mem_size(), condition, fast)?);
+    out.push((TARGETS[24].into(), prefix_original(p, TARGETS[24], dispatch)?));
     out.push((TARGETS[25].into(), append_original(p, TARGETS[25], |base| items::inherited_added(p, base))?));
     out.push((TARGETS[13].into(), items::paint_route(p)?));
     out.push((TARGETS[14].into(), append_original(p, TARGETS[14], |base| items::vanity(p, base))?));
@@ -1108,6 +1169,16 @@ pub fn generate_with_paths(p: &UpkPackage, settings: &std::path::Path, report: &
         guard(base, flag(p, "goal-explosion.enabled")?, apply)
     })?));
     out.push(("FXActor_FlipReset_TA.HandleFlipReset".into(), prefix_original(p, "FXActor_FlipReset_TA.HandleFlipReset", flip_reset(p)?)?));
+    // Retire the earlier ball-context dispatch without changing stock gameplay.
+    let retired = &p.exports[obj(p, balls::HOOK)? as usize - 1];
+    out.push((balls::HOOK.into(), p.image[retired.serial_offset..retired.serial_offset + retired.serial_size].to_vec()));
+    out.push(("UISavedValues_TA.Contains".into(), prefix_original(p, "UISavedValues_TA.Contains", balls::dispatch(p)?)?));
+    for path in ["Ball_TA.Reset", "Ball_TA.PostBeginPlay", "Ball_TA.SetBallMesh"] {
+        out.push((path.into(), append_original(p, path, |base| balls::actor_ready(p, base))?));
+    }
+    out.push(("FXActor_Ball_TA.StartBallFadeIn".into(), append_original(p, "FXActor_Ball_TA.StartBallFadeIn", |base| balls::fade_ready(p, base))?));
+    out.push(("Ball_TA.EnableOwnerTranslucency".into(), append_original(p, "Ball_TA.EnableOwnerTranslucency", |base| balls::translucent_ready(p, base))?));
+    out.push(("GFxHUD_TA.Tick".into(), prefix_original(p, "GFxHUD_TA.Tick", boost_textures::dispatch(p)?)?));
     Ok(out)
 }
 
@@ -1126,9 +1197,30 @@ fn flip_reset(p: &UpkPackage) -> R<Script> {
     Ok(s)
 }
 
-fn size_donor(p: &UpkPackage, ledger: &Ledger, used: &[bool], skip: usize, delta: isize) -> Option<usize> {
-    p.names.iter().enumerate().find(|(i, s)| *i != skip && *i > 256 && !used[*i] && !ledger.claimed(*i)
+fn size_donor(p: &UpkPackage, ledger: &Ledger, used: &[bool], skip: &[usize], delta: isize) -> Option<usize> {
+    p.names.iter().enumerate().find(|(i, s)| !skip.contains(i) && *i > 256 && !used[*i] && !ledger.claimed(*i)
         && s.bytes().all(|b| b.is_ascii_alphanumeric()) && s.len() as isize - delta >= 24).map(|(i, _)| i)
+}
+
+/// Re-apply journaled renames when only some of them still need it. Their partners
+/// may already be in place (or gone), so the subset need not keep the table size;
+/// the difference moves onto a fresh donor, returned for the journal.
+pub(super) fn rename_balanced(p: &mut UpkPackage, ledger: &Ledger, renames: &[(usize, String)]) -> R<Option<(usize, String, String)>> {
+    let delta: isize = renames.iter()
+        .map(|(i, name)| name.len() as isize - p.names.get(*i).map_or(0, |n| n.len() as isize)).sum();
+    if delta == 0 {
+        p.rename_names_same_size(renames)?;
+        return Ok(None);
+    }
+    let used = referenced_names(p);
+    let skip: Vec<usize> = renames.iter().map(|(i, _)| *i).collect();
+    let donor = size_donor(p, ledger, &used, &skip, delta).ok_or("No name-size donor to restore live cosmetic names")?;
+    let original = p.names[donor].clone();
+    let replacement = donor_name(donor, (original.len() as isize - delta) as usize);
+    let mut all = renames.to_vec();
+    all.push((donor, replacement.clone()));
+    p.rename_names_same_size(&all)?;
+    Ok(Some((donor, original, replacement)))
 }
 
 fn donor_name(donor: usize, size: usize) -> String { format!("HbxLiveUnused{donor:0width$}", width = size - 13) }
@@ -1142,7 +1234,7 @@ pub(super) fn release_reserved_names(p: &mut UpkPackage, ledger: &Ledger, names:
         if !is_hebnix_name(&before) || !after.starts_with("HbxLiveUnused") || p.names.get(index) != Some(&after) { continue; }
         let used = referenced_names(p);
         let delta = before.len() as isize - after.len() as isize;
-        let donor = size_donor(p, ledger, &used, index, delta).ok_or_else(|| format!("No name-size donor to release {before}"))?;
+        let donor = size_donor(p, ledger, &used, &[index], delta).ok_or_else(|| format!("No name-size donor to release {before}"))?;
         let original = p.names[donor].clone();
         let replacement = donor_name(donor, (original.len() as isize - delta) as usize);
         p.rename_names_same_size(&[(index, before), (donor, replacement.clone())])?;
@@ -1157,7 +1249,7 @@ pub(super) fn release_reserved_names(p: &mut UpkPackage, ledger: &Ledger, names:
 /// Every name the live hooks call.
 pub(crate) fn wanted_names() -> Vec<&'static str> {
     let wanted = ["GetVectorParameterValue", "SetVectorParameterValue", "VectorParameterValues", "ScalarParameterValues", "TextureParameterValues", "FontParameterValues", "GameEngine", "ObjectReferencers", "SaveStringToFile", "AttachmentActor", "ObjectReferencer", "ReferencedObjects", "IsPendingKill", "FindObject", "PathName", "ParticleSysParam", "ParamType", "InstanceParameters", "FXAttachment", "CreationTime", "ColorParams", "VectorParams", "ColorParamPair", "VectorParamPair", "Value", "Key", "Parameters", "SetLinearColorParameter", "SetVectorParameter", "Caps", "LoadFileToString", "InStr", "Left", "Mid", "FClamp", "SetBind", "GetBind", "GetPrimaryPlayer", "SetPlayerName", "bApplyRotation", "bAddRotation", "bApplyTranslation", "bAddTranslation", "BoneRotationSpace", "BoneTranslationSpace", "BoneRotation", "BoneTranslation"];
-    wanted.into_iter().chain(["DynamicLoadObject", "RawDistribution"]).chain(inventory::IMPORTS.iter().map(|(_, _, name)| *name)).collect()
+    wanted.into_iter().chain(["DynamicLoadObject", "RawDistribution", "Right"]).chain(inventory::IMPORTS.iter().chain(balls::IMPORTS).chain(boost_textures::IMPORTS).map(|(_, _, name)| *name)).collect()
 }
 
 pub fn prepare_names(p: &mut UpkPackage, ledger: &mut Ledger) -> R<Vec<(usize, String, String)>> {
@@ -1199,7 +1291,7 @@ pub fn prepare_imports(p: &mut UpkPackage) -> R<Vec<(usize, Vec<u8>, Vec<u8>)>> 
         let (before, after) = p.bind_native_field(slot, parent, kind, name)?;
         edits.push((slot, before, after));
     }
-    for &(outer, kind, name) in inventory::IMPORTS {
+    for &(outer, kind, name) in inventory::IMPORTS.iter().chain(balls::IMPORTS).chain(boost_textures::IMPORTS) {
         if p.find_object(&format!("{outer}.{name}")).is_some() { continue; }
         let parent = p.find_object(outer).ok_or_else(|| format!("Missing inventory import owner {outer}"))?;
         let slot = p.empty_import_slots().into_iter().next().ok_or("No native inventory import slot")?;

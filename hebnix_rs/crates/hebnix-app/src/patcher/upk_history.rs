@@ -246,6 +246,31 @@ pub(super) fn current_recipe(cooked: &Path, live: &Path) -> Result<Option<Recipe
     }
 }
 
+/// The package as it was before Hebnix first changed it in this build: the oldest recorded
+/// change's input. None when Hebnix has no record of changing it.
+pub(super) fn original_bytes(cooked: &Path, live: &Path) -> Result<Option<Vec<u8>>, String> {
+    let Some(file) = location(cooked, live) else {
+        return Ok(None);
+    };
+    let store = root(cooked)?;
+    // rows are newest first and stop at the last restore to the original
+    let first = entries(&store)?
+        .into_iter()
+        .filter(|entry| entry.file.eq_ignore_ascii_case(&file))
+        .last();
+    match first {
+        Some(entry) => load_blob(&store, &entry.before).map(Some),
+        None => Ok(None),
+    }
+}
+
+/// The game files (lowercase, relative to the cooked folder) the history has changes for in
+/// this build. Read once, it spares a history scan per file when most have none.
+pub(super) fn changed_files(cooked: &Path) -> Result<std::collections::HashSet<String>, String> {
+    let store = root(cooked)?;
+    Ok(entries(&store)?.into_iter().map(|entry| entry.file.to_ascii_lowercase()).collect())
+}
+
 pub(super) fn recipe_input(cooked: &Path, recipe: &Recipe) -> Result<Vec<u8>, String> {
     load_blob(&root(cooked)?, &recipe.baseline)
 }

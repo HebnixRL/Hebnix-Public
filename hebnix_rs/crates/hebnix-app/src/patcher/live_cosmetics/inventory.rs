@@ -209,7 +209,6 @@ pub(super) fn body(p: &UpkPackage, base: usize, directory: &std::path::Path) -> 
             let prefix = native(0xf8, &[native(0xf8, &[native(0xf8, &[text("HBXI2\n"), session]), text("\n")]),
                 native(0xf8, &[scope, text("\n")])]);
             let mut code = save(p, &directory.join("heartbeat.ini"), native(0xf8, &[prefix.clone(), text("READY\n")]))?;
-            code.append(&retained::capture(p, at + code.mem_size(), directory)?);
             let complete = items::choose(nonnull(task.clone()), bool_field(p, task.clone(), "Core.AsyncTask.bComplete")?, raw(&[0x28]))?;
             let delivery_ok = native(0x81, &[nonnull(field(p, task.clone(), "Core.AsyncTask.Error")?)]);
             let real_product = native(0x97, &[cast(0x44, cast(STRING_TO_FLOAT, get(p, "HbxInventoryProduct")?)), int(0)]);
@@ -225,6 +224,9 @@ pub(super) fn body(p: &UpkPackage, base: usize, directory: &std::path::Path) -> 
                 persist.append(&context(p, save_data(p)?, call(p, "SaveData_TA.Save", &[])?, None)?);
                 Ok(persist)
             })?);
+            // Root the completed product before ACK; replay setup can happen
+            // before the next file poll or before the save finishes.
+            code.append(&retained::capture(p, at + code.mem_size(), directory)?);
             // Delivery and persistence are different operations. A reward may
             // already be equipped while the save manager stays dirty throughout
             // a match. The durable local registry can replay it after a restart.

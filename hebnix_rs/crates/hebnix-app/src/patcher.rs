@@ -2,6 +2,7 @@
 //!
 //! Keeping these modules together makes the patching boundary explicit while
 //! the compatibility re-exports in main.rs preserve the existing call sites.
+pub mod arena_scenery;
 pub mod background_merger;
 pub mod map_swap;
 pub mod anthem_patcher;
@@ -12,6 +13,7 @@ pub(crate) mod slot_ledger;
 pub mod delete_backups;
 pub mod game_path;
 pub mod ball;
+mod live_ball;
 pub mod ball_visual;
 pub mod boost_patcher;
 pub mod car_patcher;

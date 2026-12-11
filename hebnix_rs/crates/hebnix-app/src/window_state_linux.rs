@@ -12,3 +12,7 @@ pub fn init(_window: &impl HasWindowHandle) {}
 pub fn wake_ui(ctx: &eframe::egui::Context) {
     ctx.request_repaint();
 }
+
+pub fn wake_for_visibility(ctx: &eframe::egui::Context) {
+    wake_ui(ctx);
+}

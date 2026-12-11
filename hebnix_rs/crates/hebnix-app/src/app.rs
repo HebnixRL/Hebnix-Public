@@ -965,6 +965,7 @@ impl HebnixApp {
         crate::window_state::init(cc);
         hebnix_sdk::input::init_controllers();
         egui_extras::install_image_loaders(&cc.egui_ctx);
+        crate::image_cache::install(&cc.egui_ctx);
 
         crate::patcher::chat_export::watch();
         let base_dir = crate::config::base_dir();
@@ -1171,8 +1172,7 @@ impl HebnixApp {
                 // below would never be handled until it is back
                 #[cfg(target_os = "linux")]
                 winutil::wake_minimized_main_window();
-                let _ = tx.send(AppMsg::ToggleVisibility);
-                ctx.request_repaint();
+                let _ = crate::ui_work::send_toggle_control(&tx, &ctx, AppMsg::ToggleVisibility);
             });
         }
 
@@ -2923,18 +2923,38 @@ impl HebnixApp {
         ctx.send_viewport_cmd(egui::ViewportCommand::MousePassthrough(hidden));
 
         if hidden {
+            // A maximized native frame can remain on screen when only the
+            // client surface is made transparent and parked. Minimize the
+            // viewport as well so Windows removes its non-client title bar.
+            ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(true));
             self.topmost = false;
             winutil::set_main_window_topmost(false);
             winutil::restore_foreground();
         } else {
-            if self.topmost || hebnix_sdk::process::is_rocket_league_focused() {
+            // Topmost alone doesn't activate the window, so it can stay behind
+            // until alt-tabbed to. Take focus, except from an exclusive
+            // fullscreen game, which would minimize.
+            let take_focus = !(rocket_league_had_focus
+                && self.window_mode == Some(WindowMode::Fullscreen));
+            if take_focus {
+                winutil::focus_main_window();
+            }
+            if self.topmost || rocket_league_had_focus {
                 self.topmost = true;
                 winutil::set_main_window_topmost(true);
-            }
-            let game_fullscreen =
-                self.last_rl_open && self.window_mode == Some(WindowMode::Fullscreen);
-            if !game_fullscreen && !rocket_league_had_focus {
-                winutil::focus_main_window();
+                // Hiding minimizes the viewport, and its restore completes after
+                // this call, which can drop the window behind the game. Focus and
+                // pin it again once the restore has landed.
+                std::thread::spawn(move || {
+                    for ms in [40u64, 120, 250, 500] {
+                        std::thread::sleep(std::time::Duration::from_millis(ms));
+                        if winutil::main_window_hidden() { return; }
+                        if take_focus && ms == 120 && !winutil::foreground_window_is_ours() {
+                            winutil::focus_main_window();
+                        }
+                        winutil::set_main_window_topmost(true);
+                    }
+                });
             }
         }
 
@@ -8881,6 +8901,12 @@ impl eframe::App for HebnixApp {
         // from delivering an already-queued visibility request.
         self.handle_messages(ctx);
         self.replay_file_picks(ctx);
+        // Stock ball synchronization must run with Wry/EGUI pages hidden too.
+        // Page-specific polling can miss the entire interval while RL is closed.
+        self.patcher_ball.poll_ops(&self.tx, ctx, &mut self.config);
+        // Collect worker completions regardless of the selected Wry/EGUI page.
+        self.patcher_boost.poll_ops(&self.tx, &mut self.config);
+        self.patcher_decal.handle_op_result(&self.tx, &mut self.config);
         if self.live_setup_pending && !self.admin_prompt_open && !self.colour_admin_prompt_open
             && !self.spoofer_certificate_prompt_open && crate::watchdog::is_ready() {
             // App construction/evaluate_proxies may open the startup admin
@@ -8893,6 +8919,7 @@ impl eframe::App for HebnixApp {
         self.run_onboarding_queue(ctx);
         self.onboarding_test_shortcut(ctx);
         crate::item_cleanup::delivery::set_enabled(self.config.settings.live_cosmetics_enabled);
+        crate::item_cleanup::delivery::set_in_match(self.in_match && self.last_api_open);
         let _ = self.spoofer_mgr.native_inventory_status();
         if self.owned_inventory.in_header && let Some(id) = self.owned_inventory.selected_account_id() {
             self.profile_pictures.select_save_account(id);

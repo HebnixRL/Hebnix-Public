@@ -38,6 +38,9 @@ pub fn prepare(cooked: &Path, file: &str, baseline: Option<&[u8]>) -> R<(String,
     }
     if file == FILES[0].0 {
         if let Some((updated, _)) = movie::rewrite(&desired, &abc::live_chat_paste)? { desired = updated; }
+        // Remove the retired native-swap aliases and install the HUD-local helper.
+        desired = super::boost_movie::apply(&desired, false)?;
+        desired = movie::live_boost(&desired, true)?;
     } else if let Some((updated, _)) = movie::rewrite(&desired, &|data| abc::instant_suite_bridge(data, true))? { desired = updated; }
     descriptor.replace_movie(&mut package, &desired)?;
     let entry = &package.exports[index];
@@ -78,6 +81,19 @@ pub fn rebase_owned(
 }
 
 fn rebase_movies(file: &str, current: &[u8], before: &[u8], after: &[u8]) -> R<(Vec<u8>, Vec<u8>)> {
+    let (mut disabled, mut enabled) = rebase_code(file, current, before, after)?;
+    if file == FILES[0].0 {
+        let old = super::boost_movie::enabled(before)?;
+        let new = super::boost_movie::enabled(after)?;
+        if old != new {
+            disabled = super::boost_movie::apply(&disabled, old)?;
+            enabled = super::boost_movie::apply(&enabled, new)?;
+        }
+    }
+    Ok((disabled, enabled))
+}
+
+fn rebase_code(file: &str, current: &[u8], before: &[u8], after: &[u8]) -> R<(Vec<u8>, Vec<u8>)> {
     let normal = (|| {
         let disabled = movie::apply_template(current, after, before)?.unwrap_or_else(|| current.to_vec());
         let enabled = movie::apply_template(current, before, after)?.unwrap_or_else(|| current.to_vec());

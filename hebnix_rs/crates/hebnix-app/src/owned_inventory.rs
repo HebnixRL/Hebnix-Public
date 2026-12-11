@@ -120,6 +120,9 @@ pub struct OwnedInventory {
     pub ids: HashSet<i64>,
     pub paints: OwnedPaints,
     pub title_ids: HashSet<String>,
+    spawned: Vec<serde_json::Value>,
+    spawned_result: Option<Receiver<Result<Vec<serde_json::Value>, String>>>,
+    next_spawned_refresh: Option<std::time::Instant>,
     accounts: Vec<SaveAccount>,
     selected: Option<PathBuf>,
     result: Option<Receiver<Result<InventoryBatch, String>>>,
@@ -175,6 +178,24 @@ impl OwnedInventory {
     }
 
     pub(crate) fn poll(&mut self, ctx: &egui::Context) {
+        if let Some(result) = self.spawned_result.as_ref().and_then(|rx| rx.try_recv().ok()) {
+            self.spawned_result = None;
+            self.next_spawned_refresh = Some(std::time::Instant::now() + std::time::Duration::from_secs(1));
+            if let Ok(items) = result {
+                self.spawned = items;
+                self.apply_cached_selection();
+            }
+        }
+        if self.spawned_result.is_none() && self.next_spawned_refresh.is_none_or(|next| std::time::Instant::now() >= next) {
+            let (tx, rx) = unbounded();
+            self.spawned_result = Some(rx);
+            let base = crate::config::base_dir();
+            let ctx = ctx.clone();
+            std::thread::spawn(move || {
+                let _ = tx.send(crate::item_cleanup::Cleaner::new(&base).spawned_items());
+                ctx.request_repaint();
+            });
+        }
         if !self.initial_refresh_attempted {
             self.refresh(ctx);
         }
@@ -306,6 +327,20 @@ impl OwnedInventory {
                 self.paints.clear();
                 self.title_ids.clear();
                 self.error = snapshot.and_then(|result| result.as_ref().err()).cloned();
+            }
+        }
+        let scope = self.selected.as_ref().and_then(|path| path.file_stem()).and_then(|s| s.to_str())
+            .and_then(|s| s.split('_').next()).and_then(Self::account_scope);
+        if let Some(scope) = scope {
+            for item in &self.spawned {
+                if item["account"].as_str() != Some(scope.as_str()) || item["pending"] == true
+                    || item["delivery_error"].as_str().is_some_and(|error| !error.is_empty()) { continue; }
+                let Some(product) = item["product"].as_i64().filter(|id| *id > 0) else { continue; };
+                self.ids.insert(product);
+                if let Some(paint) = item["paint"].as_i64().filter(|id| *id > 0) {
+                    self.paints.entry(product).or_default().insert(paint);
+                }
+                if let Some(title) = item["title_id"].as_str() { self.title_ids.insert(title.to_ascii_lowercase()); }
             }
         }
     }

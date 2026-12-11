@@ -18,11 +18,6 @@ use crate::patcher::upk_package::UpkPackage;
 // UPK magic constant
 const UPK_MAGIC: u32 = 0x9E2A83C1;
 const BLACK_DXT5_BLOCK: [u8; 16] = [255, 255, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 85, 85, 85, 85];
-fn decal_refresh_acknowledged(log: &str, revision: &str) -> bool {
-    log.lines().any(|line| line.split_once("HEBNIX_DECAL_REFRESH: ")
-        .is_some_and(|(_, applied)| applied.trim().eq_ignore_ascii_case(revision)))
-}
-
 /// Keep both scroll areas bounded by the viewport, even on narrow windows.
 fn decal_pane_rects(rect: egui::Rect) -> (egui::Rect, egui::Rect) {
     let gap = 12.0;
@@ -644,21 +639,22 @@ fn isolate_live_decal_caches(carrier: &Path, cooked: &Path) -> Result<(), String
 }
 
 fn publish_live_decal_revision(cooked: &Path, base: &Path, source: &Path, source_asset: &str) -> Result<String, String> {
+    publish_live_asset_revision(cooked, base, source, source_asset, "ProductAsset_Skin_TA")
+}
+
+pub(super) fn publish_live_asset_revision(cooked: &Path, base: &Path, source: &Path, source_asset: &str, class: &str) -> Result<String, String> {
+    publish_live_asset_from_caches(cooked, base, source, source_asset, class, cooked)
+}
+
+pub(super) fn publish_live_asset_from_caches(cooked: &Path, base: &Path, source: &Path, source_asset: &str, class: &str, caches: &Path) -> Result<String, String> {
     let slot = super::live_cosmetics::reserve_decal_slot(cooked)?;
-    let asset = format!("{slot}.{}", source_asset.rsplit('.').next().ok_or("Missing decal export name")?);
     let staging = base.join("live-decal-staging").join(format!("{:016x}", rand::random::<u64>()));
     fs::create_dir_all(&staging).map_err(|e| e.to_string())?;
     // Keep the donor's seek-free group distinct while rebuilding. Only the
     // pre-indexed bare slot file is installed into CookedPCConsole.
     let staged = staging.join(format!("{slot}_SF.upk"));
     let result = (|| {
-        super::cosmetic_upk::create_decal_carrier(source, &staged, base, source_asset, &asset)?;
-        isolate_live_decal_caches(&staged, cooked)?;
-        let checked = UpkPackage::load(&staged)?;
-        let export = checked.find_object(&asset).filter(|i| *i > 0).ok_or("Live decal slot does not export its requested asset")?;
-        if super::upk_package::strip(&checked.class_of(&checked.exports[export as usize - 1])) != "ProductAsset_Skin_TA" {
-            return Err("Live decal slot has the wrong asset class".into());
-        }
+        let runtime_path = stage_live_asset_revision(caches, base, source, source_asset, &slot, &staged, class)?;
         for entry in fs::read_dir(&staging).map_err(|e| e.to_string())? {
             let path = entry.map_err(|e| e.to_string())?.path();
             if path.extension().is_some_and(|e| e == "tfc") {
@@ -670,15 +666,85 @@ fn publish_live_decal_revision(cooked: &Path, base: &Path, source: &Path, source
         }
         // Replace only an unused, pre-indexed slot after all its caches exist.
         super::upk_history::install_linked(cooked, &cooked.join(format!("{slot}.upk")), &fs::read(&staged).map_err(|e| e.to_string())?, "Live decal revision")?;
-        // The slot file is the runtime outer package; the cooked asset path
-        // starts with an exported group of the same name. Both are required.
-        Ok(super::live_cosmetics::qualified_decal_path(&asset))
+        // The runtime file root and its exported content group must differ.
+        Ok(runtime_path)
     })();
     // This directory is created above with a random leaf and contains only our
     // staging files. Never remove a caller-provided or computed game directory.
     for entry in fs::read_dir(&staging).into_iter().flatten().flatten() { let _ = fs::remove_file(entry.path()); }
     let _ = fs::remove_dir(staging);
     result
+}
+
+fn stage_live_decal_revision(cooked: &Path, base: &Path, source: &Path, source_asset: &str, slot: &str, staged: &Path) -> Result<String, String> {
+    stage_live_asset_revision(cooked, base, source, source_asset, slot, staged, "ProductAsset_Skin_TA")
+}
+
+pub(super) fn stage_live_asset_revision(cooked: &Path, base: &Path, source: &Path, source_asset: &str, slot: &str, staged: &Path, class: &str) -> Result<String, String> {
+    let group = format!("{slot}_Content");
+    let tail = if class == "Texture2D" { source_asset.split_once('.').map(|(_, tail)| tail) }
+        else { source_asset.rsplit('.').next() }.ok_or("Missing live asset export name")?;
+    let asset = format!("{group}.{tail}");
+    super::cosmetic_upk::create_decal_carrier(source, staged, base, source_asset, &asset)?;
+    // Only the decal's own tree is revision-local. Borrowed shader/material
+    // packages must keep their global identity to use cooked shader maps;
+    // cloning those under the carrier forces an unavailable runtime compile.
+    let mut local = UpkPackage::load(staged)?;
+    let content = local.find_object(&group).filter(|i| *i > 0).ok_or("Missing decal content group")? as usize - 1;
+    for index in 0..local.exports.len() {
+        let flags = local.export_flags(index)?;
+        let wanted = live_decal_export_flags(&local, index, content)?;
+        if flags != wanted { local.set_export_flags(index, wanted)?; }
+    }
+    fs::write(staged, local.repacked()?).map_err(|e| e.to_string())?;
+    isolate_live_decal_caches(staged, cooked)?;
+    let checked = UpkPackage::load(staged)?;
+    let export = checked.find_object(&asset).filter(|i| *i > 0).ok_or("Live decal slot does not export its requested asset")?;
+    if super::upk_package::strip(&checked.class_of(&checked.exports[export as usize - 1])) != class {
+        return Err("Live decal slot has the wrong asset class".into());
+    }
+    validate_live_decal_outer(&checked, slot, &group, export)?;
+    Ok(super::live_cosmetics::qualified_decal_path(&asset))
+}
+
+fn live_decal_export_root(package: &UpkPackage, mut index: usize) -> Result<usize, String> {
+    for _ in 0..package.exports.len() {
+        let export = package.exports.get(index).ok_or("Invalid live decal export outer")?;
+        if export.outer_index <= 0 { return Ok(index); }
+        index = export.outer_index as usize - 1;
+    }
+    Err("Cyclic live decal export hierarchy".into())
+}
+
+fn live_decal_export_flags(package: &UpkPackage, index: usize, content: usize) -> Result<u32, String> {
+    let flags = package.export_flags(index)?;
+    let root = live_decal_export_root(package, index)?;
+    if root == content { return Ok(flags & !1); }
+    let outer = &package.exports[root];
+    if outer.outer_index == 0 && super::upk_package::strip(&package.class_of(outer)) == "Package" {
+        // Also repairs donors from the earlier over-localized carrier format.
+        return Ok(flags | 1);
+    }
+    Ok(flags)
+}
+
+fn validate_live_decal_outer(package: &UpkPackage, slot: &str, group: &str, asset: i32) -> Result<(), String> {
+    let group_index = package.find_object(group).filter(|i| *i > 0).ok_or("Live decal content group is missing")?;
+    let outer = &package.exports[group_index as usize - 1];
+    if outer.outer_index != 0 || super::upk_package::strip(&package.class_of(outer)) != "Package"
+        || live_decal_export_root(package, asset as usize - 1)? != group_index as usize - 1 {
+        return Err("Live decal asset has an invalid content group hierarchy".into());
+    }
+    if package.exports.iter().any(|export| export.outer_index == 0
+        && super::upk_package::strip(&package.name_of(export.object_name)).eq_ignore_ascii_case(slot)) {
+        return Err("Live decal content group collides with its runtime file package".into());
+    }
+    for index in 0..package.exports.len() {
+        if package.export_flags(index)? != live_decal_export_flags(package, index, group_index as usize - 1)? {
+            return Err("Live decal export scope would localize a shared shader or globalize decal content".into());
+        }
+    }
+    Ok(())
 }
 
 fn restore_live_decal_files(cooked: &Path, backup: &Path, base: &Path, skin: &SkinInfo, original: &str) -> Result<String, String> {
@@ -1226,12 +1292,9 @@ pub struct DecalPatcherState {
     web_preview_urls: HashMap<String, (Arc<[u8]>, String)>,
     web_targets: HashMap<String, Vec<(String, String, bool)>>,
     web_targets_signature: u64,
-    pending_refreshes: Vec<(String, std::time::Instant)>,
-    refresh_checked_at: Option<std::time::Instant>,
 }
 
 enum DecalOp {
-    RefreshQueued(String),
     RefreshFailed(String),
     Applied {
         name: String,
@@ -1490,11 +1553,6 @@ fn patch_decal_on_skin(
                 texture.export_name
             ));
         }
-        tracing::info!(
-            "[Decals] {field_key} ({label}) -> {} ({:?}) in {target_upk}",
-            texture.export_name,
-            texture.mips.first().map(|mip| mip.format)
-        );
         let tfc_path = texture.tfc_name.as_ref().map(|name| crate::patcher::game_path::resolve(game_dir, format!("{name}.tfc")));
         if texture.mips.iter().any(|m| !m.inline_data) && !tfc_path.as_ref().is_some_and(|p| p.is_file()) {
             return Err(format!("Missing external texture cache for {}", texture.export_name));
@@ -1603,7 +1661,8 @@ fn patch_decal_on_skin(
     }
 
     let has_imported_mask = png_data_map.keys().any(|field_key| {
-        effective_field_key_for_matching(field_key, total_field_count).contains("mask")
+        let key = effective_field_key_for_matching(field_key, total_field_count);
+        key == "skin" || key.contains("mask")
     });
 
     // The matching BlankSkin mip chain can still project the target decal's
@@ -1667,6 +1726,9 @@ fn patch_decal_on_skin(
                 }));
             }
             for blank in cleanup_textures {
+                // Body.Skin is an explicit mask supplied by the bundle. Never
+                // erase an export that was just patched with imported artwork.
+                if patched_exports.contains(&blank.export_name.to_ascii_lowercase()) { continue; }
                 progress(0.82, &t("patch-decal-on-skin-patching-blankskin"));
                 let tfc_path = blank.tfc_name.as_ref().map(|name| crate::patcher::game_path::resolve(game_dir, format!("{name}.tfc")));
                 for mip_index in diffuse_patched_mips.iter().copied() {
@@ -1988,8 +2050,6 @@ impl DecalPatcherState {
             web_preview_urls: HashMap::new(),
             web_targets: HashMap::new(),
             web_targets_signature: 0,
-            pending_refreshes: Vec::new(),
-            refresh_checked_at: None,
         };
 
         state
@@ -2221,7 +2281,7 @@ impl DecalPatcherState {
                                             continue;
                                         }
                                         if preview_image.is_none() && section_name == "Body" {
-                                            if let Ok(bytes) = fs::read(&image_path) {
+                                            if let Ok(bytes) = crate::image_cache::file(&image_path) {
                                                 preview_image = Some(Arc::from(bytes));
                                             }
                                         }
@@ -2369,7 +2429,7 @@ impl DecalPatcherState {
         load_upk_keys(&self.base_dir).map(|_| ())
     }
 
-    fn build_backend_entry(&self, decal: &DecalItem) -> Result<DecalZipEntry, String> {
+    fn build_backend_entry(decal: &DecalItem) -> Result<DecalZipEntry, String> {
         let mut fields_map = HashMap::new();
         let mut field_labels = HashMap::new();
         // Both fields target the same decal artwork slot. Bundles can include
@@ -2421,7 +2481,7 @@ impl DecalPatcherState {
         speed: f32,
         cooked_pc: &Path,
         backups_dir: &Path,
-        tx: &Sender<AppMsg>,
+        _tx: &Sender<AppMsg>,
         ctx: &egui::Context,
     ) -> Result<(), String> {
         let live_apply = hebnix_sdk::process::is_rocket_league_running();
@@ -2429,7 +2489,6 @@ impl DecalPatcherState {
             return Err("Install Live Cosmetics with Rocket League closed before patching decals live".into());
         }
         if self.processing_target.is_some() { return Err("Wait for the current decal operation to finish".into()); }
-        crate::patcher::backup_guard::check_install(cooked_pc, backups_dir)?;
         self.validate_key_file()?;
 
         let decal_name_owned = decal_name.to_string();
@@ -2438,11 +2497,10 @@ impl DecalPatcherState {
 
         let skin_info = self.find_skin(car_key, skin_id)?;
         let active_key = format!("{car_key}|{skin_id}");
-        let legacy_package = !live_apply && skin_info.shared_package
-            && super::decal_variant::legacy_shared_package(
-                &crate::patcher::game_path::resolve(&cooked_pc, &skin_info.upk_path),
-                &backups_dir.join(format!("{}.bak", skin_info.upk_path)),
-            )?;
+        let package_keys = self.active_decals.keys().filter(|key| {
+            key.split_once('|').and_then(|(car, skin)| self.find_skin(car, skin).ok())
+                .is_some_and(|skin| skin.upk_path.eq_ignore_ascii_case(&skin_info.upk_path))
+        }).cloned().collect::<Vec<_>>();
         let replaced_keys = self
             .active_decals
             .keys()
@@ -2455,8 +2513,6 @@ impl DecalPatcherState {
                         })
                         .is_some_and(|skin| {
                             skin.same_target(&skin_info)
-                                || (legacy_package
-                                    && skin.upk_path.eq_ignore_ascii_case(&skin_info.upk_path))
                         })
             })
             .cloned()
@@ -2485,7 +2541,7 @@ impl DecalPatcherState {
         // shared by the whole car and are not a skin/decal replacement.
         let target_candidates = vec![(skin_info.upk_path.clone(), true)];
 
-        let car_info = self
+        let _car_info = self
             .car_skins
             .iter()
             .find(|c| c.car_key == car_key)
@@ -2508,20 +2564,9 @@ impl DecalPatcherState {
             .into_iter()
             .map(|skin| skin.upk_path)
             .collect::<Vec<_>>();
-        let entry = self.build_backend_entry(decal)?;
+        let decal = decal.clone();
         self.processing_target = Some(format!("{} -> {}", decal_name, skin_info.name));
 
-        let _ = tx.send(AppMsg::Log(format!(
-            "[Decals] Applying '{}' for {}'s {} skin (checking: {})",
-            decal_name,
-            car_info.car_name,
-            skin_info.name,
-            target_candidates
-                .iter()
-                .map(|(target, _)| target.as_str())
-                .collect::<Vec<_>>()
-                .join(" -> ")
-        )));
 
         // Spawn thread for patching
         let decal_name_clone = decal_name_owned.clone();
@@ -2530,8 +2575,6 @@ impl DecalPatcherState {
         let cooked_clone = cooked_pc.to_path_buf();
         let backups_clone = backups_dir.to_path_buf();
         let base_dir_clone = self.base_dir.clone();
-        let fields_clone = entry.fields.clone();
-        let field_labels_clone = entry.field_labels.clone();
         let target_candidates_clone = target_candidates.clone();
         let selected_skin_upk = skin_info.upk_path.clone();
         let selected_skin_asset = skin_info.asset_path.clone();
@@ -2539,9 +2582,30 @@ impl DecalPatcherState {
         let donor_upks_clone = donor_upks;
         let local_tx = self.local_tx.clone();
         let ctx_clone = ctx.clone();
-        let replaced_keys_clone = replaced_keys;
+        let mut replaced_keys_clone = replaced_keys;
 
         std::thread::spawn(move || {
+            super::job_progress::mute_this_thread();
+            // Hashing packages and decoding source images belong to this worker.
+            let prepared = (|| {
+                super::backup_guard::check_install(&cooked_clone, &backups_clone)?;
+                if !live_apply && shared_package && super::decal_variant::legacy_shared_package(
+                    &crate::patcher::game_path::resolve(&cooked_clone, &selected_skin_upk),
+                    &backups_clone.join(format!("{selected_skin_upk}.bak")))? {
+                    replaced_keys_clone = package_keys;
+                }
+                Self::build_backend_entry(&decal)
+            })();
+            let entry = match prepared {
+                Ok(entry) => entry,
+                Err(error) => {
+                    let _ = local_tx.send(DecalOp::Error(error));
+                    ctx_clone.request_repaint();
+                    return;
+                }
+            };
+            let fields_clone = entry.fields;
+            let field_labels_clone = entry.field_labels;
             let mut live_revision = None;
             // Receipt verification hashes/reads large packages. Never run it
             // on the UI thread when Apply is clicked.
@@ -2747,7 +2811,6 @@ impl DecalPatcherState {
                     });
                     match refresh {
                         Err(error) => { let _ = local_tx.send(DecalOp::RefreshFailed(error)); }
-                        Ok(Some(revision)) if hebnix_sdk::process::is_rocket_league_running() => { let _ = local_tx.send(DecalOp::RefreshQueued(revision)); }
                         _ => {}
                     }
                 }
@@ -2769,6 +2832,7 @@ impl DecalPatcherState {
         let cooked = cooked.to_path_buf(); let backups = backups.to_path_buf(); let base = self.base_dir.clone();
         let tx = self.local_tx.clone(); let ctx = ctx.clone();
         std::thread::spawn(move || {
+            super::job_progress::mute_this_thread();
             let mut restored = Vec::new();
             let result = (|| {
                 super::live_cosmetics::require_live_decals(&cooked)?;
@@ -2815,10 +2879,6 @@ impl DecalPatcherState {
             let name = self.active_decals.get(&key).cloned().ok_or("No decal applied to this skin")?;
             return self.restore_live_targets(vec![(key, name, self.find_skin(car_key, skin_id)?)], cooked_pc, backups_dir, ctx);
         }
-        if let Err(error) = crate::patcher::backup_guard::check_install(cooked_pc, backups_dir) {
-            self.active_decals.clear();
-            return Err(error);
-        }
         let active_key = format!("{}|{}", car_key, skin_id);
         let decal_name = self
             .active_decals
@@ -2838,6 +2898,7 @@ impl DecalPatcherState {
         } else {
             None
         };
+        let original_asset = skin_info.asset_path.clone();
         let target_candidates = vec![skin_info.upk_path];
 
         self.processing_target = Some(format!("Restoring {}", decal_name));
@@ -2852,7 +2913,8 @@ impl DecalPatcherState {
         let local_tx = self.local_tx.clone();
         let ctx_clone = ctx.clone();
         std::thread::spawn(move || {
-            let result = target_candidates_clone.iter().try_for_each(|target| {
+            super::job_progress::mute_this_thread();
+            let result = super::backup_guard::check_install(&cooked_clone, &backups_clone).and_then(|()| target_candidates_clone.iter().try_for_each(|target| {
                 let backup = backups_clone.join(format!("{target}.bak"));
                 if !backup.is_file() {
                     return Err(format!("No decal package backup was found for {target}"));
@@ -2870,6 +2932,15 @@ impl DecalPatcherState {
                     &backups_clone,
                     &base_dir_clone,
                 )
+            })).and_then(|()| {
+                let asset = original_asset.or_else(|| {
+                    let target = target_candidates_clone.first()?;
+                    let p = UpkPackage::load(&super::game_path::resolve(&cooked_clone, target)).ok()?;
+                    let e = p.exports.iter().find(|e| super::upk_package::strip(&p.class_of(e)) == "ProductAsset_Skin_TA")?;
+                    Some(p.asset_path(e.table_index as i32 + 1))
+                });
+                if let Some(asset) = asset { super::live_cosmetics::forget_decal(&cooked_clone, Some(&asset))?; }
+                Ok(())
             });
             match result {
                 Ok(()) => {
@@ -2913,10 +2984,6 @@ impl DecalPatcherState {
                 Ok((key.clone(), name.clone(), self.find_skin(car, skin)?))
             }).collect::<Result<Vec<_>, String>>()?;
             return self.restore_live_targets(targets, cooked_pc, backups_dir, ctx);
-        }
-        if let Err(error) = crate::patcher::backup_guard::check_install(cooked_pc, backups_dir) {
-            self.active_decals.clear();
-            return Err(error);
         }
         let mut target_candidates = HashSet::new();
         let mut variant_targets = Vec::new();
@@ -2965,7 +3032,9 @@ impl DecalPatcherState {
         let ctx_clone = ctx.clone();
         let base_dir_clone = self.base_dir.clone();
         std::thread::spawn(move || {
+            super::job_progress::mute_this_thread();
             let result = (|| {
+                super::backup_guard::check_install(&cooked_clone, &backups_clone)?;
                 let mut count = 0;
                 for target in &target_candidates {
                     restore_package_texture_regions(
@@ -2984,6 +3053,7 @@ impl DecalPatcherState {
                     )?;
                     count += 1;
                 }
+                super::live_cosmetics::forget_decal(&cooked_clone, None)?;
                 Ok::<_, String>(count)
             })();
             match result {
@@ -2999,11 +3069,10 @@ impl DecalPatcherState {
         Ok(())
     }
 
-    pub fn import_zip(&mut self, zip_path: &Path, tx: &Sender<AppMsg>) -> Result<(), String> {
+    pub fn import_zip(&mut self, zip_path: &Path, _tx: &Sender<AppMsg>) -> Result<(), String> {
         if self.processing_target.is_some() {
             return Err("Wait for decal patching to finish before importing".into());
         }
-        let _ = tx.send(AppMsg::Log("[Decals] Extracting ZIP...".into()));
         let file = fs::File::open(zip_path).map_err(|e| e.to_string())?;
         let mut archive = zip::ZipArchive::new(file).map_err(|e| e.to_string())?;
         let zip_stem = zip_path
@@ -3086,14 +3155,13 @@ impl DecalPatcherState {
         }
         result?;
         self.refresh_decals();
-        let _ = tx.send(AppMsg::Log("[Decals] Imported successfully!".into()));
         Ok(())
     }
 
     pub fn delete_decal(
         &mut self,
         decal_name: &str,
-        tx: &Sender<AppMsg>,
+        _tx: &Sender<AppMsg>,
         config: &mut Config,
     ) -> Result<(), String> {
         let decal = self
@@ -3115,7 +3183,6 @@ impl DecalPatcherState {
         let _ = config.save(&self.base_dir);
 
         self.refresh_decals();
-        let _ = tx.send(AppMsg::Log(format!("[Decals] Deleted '{}'", decal_name)));
         Ok(())
     }
 
@@ -3123,17 +3190,13 @@ impl DecalPatcherState {
         let mut active_changed = false;
         while let Ok(op) = self.local_rx.try_recv() {
             match op {
-                DecalOp::RefreshQueued(revision) => {
-                    self.pending_refreshes.push((revision, std::time::Instant::now()));
-                    let _ = tx.send(AppMsg::Log("[Decals] Live refresh queued for the matching local car and garage preview".into()));
-                }
                 DecalOp::RefreshFailed(error) => {
                     let _ = tx.send(AppMsg::Log(format!("[Decals] Disk patch applied, but live refresh failed: {error}")));
                 }
                 DecalOp::Applied {
                     name,
                     active_key,
-                    target_upk,
+                    target_upk: _,
                     replaced_keys,
                 } => {
                     self.processing_target = None;
@@ -3145,50 +3208,20 @@ impl DecalPatcherState {
                     self.active_decals.insert(active_key, name.clone());
                     self.target_by_decal.remove(&name);
                     active_changed = true;
-                    let _ = tx.send(AppMsg::Log(format!(
-                        "[Decals] Successfully applied '{}' to {}!",
-                        name, target_upk
-                    )));
                 }
-                DecalOp::Restored { active_key, name } => {
+                DecalOp::Restored { active_key, .. } => {
                     self.processing_target = None;
                     self.progress = None;
                     self.progress_label.clear();
                     self.active_decals.remove(&active_key);
-                    if let Some((car, skin)) = active_key.split_once('|') {
-                        if let Ok(skin) = self.find_skin(car, skin) {
-                            let cooked = Path::new(&config.settings.rl_path).join("TAGame/CookedPCConsole");
-                            // Catalogs normally include the asset path. Older
-                            // single-product catalogs can derive it from disk.
-                            let asset = skin.asset_path.or_else(|| {
-                                let p = super::upk_package::UpkPackage::load(&crate::patcher::game_path::resolve(&cooked, &skin.upk_path)).ok()?;
-                                let e = p.exports.iter().find(|e| super::upk_package::strip(&p.class_of(e)) == "ProductAsset_Skin_TA")?;
-                                Some(p.asset_path(e.table_index as i32 + 1))
-                            });
-                            if let Some(asset) = asset {
-                                if let Err(error) = super::live_cosmetics::forget_decal(&cooked, Some(&asset)) {
-                                    let _ = tx.send(AppMsg::Log(format!("[Decals] Could not clear live refresh: {error}")));
-                                }
-                            }
-                        }
-                    }
                     active_changed = true;
-                    let _ = tx.send(AppMsg::Log(format!(
-                        "[Decals] Restored '{}' successfully!",
-                        name
-                    )));
                 }
-                DecalOp::RestoredAll { count } => {
+                DecalOp::RestoredAll { .. } => {
                     self.processing_target = None;
                     self.progress = None;
                     self.progress_label.clear();
                     self.active_decals.clear();
-                    let cooked = Path::new(&config.settings.rl_path).join("TAGame/CookedPCConsole");
-                    if let Err(error) = super::live_cosmetics::forget_decal(&cooked, None) {
-                        let _ = tx.send(AppMsg::Log(format!("[Decals] Could not clear live refresh: {error}")));
-                    }
                     active_changed = true;
-                    let _ = tx.send(AppMsg::Log(format!("[Decals] Restored {} file(s)", count)));
                 }
                 DecalOp::Progress { fraction, label } => {
                     self.progress = Some(fraction.clamp(0.0, 1.0));
@@ -3202,35 +3235,10 @@ impl DecalPatcherState {
                 }
             }
         }
-        self.poll_refresh_confirmation(tx);
         if active_changed {
             config.patcher.active_decals = self.active_decals.clone();
             let _ = config.save(&self.base_dir);
         }
-    }
-
-    fn poll_refresh_confirmation(&mut self, tx: &Sender<AppMsg>) {
-        if self.pending_refreshes.is_empty() || self.refresh_checked_at.is_some_and(|at| at.elapsed().as_millis() < 1000) { return; }
-        self.refresh_checked_at = Some(std::time::Instant::now());
-        let log = (|| {
-            let path = dirs::document_dir()?.join("My Games/Rocket League/TAGame/Logs/Launch.log");
-            let mut file = fs::File::open(path).ok()?;
-            let size = file.metadata().ok()?.len();
-            file.seek(SeekFrom::Start(size.saturating_sub(65_536))).ok()?;
-            let mut bytes = Vec::new(); file.read_to_end(&mut bytes).ok()?;
-            Some(String::from_utf8_lossy(&bytes).into_owned())
-        })().unwrap_or_default();
-        let observed = log.lines().rev().find_map(|line| line.split_once("HEBNIX_DECAL_SEEN: ").map(|(_, path)| path.trim()))
-            .unwrap_or("no preview mesh reported");
-        self.pending_refreshes.retain(|(revision, queued)| {
-            if decal_refresh_acknowledged(&log, revision) {
-                let _ = tx.send(AppMsg::Log(format!("[Decals] Live refresh confirmed by Rocket League: {revision}")));
-                false
-            } else if queued.elapsed().as_secs() >= 12 {
-                let _ = tx.send(AppMsg::Log(format!("[Decals] Live refresh unconfirmed: Rocket League has not reported applying {revision}. Last observed asset: {observed}. The disk patch is still applied.")));
-                false
-            } else { true }
-        });
     }
 
     /// One row per patched target, independent of the library's filter and page.
@@ -3566,7 +3574,6 @@ impl DecalPatcherState {
                     self.catalog.refresh(ctx);
                 } else {
                     self.refresh_decals();
-                    let _ = tx.send(AppMsg::Log("[Decals] Decal list refreshed.".into()));
                 }
             }
             if ui
@@ -4136,7 +4143,6 @@ impl DecalPatcherState {
                     .clicked()
                 {
                     self.refresh_decals();
-                    let _ = tx.send(AppMsg::Log("[Decals] Decal list refreshed.".to_string()));
                 }
                 let has_active = !self.active_decals.is_empty();
                 let is_processing = self.processing_target.is_some();

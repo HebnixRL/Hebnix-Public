@@ -109,7 +109,7 @@ pub fn restore_group(
         }
         PatchGroup::Custom => {
             let background = base.join("state/background_changer");
-            if background.join("background_swaps.json").exists() {
+            if background.join("arena_changes.json").exists() || background.join("background_swaps.json").exists() {
                 super::background_merger::run("reset", &cooked, &background, None, None)?;
             }
             if super::menu_map::active(&cooked)?.is_some() {

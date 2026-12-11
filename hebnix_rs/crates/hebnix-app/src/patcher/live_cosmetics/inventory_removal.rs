@@ -12,7 +12,11 @@ pub(super) fn body(p: &UpkPackage, base: usize, directory: &std::path::Path, del
     s.append(&assign(output.clone(), text("")));
     s.append(&static_call(p, "Core.FileSystem", virtual_call(p, "LoadFileToString", &[path_text(&directory.join("remove.ini")), output.clone()])?, None)?);
     let remainder = virtual_call(p, "Mid", &[output.clone(), native(0xef, &[prefix.clone()]), int(512)])?;
-    s.append(&set(p, "HbxInventoryRemoveTail", remainder)?);
+    // Mid past the end logs a warning, and remove.ini is usually absent: that
+    // wrote a log line on the game thread every poll.
+    let has_tail = native(0x97, &[native(0xef, &[output.clone()]), native(0xef, &[prefix.clone()])]);
+    s.append(&set(p, "HbxInventoryRemoveTail", text(""))?);
+    s.append(&guard(base + s.mem_size(), has_tail, set(p, "HbxInventoryRemoveTail", remainder)?)?);
     let remainder = get(p, "HbxInventoryRemoveTail")?;
     let conditions = vec![native(0x96, &[native(0xef, &[output.clone()]), int(513)]),
         native(0xcc, &[virtual_call(p, "Left", &[output.clone(), native(0xef, &[prefix.clone()])])?, prefix]),

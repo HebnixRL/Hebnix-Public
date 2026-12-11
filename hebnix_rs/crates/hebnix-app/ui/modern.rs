@@ -109,6 +109,7 @@ const SCHEME: &str = "hebnix-ui";
 // pages are transparent in the egui shell so see-through themes reach them; the CSS supplies the opaque default
 static SEE_THROUGH_PAGES: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 const PAGE: &str = "hebnix-ui://app/index.html";
+
 const ABOUT_PAGE: &str = "hebnix-ui://app/about.html";
 const REPLAY_PAGE: &str = "hebnix-ui://app/replay-upload.html";
 const SWAPPER_PAGE: &str = "hebnix-ui://app/swapper.html";
@@ -558,6 +559,10 @@ struct WebSurface {
     wait_for_paint: bool,
     revision: u64,
     painted: u64,
+    /// When the current revision was handed to the page. If the page never reports it
+    /// prepared (a script error, a lost message), it is shown anyway after a moment
+    /// rather than leaving the tab blank.
+    prepared_at: Option<std::time::Instant>,
 }
 
 #[cfg(windows)]
@@ -707,6 +712,7 @@ impl Navigation {
                 wait_for_paint: false,
                 revision: 0,
                 painted: 0,
+                prepared_at: None,
             }),
             Err(error) => {
                 tracing::warn!(%error, page, "could not initialize the Modern UI web view");
@@ -738,10 +744,18 @@ impl Navigation {
             })
             .with_initialization_script(include_str!("controller.js"))
             .with_initialization_script(include_str!("colour-picker.js"))
+            .with_initialization_script(include_str!("preview-requests.js"))
             .with_https_scheme(true)
             .with_custom_protocol(SCHEME.into(), {
                 let font_ctx = ctx.clone();
                 move |_, request| {
+                if request.method() == Method::GET && let Some(hash) = request.uri().path().strip_prefix("/thumbnail/") {
+                    return match crate::image_cache::web_image(hash) {
+                        Some((mime, bytes)) => Response::builder().header(CONTENT_TYPE, mime)
+                            .header("Cache-Control", "no-store").body(Cow::Owned(bytes)),
+                        None => Response::builder().status(StatusCode::NOT_FOUND).body(Cow::Borrowed(&[][..])),
+                    }.expect("thumbnail response");
+                }
                 let asset: Option<(&str, Cow<'static, [u8]>)> =
                     match (request.method(), request.uri().path()) {
                         (&Method::GET, "/index.html") => Some((
@@ -1430,9 +1444,17 @@ impl WebSurface {
         }
         let json = serde_json::to_string(data).expect("content data is serializable");
         if self.data.as_ref() != Some(&json) {
-            let mut script = format!("document.documentElement.style.pointerEvents='auto';window.{update}({json});");
+            let activation = if self.data.is_none() {
+                "window.dispatchEvent(new Event('hebnix-content-activated'));"
+            } else { "" };
+            // A throwing page update must not stop the prepared message below, or the
+            // view would wait for it forever and the tab would never open again.
+            let mut script = format!(
+                "{activation}document.documentElement.style.pointerEvents='auto';try{{window.{update}({json});}}catch(error){{console.error(error);}}"
+            );
             if self.wait_for_paint && !self.shown {
                 self.revision = self.revision.wrapping_add(1);
+                self.prepared_at = Some(std::time::Instant::now());
                 // Hidden WebView2 surfaces suspend animation frames. Flush DOM
                 // layout before the handover without waiting on a hidden rAF.
                 script.push_str(&format!("queueMicrotask(()=>{{document.body.getBoundingClientRect();window.ipc.postMessage(JSON.stringify({{type:'content_prepared',url:location.href,revision:{}}}));}});", self.revision));
@@ -1440,17 +1462,34 @@ impl WebSurface {
             self.webview.evaluate_script(&script)?;
             self.data = Some(json);
         }
-        if !self.shown && (!self.wait_for_paint || self.painted == self.revision) {
-            self.webview.set_visible(true)?;
-            self.shown = true;
+        const PREPARE_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(400);
+        if !self.shown {
+            let overdue = self.prepared_at.is_some_and(|at| at.elapsed() >= PREPARE_TIMEOUT);
+            if !self.wait_for_paint || self.painted == self.revision || overdue {
+                if overdue && self.painted != self.revision {
+                    tracing::debug!("Modern UI content did not report prepared in time; showing it anyway");
+                }
+                self.webview.set_visible(true)?;
+                self.shown = true;
+                self.prepared_at = None;
+            } else {
+                // nothing else may repaint while the page is still preparing
+                ctx.request_repaint_after(PREPARE_TIMEOUT);
+            }
         }
         Ok(())
     }
 
     fn hide(&mut self) {
+        // A view can be left while its first frame is still being prepared.
+        // Cancel its preview requests too, and require a fresh activation when
+        // it returns, even if it never reached set_visible(true).
+        if self.data.take().is_some() {
+            let _ = self.webview.evaluate_script("window.dispatchEvent(new Event('hebnix-content-hidden'));");
+        }
+        self.prepared_at = None;
         if self.shown {
             self.shown = false;
-            self.data = None;
             if let Err(error) = self.webview.set_visible(false) {
                 tracing::warn!(%error, "could not hide the Modern UI content view");
             }

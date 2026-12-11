@@ -327,32 +327,11 @@ pub(crate) fn extract_raw_png(path: &Path, category: &str) -> Result<Vec<u8>, St
 /// Bump when the previews these functions make change, so cached ones are made again.
 const PREVIEW_CACHE_VERSION: u32 = 1;
 
-/// Previews made before, kept in `cache/previews` with one file for each package and kind.
-/// The file starts with what it was made from (kind, path, size and modified time), so a
-/// patched or updated package makes a new one in its place and the folder doesn't grow.
+/// Shared with both layouts. Package size/mtime and rendering version identify
+/// the source, so edited or updated packages get fresh previews automatically.
 fn cached(path: &Path, kind: &str, make: impl FnOnce() -> Result<Vec<u8>, String>) -> Result<Vec<u8>, String> {
-    let Some((file, stamp)) = preview_stamp(path, kind) else { return make() };
-    if let Ok(bytes) = std::fs::read(&file)
-        && let Some(preview) = bytes.strip_prefix(stamp.as_slice())
-    {
-        return Ok(preview.to_vec());
-    }
-    let preview = make()?;
-    if let Some(dir) = file.parent() {
-        let _ = std::fs::create_dir_all(dir);
-    }
-    let _ = std::fs::write(&file, [stamp.as_slice(), &preview].concat());
-    Ok(preview)
-}
-
-fn preview_stamp(path: &Path, kind: &str) -> Option<(std::path::PathBuf, Vec<u8>)> {
-    let meta = std::fs::metadata(path).ok()?;
-    let modified = meta.modified().ok()?.duration_since(std::time::UNIX_EPOCH).ok()?.as_nanos();
-    let key = format!("{PREVIEW_CACHE_VERSION}|{kind}|{}", path.display());
-    let file = crate::config::base_dir().join("cache").join("previews").join(format!("{:08x}", crc32fast::hash(key.as_bytes())));
-    let mut stamp = format!("{key}|{}|{modified}\n", meta.len()).into_bytes();
-    stamp.push(0);
-    Some((file, stamp))
+    let key = crate::image_cache::file_key(path, &format!("preview-{PREVIEW_CACHE_VERSION}|{kind}"));
+    crate::image_cache::cached(&key, make)
 }
 
 pub(crate) fn preview_png(pixels: RgbaImage) -> Result<Vec<u8>, String> {

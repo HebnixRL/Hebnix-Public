@@ -3,7 +3,6 @@ use crate::{messages::AppMsg, ui::workshop::ImageState};
 use crossbeam_channel::{Receiver, Sender};
 use eframe::egui;
 use serde_json::Value;
-use sha2::{Digest, Sha256};
 use std::{
     collections::{HashMap, HashSet},
     io::Read,
@@ -24,6 +23,7 @@ pub(crate) struct PatchCatalog {
     cache: PathBuf,
     items: Vec<Value>,
     images: HashMap<String, ImageState>,
+    image_generation: u64,
     preview_page: HashMap<String, usize>,
     busy: HashSet<String>,
     page: usize,
@@ -72,7 +72,6 @@ impl PatchCatalog {
             .join("cache")
             .join("patcher_catalog")
             .join(kind);
-        let _ = std::fs::create_dir_all(cache.join("thumbnails"));
         let _ = std::fs::create_dir_all(cache.join("downloads"));
         let items = cached_catalog(&cache).unwrap_or_default();
         let status = if items.is_empty() {
@@ -87,6 +86,7 @@ impl PatchCatalog {
             cache,
             items,
             images: HashMap::new(),
+            image_generation: crate::image_cache::generation(),
             preview_page: HashMap::new(),
             busy: HashSet::new(),
             page: 0,
@@ -405,35 +405,20 @@ impl PatchCatalog {
         clicked
     }
     fn image(&mut self, banner: &str, ctx: &egui::Context) {
+        if crate::image_cache::changed(&mut self.image_generation) { self.images.clear(); }
+        if matches!(self.images.get(banner), Some(ImageState::Failed)) && crate::image_cache::retry_due(banner) {
+            self.images.remove(banner);
+        }
         if banner.is_empty() || self.images.contains_key(banner) {
             return;
         }
         self.images.insert(banner.into(), ImageState::Loading);
         let key = banner.to_string();
-        let path = self.cache.join("thumbnails").join(format!(
-            "{}.img",
-            hex::encode(Sha256::digest(key.as_bytes()))
-        ));
         let (tx, ctx) = (self.tx.clone(), ctx.clone());
         std::thread::spawn(move || {
-            let bytes = if path.is_file() {
-                std::fs::read(&path).ok()
-            } else {
-                let result = get(&format!("{FILES}/{}", key.trim_start_matches('/')), 10)
-                    .and_then(|response| {
-                        let mut b = Vec::new();
-                        response
-                            .into_reader()
-                            .read_to_end(&mut b)
-                            .map_err(|e| e.to_string())?;
-                        Ok(b)
-                    })
-                    .ok();
-                if let Some(bytes) = &result {
-                    let _ = std::fs::write(path, bytes);
-                }
-                result
-            };
+            let url = if key.starts_with("https://") || key.starts_with("http://") { key.clone() }
+                else { format!("{FILES}/{}", key.trim_start_matches('/')) };
+            let bytes = crate::image_cache::download(&url).ok();
             let _ = tx.send(Event::Image(key, bytes));
             ctx.request_repaint();
         });

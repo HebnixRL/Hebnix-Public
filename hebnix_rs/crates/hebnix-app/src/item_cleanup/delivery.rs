@@ -14,6 +14,19 @@ const MAX_FRAME: usize = 8192;
 const HEARTBEAT_TIMEOUT: Duration = Duration::from_secs(15);
 static STATE: Mutex<Option<Session>> = Mutex::new(None);
 static ENABLED: AtomicBool = AtomicBool::new(false);
+static IN_MATCH: AtomicBool = AtomicBool::new(false);
+static REASSERT_REQUESTED: AtomicBool = AtomicBool::new(false);
+
+/// The app reports whether a match is being played (from the Stats API).
+/// Loading a match is when the game may reload its product config, so one
+/// retention re-assert pass is queued as each match ends. Each command
+/// rebuilds the loadout and saves the profile on the game thread, which
+/// hitched matches and reset the menu car when it ran every 30 seconds.
+pub(crate) fn set_in_match(in_match: bool) {
+    if IN_MATCH.swap(in_match, Ordering::AcqRel) && !in_match {
+        REASSERT_REQUESTED.store(true, Ordering::Release);
+    }
+}
 
 /// The app supplies its current setting, including unsaved UI changes. Startup
 /// restoration uses the native reward inbox only while Live Cosmetics is on.
@@ -45,18 +58,21 @@ impl Status {
         Self { ready: false, scope: String::new(), message: message.into() }
     }
 }
-struct Pending { instance: String, request: String, sent: Instant, attempts: u8, probe: bool }
+// A `reassert` command carries a real product ID so the game re-applies its
+// retention rule, but an empty product list so nothing is added to inventory.
+struct Pending { instance: String, request: String, sent: Instant, attempts: u8, probe: bool, reassert: bool }
 struct Session {
     base: PathBuf, pid: u32, observed: SystemTime, token: String, scope: String,
     delivered: BTreeSet<String>, failed: BTreeSet<String>, late: BTreeMap<String, String>, pending: Option<Pending>, error: Option<String>, probed: bool,
     checked: Instant, connected: Instant, status: Status,
+    reassert_todo: Vec<String>,
 }
 
 pub fn folder(base: &Path) -> PathBuf { base.join("state/live-cosmetics/inventory") }
 
 fn cancel_retention(base: &Path) -> Result<(), String> {
     match fs::remove_file(folder(base).join("retained.ini")) {
-        Ok(()) => Ok(()),
+        Ok(()) => { tracing::info!("inventory: retained.ini deleted"); Ok(()) },
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
         Err(e) => Err(format!("Cannot release retained inventory: {e}")),
     }
@@ -68,10 +84,12 @@ fn publish_retained(base: &Path, session: &Session, registry: &store::ItemStore)
     // survive that refresh; delivery acknowledgements still use the full token.
     let game_session = session.token.split_once('#').map_or(session.token.as_str(), |(game, _)| game);
     let mut frame = format!("HBXR1\n{game_session}\n{}\n", session.scope);
+    // Register expected IDs before delivery so the native product can be
+    // rooted in the same tick it completes. Capture only sees real products.
     for (id, item) in &registry.active {
         if item.scope == session.scope && !registry.tombstones.contains(id)
             && !(registry.pending_clear && registry.pending_instances.as_ref().is_none_or(|selected| selected.contains(id)))
-            && item.product["DeliveryPending"] != true && item.product.get("DeliveryError").is_none() {
+            && item.product.get("DeliveryError").is_none() {
             frame.push_str(&id.to_ascii_uppercase()); frame.push('\n');
         }
     }
@@ -80,6 +98,7 @@ fn publish_retained(base: &Path, session: &Session, registry: &store::ItemStore)
     let staged = folder(base).join(format!("retained-{:032x}.pending", rand::random::<u128>()));
     let result = fs::write(&staged, frame).map_err(|e| e.to_string()).and_then(|_| store::replace(&staged, &path));
     let _ = fs::remove_file(staged);
+    tracing::info!(session = game_session, scope = %session.scope, ok = result.is_ok(), "inventory: retained.ini published");
     result
 }
 
@@ -99,7 +118,7 @@ pub(super) fn cancel_queued(base: &Path) -> Result<(), String> {
         if let Some(pending) = session.pending.take() {
             // A consumed reward can finish while removal waits for the native
             // task. Keep its ACK correlation, especially for an unselected item.
-            if !pending.probe { session.late.insert(pending.request, pending.instance); }
+            if !pending.probe && !pending.reassert { session.late.insert(pending.request, pending.instance); }
         }
         session.error = None;
         session.status = Status::unavailable("Finish or cancel the pending item removal first");
@@ -132,19 +151,19 @@ fn acknowledged(frame: &str, token: &str, scope: &str, request: &str) -> Option<
     match fields[4] { "OK" => Some(true), "ERROR" => Some(false), _ => None }
 }
 
-fn notification_body(product: &Value) -> Result<String, String> {
+fn notification_body(product: &Value, empty: bool) -> Result<String, String> {
     let mut clean = serde_json::Map::new();
     for key in ["InstanceID", "ProductID", "SeriesID", "Attributes", "AddedTimestamp", "UpdatedTimestamp", "TradeHold"] {
         let value = product.get(key).ok_or_else(|| format!("Tracked product is missing {key}"))?;
         clean.insert(key.into(), value.clone());
     }
-    let products = if product["ProductID"] == 0 { vec![] } else { vec![Value::Object(clean)] };
+    let products = if empty || product["ProductID"] == 0 { vec![] } else { vec![Value::Object(clean)] };
     serde_json::to_string(&json!({"ProductData": products, "RewardDrops": [], "ChallengeRewards": [],
         "CurrencyDrops": [], "Source": "Hebnix", "MatchGUID": ""})).map_err(|e| e.to_string())
 }
 
 fn write_command(base: &Path, session: &Session, pending: &Pending, product: &Value) -> Result<(), String> {
-    let payload = notification_body(product)?;
+    let payload = notification_body(product, pending.reassert)?;
     let product_id = product["ProductID"].as_i64().filter(|id| (0..=16_777_216).contains(id))
         .ok_or("Product ID is outside the native retention range")?;
     if (product_id == 0) != pending.probe { return Err("Invalid inventory probe or product".into()); }
@@ -246,7 +265,8 @@ impl Cleaner {
             if let Ok(mut state) = STATE.lock() {
                 *state = Some(Session { base: base.clone(), pid: 0, observed: SystemTime::now(), token: String::new(),
                     scope: String::new(), delivered: BTreeSet::new(), failed: BTreeSet::new(), late: BTreeMap::new(), pending: None, error: None, probed: false,
-                    checked: Instant::now(), connected: Instant::now(), status: status.clone() });
+                    checked: Instant::now(), connected: Instant::now(), status: status.clone(),
+                    reassert_todo: Vec::new() });
             }
             return status;
         };
@@ -255,7 +275,8 @@ impl Cleaner {
             *state = Some(Session { base: base.clone(), pid: game.pid, observed: SystemTime::now(),
                 token: String::new(), scope: String::new(), delivered: BTreeSet::new(), failed: BTreeSet::new(), late: BTreeMap::new(), pending: None,
                 error: None, probed: false, checked: Instant::now() - Duration::from_secs(1), connected: Instant::now(),
-                status: Status::unavailable("Waiting for the game's inventory inbox") });
+                status: Status::unavailable("Waiting for the game's inventory inbox"),
+                reassert_todo: Vec::new() });
         }
         let session = state.as_mut().unwrap();
         if session.checked.elapsed() < Duration::from_millis(250) { return session.status.clone(); }
@@ -277,15 +298,30 @@ impl Cleaner {
         if modified <= session.observed {
             return Err("Waiting for this Rocket League session to connect to the item spawner".into());
         }
-        if modified.elapsed().map_err(|_| "Invalid native heartbeat time")? > HEARTBEAT_TIMEOUT {
+        let age = modified.elapsed().map_err(|_| "Invalid native heartbeat time")?;
+        if age > Duration::from_secs(5) {
+            tracing::debug!(age_ms = age.as_millis() as u64, timed_out = age > HEARTBEAT_TIMEOUT, "inventory: stale heartbeat");
+        }
+        if age > HEARTBEAT_TIMEOUT {
             return Err("Waiting for Rocket League to resume its inventory connection. If this persists in the main menu, close RL, apply the live cosmetics patch, and relaunch.".into());
         }
         let frame = read_frame(&path)?;
         let (token, scope) = heartbeat(&frame).ok_or("Invalid native inventory heartbeat")?;
         if token != session.token || scope != session.scope {
+            tracing::info!(old = %session.token, new = %token, old_scope = %session.scope, new_scope = %scope,
+                delivered = session.delivered.len(), had_pending = session.pending.is_some(),
+                "inventory: session token changed; delivery state reset");
+            // Only the sync epoch suffix changed: same game launch, same account,
+            // same working inbox. Redelivery must restart (the sync may have
+            // dropped our products) but the channel is already proven, so skip
+            // the probe round-trip that would otherwise delay it.
+            let game = |t: &str| t.split_once('#').map_or(t.to_owned(), |(g, _)| g.to_owned());
+            let resync = !session.token.is_empty() && session.scope == scope && game(&session.token) == game(token);
             session.token = token.into(); session.scope = scope.into();
             session.connected = Instant::now();
-            session.delivered.clear(); session.failed.clear(); session.late.clear(); session.pending = None; session.error = None; session.probed = false;
+            session.delivered.clear(); session.failed.clear(); session.late.clear(); session.pending = None; session.error = None;
+            session.probed = resync && session.probed;
+            session.reassert_todo.clear();
         }
         if session.connected.elapsed() < Duration::from_secs(2) { return Err("Waiting for inventory synchronization to settle".into()); }
         if let Some(message) = self.poll_live_removal(base, session)? { return Err(message); }
@@ -312,7 +348,7 @@ impl Cleaner {
                 .and_then(|frame| acknowledged(&frame, &session.token, &session.scope, &pending.request));
             match ack {
                 Some(true) => {
-                    if pending.probe { session.probed = true; } else {
+                    if pending.probe { session.probed = true; } else if pending.reassert {} else {
                         let instance = pending.instance.clone();
                         delivered(registry_path, registry, session, &instance)?;
                     }
@@ -320,11 +356,19 @@ impl Cleaner {
                 }
                 Some(false) => {
                     if pending.probe { session.error = Some("The game rejected the inventory connection probe".into()); return Ok(()); }
+                    if pending.reassert {
+                        tracing::warn!("inventory: game rejected a retention re-assert; will retry next pass");
+                        session.pending = None;
+                        return Ok(());
+                    }
                     fail_delivery(registry_path, registry, session, "The game could not deliver or save this item. Retry delivery.")?;
                 }
                 None => {
                     if pending.sent.elapsed() >= Duration::from_secs(20) {
-                        if pending.attempts >= 3 {
+                        if pending.attempts >= 3 && pending.reassert {
+                            tracing::warn!("inventory: retention re-assert timed out; dropping until next pass");
+                            session.pending = None;
+                        } else if pending.attempts >= 3 {
                             if pending.probe { session.error = Some("Inventory connection acknowledgement timed out".into()); }
                             else { fail_delivery(registry_path, registry, session, "Delivery acknowledgement timed out. Retry delivery.")?; }
                         } else {
@@ -339,7 +383,7 @@ impl Cleaner {
         }
         if !session.probed {
             let pending = Pending { instance: String::new(), request: format!("{:032x}", rand::random::<u128>()),
-                sent: Instant::now(), attempts: 1, probe: true };
+                sent: Instant::now(), attempts: 1, probe: true, reassert: false };
             write_command(base, session, &pending, &probe_product)?;
             session.pending = Some(pending);
             return Ok(());
@@ -355,9 +399,34 @@ impl Cleaner {
                 return Ok(());
             }
             let pending = Pending { instance: id.clone(), request: format!("{:032x}", rand::random::<u128>()),
-                sent: Instant::now(), attempts: 1, probe: false };
+                sent: Instant::now(), attempts: 1, probe: false, reassert: false };
             write_command(base, session, &pending, &item.product)?;
             session.pending = Some(pending);
+            return Ok(());
+        }
+        // Nothing left to deliver. After each match, re-apply the game-side
+        // retention rule once per delivered product ID, using one representative
+        // instance. Each command rebuilds the loadout and saves the profile, so a
+        // pass never runs during a match and never repeats in the menus.
+        if IN_MATCH.load(Ordering::Acquire) {
+            return Ok(());
+        }
+        if session.reassert_todo.is_empty() && REASSERT_REQUESTED.swap(false, Ordering::AcqRel) {
+            let mut seen = BTreeSet::new();
+            session.reassert_todo = registry.active.iter()
+                .filter(|(id, item)| item.scope == session.scope && !registry.tombstones.contains(*id)
+                    && session.delivered.contains(*id) && item.product.get("DeliveryError").is_none()
+                    && item.product["ProductID"].as_i64().is_some_and(|product| product > 0 && seen.insert(product)))
+                .map(|(id, _)| id.clone()).collect();
+            tracing::debug!(count = session.reassert_todo.len(), "inventory: retention re-assert pass queued");
+        }
+        while let Some(id) = session.reassert_todo.pop() {
+            let Some(item) = registry.active.get(&id).filter(|item| item.scope == session.scope && !registry.tombstones.contains(&id)) else { continue };
+            let pending = Pending { instance: id, request: format!("{:032x}", rand::random::<u128>()),
+                sent: Instant::now(), attempts: 1, probe: false, reassert: true };
+            write_command(base, session, &pending, &item.product)?;
+            session.pending = Some(pending);
+            break;
         }
         Ok(())
     }

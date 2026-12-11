@@ -473,7 +473,11 @@ impl SpooferManager {
     pub fn remove_spawned_item(&self, id: &str) -> Result<(), String> { self.item_cleanup.begin_remove(id) }
     pub fn remove_spawned_account(&self, scope: &str, id: Option<&str>) -> Result<(), String> {
         if hebnix_sdk::process::detector::rocket_league_running_checked()? {
-            return Err("Close Rocket League before removing spawned items".into());
+            let native = self.item_cleanup.native_inventory_status();
+            if !native.ready { return Err(native.message); }
+            if native.scope != scope {
+                return Err("Select the account currently connected to Rocket League before removing items live".into());
+            }
         }
         self.item_cleanup.begin_remove_account(scope, id)
     }

@@ -603,6 +603,7 @@
 .recolour-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(min(100%, 122px), 1fr)); gap: 8px; }
 .plugin-settings-widgets, .plugin-widget-column, .plugin-widget-scroll, .plugin-settings-fold { position: relative; display: grid; justify-items: start; gap: .45rem; min-width: 0; width: 100%; }
 .plugin-widget { display: flex; align-items: center; flex-wrap: wrap; gap: .45rem; }
+.plugin-widget .plugin-colour-swatch { flex: 0 0 3rem; width: 3rem; height: 2rem; min-height: 2rem; cursor: pointer; }
 .plugin-widget-columns { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, min(50%, var(--plugin-column-width, 280px))); align-items: start; width: 100%; }
 .plugin-widget-column, .plugin-widget-scroll { display: grid; }
 .plugin-widget-scroll { overflow: auto; white-space: pre-wrap; }
@@ -798,6 +799,17 @@
 
 .studio-asset-actions { display: grid; grid-template-columns: minmax(0, 1fr); gap: .5rem; }
 .studio-asset-actions > .btn { display: flex; align-items: center; justify-content: center; height: 2.25rem; min-height: 2.25rem; padding: .25rem .5rem; white-space: nowrap; }
+/* Let the selected colour fill the Wry control, without a padded dark frame. */
+input[type="color"].form-control {
+  padding: 0;
+  border: 0;
+  overflow: hidden;
+  background: transparent;
+}
+input[type="color"]::-webkit-color-swatch-wrapper { padding: 0; }
+input[type="color"]::-webkit-color-swatch { border: 0; border-radius: inherit; }
+input[type="color"]::-moz-color-swatch { border: 0; border-radius: inherit; }
+
 /* Borderless HSV popup shared by the Wry colour controls. */
 .hebnix-colour-picker { position: fixed; z-index: 2147483647; box-sizing: border-box; width: min(15rem, calc(100vw - 16px)); padding: .75rem; border: 0; border-radius: .75rem; background: var(--theme-surface, #19232f); color: var(--theme-text, #e8f0fd); box-shadow: 0 .6rem 2rem #0006; animation: popup-open 130ms ease-out; }
 .hebnix-colour-square { position: relative; height: 9.75rem; border-radius: .25rem; background: linear-gradient(to top, #000, transparent), linear-gradient(to right, #fff, transparent), var(--picker-hue); touch-action: none; cursor: crosshair; }
@@ -1083,17 +1095,16 @@ input[type="checkbox"],input[type="radio"],input[type="range"] { accent-color:va
 
 .installed-features { overflow: hidden; }
 .features-heading { padding: 20px 24px 16px; border-bottom: 1px solid var(--bs-border-color); }
-.features-heading h2 { margin: 0 0 6px; font-size: 1.1rem; font-weight: 600; }
-.features-heading p, .feature-description, .features-footer p { color: var(--bs-secondary-color); margin: 0; font-size: .85rem; }
+.features-title { display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 8px 16px; margin-bottom: 6px; }
+.features-heading h2 { margin: 0; font-size: 1.1rem; font-weight: 600; }
+.features-heading p, .feature-description { color: var(--bs-secondary-color); margin: 0; font-size: .85rem; }
 .feature-row { display: grid; grid-template-columns: minmax(0, 1fr) minmax(100px, 240px) auto; align-items: center; gap: 12px 24px; padding: 18px 24px; border-bottom: 1px solid var(--bs-border-color); }
 .feature-name { display: block; font-size: .95rem; margin-bottom: 4px; }
 .feature-actions { display: flex; align-items: center; gap: 20px; }
 .feature-actions .btn { min-width: 96px; }
 .feature-status { color: var(--bs-secondary-color); font-size: .8rem; }
 .feature-status.is-installed { color: var(--bs-success); }
-.features-footer { padding: 18px 24px; }
-.features-footer .form-check { margin-bottom: 6px; }
-.features-footer p { padding-left: 24px; }
+.feature-row:last-child { border-bottom: 0; }
 .features-notice { margin: 0; padding: 12px 24px; color: var(--bs-warning); }
 .feature-progress { width: 100%; height: 8px; accent-color: var(--bs-primary); }
 .feature-progress-label { font-size: .8rem; text-align: right; }
@@ -1131,3 +1142,40 @@ input[type="checkbox"],input[type="radio"],input[type="range"] { accent-color:va
 .spawned-item-card .spawned-title-art { padding: .6rem; }
 .spawned-title-art .title-art { display: block; max-width: 100%; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; overflow-wrap: normal; }
 .spawned-title-art img.title-symbol { position: static; inset: auto; width: 1.2em; height: 1.2em; object-fit: contain; vertical-align: middle; }
+
+/* arena backgrounds */
+.arena-grid-wide { max-height: min(32rem, 55vh); }
+.arena-tile-changed .swapper-tile-art { box-shadow: inset 0 0 0 2px var(--theme-nav-selected, #42cdff); border-radius: .2rem; }
+.arena-chip { display: inline-flex; align-items: center; padding: .1rem .55rem; border: 1px solid var(--theme-border, #2d4665); border-radius: 999px; font-size: .78rem; line-height: 1.4; }
+.arena-chip-warn { border-color: var(--bs-warning, #ffc107); color: var(--bs-warning, #ffc107); }
+.arena-dialog { width: min(42rem, calc(100% - 2rem)); }
+.arena-grid .swapper-tile { position: relative; }
+.arena-tile-badge { position: absolute; top: .35rem; right: .35rem; z-index: 1; padding: .05rem .5rem; border-radius: 999px; font-size: .7rem; font-weight: 600; line-height: 1.5; color: #06121f; background: var(--theme-nav-selected, #42cdff); pointer-events: none; }
+/* map picker: a dropdown with thumbnails */
+.arena-picker { min-width: 0; }
+.arena-editor-groups > label { padding-top: .75rem; }
+.arena-picker-trigger, .arena-picker-option { display: flex; align-items: center; gap: .7rem; width: 100%; min-width: 0; text-align: left; }
+.arena-picker-trigger { padding-top: .2rem; padding-bottom: .2rem; padding-left: .25rem; }
+.arena-picker-art { position: relative; flex: 0 0 auto; display: grid; place-items: center; width: 112px; height: 70px; overflow: hidden; border-radius: .25rem; color: var(--theme-muted, #afc2dd); background: var(--theme-input, #0b1626); }
+.arena-picker-trigger .arena-picker-art { width: 3.6rem; height: 2.25rem; }
+.arena-picker-art img { position: absolute; inset: 0; width: 100%; height: 100%; object-fit: cover; }
+.arena-picker-art svg { width: 1.4rem; height: 1.4rem; fill: none; stroke: currentColor; stroke-width: 1.35; stroke-linecap: round; stroke-linejoin: round; }
+.arena-picker-text { display: flex; flex-direction: column; min-width: 0; }
+.arena-picker-name, .arena-picker-detail { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.arena-picker-detail { color: var(--theme-muted, #a8d1fd); }
+.arena-picker-menu { display: grid; gap: .15rem; max-height: min(20rem, 45vh); margin-top: .35rem; padding: .25rem; overflow-y: auto; overscroll-behavior: contain; border: 1px solid var(--theme-border, #2d4665); border-radius: .35rem; background: var(--theme-surface, #0e1e30); }
+.arena-picker-menu[hidden] { display: none; }
+.arena-picker-option { padding: .25rem; border: 0; border-radius: .25rem; color: inherit; background: transparent; }
+.arena-picker-option:hover, .arena-picker-option:focus-visible { outline: none; background: var(--theme-widget-hovered-fill, #18314c); }
+.arena-picker-note { padding: .15rem .3rem .3rem; }
+.arena-picker-option.is-too-big .arena-picker-art, .arena-picker-option.is-too-big .arena-picker-name { opacity: .55; }
+.arena-picker-option.is-too-big .arena-picker-detail { color: var(--theme-warn, var(--bs-warning, #ffc107)); }
+.arena-budget-head { display: flex; justify-content: space-between; align-items: baseline; font-size: .85rem; }
+.arena-budget-bar { display: flex; gap: 3px; margin: .3rem 0 .4rem; }
+.arena-budget-bar > span { flex: 1; height: .5rem; border-radius: 2px; background: var(--theme-input, #0b1626); box-shadow: inset 0 0 0 1px var(--theme-border, #2d4665); }
+.arena-budget-bar > span.is-used { background: var(--theme-accent, #42cdff); box-shadow: none; }
+.arena-budget-bar > span.is-over { background: var(--theme-warn, var(--bs-warning, #ffc107)); box-shadow: none; }
+.arena-budget.is-over .arena-budget-head strong { color: var(--theme-warn, var(--bs-warning, #ffc107)); }
+.arena-picker-option[aria-selected="true"] { box-shadow: inset 0 0 0 1px var(--theme-accent, #42cdff); }
+.arena-editor-groups { display: grid; grid-template-columns: minmax(8rem, max-content) minmax(0, 1fr); gap: .5rem .75rem; align-items: start; }
+.arena-import-rows li { padding: .1rem 0; }

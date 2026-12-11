@@ -443,7 +443,7 @@ impl CarPatcherState {
                         Err(error) => Err(format!("Not supported: {error}")),
                     }
                 };
-                let thumbnail = fs::read(parent.join("thumbnail.png"))
+                let thumbnail = crate::image_cache::file(&parent.join("thumbnail.png"))
                     .ok()
                     .filter(|bytes| !bytes.is_empty())
                     .map(Arc::from);

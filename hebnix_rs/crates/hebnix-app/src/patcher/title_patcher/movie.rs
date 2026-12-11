@@ -24,6 +24,19 @@ pub(in crate::patcher) fn apply_template(
     original: &[u8],
     patched: &[u8],
 ) -> Result<Option<Vec<u8>>> {
+    if boost_block(live)?.is_some() || boost_block(original)?.is_some() || boost_block(patched)?.is_some() {
+        let enabled = boost_block(patched)?.is_some();
+        let current = live_boost(live, false)?;
+        let original = live_boost(original, false)?;
+        let patched = live_boost(patched, false)?;
+        let merged = apply_code_template(&current, &original, &patched)?.unwrap_or(current);
+        let result = live_boost(&merged, enabled)?;
+        return Ok((result != live).then_some(result));
+    }
+    apply_code_template(live, original, patched)
+}
+
+fn apply_code_template(live: &[u8], original: &[u8], patched: &[u8]) -> Result<Option<Vec<u8>>> {
     fn blocks(raw: &[u8]) -> Result<std::collections::HashMap<Vec<u8>, Vec<u8>>> {
         let mut blocks = std::collections::HashMap::new();
         rewrite_blocks(raw, &mut |header, data| {
@@ -86,6 +99,45 @@ fn rewrite_blocks(
     raw: &[u8],
     edit: &mut impl FnMut(&[u8], &[u8]) -> Result<Option<(Vec<u8>, usize)>>,
 ) -> Result<Option<(Vec<u8>, usize)>> {
+    rewrite_layout(raw, edit, None)
+}
+
+const BOOST_BLOCK: &[u8] = include_bytes!("../../../assets/live-boost/live_boost.abc");
+
+fn boost_block(raw: &[u8]) -> Result<Option<Vec<u8>>> {
+    let mut found = None;
+    rewrite_blocks(raw, &mut |name, data| {
+        if name.get(4..) == Some(b"HbxBoostMeter\0".as_slice()) {
+            if found.is_some() { return Err("Duplicate live boost code block".into()); }
+            found = Some(data.to_vec());
+        }
+        Ok(None)
+    })?;
+    Ok(found)
+}
+
+/// Own the helper's named ABC block and constructor call, leaving every other
+/// movie block and display tag intact. Removal validates the helper first.
+pub(in crate::patcher) fn live_boost(raw: &[u8], enabled: bool) -> Result<Vec<u8>> {
+    // The block is named for Hebnix's helper, so an older build of it is
+    // replaced with the current one. Anything lacking the helper class is not ours.
+    let marker = b"HbxBoostMeter";
+    if boost_block(raw)?.as_deref().is_some_and(|block| block != BOOST_BLOCK
+        && !block.windows(marker.len()).any(|window| window == marker)) {
+        return Err("Live boost code was changed outside Hebnix".into());
+    }
+    let current = rewrite(raw, &|data| abc::live_boost(data, enabled))?
+        .map(|(movie, _)| movie).unwrap_or_else(|| raw.to_vec());
+    Ok(rewrite_layout(&current, &mut |_, _| Ok(None), Some(enabled.then_some(BOOST_BLOCK)))?
+        .map(|(movie, _)| movie).unwrap_or(current))
+}
+
+fn rewrite_layout(
+    raw: &[u8],
+    edit: &mut impl FnMut(&[u8], &[u8]) -> Result<Option<(Vec<u8>, usize)>>,
+    boost: Option<Option<&[u8]>>,
+) -> Result<Option<(Vec<u8>, usize)>> {
+    let mut boost_seen = if boost.is_some() { boost_block(raw)?.is_some() } else { false };
     if raw.len() < 9 {
         return Err("Truncated title UI movie".into());
     }
@@ -140,6 +192,17 @@ fn rewrite_blocks(
             .filter(|end| *end <= plain.len())
             .ok_or("Invalid movie tag length")?;
         if tag >> 6 == 82 {
+            // Register the independent helper before HudScreen's ABC can
+            // instantiate its document class or resolve the helper by name.
+            if !boost_seen && let Some(Some(code)) = boost {
+                let mut data = b"\0\0\0\0HbxBoostMeter\0".to_vec();
+                data.extend_from_slice(code);
+                output.extend_from_slice(&((82u16 << 6) | 63).to_le_bytes());
+                output.extend_from_slice(&(data.len() as u32).to_le_bytes());
+                output.extend(data);
+                boost_seen = true;
+                changed += 1;
+            }
             let data = &plain[at..end];
             let nul = data
                 .get(4..)
@@ -147,6 +210,20 @@ fn rewrite_blocks(
                 .ok_or("Invalid DoABC name")?
                 + 4;
             let abc_start = nul + 1;
+            if data.get(4..abc_start) == Some(b"HbxBoostMeter\0".as_slice()) && let Some(desired) = boost {
+                if desired != Some(&data[abc_start..]) {
+                    changed += 1;
+                    if let Some(code) = desired {
+                        let len = abc_start + code.len();
+                        output.extend_from_slice(&((82u16 << 6) | 63).to_le_bytes());
+                        output.extend_from_slice(&(len as u32).to_le_bytes());
+                        output.extend_from_slice(&data[..abc_start]);
+                        output.extend_from_slice(code);
+                    }
+                } else { output.extend_from_slice(&plain[tag_start..end]); }
+                at = end;
+                continue;
+            }
             if let Some((abc, count)) = edit(&data[..abc_start], &data[abc_start..])? {
                 let len = abc_start + abc.len();
                 output.extend_from_slice(&((82u16 << 6) | 63).to_le_bytes());

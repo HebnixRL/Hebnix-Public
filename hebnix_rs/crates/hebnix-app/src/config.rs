@@ -577,6 +577,8 @@ pub struct Config {
     pub overlay_order: Vec<String>,
 }
 
+static SAVE_GENERATION: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
 impl Config {
     /// load config.toml, else import an old config.ini, else defaults
     pub fn load(base_dir: &Path) -> Self {
@@ -682,6 +684,12 @@ impl Config {
         }
     }
 
+    /// bumped on every save, so code that caches a value read from config.toml
+    /// can tell when it is stale
+    pub fn save_generation() -> u64 {
+        SAVE_GENERATION.load(std::sync::atomic::Ordering::Acquire)
+    }
+
     pub fn save(&self, base_dir: &Path) -> std::io::Result<()> {
         let text = toml::to_string_pretty(self)
             .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
@@ -689,6 +697,7 @@ impl Config {
         let tmp = base_dir.join("config.toml.tmp");
         std::fs::write(&tmp, text)?;
         std::fs::rename(&tmp, &path)?;
+        SAVE_GENERATION.fetch_add(1, std::sync::atomic::Ordering::Release);
 
         #[cfg(not(feature = "lite"))]
         // keep active patch state with the game installation

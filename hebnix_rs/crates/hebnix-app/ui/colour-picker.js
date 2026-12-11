@@ -1,10 +1,12 @@
 // Share one HSV picker across static and dynamically rendered colour inputs.
 (() => {
   let active;
+  window.hebnixColourPicker = { input: () => active?.input || null };
   function close() {
     if (!active) return;
     active.panel.remove();
     active = null;
+    document.dispatchEvent(new Event('hebnix-colour-picker-closed'));
   }
   function open(input) {
     close();

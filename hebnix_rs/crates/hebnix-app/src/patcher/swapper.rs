@@ -485,6 +485,7 @@ pub struct SwapperState {
     walkthrough_applied_at: Option<Instant>,
     owned_only: bool,
     thumbnails: HashMap<String, Option<Arc<[u8]>>>,
+    image_generation: u64,
     engine_ownership: engine_ownership::State,
     failed_thumbnails: HashMap<String, String>,
     thumbnail_jobs: Sender<(String, PathBuf, String, egui::Context)>,
@@ -605,6 +606,7 @@ impl SwapperState {
             walkthrough_applied_at: None,
             owned_only: false,
             thumbnails: HashMap::new(),
+            image_generation: crate::image_cache::generation(),
             engine_ownership: engine_ownership::State::default(),
             failed_thumbnails: HashMap::new(),
             thumbnail_jobs,
@@ -632,6 +634,10 @@ impl SwapperState {
     }
 
     fn collect_thumbnails(&mut self) {
+        if crate::image_cache::changed(&mut self.image_generation) {
+            self.thumbnails.clear();
+            self.failed_thumbnails.clear();
+        }
         while let Ok((key, result)) = self.thumbnail_results.try_recv() {
             match result {
                 Ok(png) => {
@@ -693,6 +699,10 @@ impl SwapperState {
         item: &SwapItem,
     ) {
         let key = thumbnail_key(category, filename, item);
+        if self.failed_thumbnails.contains_key(&key) && crate::image_cache::retry_due(&key) {
+            self.failed_thumbnails.remove(&key);
+            self.thumbnails.remove(&key);
+        }
         if !self.thumbnails.contains_key(&key) {
             self.thumbnails.insert(key.clone(), None);
             let _ = self.thumbnail_jobs.send((

@@ -569,16 +569,19 @@ pub fn patch_boost_meter(
             backup_upk.display()
         )
     })?;
-    tracing::info!(
-        key_line = package.upk.key_id(),
-        "matched GFX_Hud_SF encryption key from embedded catalog"
-    );
+    encode_boost_layers(&mut package, &vanilla, Some(png_data_map))?;
+    install_boost_textures(&upk_path, &package)?;
+    crate::patcher::chat_paste::reapply(Path::new(game_dir), Path::new(backup_dir))
+}
+
+fn encode_boost_layers(package: &mut EncryptedPackage, vanilla: &EncryptedPackage,
+    png_data_map: Option<&HashMap<String, Vec<u8>>>) -> Result<(), String> {
     let mut patched_texture_count = 0usize;
 
     for (json_key, export_name, width, height) in TEXTURE_EXPORTS {
         let (start, end) = package.texture_range(export_name, width, height)?;
         let encoded;
-        let bytes = if let Some(png_bytes) = png_data_map.get(json_key) {
+        let bytes = if let Some(png_bytes) = png_data_map.and_then(|images| images.get(json_key)) {
             let img = image::load_from_memory(png_bytes)
                 .map_err(|e| format!("Failed to load {}: {}", json_key, e))?
                 .to_rgba8();
@@ -601,11 +604,10 @@ pub fn patch_boost_meter(
         }
     }
 
-    if patched_texture_count == 0 {
+    if png_data_map.is_some() && patched_texture_count == 0 {
         return Err("The selected boost pack contains no recognized texture images".to_string());
     }
-    install_boost_textures(&upk_path, &package)?;
-    crate::patcher::chat_paste::reapply(Path::new(game_dir), Path::new(backup_dir))
+    Ok(())
 }
 
 fn install_boost_textures(path: &Path, package: &EncryptedPackage) -> Result<(), String> {
@@ -624,6 +626,35 @@ fn install_boost_textures(path: &Path, package: &EncryptedPackage) -> Result<(),
         super::upk_history::install_copy(cooked, &staged, path, "Boost meter textures")
     })();
     let _ = fs::remove_file(staged);
+    result
+}
+
+/// Publish a fresh pack without replacing the HUD package held by the game.
+/// Restore and missing pack layers use the same pristine texture baseline.
+fn publish_live_boost(cooked: &Path, backups: &Path, base: &Path,
+    images: Option<&HashMap<String, Vec<u8>>>) -> Result<(), String> {
+    super::live_cosmetics::require_live_decals(cooked)
+        .map_err(|error| error.replace("decals", "boost meters").replace("decal", "boost meter"))?;
+    super::backup_guard::check(cooked, backups, "boost-build.sha256", |name| name == format!("{GFX_UPK}.bak"))?;
+    let live = crate::patcher::game_path::resolve(cooked, GFX_UPK);
+    let backup = crate::patcher::game_path::resolve(backups, format!("{GFX_UPK}.bak"));
+    let vanilla = EncryptedPackage::load(fs::read(if backup.is_file() { &backup } else { &live }).map_err(|e| e.to_string())?)?;
+    let mut package = EncryptedPackage::load(fs::read(&live).map_err(|e| e.to_string())?)?;
+    encode_boost_layers(&mut package, &vanilla, images)?;
+    let staging = base.join("live-boost-staging").join(format!("{:016x}", rand::random::<u64>()));
+    fs::create_dir_all(&staging).map_err(|e| e.to_string())?;
+    let result = (|| {
+        let source = staging.join(GFX_UPK);
+        let bytes = if package.modified_ranges.is_empty() { package.raw.clone() } else { repack_package(&package)? };
+        fs::write(&source, bytes).map_err(|e| e.to_string())?;
+        let revision = super::decal_patcher::publish_live_asset_revision(cooked, base, &source,
+            "GFX_Hud.BoostMeter_Background", "Texture2D")?;
+        super::live_cosmetics::refresh_boost_meter(cooked, Some(revision))
+    })();
+    // Only the unique directory made above can be removed here.
+    if let (Ok(path), Ok(root)) = (staging.canonicalize(), base.join("live-boost-staging").canonicalize()) {
+        if path != root && path.starts_with(&root) { let _ = fs::remove_dir_all(path); }
+    }
     result
 }
 
@@ -770,13 +801,13 @@ impl BoostPatcherState {
                                 if p.exists() {
                                     image_paths.insert(key.to_string(), p.clone());
                                     if key == "Background" {
-                                        background_image = fs::read(&p).ok().map(Arc::from);
+                                        background_image = crate::image_cache::file(&p).ok().map(Arc::from);
                                     } else if key == "Fill" {
-                                        fill_image = fs::read(&p).ok().map(Arc::from);
+                                        fill_image = crate::image_cache::file(&p).ok().map(Arc::from);
                                     } else if key == "Glow" {
-                                        glow_image = fs::read(&p).ok().map(Arc::from);
+                                        glow_image = crate::image_cache::file(&p).ok().map(Arc::from);
                                     } else if key == "FillTintablePortion" {
-                                        tint_image = fs::read(&p).ok().map(Arc::from);
+                                        tint_image = crate::image_cache::file(&p).ok().map(Arc::from);
                                     }
                                 }
                             }
@@ -808,7 +839,6 @@ impl BoostPatcherState {
     }
 
     fn import_zip(&mut self, zip_path: &Path, tx: &Sender<AppMsg>) -> bool {
-        let _ = tx.send(AppMsg::Log("[Boost] Extracting ZIP...".to_string()));
 
         match (|| -> Result<(), String> {
             let file = fs::File::open(zip_path).map_err(|e| e.to_string())?;
@@ -836,7 +866,6 @@ impl BoostPatcherState {
             Ok(())
         })() {
             Ok(_) => {
-                let _ = tx.send(AppMsg::Log("[Boost] Imported successfully!".to_string()));
                 self.refresh_boosts();
                 true
             }
@@ -851,24 +880,30 @@ impl BoostPatcherState {
         &mut self,
         cooked_pc: &Path,
         backups_dir: &Path,
-        tx: &Sender<AppMsg>,
+        _tx: &Sender<AppMsg>,
         ctx: &egui::Context,
     ) {
-        if crate::messages::block_item_action_if_game_running(tx) {
-            return;
-        }
+        if self.processing_target.is_some() { return; }
         self.processing_target = Some("Global_Restore".to_string());
 
         let cooked_pc_clone = cooked_pc.to_path_buf();
         let backups_dir_clone = backups_dir.to_path_buf();
         let local_tx = self.local_tx.clone();
         let ctx_clone = ctx.clone();
+        let base = self.base_dir.clone();
 
-        let _ = tx.send(AppMsg::Log(
-            "[Boost] Restoring original files...".to_string(),
-        ));
 
         std::thread::spawn(move || {
+            super::job_progress::mute_this_thread();
+            if hebnix_sdk::process::is_rocket_league_running() {
+                let op = match publish_live_boost(&cooked_pc_clone, &backups_dir_clone, &base, None) {
+                    Ok(()) => BoostOp::Restored,
+                    Err(error) => BoostOp::Error(error),
+                };
+                let _ = local_tx.send(op);
+                ctx_clone.request_repaint();
+                return;
+            }
             if let Err(error) = crate::patcher::backup_guard::check(
                 &cooked_pc_clone,
                 &backups_dir_clone,
@@ -880,8 +915,11 @@ impl BoostPatcherState {
                 return;
             }
             let backup_gfx = backups_dir_clone.join(format!("{}.bak", GFX_UPK));
-            let op = match restore_boost_textures(&crate::patcher::game_path::resolve(&cooked_pc_clone, GFX_UPK), &backup_gfx)
-                .and_then(|()| crate::patcher::chat_paste::reapply(&cooked_pc_clone, &backups_dir_clone))
+            let result = if backup_gfx.is_file() {
+                restore_boost_textures(&crate::patcher::game_path::resolve(&cooked_pc_clone, GFX_UPK), &backup_gfx)
+                    .and_then(|()| crate::patcher::chat_paste::reapply(&cooked_pc_clone, &backups_dir_clone))
+            } else { Ok(()) };
+            let op = match result.and_then(|()| super::live_cosmetics::refresh_boost_meter(&cooked_pc_clone, None))
             {
                 Ok(()) => BoostOp::Restored,
                 Err(error) => BoostOp::Error(error),
@@ -926,22 +964,11 @@ impl BoostPatcherState {
                 BoostOp::Applied(name) => {
                     self.active_boost = Some(name.clone());
                     config.patcher.active_boost = Some(name.clone());
-                    let _ = tx.send(AppMsg::Log(format!("[Boost] Successfully applied {name}!")));
                 }
-                BoostOp::TeamRingChanged(enabled) => {
-                    let key = if enabled {
-                        "boost-team-ring-enabled"
-                    } else {
-                        "boost-team-ring-disabled"
-                    };
-                    let _ = tx.send(AppMsg::Log(format!("[Boost] {}", t(key))));
-                }
+                BoostOp::TeamRingChanged(_) => {}
                 BoostOp::Restored => {
                     self.active_boost = None;
                     config.patcher.active_boost = None;
-                    let _ = tx.send(AppMsg::Log(
-                        "[Boost] Restored original boost successfully.".into(),
-                    ));
                 }
                 BoostOp::Error(error) => {
                     if error.starts_with("Rocket League was updated") {
@@ -960,12 +987,10 @@ impl BoostPatcherState {
         boost: &BoostItem,
         cooked_pc: &Path,
         backups_dir: &Path,
-        tx: &Sender<AppMsg>,
+        _tx: &Sender<AppMsg>,
         ctx: &egui::Context,
     ) {
-        if crate::messages::block_item_action_if_game_running(tx) {
-            return;
-        }
+        if self.processing_target.is_some() { return; }
         self.processing_target = Some(boost.name.clone());
         let boost_name = boost.name.clone();
         let cooked_clone = cooked_pc.to_path_buf();
@@ -974,8 +999,9 @@ impl BoostPatcherState {
         let paths_clone = boost.image_paths.clone();
         let local_tx = self.local_tx.clone();
         let ctx_clone = ctx.clone();
-        let _ = tx.send(AppMsg::Log(format!("[Boost] Patching {}...", boost.name)));
+        let base = self.base_dir.clone();
         std::thread::spawn(move || {
+            super::job_progress::mute_this_thread();
             let result = (|| -> Result<(), String> {
                 let mut png_data = HashMap::new();
                 for (slot, path) in &paths_clone {
@@ -985,12 +1011,16 @@ impl BoostPatcherState {
                             .map_err(|error| format!("Failed to read {slot}: {error}"))?,
                     );
                 }
+                if hebnix_sdk::process::is_rocket_league_running() {
+                    return publish_live_boost(&cooked_clone, &backups_clone, &base, Some(&png_data));
+                }
                 patch_boost_meter(
                     &cooked_clone.to_string_lossy(),
                     &backups_clone.to_string_lossy(),
                     &key_file_clone,
                     &png_data,
-                )
+                )?;
+                super::live_cosmetics::refresh_boost_meter(&cooked_clone, None)
             })();
             let _ = local_tx.send(match result {
                 Ok(()) => BoostOp::Applied(boost_name),
@@ -1026,6 +1056,7 @@ impl BoostPatcherState {
                 let result = self.local_tx.clone();
                 let ctx = ctx.clone();
                 std::thread::spawn(move || {
+                    super::job_progress::mute_this_thread();
                     let op = match super::title_patcher::toggle_boost_ring(&cooked) {
                         Ok(enabled) => BoostOp::TeamRingChanged(enabled),
                         Err(error) => BoostOp::Error(error),
@@ -1039,9 +1070,6 @@ impl BoostPatcherState {
                     self.catalog.refresh(ctx);
                 } else {
                     self.refresh_boosts();
-                    let _ = tx.send(AppMsg::Log(
-                        "[Boost] Boost meter list refreshed.".to_string(),
-                    ));
                 }
             }
 
@@ -1302,10 +1330,6 @@ impl BoostPatcherState {
                             }
 
                             self.refresh_boosts();
-                            let _ = tx.send(AppMsg::Log(format!(
-                                "[Boost] Deleted boost '{}'",
-                                boost_to_delete.name
-                            )));
                             close = true;
                         }
                         if ui.button(t("plugin-delete-prompt-no")).clicked() {
@@ -1401,7 +1425,6 @@ impl BoostPatcherState {
                         let _ = config.save(&self.base_dir);
                     }
                     self.refresh_boosts();
-                    let _ = tx.send(AppMsg::Log(format!("[Boost] Deleted boost '{}'", item.name)));
                 }
             }
             "ring" if !busy && !crate::messages::block_item_action_if_game_running(tx) => {
@@ -1410,6 +1433,7 @@ impl BoostPatcherState {
                 let result = self.local_tx.clone();
                 let ctx = ctx.clone();
                 std::thread::spawn(move || {
+                    super::job_progress::mute_this_thread();
                     let op = match super::title_patcher::toggle_boost_ring(&cooked) {
                         Ok(enabled) => BoostOp::TeamRingChanged(enabled),
                         Err(error) => BoostOp::Error(error),

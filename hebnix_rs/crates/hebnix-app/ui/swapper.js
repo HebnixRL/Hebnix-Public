@@ -6,7 +6,6 @@ let sourceId = "";
 let targetId = "";
 let choosingReplacement = false;
 let page = 0;
-let requestedPreviews = "";
 let pickerSignature = "";
 let columns = 6;
 let mode = null;
@@ -209,11 +208,8 @@ function renderPicker(items, selected, emptyText) {
     if (focusedIndex >= 0) grid.children[focusedIndex]?.focus({ preventScroll: true });
   }
   const category = mode === "active" ? null : currentCategory;
-  const request = JSON.stringify([category, ids]);
-  if ((requestedPreviews !== request || ids.some(id => !(state.preview_ids || []).includes(id))) && category !== undefined) {
-    requestedPreviews = request;
-    send({ type: "previews", category, ids });
-  }
+  if (category !== undefined) window.hebnixPreviews.request("previews", ids, state.preview_ids,
+    () => send({ type: "previews", category, ids }));
 }
 
 function renderActive() {
@@ -262,6 +258,7 @@ field("infinium-vanilla").addEventListener("click", () => send({ type: "infinium
 field("restore-all").addEventListener("click", () => send({ type: "restore", key: null }));
 
 window.showSwapper = (snapshot) => {
+  window.hebnixPreviews.scope(JSON.stringify([snapshot.mode, snapshot.categories?.find(row => row[2])?.[0], snapshot.spawn_scope]));
   state = snapshot;
   const nextMode = state.mode === "active" ? "active" : "swapper";
   document.querySelector("main").classList.toggle("swapper-category-layout", nextMode !== "active");
@@ -269,7 +266,6 @@ window.showSwapper = (snapshot) => {
   if (mode !== nextMode) {
     mode = nextMode;
     page = 0;
-    requestedPreviews = "";
     choosingReplacement = false;
     sourceId = targetId = "";
   }
