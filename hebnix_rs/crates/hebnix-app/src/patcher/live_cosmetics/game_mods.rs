@@ -5,7 +5,66 @@ use crate::patcher::{actions, bots_freeplay, celebration, chat_export, dispatche
 use std::path::Path;
 type R<T> = Result<T, String>;
 pub const TARGETS: &[&str] = &["PlayerController_TA.NetClientInputRate", "PlayerInput_TA.GetDefaultActions",
-    "HUDBase_TA.AddChatMessage", "GFxData_TextModerationManager_TA.HandleMessageReceived", "TextChatActor_TA.ServerSendMessageToPlayers"];
+    "HUDBase_TA.AddChatMessage", "GFxData_TextModerationManager_TA.HandleMessageReceived", "TextChatActor_TA.ServerSendMessageToPlayers",
+    "Car_TA.OnSuperSonicChanged", "Car_TA.OnGroundChanged", "CarComponent_Jump_TA.Active.BeginState", "Car_TA.OnJumpReleased",
+    "CarComponent_DoubleJump_TA.Active.BeginState", "CarComponent_Dodge_TA.Active.BeginState", "Car_TA.SetVehicleInput"];
+/// Conditions an event checks first, or its data as `"key":value` JSON pieces.
+type Parts = fn(&UpkPackage) -> R<Vec<Script>>;
+/// Car events for plugins, sent as Stats API events before each function returns: the event,
+/// how `self` reaches the car (None when it is the car), what must hold first, and its data.
+/// Each also reports "frame", the car's physics frame (120 a second of game time), to time
+/// inputs by: the events reach plugins later than they happen. All of these functions end in
+/// their only return, so the event follows every path through them.
+/// No HitWorld: the game never calls ApplyHitWallAdjustmentForces for a car hitting
+/// a wall, and nothing else in script sees it.
+const CAR_EVENTS: [(&str, &str, Option<&str>, Parts, Parts); 7] = [
+    ("Car_TA.OnSuperSonicChanged", "Supersonic", None, nothing,
+        |p| Ok(vec![text("\"on\":"), choice(self_bool(p, "Vehicle_TA.bSupersonic")?, text("true"), text("false"))?])),
+    ("Car_TA.OnGroundChanged", "Landed", None, |p| Ok(vec![self_bool(p, "Vehicle_TA.bOnGround")?]), nothing),
+    ("CarComponent_Jump_TA.Active.BeginState", "Jump", Some("CarComponent_TA.Car"), nothing, nothing),
+    ("Car_TA.OnJumpReleased", "JumpReleased", None, nothing, nothing),
+    ("CarComponent_DoubleJump_TA.Active.BeginState", "DoubleJump", Some("CarComponent_TA.Car"), nothing, nothing),
+    // DodgeDirection is the stick direction the dodge took, x forward and y right, length 1
+    ("CarComponent_Dodge_TA.Active.BeginState", "Dodge", Some("CarComponent_TA.Car"), nothing, |p| {
+        let axis = |name| Ok::<_, String>(cast(0x55, member(p, "Core.Object.Vector", name, var(p, 0x01, "CarComponent_Dodge_TA.DodgeDirection")?, false)?));
+        Ok(vec![text("\"x\":"), axis("X")?, text(",\"y\":"), axis("Y")?])
+    }),
+    // Pitch pushed past 0.8 while dodging, as Speedflip Trainer times a flip cancel. SetVehicleInput runs
+    // every tick for every car, so the dodge check goes first.
+    ("Car_TA.SetVehicleInput", "FlipCancel", None, |p| {
+        let dodge = var(p, 0x01, "Vehicle_TA.DodgeComponent")?;
+        let mut active = raw(&[0x2d]); active.append(&var(p, 0x01, "CarComponent_TA.bActive")?);
+        let pitched = |input: Script| Ok::<_, String>(native(0xb1, &[member(p, "_Types_TA.VehicleInputs", "Pitch", input, false)?, float(0.8)]));
+        Ok(vec![native(0xce, &[dodge.clone(), raw(&[0x2a])]), context(p, dodge, active, Some("CarComponent_TA.bActive"))?,
+            pitched(var(p, 0x01, "Vehicle_TA.Input")?)?, native(0x81, &[pitched(var(p, 0x2b, "Car_TA.SetVehicleInput.OldInput")?)?])])
+    }, nothing),
+];
+fn nothing(_: &UpkPackage) -> R<Vec<Script>> { Ok(Vec::new()) }
+fn self_bool(p: &UpkPackage, path: &str) -> R<Script> { let mut s = raw(&[0x2d]); s.append(&var(p, 0x01, path)?); Ok(s) }
+/// `[if (<only>)] if (Controller != None) if (Controller.IsLocalPlayerController()) if (Chat Functions on)
+/// if (exporter != None) exporter.SendDataToSockets(..)`: every car runs these, so only yours
+/// reports, remote cars have no Controller, and with the Stats API off there is no exporter.
+fn car_event(p: &UpkPackage, base: usize, name: &str, car: Option<&str>, only: Parts, data: Parts) -> R<Script> {
+    use crate::patcher::chat_test::{exporter, send_event_from, stats_event};
+    let on_car = |body: Script, property: &str| match car {
+        None => Ok(body),
+        Some(path) => context(p, var(p, 0x01, path)?, body, Some(property)),
+    };
+    let frame = on_car(call(p, "RBActor_TA.GetPhysicsFrame", &[])?, "RBActor_TA.GetPhysicsFrame.ReturnValue")?;
+    let mut json = vec![text("\"frame\":"), cast(0x53, frame)];
+    let data = data(p)?;
+    if !data.is_empty() { json.push(text(",")); json.extend(data); }
+    let mut body = send_event_from(p, stats_event(name, json))?;
+    let controller = on_car(var(p, 0x01, "Engine.Pawn.Controller")?, "Engine.Pawn.Controller")?;
+    let local = context(p, controller.clone(), virtual_call(p, "IsLocalPlayerController", &[])?, Some("Engine.Controller.IsLocalPlayerController.ReturnValue"))?;
+    // cheapest first: physics runs these for every car, and the flag read is a long chain
+    let mut conditions = only(p)?;
+    conditions.extend([native(0xce, &[controller, raw(&[0x2a])]), local, flag(p, "mods.chat-test")?, native(0xce, &[exporter(p)?, raw(&[0x2a])])]);
+    // innermost first; each guard starts where the conditions before it end
+    let starts: Vec<usize> = conditions.iter().scan(base, |at, c| { let start = *at; *at += 3 + c.mem_size(); Some(start) }).collect();
+    for (condition, start) in conditions.into_iter().zip(starts).rev() { body = guard(start, condition, body)?; }
+    Ok(body)
+}
 fn bytes(p: &UpkPackage, path: &str) -> R<(usize, Vec<u8>)> {
     let index = p.find_object(path).filter(|i| *i > 0).ok_or_else(|| format!("Missing {path}"))? as usize - 1;
     let e = &p.exports[index]; Ok((index, p.image[e.serial_offset..e.serial_offset + e.serial_size].to_vec()))
@@ -84,11 +143,12 @@ pub fn prepare(p: &mut UpkPackage, backups: &Path) -> R<Vec<(String, Vec<u8>, Ve
     }
     script.raw(&[0x04, 0x0b, 0x4c]);
     compiled.push((TARGETS[0].into(), before.clone(), function_payload(&before, &script)?));
-    for (path, statement) in chat_export::live_bodies(p)? {
+    for path in chat_export::LIVE_TARGETS {
         let (_, before) = bytes(p, path)?;
         let mut script = Script::of_function(&before)?;
         if !script.bytes().ends_with(&[0x04, 0x0b, 0x4c]) { return Err("Unexpected chat function ending".into()); }
-        let body = guard(script.mem_size() - 3, flag(p, "mods.chat-export")?, statement)?;
+        let (base, enabled) = (script.mem_size() - 3, flag(p, "mods.chat-export")?);
+        let body = guard(base, enabled.clone(), chat_export::live_body(p, path, base + 3 + enabled.mem_size())?)?;
         script.insert_before_tail(3, &body);
         compiled.push((path.into(), before.clone(), function_payload(&before, &script)?));
     }
@@ -99,5 +159,13 @@ pub fn prepare(p: &mut UpkPackage, backups: &Path) -> R<Vec<(String, Vec<u8>, Ve
     let body = lan_commands::live_body(p, base + 3 + enabled.mem_size())?;
     script.insert_before_tail(3, &guard(base, enabled, body)?);
     compiled.push((path.into(), before.clone(), function_payload(&before, &script)?));
+    for (path, name, car, only, data) in CAR_EVENTS {
+        let (_, before) = bytes(p, path)?;
+        let mut script = Script::of_function(&before)?;
+        if !script.bytes().ends_with(&[0x04, 0x0b, 0x4c]) { return Err(format!("Unexpected {path} ending")); }
+        let body = car_event(p, script.mem_size() - 3, name, car, only, data)?;
+        script.insert_before_tail(3, &body);
+        compiled.push((path.into(), before.clone(), function_payload(&before, &script)?));
+    }
     Ok(compiled)
 }

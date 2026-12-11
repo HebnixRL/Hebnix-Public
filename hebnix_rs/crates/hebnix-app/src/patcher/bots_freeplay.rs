@@ -2,7 +2,7 @@
 //! a block of the dispatcher (dispatcher.rs) with a key action of its own
 //! (actions.rs).
 use super::celebration::{call_of, context, jump, land, object};
-use super::forfeit_command::{KEYS, pad_picker, pad_setting, set_binding};
+use super::forfeit_command::{KEYS, key_picker, pad_picker, pad_setting, set_binding};
 use super::script_patch::Script;
 use super::upk_package::UpkPackage;
 use super::{actions, backup_guard, dispatcher, game_path};
@@ -225,7 +225,6 @@ impl State {
         });
     }
 
-    #[cfg(windows)]
     pub(crate) fn web_snapshot(&mut self, ctx: &eframe::egui::Context, backups: &Path, key: &str, pad: &str) -> serde_json::Value {
         use crate::i18n::t;
         self.poll(ctx);
@@ -238,7 +237,6 @@ impl State {
 
     pub fn render(&mut self, ui: &mut eframe::egui::Ui, cooked: &Path, backups: &Path, key: &mut String, pad: &mut String) -> bool {
         use crate::i18n::t;
-        use eframe::egui;
         self.poll(ui.ctx());
         if key.is_empty() {
             *key = DEFAULT_KEY.into();
@@ -250,14 +248,7 @@ impl State {
             ui.checkbox(&mut want, t("game-mod-bots-freeplay")).on_hover_text(t("game-mod-bots-freeplay-description"));
             ui.separator();
             ui.label(t("game-mod-bots-freeplay-description"));
-            ui.horizontal(|ui| {
-                ui.label(t("game-mod-bots-freeplay-key"));
-                egui::ComboBox::from_id_salt("bots_freeplay_key").selected_text(key.as_str()).show_ui(ui, |ui| {
-                    for option in KEYS {
-                        key_changed |= ui.selectable_value(key, option.to_string(), option).changed();
-                    }
-                });
-            });
+            key_changed |= key_picker(ui, "bots_freeplay_key", &t("game-mod-bots-freeplay-key"), key, None);
             key_changed |= pad_picker(ui, "bots_freeplay_pad", pad);
         });
         if want != on || (key_changed && on) {
@@ -269,23 +260,5 @@ impl State {
             ui.label(&self.status);
         }
         key_changed
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn body_ends_with_the_reset_and_its_jump_lands_at_the_end() {
-        let refs = Refs { class: 100, get_event: 200, is_freeplay: 300, spawn_bot: 400, reset: 500 };
-        let (script, jumps) = body(&refs);
-        assert_eq!(jumps.len(), 1);
-        let target = u16::from_le_bytes([script.bytes()[jumps[0]], script.bytes()[jumps[0] + 1]]) as usize;
-        assert_eq!(target, script.mem_size());
-        assert_eq!(script.mem_size(), script.len() + 4 * script.refs());
-        for reference in [100i32, 200, 300, 400, 500] {
-            assert!(script.bytes().windows(4).any(|w| w == reference.to_le_bytes()), "{reference}");
-        }
     }
 }

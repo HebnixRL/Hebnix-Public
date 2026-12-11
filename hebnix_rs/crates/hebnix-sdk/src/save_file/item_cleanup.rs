@@ -236,12 +236,13 @@ impl Document {
             return Err("save CRC mismatch; original left unchanged".into());
         }
         let dec = aes_decrypt(encrypted);
-        if u32_at(&dec, 0)? != 0xF005_BA11
-            || u32_at(&dec, 4)? != 0x7FFF_FFFF
-            || (u32_at(&dec, 8)?, u32_at(&dec, 12)?, u32_at(&dec, 16)?) != (868, 34, 0)
-        {
-            return Err("unsupported Rocket League save version".into());
+        if u32_at(&dec, 0)? != 0xF005_BA11 || u32_at(&dec, 4)? != 0x7FFF_FFFF {
+            return Err("unrecognized Rocket League save header; original left unchanged".into());
         }
+        // Version fields are opaque metadata, retained verbatim in `header`.
+        // Compatibility is established by the checked object/property layout
+        // below and the mandatory lossless round-trip in plan_cleanup. Pinning
+        // one account's (engine, licensee, type) tuple rejects compatible saves.
         let savedata_len = u32_at(&dec, 20)? as usize;
         if savedata_len < 8 {
             return Err("invalid savedata length".into());
@@ -364,32 +365,54 @@ impl Document {
             }
         }
         let (props, _) = fields(&self.root)?;
-        let f = field(&props, "OnlineProducts", "ArrayProperty")?;
-        let entries = int_array(&self.root[f.payload.clone()])?;
-        if entries.iter().any(|index| {
-            self.objects
-                .get(*index as usize)
-                .is_none_or(|o| o.kind != "TAGame.OnlineProduct_TA")
-        }) {
-            return Err("invalid root inventory object reference".into());
-        }
-        let kept: Vec<_> = entries
-            .iter()
-            .filter(|id| !removed_objects.contains(id))
-            .collect();
-        report.inventory_instances = entries.len() - kept.len();
-        if report.inventory_instances > 0 {
-            let mut payload = (kept.len() as u32).to_le_bytes().to_vec();
-            for id in kept {
-                payload.extend_from_slice(&id.to_le_bytes());
+        // Saves omit empty properties, so an account or rotating copy with no
+        // online inventory has no list to filter. Its other references still do.
+        if props.iter().any(|p| p.name == "OnlineProducts") {
+            let f = field(&props, "OnlineProducts", "ArrayProperty")?;
+            let entries = int_array(&self.root[f.payload.clone()])?;
+            if entries.iter().any(|index| {
+                self.objects
+                    .get(*index as usize)
+                    .is_none_or(|o| o.kind != "TAGame.OnlineProduct_TA")
+            }) {
+                return Err("invalid root inventory object reference".into());
             }
-            replace_field(&mut self.root, f, &payload);
+            let kept: Vec<_> = entries
+                .iter()
+                .filter(|id| !removed_objects.contains(id))
+                .collect();
+            report.inventory_instances = entries.len() - kept.len();
+            if report.inventory_instances > 0 {
+                let mut payload = (kept.len() as u32).to_le_bytes().to_vec();
+                for id in kept {
+                    payload.extend_from_slice(&id.to_le_bytes());
+                }
+                replace_field(&mut self.root, f, &payload);
+            }
+        }
+        // Keep an existing unaffected choice for each equipped slot when one
+        // exists in another saved preset. Otherwise use the stock body/empty slot.
+        let mut replacements = BTreeMap::new();
+        for object in self.objects.iter().filter(|object| object.kind == "TAGame.Loadout_TA") {
+            let (props, _) = fields(&object.bytes)?;
+            if !props.iter().any(|p| p.name == "OnlineProducts128") { continue; }
+            let ids = field(&props, "OnlineProducts128", "ArrayProperty")?;
+            let products = field(&props, "Products", "ArrayProperty")?;
+            let entries = id_array(&object.bytes[ids.payload.clone()])?;
+            let product_ids = int_array(&object.bytes[products.payload.clone()])?;
+            if entries.len() != product_ids.len() { return Err("loadout product/instance length mismatch".into()); }
+            for (slot, ((id, _), product)) in entries.into_iter().zip(product_ids).enumerate() {
+                if product > 0 && !targets.contains(&id) {
+                    replacements.entry(slot).or_insert((product, id));
+                }
+            }
         }
         for o in &mut self.objects {
             match o.kind.as_str() {
                 "TAGame.ProductsSave_TA" => {
                     report.inventory_memberships +=
                         filter_ids(&mut o.bytes, "OnlineProductInstanceIDs128", targets)?;
+                    report.auxiliary_references += filter_ids(&mut o.bytes, "NewProductIDs128", targets)?;
                     let (props, _) = fields(&o.bytes)?;
                     if props.iter().any(|p| p.name == "LastUnlockDisplayId128") {
                         let f = field(&props, "LastUnlockDisplayId128", "StructProperty")?;
@@ -422,12 +445,23 @@ impl Document {
                         if !targets.contains(&id) {
                             continue;
                         }
-                        zero_instance(
-                            &mut o.bytes
-                                [ids.payload.start + span.start..ids.payload.start + span.end],
-                        )?;
+                        let (product, replacement) = replacements.get(&slot).cloned().unwrap_or_else(|| {
+                            let product = if slot == 0 { 23 } else { 0 };
+                            (product, format!("{:032x}", product))
+                        });
+                        let destination = &mut o.bytes[ids.payload.start + span.start..ids.payload.start + span.end];
+                        let (props, _) = fields(destination)?;
+                        for property in props {
+                            let hex = match property.name.as_str() {
+                                "UpperBits" => &replacement[..16],
+                                "LowerBits" => &replacement[16..],
+                                _ => return Err("unknown instance ID field".into()),
+                            };
+                            let value = u64::from_str_radix(hex, 16).map_err(|_| "invalid replacement instance")?;
+                            destination[property.payload].copy_from_slice(&value.to_le_bytes());
+                        }
                         let at = products.payload.start + 4 + slot * 4;
-                        o.bytes[at..at + 4].fill(0);
+                        o.bytes[at..at + 4].copy_from_slice(&product.to_le_bytes());
                         report.equipped_slots += 1;
                     }
                 }

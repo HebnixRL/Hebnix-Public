@@ -1,7 +1,7 @@
 //! Experimental, one-shot file bridge for the inspected current Epic package.
 //! Uses existing script locals and a zero-argument timer; adds no native fields.
 use super::*;
-use crate::patcher::upk_package::strip;
+use crate::patcher::slot_ledger::{Ledger, NAME_BRIDGE, referenced_names};
 
 const HOST: &str = "GFxData_LocalPlayer_TA";
 const POLL: &str = "GFxData_LocalPlayer_TA.ChangeName";
@@ -342,104 +342,19 @@ fn validate_bridge(code: &Code) -> Result<(), String> {
     Ok(())
 }
 
-fn reserve_names(p: &mut UpkPackage) -> Result<Vec<NameSnapshot>, String> {
-    let mut used = vec![false; p.names.len()];
-    for e in &p.exports {
-        used[e.object_name.name_index] = true;
-        for w in p.image[e.serial_offset..e.serial_offset + e.serial_size].windows(8) {
-            let i = u32::from_le_bytes(w[..4].try_into().unwrap()) as usize;
-            let n = u32::from_le_bytes(w[4..].try_into().unwrap());
-            if i < used.len() && (n <= 1000 || n == u32::MAX) {
-                used[i] = true;
-            }
-        }
-    }
-    let imports = p.import_debug();
-    let mut available: Vec<bool> = p
-        .names
+/// Rename two unused slots to this bridge's own spellings of the file natives,
+/// through the slot ledger so no other patch's slot is taken.
+fn reserve_names(p: &mut UpkPackage, ledger: &mut Ledger) -> Result<Vec<NameSnapshot>, String> {
+    let edits = ledger.plan_names(&p.names, &referenced_names(p), NAME_BRIDGE, &[LOAD, DELETE], 16)?;
+    let result = edits
         .iter()
-        .enumerate()
-        .map(|(i, n)| {
-            i > 256
-                && !used[i]
-                && n.len() > 4
-                && n.bytes().all(|b| b.is_ascii_alphanumeric())
-                && ![
-                    "SpecialEventData",
-                    "TransformedLeftX",
-                    "TargetFind",
-                    "ImportJSON",
-                    "StringToUniqueNetId",
-                    "QueueURLForDownload",
-                    "IsURLTracked",
-                    "AddCallbackToDownload",
-                    "OnDownloadComplete",
-                    "DownloadNextImage",
-                ]
-                .contains(&n.as_str())
-                && !n.eq_ignore_ascii_case(LOAD)
-                && !n.eq_ignore_ascii_case(DELETE)
-                && !imports.iter().any(|(a, b, c)| {
-                    [a, b, c]
-                        .iter()
-                        .any(|s| s.split('.').any(|part| strip(part) == n.as_str()))
-                })
-        })
-        .collect();
-    let mut result = Vec::new();
-    for wanted in [LOAD, DELETE] {
-        // Never borrow a name owned by another feature, even with different case.
-        let slot = p
-            .names
-            .iter()
-            .enumerate()
-            .filter(|(i, _)| available[*i])
-            .min_by_key(|(_, n)| n.len().abs_diff(wanted.len()))
-            .map(|(i, _)| i)
-            .ok_or("No safe unused name slot for the name bridge")?;
-        available[slot] = false;
-        // Current packages need balanced pairs: no safe slot is exactly the
-        // requested length. Preserve total name-table size and every index.
-        let delta = wanted.len() as isize - p.names[slot].len() as isize;
-        if delta != 0 {
-            let donor = p
-                .names
-                .iter()
-                .enumerate()
-                .find(|(i, n)| {
-                    available[*i]
-                        && n.len() as isize - delta >= format!("HbxNameUnused{i}").len() as isize
-                })
-                .map(|(i, _)| i)
-                .ok_or("No safe name-size donor for the name bridge")?;
-            available[donor] = false;
-            let size = (p.names[donor].len() as isize - delta) as usize;
-            let mut replacement = format!("HbxNameUnused{donor}");
-            replacement.extend(std::iter::repeat_n('X', size - replacement.len()));
-            if p.names.contains(&replacement) {
-                return Err("Name bridge donor collision".into());
-            }
-            result.push(NameSnapshot {
-                index: donor,
-                original: p.names[donor].clone(),
-                patched: replacement,
-            });
-        }
-        result.push(NameSnapshot {
-            index: slot,
-            original: p.names[slot].clone(),
-            patched: wanted.into(),
-        });
-    }
-    let edits: Vec<_> = result
-        .iter()
-        .map(|n| (n.index, n.patched.clone()))
+        .map(|(index, patched)| NameSnapshot { index: *index, original: p.names[*index].clone(), patched: patched.clone() })
         .collect();
     p.rename_names_same_size(&edits)?;
     Ok(result)
 }
 
-fn create(p: &mut UpkPackage, build: String, source: String) -> Result<BridgeReceipt, String> {
+fn create(p: &mut UpkPackage, ledger: &mut Ledger, build: String, source: String) -> Result<BridgeReceipt, String> {
     // Verify before changing a name or generating any replacement bytecode.
     for (path, hash) in SPECS {
         let actual = hex::encode(Sha256::digest(bytes(p, path)?.1));
@@ -456,7 +371,7 @@ fn create(p: &mut UpkPackage, build: String, source: String) -> Result<BridgeRec
             ));
         }
     }
-    let names = reserve_names(p)?;
+    let names = reserve_names(p, ledger)?;
     let mut exports = Vec::new();
     for (path, _) in SPECS {
         let (index, old) = bytes(p, path)?;
@@ -514,6 +429,7 @@ pub(crate) fn set_enabled(game: &Path, enabled: bool) -> Result<(), String> {
     let digest = file_digest(&source)?;
     let build = super::super::backup_guard::build_id(&directory)?;
     let mut p = UpkPackage::load(&source)?;
+    let mut ledger = super::super::slot_ledger::open(&directory, &p)?;
     let r = if recorded(game) {
         let r = read(game)?;
         if r.version != 2 || Path::new(&r.source) != source || r.build != build {
@@ -528,7 +444,7 @@ pub(crate) fn set_enabled(game: &Path, enabled: bool) -> Result<(), String> {
         }
         r
     } else if enabled {
-        create(&mut p, build, source.to_string_lossy().into_owned())?
+        create(&mut p, &mut ledger, build, source.to_string_lossy().into_owned())?
     } else {
         return Ok(());
     };
@@ -550,6 +466,17 @@ pub(crate) fn set_enabled(game: &Path, enabled: bool) -> Result<(), String> {
     for e in &r.exports {
         let (i, _) = bytes(&p, &e.path)?;
         p.replace_export_payload(i, if enabled { &e.patched } else { &e.original })?;
+    }
+    // The receipt pins these slots, so they stay reserved while it exists, even
+    // with the bridge off: turning it back on must find them free.
+    ledger.release_names(NAME_BRIDGE);
+    ledger.release_owner(NAME_BRIDGE);
+    let held: Vec<_> = r.names.iter().map(|n| (n.index, n.original.clone(), if enabled { n.patched.clone() } else { n.original.clone() })).collect();
+    ledger.record_names(&p.names, NAME_BRIDGE, &held);
+    if enabled {
+        for e in &r.exports {
+            ledger.claim_export(&e.path, NAME_BRIDGE)?;
+        }
     }
     let temporary = source.with_extension("name-bridge.tmp");
     let result = (|| {
@@ -580,6 +507,7 @@ pub(crate) fn set_enabled(game: &Path, enabled: bool) -> Result<(), String> {
             .map_err(|e| e.to_string())?;
         }
         clear_request(game)?;
+        ledger.save(&directory)?;
         fs::rename(&temporary, &source).map_err(|e| e.to_string())?;
         Ok(())
     })();

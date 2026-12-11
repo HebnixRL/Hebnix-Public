@@ -190,7 +190,6 @@ fn archive_already_imported(cars_dir: &Path, files: &[PathBuf]) -> bool {
 }
 
 impl CarPatcherState {
-    #[cfg(windows)]
     pub(crate) fn web_snapshot(
         &mut self,
         ctx: &egui::Context,
@@ -236,7 +235,6 @@ impl CarPatcherState {
         })
     }
 
-    #[cfg(windows)]
     fn web_import(&mut self, path: &Path, catalog: bool, config: &mut Config, tx: &Sender<AppMsg>) {
         match self.import_zip(path, tx) {
             Ok(_) if catalog => {
@@ -251,7 +249,6 @@ impl CarPatcherState {
         }
     }
 
-    #[cfg(windows)]
     pub(crate) fn web_action(
         &mut self,
         key: &str,
@@ -285,7 +282,7 @@ impl CarPatcherState {
             }
             "import" => {
                 let dialog = rfd::FileDialog::new().add_filter(t("ball-zip-archives"), &["zip"]);
-                if let Some(path) = crate::winutil::parent_file_dialog(dialog).pick_file() {
+                if let Some(path) = crate::file_pick::file("patcher/car_patcher:285", dialog) {
                     self.web_import(&path, false, config, tx);
                 }
                 Ok(())
@@ -446,7 +443,7 @@ impl CarPatcherState {
                         Err(error) => Err(format!("Not supported: {error}")),
                     }
                 };
-                let thumbnail = fs::read(parent.join("thumbnail.png"))
+                let thumbnail = crate::image_cache::file(&parent.join("thumbnail.png"))
                     .ok()
                     .filter(|bytes| !bytes.is_empty())
                     .map(Arc::from);
@@ -770,9 +767,9 @@ impl CarPatcherState {
                     let _ = tx.send(AppMsg::Log(format!("[Cars] Restore failed: {error}")));
                 }
             }
-            if ui.button(t("ball-import-zip")).clicked() {
+            if ui.button(t("ball-import-zip")).clicked() || crate::file_pick::ready("patcher/car_patcher:772") {
                 let dialog = rfd::FileDialog::new().add_filter(t("ball-zip-archives"), &["zip"]);
-                if let Some(file) = crate::winutil::parent_file_dialog(dialog).pick_file() {
+                if let Some(file) = crate::file_pick::file("patcher/car_patcher:772", dialog) {
                     if let Err(error) = self.import_zip(&file, tx) {
                         let _ = tx.send(AppMsg::Log(format!("[Cars] Import failed: {error}")));
                     }
@@ -904,7 +901,6 @@ impl CarPatcherState {
         self.active_car(target, name).map(|car| self.patch_image(car))
     }
 
-    #[cfg(windows)]
     pub(crate) fn active_preview_bytes(&self, target: &str, name: &str) -> Option<&[u8]> {
         let car = self.active_car(target, name)?;
         Some(car.thumbnail.as_deref().unwrap_or(self.fallback_image.as_ref()))

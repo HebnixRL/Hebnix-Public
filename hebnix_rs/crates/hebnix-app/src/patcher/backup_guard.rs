@@ -73,18 +73,44 @@ fn remove_entry(path: &Path) -> Result<(), String> {
     .map_err(|e| format!("Could not discard stale backup {}: {e}", path.display()))
 }
 
-/// Deletes the whole Backups folder. Patched files stay patched, but Hebnix can
-/// no longer restore them, so the game needs Verify game files to get clean ones.
+/// Deletes the whole Backups folder and every patch record kept outside it. Patched
+/// files stay patched, but Hebnix can no longer restore them, so the game needs
+/// Verify game files to get clean ones.
 pub fn delete_backups(cooked_pc: &Path) -> Result<(), String> {
     if hebnix_sdk::process::is_rocket_league_running() {
         return Err("Close Rocket League before deleting backups.".into());
     }
-    let root = cooked_pc.join("Backups");
-    match fs::remove_dir_all(&root) {
-        Ok(()) => Ok(()),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
-        Err(e) => Err(format!("Could not delete {}: {e}", root.display())),
+    delete_records(cooked_pc, &crate::config::base_dir())
+}
+
+/// A record left in any of these places describes the old files, and the next
+/// patch refuses to run ("changed outside Hebnix") or moves it back into use.
+fn delete_records(cooked: &Path, base: &Path) -> Result<(), String> {
+    let mut paths = vec![cooked.join("Backups")];
+    for feature in ["live-cosmetics", "title_upk", "rank_upk", "slot-ledger"] {
+        paths.push(super::shared_state::folder(cooked, feature));
     }
+    // Older builds kept these in Hebnix's own folder and adopt them on launch.
+    paths.extend([base.join("title_upk"), base.join("rank_upk")]);
+    // runtime.ini and inventory/ in the old live-cosmetics folder are live state, not records.
+    let old_journal = base.join("state/live-cosmetics");
+    if let Ok(entries) = fs::read_dir(&old_journal) {
+        for entry in entries.flatten() {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if name == "transaction.json" || name.starts_with("payload-") || name.ends_with(".upk") {
+                paths.push(entry.path());
+            }
+        }
+    }
+    for path in paths {
+        let removed = if path.is_dir() { fs::remove_dir_all(&path) } else { fs::remove_file(&path) };
+        match removed {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(format!("Could not delete {}: {e}", path.display())),
+        }
+    }
+    Ok(())
 }
 
 pub(super) fn recorded_build(backups: &Path) -> Result<Option<String>, String> {

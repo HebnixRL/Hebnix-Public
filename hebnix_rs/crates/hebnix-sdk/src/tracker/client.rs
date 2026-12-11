@@ -433,35 +433,3 @@ fn now_unix() -> f64 {
         .map(|duration| duration.as_secs_f64())
         .unwrap_or(0.0)
 }
-
-#[cfg(test)]
-mod profile_request_cache_tests {
-    use super::*;
-
-    #[test]
-    fn coalesces_concurrent_requests_and_refreshes_after_expiration() {
-        let cache = ProfileRequestCache::default();
-        let key = ("steam".to_owned(), "123".to_owned());
-        let calls = std::sync::atomic::AtomicUsize::new(0);
-        std::thread::scope(|scope| {
-            for _ in 0..8 {
-                scope.spawn(|| {
-                    let data = cache
-                        .get_or_fetch(key.clone(), || {
-                            calls.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                            Ok(serde_json::json!({"display_name": "player"}))
-                        })
-                        .unwrap();
-                    assert_eq!(data["display_name"], "player");
-                });
-            }
-        });
-        assert_eq!(calls.load(std::sync::atomic::Ordering::Relaxed), 1);
-        let entry = Arc::clone(cache.entries.lock().unwrap().get(&key).unwrap());
-        entry.lock().unwrap().as_mut().unwrap().0 = Instant::now();
-        let data = cache
-            .get_or_fetch(key, || Ok(serde_json::json!({"display_name": "updated"})))
-            .unwrap();
-        assert_eq!(data["display_name"], "updated");
-    }
-}

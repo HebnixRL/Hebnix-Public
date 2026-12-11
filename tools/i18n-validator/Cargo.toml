@@ -11,6 +11,3 @@ publish = false
 [dependencies]
 fluent-syntax = "0.12"
 toml = "0.8"
-
-[dev-dependencies]
-tempfile = "3"

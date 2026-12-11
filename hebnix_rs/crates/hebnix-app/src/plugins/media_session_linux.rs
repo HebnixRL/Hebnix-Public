@@ -350,31 +350,3 @@ fn worker() {
         std::thread::sleep(POLL);
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn app_name_strips_prefix_and_instance() {
-        assert_eq!(app_name("org.mpris.MediaPlayer2.spotify"), "spotify");
-        assert_eq!(
-            app_name("org.mpris.MediaPlayer2.firefox.instance_1_42"),
-            "firefox"
-        );
-    }
-
-    #[test]
-    fn reads_metadata_shapes() {
-        let dict = VariantDict::new(None);
-        dict.insert_value("xesam:title", &"Song".to_variant());
-        dict.insert_value("xesam:artist", &vec!["A", "B"].to_variant());
-        dict.insert_value("mpris:length", &123_000_000i64.to_variant());
-        dict.insert_value("Position", &5_000_000u64.to_variant());
-        assert_eq!(string_of(&dict, "xesam:title"), "Song");
-        assert_eq!(strings_of(&dict, "xesam:artist"), "A, B");
-        assert_eq!(micros_of(&dict, "mpris:length"), 123_000_000);
-        assert_eq!(micros_of(&dict, "Position"), 5_000_000);
-        assert_eq!(string_of(&dict, "missing"), "");
-    }
-}

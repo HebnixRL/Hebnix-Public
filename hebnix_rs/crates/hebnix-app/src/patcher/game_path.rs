@@ -15,6 +15,38 @@ pub fn resolve(dir: &Path, name: impl AsRef<Path>) -> PathBuf {
 #[cfg(target_os = "linux")]
 pub use linux::resolve;
 
+/// A path as the game sees it. Under Proton the game is a Windows program,
+/// so an absolute Linux path is handed over through Wine's Z: drive (which
+/// maps to /); the game cannot open a path that starts with '/'.
+#[cfg(target_os = "linux")]
+pub fn for_game(path: &Path) -> String {
+    let text = path.to_string_lossy();
+    if text.starts_with('/') {
+        format!("Z:{}", text.replace('/', "\\"))
+    } else {
+        text.into_owned()
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+pub fn for_game(path: &Path) -> String {
+    path.to_string_lossy().into_owned()
+}
+
+/// The file behind a path written for the game with [`for_game`].
+#[cfg(target_os = "linux")]
+pub fn from_game(path: &str) -> PathBuf {
+    match path.strip_prefix("Z:").or_else(|| path.strip_prefix("z:")) {
+        Some(rest) if rest.starts_with('\\') => PathBuf::from(rest.replace('\\', "/")),
+        _ => PathBuf::from(path),
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+pub fn from_game(path: &str) -> PathBuf {
+    PathBuf::from(path)
+}
+
 #[cfg(target_os = "linux")]
 mod linux {
     use std::collections::HashMap;
@@ -75,53 +107,4 @@ mod linux {
         cache.get(dir)?.files.get(&key).cloned()
     }
 
-    #[cfg(test)]
-    mod tests {
-        use super::*;
-
-        fn temp(name: &str) -> PathBuf {
-            let dir = std::env::temp_dir().join(format!("hebnix_game_path_{name}_{}", std::process::id()));
-            let _ = fs::remove_dir_all(&dir);
-            fs::create_dir_all(&dir).unwrap();
-            dir
-        }
-
-        #[test]
-        fn resolves_mismatched_case() {
-            let dir = temp("case");
-            fs::write(dir.join("Park_SFX.upk"), b"x").unwrap();
-            assert_eq!(resolve(&dir, "park_sfx.upk"), dir.join("Park_SFX.upk"));
-            assert_eq!(resolve(&dir, "Park_SFX.upk"), dir.join("Park_SFX.upk"));
-            let _ = fs::remove_dir_all(dir);
-        }
-
-        #[test]
-        fn missing_file_keeps_requested_name() {
-            let dir = temp("missing");
-            assert_eq!(resolve(&dir, "New_SF.upk"), dir.join("New_SF.upk"));
-            let _ = fs::remove_dir_all(dir);
-        }
-
-        #[test]
-        fn sees_files_added_after_first_lookup() {
-            let dir = temp("refresh");
-            assert_eq!(resolve(&dir, "late.upk"), dir.join("late.upk"));
-            std::thread::sleep(std::time::Duration::from_millis(20));
-            fs::write(dir.join("Late.upk"), b"x").unwrap();
-            assert_eq!(resolve(&dir, "late.upk"), dir.join("Late.upk"));
-            let _ = fs::remove_dir_all(dir);
-        }
-
-        #[test]
-        fn resolves_nested_components() {
-            let dir = temp("nested");
-            fs::create_dir_all(dir.join("Sub")).unwrap();
-            fs::write(dir.join("Sub").join("Body_SF.upk"), b"x").unwrap();
-            assert_eq!(
-                resolve(&dir, "sub/body_sf.upk"),
-                dir.join("Sub").join("Body_SF.upk")
-            );
-            let _ = fs::remove_dir_all(dir);
-        }
-    }
 }

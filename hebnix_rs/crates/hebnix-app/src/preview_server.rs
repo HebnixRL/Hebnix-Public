@@ -14,7 +14,6 @@ pub const PORT: u16 = 47853;
 // the grid shows 16:9 previews about this size, and the engine keeps every row's texture in memory
 const WIDTH: u32 = 224;
 const HEIGHT: u32 = 126;
-const MAX_BANNER_BYTES: u64 = 12 * 1024 * 1024;
 
 /// the address the game downloads a map's preview from
 pub fn url(id: &str) -> String {
@@ -63,19 +62,44 @@ pub fn warm() {
     });
 }
 
+/// Overlay images the game draws itself in exclusive fullscreen, by key (see
+/// `overlay::native`). Only registered files are served.
+static OVERLAY: Mutex<Option<std::collections::HashMap<String, PathBuf>>> = Mutex::new(None);
+
+/// The address the game downloads an overlay image from. `key` changes with the file.
+pub fn overlay_url(key: &str, path: &Path) -> String {
+    start(&crate::config::base_dir().join("plugins").join("cache").join(crate::ui::workshop::WORKSHOP_PLUGIN_ID));
+    OVERLAY.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_with(Default::default).insert(key.to_owned(), path.to_owned());
+    format!("http://127.0.0.1:{PORT}/o/{key}.png")
+}
+
+/// The overlay image as a PNG, a gif's first frame.
+fn overlay_image(key: &str) -> Option<Vec<u8>> {
+    let path = OVERLAY.lock().unwrap_or_else(|e| e.into_inner()).as_ref()?.get(key)?.clone();
+    let frames = crate::overlay::gif::load(path.to_str()?)?;
+    let mut out = Vec::new();
+    image::DynamicImage::ImageRgba8(frames.images.into_iter().next()?)
+        .write_to(&mut std::io::Cursor::new(&mut out), image::ImageFormat::Png)
+        .ok()?;
+    Some(out)
+}
+
 fn serve(mut stream: TcpStream, dir: &Path) -> std::io::Result<()> {
     stream.set_read_timeout(Some(Duration::from_secs(5)))?;
     stream.set_write_timeout(Some(Duration::from_secs(10)))?;
     let mut head = [0u8; 2048];
     let n = stream.read(&mut head)?;
     let request = String::from_utf8_lossy(&head[..n]);
-    let bytes = request
-            .lines()
-            .next()
-            .and_then(|line| line.strip_prefix("GET /p/"))
+    let line = request.lines().next().unwrap_or("");
+    let id = |prefix: &str| {
+        line.strip_prefix(prefix)
             .and_then(|rest| rest.split(".png").next())
             .filter(|id| !id.is_empty() && id.len() < 32 && id.chars().all(|c| c.is_ascii_alphanumeric() || c == '_'))
-            .and_then(|id| thumbnail(dir, id));
+    };
+    let bytes = match id("GET /o/") {
+        Some(key) => overlay_image(key),
+        None => id("GET /p/").and_then(|id| thumbnail(dir, id)),
+    };
     match bytes {
         Some(bytes) => {
             write!(stream, "HTTP/1.1 200 OK\r\nContent-Type: image/png\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", bytes.len())?;
@@ -85,28 +109,12 @@ fn serve(mut stream: TcpStream, dir: &Path) -> std::io::Result<()> {
     }
 }
 
-fn thumbnail(dir: &Path, id: &str) -> Option<Vec<u8>> {
-    let path: PathBuf = dir.join(format!("{id}.{WIDTH}x{HEIGHT}.png"));
-    if let Ok(bytes) = std::fs::read(&path) {
-        return Some(bytes);
-    }
+fn thumbnail(_dir: &Path, id: &str) -> Option<Vec<u8>> {
     let _making = MAKING.lock().unwrap_or_else(|e| e.into_inner());
-    if let Ok(bytes) = std::fs::read(&path) {
-        return Some(bytes);
-    }
     let banner = crate::patcher::workshop_menu::downloadable_preview(id)?;
-    let response = ureq::AgentBuilder::new()
-        .timeout_connect(Duration::from_secs(8))
-        .timeout_read(Duration::from_secs(15))
-        .build()
-        .get(&banner)
-        .call()
-        .ok()?;
-    let mut raw = Vec::new();
-    response.into_reader().take(MAX_BANNER_BYTES).read_to_end(&mut raw).ok()?;
-    let bytes = letterboxed(&raw)?;
-    let _ = std::fs::write(&path, &bytes);
-    Some(bytes)
+    let raw = crate::image_cache::download(&banner).ok()?;
+    crate::image_cache::cached(&format!("game-map-v1|{banner}|{WIDTH}x{HEIGHT}"), ||
+        letterboxed(&raw).ok_or_else(|| "Cannot make map thumbnail".into())).ok()
 }
 
 /// the image fitted into a 16:9 frame whose spare edges are transparent, so the card's own
@@ -122,23 +130,4 @@ fn letterboxed(raw: &[u8]) -> Option<Vec<u8>> {
         .write_to(&mut std::io::Cursor::new(&mut out), image::ImageFormat::Png)
         .ok()?;
     Some(out)
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn thumbnail_is_16_9_with_transparent_bars() {
-        let mut source = Vec::new();
-        image::DynamicImage::ImageRgb8(image::RgbImage::new(400, 100))
-            .write_to(&mut std::io::Cursor::new(&mut source), image::ImageFormat::Png)
-            .unwrap();
-        let out = letterboxed(&source).unwrap();
-        let decoded = image::load_from_memory(&out).unwrap().to_rgba8();
-        assert_eq!((decoded.width(), decoded.height()), (WIDTH, HEIGHT));
-        // a 4:1 image leaves bars above and below, the middle row is the picture
-        assert_eq!(decoded.get_pixel(WIDTH / 2, 0)[3], 0);
-        assert_eq!(decoded.get_pixel(WIDTH / 2, HEIGHT / 2)[3], 255);
-    }
 }

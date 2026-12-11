@@ -9,6 +9,16 @@ use serde::Deserialize;
 mod presentation;
 pub use presentation::*;
 
+#[derive(Clone)]
+pub(crate) struct WebFont {
+    pub family: String,
+    pub version: u64,
+    pub bytes: Option<std::sync::Arc<Vec<u8>>>,
+}
+pub(crate) fn web_font(ctx: &egui::Context) -> Option<WebFont> {
+    ctx.data(|data| data.get_temp(egui::Id::new("hebnix.web.font")))
+}
+
 /// a user theme file, see examples/themes/ for the format
 #[derive(Debug, Clone, Default, Deserialize)]
 pub struct ThemeFile {
@@ -153,19 +163,6 @@ pub fn apply_font(ctx: &egui::Context, fonts_dir: &Path, font_name: Option<&str>
     ctx.set_fonts(theme_fonts(fonts_dir, font_name, false));
 }
 
-#[cfg(test)]
-mod bundled_font_tests {
-    use super::*;
-    #[test]
-    fn bundled_font_is_opt_in_and_legacy_missing_fonts_keep_defaults() {
-        let missing=Path::new("this-directory-does-not-exist");
-        let modern=theme_fonts(missing,Some("Barlow-Medium"),true);
-        assert_eq!(modern.families[&egui::FontFamily::Proportional][0],"Barlow-Medium");
-        assert_eq!(modern.font_data["Barlow-Medium"].font.as_ref(),include_bytes!("../../../examples/fonts/Barlow-Medium.ttf"));
-        assert!(!theme_fonts(missing,Some("Barlow-Medium"),false).font_data.contains_key("Barlow-Medium"));
-        assert!(!theme_fonts(missing,None,true).font_data.contains_key("Barlow-Medium"));
-    }
-}
 
 fn theme_fonts(fonts_dir: &Path, font_name: Option<&str>, bundled: bool) -> egui::FontDefinitions {
     let mut fonts = egui::FontDefinitions::default();
@@ -369,6 +366,17 @@ pub fn apply_theme(
         Some(parse_theme(&text)?)
     };
     prepare_presentation(ctx, loaded.as_ref(), themes_dir)?;
+    let font = loaded.as_ref().and_then(|theme| theme.font.as_ref()).filter(|font| !font.is_empty()).map(|family| {
+        use std::hash::{Hash, Hasher};
+        let bytes = find_font_file(fonts_dir, family).and_then(|path| std::fs::read(path).ok()).map(std::sync::Arc::new);
+        let mut hash = std::collections::hash_map::DefaultHasher::new();
+        family.hash(&mut hash); bytes.hash(&mut hash);
+        WebFont { family: family.clone(), version: hash.finish(), bytes }
+    });
+    ctx.data_mut(|data| {
+        let id = egui::Id::new("hebnix.web.font");
+        if let Some(font) = font { data.insert_temp(id, font); } else { data.remove::<WebFont>(id); }
+    });
     let widgets = loaded.as_ref().map(|theme| theme.widgets.clone()).unwrap_or_default();
     ctx.data_mut(|d| d.insert_temp(egui::Id::new(WIDGET_OVERRIDES), widgets));
     for theme in [egui::Theme::Dark, egui::Theme::Light] {

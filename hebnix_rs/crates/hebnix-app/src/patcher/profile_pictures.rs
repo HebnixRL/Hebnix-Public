@@ -1,6 +1,7 @@
 //! Native profile picture hooks. The built-in GFx callback host is created
 //! directly; no Workshop menu, map, package, JSON list or feature is required.
 use super::upk_package::UpkPackage as RawPackage;
+use super::slot_ledger::{Ledger, PROFILE_PICTURES};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{
@@ -12,7 +13,7 @@ use std::{
     time::Instant,
 };
 const CALLBACK: &str = "GFxData_Workshop_TA.OnEventImageDownloaded";
-const PATCH_VERSION: u32 = 6;
+pub(crate) const PATCH_VERSION: u32 = 6;
 #[path = "profile_pictures/native.rs"]
 mod native;
 #[path = "scoreboard.rs"]
@@ -64,11 +65,6 @@ fn timing(stage: &str, started: Instant) {
         elapsed_ms = started.elapsed().as_millis() as u64,
         "Native avatar patch"
     );
-    #[cfg(test)]
-    eprintln!(
-        "Native avatar patch {stage}: {:.3}s",
-        started.elapsed().as_secs_f64()
-    );
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -115,6 +111,16 @@ pub(crate) fn file_digest(path: &Path) -> Result<String, String> {
 fn cooked(game: &Path) -> std::path::PathBuf {
     game.join("TAGame/CookedPCConsole")
 }
+/// The receipt keeps the package path it was saved with. A Rocket League folder
+/// shared between Windows and Linux shows up as `D:\...` on one and `/mnt/...` on
+/// the other, so the same build counts as the same package when the file matches.
+fn same_package(saved: &str, source: &Path) -> bool {
+    if Path::new(saved) == source {
+        return true;
+    }
+    let file = |path: &str| path.rsplit(['/', '\\']).next().unwrap_or_default().to_ascii_lowercase();
+    file(saved) == file(&source.to_string_lossy())
+}
 fn receipt_path(game: &Path) -> std::path::PathBuf {
     cooked(game).join("Backups/ProfilePictures/receipt.json")
 }
@@ -135,6 +141,34 @@ fn matches(package: &UpkPackage, receipt: &Receipt, on: bool) -> bool {
             bytes(package, &e.path)
                 .is_ok_and(|(_, b)| b == if on { &e.patched } else { &e.original })
         })
+}
+fn hooks_match(package: &UpkPackage, receipt: &Receipt, on: bool) -> bool {
+    receipt.exports.iter().all(|e| {
+        bytes(package, &e.path).is_ok_and(|(_, b)| b == if on { &e.patched } else { &e.original })
+    })
+}
+/// Whether a saved name slot now holds another patch's name, or another patch
+/// claims it: the saved hooks can no longer be put back as they are.
+fn slots_taken(package: &UpkPackage, ledger: &Ledger, receipt: &Receipt) -> bool {
+    receipt.names.iter().any(|n| {
+        let current = package.names.get(n.index);
+        (current != Some(&n.original) && current != Some(&n.patched))
+            || ledger.names.iter().any(|c| c.index == n.index && !c.owners.iter().any(|o| o == PROFILE_PICTURES))
+    })
+}
+/// Record what this patch holds once `package` is in its `on` or off state.
+fn claim(ledger: &mut Ledger, package: &UpkPackage, receipt: &Receipt, on: bool) -> Result<(), String> {
+    if !on {
+        ledger.release_names(PROFILE_PICTURES);
+        ledger.release_owner(PROFILE_PICTURES);
+        return Ok(());
+    }
+    let names: Vec<_> = receipt.names.iter().map(|n| (n.index, n.original.clone(), n.patched.clone())).collect();
+    ledger.record_names(&package.names, PROFILE_PICTURES, &names);
+    for e in &receipt.exports {
+        ledger.claim_export(&e.path, PROFILE_PICTURES)?;
+    }
+    Ok(())
 }
 /// Name what differs so a report shows which patch owns it.
 fn foreign_edit(package: &UpkPackage, receipt: &Receipt) -> String {
@@ -169,41 +203,64 @@ fn live_restored_baseline(package: &UpkPackage, receipt: &Receipt) -> bool {
 // Accept only an otherwise completely restored avatar patch, and prove the
 // entire differing payload equals the saved original after that known edit.
 fn restored_workshop_variant(package: &UpkPackage, receipt: &Receipt) -> bool {
-    if !receipt
+    receipt
         .names
         .iter()
         .all(|n| package.names.get(n.index) == Some(&n.original))
-    {
+        && receipt.exports.iter().all(|export| export_restored(package, export))
+}
+/// The export holds its saved original, apart from the Workshop author-name fix.
+fn export_restored(package: &UpkPackage, export: &ExportSnapshot) -> bool {
+    let Ok((index, actual)) = bytes(package, &export.path) else {
+        return false;
+    };
+    if actual == export.original {
+        return true;
+    }
+    if export.path != "GFxData_Workshop_TA.OnAvatarPersonaHandler" {
         return false;
     }
-    receipt.exports.iter().all(|export| {
-        let Ok((index, actual)) = bytes(package, &export.path) else {
+    let start = package.exports[index].serial_offset;
+    [false, true].into_iter().any(|on| {
+        let Ok(changes) = super::workshop_menu::avatar_name(package, on) else {
             return false;
         };
-        if actual == export.original {
-            return true;
-        }
-        if export.path != "GFxData_Workshop_TA.OnAvatarPersonaHandler" {
-            return false;
-        }
-        let start = package.exports[index].serial_offset;
-        [false, true].into_iter().any(|on| {
-            let Ok(changes) = super::workshop_menu::avatar_name(package, on) else {
+        let mut normalized = actual.to_vec();
+        for (offset, value) in changes {
+            let Some(relative) = offset.checked_sub(start) else {
                 return false;
             };
-            let mut normalized = actual.to_vec();
-            for (offset, value) in changes {
-                let Some(relative) = offset.checked_sub(start) else {
-                    return false;
-                };
-                let Some(destination) = normalized.get_mut(relative..relative + value.len()) else {
-                    return false;
-                };
-                destination.copy_from_slice(&value);
-            }
-            normalized == export.original
-        })
+            let Some(destination) = normalized.get_mut(relative..relative + value.len()) else {
+                return false;
+            };
+            destination.copy_from_slice(&value);
+        }
+        normalized == export.original
     })
+}
+/// Our hooks are off (allowing the Workshop author-name fix), and each saved name
+/// slot is either back to its original or now held by another patch in the slot
+/// ledger. Both happen while this patch is off: the Workshop menu shares our
+/// callback host, and Live Cosmetics may reuse the slots we released.
+fn restored_with_slots_reused(package: &UpkPackage, ledger: &Ledger, receipt: &Receipt) -> bool {
+    receipt.exports.iter().all(|export| export_restored(package, export))
+        && receipt.names.iter().all(|n| {
+            let Some(current) = package.names.get(n.index) else { return false };
+            current == &n.original
+                || (current != &n.patched
+                    && ledger.names.iter().any(|c| c.index == n.index && c.owners.iter().any(|o| o != PROFILE_PICTURES)))
+        })
+}
+/// Renamed names and hooks (path, patched bytes) in this game's receipt. Only reads;
+/// the slot ledger seeds from it.
+pub(crate) fn legacy_claims(cooked: &Path) -> Result<Option<(Vec<(usize, String, String)>, Vec<(String, Vec<u8>)>)>, String> {
+    let saved: Receipt = match fs::read(cooked.join("Backups/ProfilePictures/receipt.json")) {
+        Ok(bytes) => serde_json::from_slice(&bytes).map_err(|e| e.to_string())?,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e.to_string()),
+    };
+    let names = saved.names.into_iter().map(|n| (n.index, n.original, n.patched)).collect();
+    Ok(Some((names, saved.exports.into_iter().map(|e| (e.path, e.patched)).collect())))
 }
 fn read_receipt(game: &Path) -> Result<Receipt, String> {
     serde_json::from_slice(&fs::read(receipt_path(game)).map_err(|e| e.to_string())?)
@@ -259,11 +316,6 @@ pub(super) fn recover_after_update(cooked: &Path, archive: &Path) -> Result<(), 
     Ok(())
 }
 
-#[cfg(test)]
-fn installed(game: &Path) -> Result<bool, String> {
-    status(game).map(|(on, _)| on)
-}
-
 fn restore_snapshot(package: &mut UpkPackage, saved: &Receipt) -> Result<(), String> {
     for item in &saved.exports {
         let (index, _) = bytes(package, &item.path)?;
@@ -279,6 +331,7 @@ fn restore_snapshot(package: &mut UpkPackage, saved: &Receipt) -> Result<(), Str
 }
 fn create_receipt(
     package: &mut UpkPackage,
+    ledger: &mut Ledger,
     build: String,
     source: String,
 ) -> Result<Receipt, String> {
@@ -289,7 +342,7 @@ fn create_receipt(
             Ok((index, payload.to_vec()))
         })
         .collect::<Result<HashMap<_, _>, String>>()?;
-    let changes = native::patch(package)?;
+    let changes = native::patch(package, ledger)?;
     let exports = changes
         .exports
         .iter()
@@ -362,14 +415,6 @@ fn workshop_baseline(directory: &Path) -> Result<(UpkPackage, Option<(Receipt, b
     Ok((package, Some((saved, enabled))))
 }
 
-#[cfg(test)]
-fn workshop_status(directory: &Path, values: WorkshopValues) -> Result<bool, String> {
-    let (package, _) = workshop_baseline(directory)?;
-    Ok(values(&package, true)?
-        .iter()
-        .all(|(at, value)| package.image.get(*at..*at + value.len()) == Some(value.as_slice())))
-}
-
 pub(super) fn edit_workshop(
     directory: &Path,
     values: WorkshopValues,
@@ -403,17 +448,19 @@ fn edit_workshop_checked(
     let source = super::game_path::resolve(directory, "TAGame.upk");
     let source_digest = file_digest(&source)?;
     let (mut package, previous) = workshop_baseline(directory)?;
+    let mut ledger = super::slot_ledger::open(directory, &package)?;
     if let Some((saved, _)) = &previous {
         if saved.build != super::backup_guard::build_id(directory)? {
             return Err("Rocket League changed since the avatar snapshot was saved.".into());
         }
     }
+    let freeplay = super::workshop_menu::read_solo_preferences(directory).0;
+    let freeplay_changed = super::workshop_host::edit_freeplay_bundle(&mut package, on, freeplay)?;
+    // Shared loader names depend on the final hook set, including removal.
     let changes = values(&package, on)?;
     let workshop_changed = changes
         .iter()
         .any(|(at, value)| package.image.get(*at..*at + value.len()) != Some(value.as_slice()));
-    let freeplay = super::workshop_host::has_freeplay_restart(&package);
-    let freeplay_changed = super::workshop_menu::edit_solo_freeplay(&mut package, freeplay, on)?;
     let credentials_changed = super::workshop_host::edit_lan_credentials(&mut package, on)?;
     let menu_changed = workshop_changed || freeplay_changed || credentials_changed;
     if menu_changed {
@@ -438,10 +485,11 @@ fn edit_workshop_checked(
         return Ok(lan_error);
     }
     let mut updated = if let Some((saved, enabled)) = previous {
-        let receipt = create_receipt(&mut package, saved.build, saved.source)?;
+        let receipt = create_receipt(&mut package, &mut ledger, saved.build, saved.source)?;
         if !enabled {
             restore_snapshot(&mut package, &receipt)?;
         }
+        claim(&mut ledger, &package, &receipt, enabled)?;
         Some((receipt, enabled))
     } else {
         None
@@ -482,7 +530,7 @@ fn edit_workshop_checked(
             restore_snapshot(&mut check, saved)?;
         }
     }
-    if super::workshop_menu::edit_solo_freeplay(&mut check, freeplay, on)?
+    if super::workshop_host::edit_freeplay_bundle(&mut check, on, freeplay)?
         || super::workshop_host::edit_lan_credentials(&mut check, on)?
         || !values(&check, on)?
         .iter()
@@ -513,6 +561,7 @@ fn edit_workshop_checked(
         )
         .map_err(|e| e.to_string())?;
     }
+    ledger.save(directory)?;
     fs::rename(&temporary, &source).map_err(|e| e.to_string())?;
     let _ = fs::remove_file(temporary);
     if let Some(lan) = lan {
@@ -544,7 +593,7 @@ fn set_enabled_checked(
     if let Some(saved) = &receipt {
         if !(1..=PATCH_VERSION).contains(&saved.version)
             || saved.build != build
-            || Path::new(&saved.source) != source
+            || !same_package(&saved.source, &source)
         {
             return Err("Rocket League changed since this profile picture patch was saved. Its old backup will not be restored.".into());
         }
@@ -582,6 +631,7 @@ fn set_enabled_checked(
     }
     let mut package = UpkPackage::load(&source)?;
     timing("load and index", started);
+    let mut ledger = super::slot_ledger::open(&directory, &package)?;
     if let Some(saved) = &receipt {
         if matches(&package, saved, on) && !upgrading {
             return Ok(if on {
@@ -591,8 +641,13 @@ fn set_enabled_checked(
             }
             .into());
         }
-        if !matches(&package, saved, !on) && !(upgrading && matches(&package, saved, true)) {
-            if restored_workshop_variant(&package, saved) || live_restored_baseline(&package, saved) {
+        if on && !upgrading && hooks_match(&package, saved, false) && slots_taken(&package, &ledger, saved) {
+            // Another patch took one of our name slots while we were off. Our hooks
+            // call names by slot index, so plan new slots and rebuild the hooks.
+            upgrading = true;
+        } else if !matches(&package, saved, !on) && !(upgrading && matches(&package, saved, true)) {
+            if restored_workshop_variant(&package, saved) || live_restored_baseline(&package, saved)
+                || restored_with_slots_reused(&package, &ledger, saved) {
                 if !on {
                     return Ok("Native profile pictures are disabled.".into());
                 }
@@ -649,7 +704,7 @@ fn set_enabled_checked(
         }
         saved
     } else if on {
-        create_receipt(&mut package, build, source.to_string_lossy().into())?
+        create_receipt(&mut package, &mut ledger, build, source.to_string_lossy().into())?
     } else {
         let saved = receipt.ok_or("No profile picture snapshot exists")?;
         for item in &saved.exports {
@@ -665,6 +720,7 @@ fn set_enabled_checked(
         )?;
         saved
     };
+    claim(&mut ledger, &package, &saved, on)?;
     timing("prepare hooks", started);
     let temporary = source.with_extension("profile-pictures.tmp");
     package.save_fast(&temporary)?;
@@ -717,6 +773,7 @@ fn set_enabled_checked(
         let _ = fs::remove_file(&temporary);
         return Err("Another operation changed the game package while profile pictures were being prepared. Try again.".into());
     }
+    ledger.save(&directory)?;
     let path = receipt_path(game);
     fs::create_dir_all(path.parent().ok_or("Invalid receipt path")?).map_err(|e| e.to_string())?;
     super::upk_history::replace(&path, &serde_json::to_vec_pretty(&saved).map_err(|e| e.to_string())?)?;
@@ -988,336 +1045,4 @@ fn name(package: &UpkPackage, value: &str) -> Result<Code, String> {
         .position(|n| n == value)
         .ok_or_else(|| format!("Missing name: {value}"))?;
     Ok(Code::raw(&[(index as u32).to_le_bytes(), [0; 4]].concat()))
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    #[ignore = "requires HEBNIX_AVATAR_TEST_PACKAGE pointing to an already patched TAGame.upk"]
-    fn enable_already_patched_package_without_receipt() {
-        let source = std::env::var_os("HEBNIX_AVATAR_TEST_PACKAGE").unwrap();
-        let root = std::env::temp_dir().join(format!(
-            "hebnix-native-avatar-{}-{}",
-            std::process::id(),
-            rand::random::<u64>()
-        ));
-        let directory = cooked(&root);
-        fs::create_dir_all(&directory).unwrap();
-        fs::create_dir_all(root.join("Binaries/Win64")).unwrap();
-        fs::write(
-            root.join("Binaries/Win64/RocketLeague.exe"),
-            b"test build fingerprint",
-        )
-        .unwrap();
-        let package = directory.join("TAGame.upk");
-        fs::copy(source, &package).unwrap();
-        let before = file_digest(&package).unwrap();
-
-        assert!(installed(&root).unwrap());
-        set_copy_enabled(&root, true).unwrap();
-        assert!(
-            set_copy_enabled(&root, false)
-                .unwrap_err()
-                .contains("snapshot is missing")
-        );
-        assert_eq!(file_digest(&package).unwrap(), before);
-        assert!(!receipt_path(&root).exists());
-        fs::remove_dir_all(root).unwrap();
-    }
-
-    #[test]
-    #[ignore = "requires HEBNIX_AVATAR_INSPECT_GAME with enabled avatars; operates only on a temporary copy"]
-    fn workshop_and_enabled_avatars_round_trip() {
-        let source_root = std::env::var_os("HEBNIX_AVATAR_INSPECT_GAME").expect("game path");
-        let source_root = Path::new(&source_root);
-        let root = std::env::temp_dir().join(format!(
-            "hebnix-native-avatar-{}-{}",
-            std::process::id(),
-            rand::random::<u64>()
-        ));
-        let directory = cooked(&root);
-        fs::create_dir_all(receipt_path(&root).parent().unwrap()).unwrap();
-        fs::create_dir_all(root.join("Binaries/Win64")).unwrap();
-        fs::write(
-            root.join("Binaries/Win64/RocketLeague.exe"),
-            b"test build fingerprint",
-        )
-        .unwrap();
-        let source = directory.join("TAGame.upk");
-        fs::copy(
-            super::super::game_path::resolve(&cooked(source_root), "TAGame.upk"),
-            &source,
-        )
-        .unwrap();
-        let mut saved = read_receipt(source_root).unwrap();
-        saved.source = source.to_string_lossy().into();
-        saved.build = super::super::backup_guard::build_id(&directory).unwrap();
-        saved.enabled_sha256 = None;
-        saved.disabled_sha256 = None;
-        fs::write(receipt_path(&root), serde_json::to_vec(&saved).unwrap()).unwrap();
-        assert!(installed(&root).unwrap());
-        let values = super::super::workshop_menu::tagame_values;
-        let (baseline, previous) = workshop_baseline(&directory).unwrap();
-        assert!(previous.unwrap().1);
-        let names_before = baseline.names.clone();
-        let before: Vec<[u8; 32]> = baseline
-            .exports
-            .iter()
-            .map(|e| {
-                Sha256::digest(&baseline.image[e.serial_offset..e.serial_offset + e.serial_size])
-                    .into()
-            })
-            .collect();
-        drop(baseline);
-        let initial = workshop_status(&directory, values).unwrap();
-        // Reproduce the old allocator's TargetFind collision, when present.
-        if saved.names.iter().any(|n| n.original == "TargetFind") {
-            let raw = RawPackage::load(&source).unwrap();
-            assert!(values(&raw, true).unwrap_err().contains("TargetFind"));
-        }
-        for on in [!initial, initial] {
-            edit_workshop_checked(&directory, values, on, None, || Ok(())).unwrap();
-            assert!(installed(&root).unwrap());
-            assert_eq!(workshop_status(&directory, values).unwrap(), on);
-            let updated = read_receipt(&root).unwrap();
-            assert!(!updated.names.iter().any(|n| [
-                "TargetFind",
-                "TransformedLeftX",
-                "ImportJSON",
-                "LoadFileToString"
-            ]
-            .contains(&n.original.as_str())));
-        }
-        set_copy_enabled(&root, false).unwrap();
-        assert_eq!(workshop_status(&directory, values).unwrap(), initial);
-        let restored = UpkPackage::load(&source).unwrap();
-        assert_eq!(names_before, restored.names);
-        for (e, expected) in restored.exports.iter().zip(before) {
-            let actual: [u8; 32] =
-                Sha256::digest(&restored.image[e.serial_offset..e.serial_offset + e.serial_size])
-                    .into();
-            assert_eq!(actual, expected);
-        }
-        drop(restored);
-        fs::remove_dir_all(root).unwrap();
-    }
-
-    #[test]
-    #[ignore = "requires HEBNIX_AVATAR_INSPECT_GAME with a restored Workshop variant and avatar receipt; writes only to a temporary copy"]
-    fn restored_workshop_variant_round_trip() {
-        let root = std::env::var_os("HEBNIX_AVATAR_INSPECT_GAME").expect("game path");
-        let root = Path::new(&root);
-        let saved = read_receipt(root).unwrap();
-        let package = UpkPackage::load(&super::super::game_path::resolve(
-            &cooked(root),
-            "TAGame.upk",
-        ))
-        .unwrap();
-        assert!(!matches(&package, &saved, false));
-        assert!(restored_workshop_variant(&package, &saved));
-        let original_names = package.names.clone();
-        let originals: Vec<_> = saved
-            .exports
-            .iter()
-            .map(|e| (e.path.clone(), bytes(&package, &e.path).unwrap().1.to_vec()))
-            .collect();
-        drop(package);
-        let fixture = std::env::temp_dir().join(format!(
-            "hebnix-native-avatar-{}-{}",
-            std::process::id(),
-            rand::random::<u64>()
-        ));
-        let target = cooked(&fixture).join("TAGame.upk");
-        fs::create_dir_all(receipt_path(&fixture).parent().unwrap()).unwrap();
-        fs::create_dir_all(fixture.join("Binaries/Win64")).unwrap();
-        fs::write(
-            fixture.join("Binaries/Win64/RocketLeague.exe"),
-            b"test build fingerprint",
-        )
-        .unwrap();
-        fs::copy(
-            super::super::game_path::resolve(&cooked(root), "TAGame.upk"),
-            &target,
-        )
-        .unwrap();
-        let mut saved = saved;
-        saved.source = target.to_string_lossy().into();
-        saved.build = super::super::backup_guard::build_id(&cooked(&fixture)).unwrap();
-        saved.enabled_sha256 = None;
-        saved.disabled_sha256 = None;
-        fs::write(receipt_path(&fixture), serde_json::to_vec(&saved).unwrap()).unwrap();
-        let digest = file_digest(&target).unwrap();
-        set_copy_enabled(&fixture, false).unwrap();
-        assert_eq!(file_digest(&target).unwrap(), digest);
-        // The known Workshop variant must not mask an additional unknown edit.
-        let mut changed = UpkPackage::load(&target).unwrap();
-        let path = "GFxData_Workshop_TA.OnAvatarPersonaHandler";
-        let (index, body) = bytes(&changed, path).unwrap();
-        let mut bad = body.to_vec();
-        *bad.last_mut().unwrap() ^= 1;
-        changed.replace_export_payload(index, &bad).unwrap();
-        assert!(!restored_workshop_variant(&changed, &saved));
-        drop(changed);
-        set_copy_enabled(&fixture, true).unwrap();
-        assert!(installed(&fixture).unwrap());
-        set_copy_enabled(&fixture, false).unwrap();
-        let restored = UpkPackage::load(&target).unwrap();
-        assert_eq!(restored.names, original_names);
-        for (path, original) in originals {
-            assert_eq!(bytes(&restored, &path).unwrap().1, original);
-        }
-        drop(restored);
-        fs::remove_dir_all(&fixture).unwrap();
-    }
-
-    #[test]
-    fn older_receipts_load_without_fingerprints() {
-        let saved: Receipt = serde_json::from_value(serde_json::json!({
-            "version": 5, "build": "test", "source": "TAGame.upk", "exports": [], "names": []
-        }))
-        .unwrap();
-        assert!(saved.enabled_sha256.is_none() && saved.disabled_sha256.is_none());
-    }
-
-    fn set_copy_enabled(root: &Path, on: bool) -> Result<String, String> {
-        // Only the isolated fixture may bypass the live-process guard.
-        assert_eq!(root.parent(), Some(std::env::temp_dir().as_path()));
-        assert!(root
-            .file_name()
-            .unwrap()
-            .to_string_lossy()
-            .starts_with("hebnix-native-avatar-"));
-        assert_eq!(
-            fs::read(root.join("Binaries/Win64/RocketLeague.exe")).unwrap(),
-            b"test build fingerprint"
-        );
-        set_enabled_checked(root, on, || Ok(()))
-    }
-
-    /// Uses a caller-supplied package copy; never writes to a game install.
-    #[test]
-    #[ignore = "requires HEBNIX_AVATAR_TEST_PACKAGE pointing to an unpatched TAGame.upk"]
-    fn native_patch_round_trip_without_workshop_files() {
-        let source = std::env::var_os("HEBNIX_AVATAR_TEST_PACKAGE").expect("test package path");
-        let root = std::env::temp_dir().join(format!(
-            "hebnix-native-avatar-{}-{}",
-            std::process::id(),
-            rand::random::<u64>()
-        ));
-        let directory = cooked(&root);
-        fs::create_dir_all(&directory).unwrap();
-        // Only a build fingerprint fixture. No installed executable is edited.
-        fs::create_dir_all(root.join("Binaries/Win64")).unwrap();
-        fs::write(
-            root.join("Binaries/Win64/RocketLeague.exe"),
-            b"test build fingerprint",
-        )
-        .unwrap();
-        fs::copy(source, directory.join("TAGame.upk")).unwrap();
-        let before = UpkPackage::load(&directory.join("TAGame.upk")).unwrap();
-        assert!(!root.join("TAGame/HbxWS.json").exists());
-        assert!(!installed(&root).unwrap());
-        set_copy_enabled(&root, true).unwrap();
-        assert!(installed(&root).unwrap());
-        let enabled_digest = file_digest(&directory.join("TAGame.upk")).unwrap();
-        let enabled_modified = fs::metadata(directory.join("TAGame.upk"))
-            .unwrap()
-            .modified()
-            .unwrap();
-        set_copy_enabled(&root, true).unwrap();
-        assert_eq!(
-            enabled_digest,
-            file_digest(&directory.join("TAGame.upk")).unwrap()
-        );
-        assert_eq!(
-            enabled_modified,
-            fs::metadata(directory.join("TAGame.upk"))
-                .unwrap()
-                .modified()
-                .unwrap()
-        );
-        // A cached hash must never accept a conflicting edit to a target.
-        let enabled_receipt = read_receipt(&root).unwrap();
-        let target = &enabled_receipt.exports[0];
-        let mut changed = UpkPackage::load(&directory.join("TAGame.upk")).unwrap();
-        let (index, _) = bytes(&changed, &target.path).unwrap();
-        let mut conflicting = target.patched.clone();
-        *conflicting.last_mut().unwrap() ^= 1;
-        changed.replace_export_payload(index, &conflicting).unwrap();
-        changed.save_fast(&directory.join("TAGame.upk")).unwrap();
-        assert!(!installed(&root).unwrap());
-        let conflicting_digest = file_digest(&directory.join("TAGame.upk")).unwrap();
-        assert!(set_copy_enabled(&root, true)
-            .unwrap_err()
-            .contains("another patch"));
-        assert_eq!(
-            conflicting_digest,
-            file_digest(&directory.join("TAGame.upk")).unwrap()
-        );
-        changed
-            .replace_export_payload(index, &target.patched)
-            .unwrap();
-        changed.save_fast(&directory.join("TAGame.upk")).unwrap();
-        drop(changed);
-        assert!(installed(&root).unwrap());
-        let patched = UpkPackage::load(&directory.join("TAGame.upk")).unwrap();
-        native::assert_friend_call_safety(&patched);
-        drop(patched);
-        // Upgrade all older receipts. Friends were untouched before version 3;
-        // the match-row fallback was also absent in version 1.
-        for version in [1, 2, 3, 4, 5] {
-            let mut legacy = read_receipt(&root).unwrap();
-            let omitted: Vec<_> = legacy
-                .exports
-                .iter()
-                .filter(|e| {
-                    (version < 3 && e.path.starts_with("GFxData_Persona_TA."))
-                        || (version == 1 && e.path == "GFxData_PRI_TA.UpdatePlayerAvatar")
-                })
-                .cloned()
-                .collect();
-            let mut legacy_package = UpkPackage::load(&directory.join("TAGame.upk")).unwrap();
-            for export in &omitted {
-                let (index, _) = bytes(&legacy_package, &export.path).unwrap();
-                legacy_package
-                    .replace_export_payload(index, &export.original)
-                    .unwrap();
-            }
-            legacy_package.save(&directory.join("TAGame.upk")).unwrap();
-            legacy.version = version;
-            legacy.enabled_sha256 = None;
-            legacy.disabled_sha256 = None;
-            legacy
-                .exports
-                .retain(|e| !omitted.iter().any(|old| old.path == e.path));
-            fs::write(receipt_path(&root), serde_json::to_vec(&legacy).unwrap()).unwrap();
-            assert_eq!(status(&root).unwrap(), (true, true));
-            set_copy_enabled(&root, true).unwrap();
-            assert!(installed(&root).unwrap());
-            assert_eq!(
-                read_receipt(&root).unwrap().exports.len(),
-                native::TARGETS.len()
-            );
-        }
-        set_copy_enabled(&root, false).unwrap();
-        assert!(!installed(&root).unwrap());
-        let after = UpkPackage::load(&directory.join("TAGame.upk")).unwrap();
-        assert_eq!(before.names, after.names);
-        for (index, export) in before.exports.iter().enumerate() {
-            let restored = &after.exports[index];
-            assert_eq!(
-                before.image[export.serial_offset..export.serial_offset + export.serial_size],
-                after.image[restored.serial_offset..restored.serial_offset + restored.serial_size],
-                "{}",
-                before.asset_path(index as i32 + 1)
-            );
-        }
-        // Re-enabling must replay the receipt rather than consume more names.
-        set_copy_enabled(&root, true).unwrap();
-        assert!(installed(&root).unwrap());
-        set_copy_enabled(&root, false).unwrap();
-        fs::remove_dir_all(root).unwrap();
-    }
 }

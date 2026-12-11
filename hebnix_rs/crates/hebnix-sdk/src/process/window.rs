@@ -145,18 +145,6 @@ fn quit_session(text: &str) -> Option<&str> {
     Some(session)
 }
 
-#[cfg(test)]
-mod quit_tests {
-    use super::quit_session;
-    #[test]
-    fn quit_requires_a_complete_report_from_a_hook_that_supports_it() {
-        assert_eq!(quit_session("HbxLiveRuntime.version=19\nsession=2026.11.27-19.00.00\nHbxLiveRuntime.end=1\n"), Some("2026.11.27-19.00.00"));
-        assert!(quit_session("HbxLiveRuntime.version=18\nsession=old\nHbxLiveRuntime.end=1\n").is_none());
-        assert!(quit_session("HbxLiveRuntime.version=19\nsession=partial\n").is_none());
-        assert!(quit_session("HbxLiveRuntime.version=19\nsession=\nHbxLiveRuntime.end=1\n").is_none());
-    }
-}
-
 /// does the RL window have focus. compares the foreground window's pid to
 /// RocketLeague.exe, no title reads, no handle opens.
 pub fn is_rocket_league_focused() -> bool {

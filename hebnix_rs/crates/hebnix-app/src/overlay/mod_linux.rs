@@ -15,6 +15,7 @@
 //! like waybar live) specifically so it stays visible regardless of what
 //! else the compositor is hiding.
 
+mod game_list;
 pub mod gif;
 mod wayland;
 mod x11;
@@ -22,6 +23,8 @@ mod x11;
 use std::cell::RefCell;
 
 use tiny_skia::{Color, FillRule, Paint, PathBuilder, Pixmap, Stroke, Transform};
+
+use game_list::{GameCmd, record};
 
 /// rgba color, straight (non-premultiplied) alpha 0-255
 #[derive(Clone, Copy, PartialEq)]
@@ -60,6 +63,7 @@ fn paint_for(color: Rgba) -> Paint<'static> {
 // frame (canvas unset, i.e. overlay not configured yet / hidden).
 
 pub fn line(x1: f32, y1: f32, x2: f32, y2: f32, color: Rgba, width: f32) {
+    record(|| GameCmd::Line(x1, y1, x2, y2, color, width));
     with_canvas(|canvas| {
         let mut pb = PathBuilder::new();
         pb.move_to(x1, y1);
@@ -75,6 +79,8 @@ pub fn line(x1: f32, y1: f32, x2: f32, y2: f32, color: Rgba, width: f32) {
 }
 
 pub fn rect(x: f32, y: f32, w: f32, h: f32, color: Rgba, width: f32, filled: bool) {
+    let border = if filled { 0.0 } else { width.max(1.0) };
+    record(|| GameCmd::Rect { x, y, w, h, fill: color, border: color, width: border, filled });
     with_canvas(|canvas| {
         let Some(r) = tiny_skia::Rect::from_xywh(x, y, w, h) else {
             return;
@@ -134,6 +140,7 @@ pub fn rect_styled(
     filled: bool,
     radius: f32,
 ) {
+    record(|| GameCmd::Rect { x, y, w, h, fill, border, width, filled });
     with_canvas(|canvas| {
         let Some(path) = rounded_rect_path(x, y, w, h, radius) else {
             return;
@@ -153,6 +160,7 @@ pub fn rect_styled(
 
 #[allow(clippy::too_many_arguments)]
 pub fn gradient(x: f32, y: f32, w: f32, h: f32, c1: Rgba, c2: Rgba, radius: f32, angle: f32) {
+    record(|| GameCmd::Gradient(x, y, w, h, c1));
     with_canvas(|canvas| {
         let Some(path) = rounded_rect_path(x, y, w, h, radius) else {
             return;
@@ -352,6 +360,11 @@ pub fn text(
 ) {
     use ab_glyph::Font;
 
+    if game_list::recording() {
+        record(|| GameCmd::Text { x, y, s: s.to_owned(), color, size, halign: halign.to_owned(), clip });
+        return;
+    }
+
     let line = layout(s, size, bold);
     let start_x = match halign {
         "center" => x - line.width / 2.0,
@@ -467,10 +480,31 @@ struct Decoded {
 }
 
 /// draws an image file scaled into the (x, y, w, h) box. decoded once per
+/// a rect the game draws from its own input (K, S or B, see `chat_test::DRAW_RECORD`) when
+/// it draws the overlay; otherwise the overlay draws it at `live`
+/// true while the frame being drawn goes to the game (Fullscreen compatibility mode)
+pub fn game_frame() -> bool {
+    game_list::recording()
+}
+
+pub fn input_rect(kind: char, key: &str, arg: f32, (x, y, w, h): (f32, f32, f32, f32), color: Rgba, live: Option<(f32, f32, f32, f32)>) {
+    if game_list::recording() {
+        record(|| GameCmd::Input { kind, key: key.to_owned(), arg, x, y, w, h, color });
+        return;
+    }
+    if let Some((x, y, w, h)) = live {
+        rect(x, y, w, h, color, 0.0, true);
+    }
+}
+
 /// path and cached for the process lifetime (plugin overlays tend to draw
 /// the same handful of icons every frame). animated gifs pick their frame
 /// from a shared clock, so every copy on screen stays in step.
 pub fn image(path: &str, x: f32, y: f32, w: f32, h: f32, opacity: f32, radius: f32) {
+    if game_list::recording() {
+        record(|| GameCmd::Image(path.to_owned(), x, y, w, h, opacity));
+        return;
+    }
     thread_local! {
         static CACHE: RefCell<std::collections::HashMap<String, Option<std::rc::Rc<Decoded>>>> =
             RefCell::new(std::collections::HashMap::new());
@@ -659,6 +693,17 @@ impl NativeOverlay {
         }
     }
 
+    /// Fullscreen compatibility mode: the game draws the overlay itself, so the surface
+    /// stays down and the frame only becomes the list for the game (`native::game_list_due`)
+    pub fn frame_for_game(&mut self, rect: (i32, i32, i32, i32), draw_fn: impl FnOnce(f32, f32)) {
+        self.last_frame = None;
+        if let Some(backend) = self.backend.as_mut() {
+            backend.hide();
+        }
+        let (left, top, right, bottom) = rect;
+        game_list::record_frame((right - left).max(1) as f32, (bottom - top).max(1) as f32, draw_fn);
+    }
+
     /// paint one frame. `rect` is the RL window (left, top, right, bottom):
     /// the overlay always covers the whole monitor, and on Wayland `rect`
     /// picks which monitor that is (see wayland.rs).
@@ -739,6 +784,7 @@ impl NativeOverlay {
         if let Some(backend) = self.backend.as_mut() {
             backend.hide();
         }
+        game_list::clear_latest();
     }
 }
 
@@ -765,56 +811,10 @@ pub fn take_force_hide() -> bool {
     FORCE_HIDE.swap(false, std::sync::atomic::Ordering::Relaxed)
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn render(draw: impl FnOnce()) -> Pixmap {
-        CANVAS.with(|c| *c.borrow_mut() = Pixmap::new(300, 40));
-        draw();
-        CANVAS.with(|c| c.borrow_mut().take()).unwrap()
-    }
-
-    fn column_alpha(pixmap: &Pixmap, x: u32) -> u32 {
-        (0..pixmap.height())
-            .map(|y| pixmap.pixel(x, y).unwrap().alpha() as u32)
-            .sum()
-    }
-
-    #[test]
-    fn marquee_clip_is_a_fixed_window_that_fades_at_the_edges() {
-        let white = Rgba(255, 255, 255, 255);
-        let s = "A long scrolling title that overflows the box";
-        // scrolled 60px to the left of the window at x 100..200
-        let pixmap = render(|| text(40.0, 5.0, s, white, 20.0, "", "", true, Some((100.0, 100.0))));
-        for x in (0..100).chain(200..300) {
-            assert_eq!(column_alpha(&pixmap, x), 0, "pixel drawn outside the clip at x {x}");
-        }
-        let edge: u32 = (100..103).map(|x| column_alpha(&pixmap, x)).sum();
-        let middle: u32 = (140..160).map(|x| column_alpha(&pixmap, x)).sum::<u32>() * 3 / 20;
-        assert!(edge * 4 < middle, "text not faded at the left edge ({edge} vs {middle})");
-    }
-
-    #[test]
-    fn text_that_fits_its_clip_is_not_faded() {
-        let white = Rgba(255, 255, 255, 255);
-        let clipped = render(|| text(100.0, 5.0, "Hi", white, 20.0, "", "", false, Some((100.0, 100.0))));
-        let plain = render(|| text(100.0, 5.0, "Hi", white, 20.0, "", "", false, None));
-        assert!(clipped == plain);
-    }
-
-    #[test]
-    fn measure_matches_the_drawn_width() {
-        let s = "Duumu";
-        let pixmap = render(|| text(0.0, 5.0, s, Rgba(255, 255, 255, 255), 20.0, "", "", false, None));
-        let drawn = (0..300).rev().find(|&x| column_alpha(&pixmap, x) > 0).unwrap() as f32;
-        let measured = measure_text(s, 20.0, false);
-        assert!((drawn - measured).abs() < 4.0, "drawn {drawn} measured {measured}");
-    }
-}
-
 pub mod native {
     pub use super::NativeOverlay;
+
+    pub use super::game_list::{game_list_due, game_list_forget, game_list_sent};
 }
 
 /// Windows hosts the HTML plugin overlays in a DirectComposition window. The

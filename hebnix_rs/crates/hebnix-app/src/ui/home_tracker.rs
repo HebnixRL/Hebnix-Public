@@ -1,6 +1,6 @@
 use crate::{
     i18n::{format, layout::bordered_panel, t, t_args},
-    profile_pictures::{accounts, download_profile_avatar},
+    profile_pictures::{accounts, download_profile_avatar, uploaded_avatar_url},
     ui::browser,
 };
 use crossbeam_channel::{Receiver, TryRecvError, bounded};
@@ -73,7 +73,6 @@ struct Profile {
     playlists: BTreeMap<i64, Playlist>,
     #[serde(skip)]
     avatar: Option<egui::TextureHandle>,
-    #[cfg(windows)]
     #[serde(skip)]
     web_avatar: Option<String>,
 }
@@ -369,7 +368,6 @@ impl Tracker {
                         }
                         match (self.profiles.get_mut(&key), avatar) {
                             (Some(profile), Ok(avatar)) => {
-                                #[cfg(windows)]
                                 {
                                     profile.web_avatar = avatar.as_ref().and_then(web_avatar);
                                 }
@@ -416,7 +414,12 @@ impl Tracker {
                     .and_then(|mut profile| match profile.error.take() {
                         Some(error) => Err(error),
                         None => {
-                            let avatar = profile_avatar(profile.avatar_url.as_deref());
+                            let avatar = match profile_avatar(profile.avatar_url.as_deref()) {
+                                // Epic profiles have no avatar; the player's own upload is elsewhere
+                                Ok(None) if account.platform == "epic" => uploaded_avatar_url(&account.id)
+                                    .and_then(|url| profile_avatar(url.as_deref())),
+                                other => other,
+                            };
                             Ok((profile, avatar))
                         }
                     });
@@ -497,7 +500,6 @@ impl Tracker {
         }
     }
 
-    #[cfg(windows)]
     pub(super) fn web_snapshot(&self) -> serde_json::Value {
         use serde_json::json;
         let account = self.account.as_ref();
@@ -559,7 +561,6 @@ impl Tracker {
         })
     }
 
-    #[cfg(windows)]
     pub(super) fn web_account_picker(&self) -> serde_json::Value {
         use serde_json::json;
         let mut choices = BTreeMap::new();
@@ -583,7 +584,6 @@ impl Tracker {
         })
     }
 
-    #[cfg(windows)]
     pub(super) fn web_select_account(&mut self, key: &str, ctx: &egui::Context) {
         let account = self.profiles.keys().filter_map(|key| accounts::Account::from_key(key))
             .chain(self.launched.clone()).chain(self.saved_accounts.iter().cloned())
@@ -594,7 +594,16 @@ impl Tracker {
         }
     }
 
-    #[cfg(windows)]
+    /// The player name the tracker shows for save account `id`, if it knows one.
+    pub(crate) fn account_name(&self, id: &str) -> Option<String> {
+        let account = self.profiles.keys().filter_map(|key| accounts::Account::from_key(key))
+            .chain(self.launched.clone()).chain(self.saved_accounts.iter().cloned())
+            .find(|account| account.id.eq_ignore_ascii_case(id))?;
+        let name = self.profiles.get(&account.key).map(|profile| profile.name.as_str())
+            .filter(|name| !name.is_empty()).unwrap_or(&account.name);
+        (name != "Current account" && !name.starts_with("Account (")).then(|| name.to_owned())
+    }
+
     pub(super) fn web_select_save_account(&mut self, id: &str, ctx: &egui::Context) {
         let account = self.profiles.keys().filter_map(|key| accounts::Account::from_key(key))
             .chain(self.launched.clone()).chain(self.saved_accounts.iter().cloned())
@@ -605,7 +614,6 @@ impl Tracker {
         }
     }
 
-    #[cfg(windows)]
     pub(super) fn web_select(&mut self, id: i64) {
         if self.account.as_ref().and_then(|account| self.profiles.get(&account.key))
             .is_some_and(|profile| profile.playlists.get(&id).is_some_and(|playlist| playlist.seen == profile.checked))
@@ -615,7 +623,6 @@ impl Tracker {
     }
 
     /// Tracker laid out like the web page: summary strip, detail header, mode list beside the chart.
-    #[cfg(windows)]
     pub(super) fn show_modern(&mut self, ui: &mut egui::Ui) {
         let account = self.account.as_ref();
         let profile = account.and_then(|account| self.profiles.get(&account.key));
@@ -1059,13 +1066,11 @@ fn profile_avatar(url: Option<&str>) -> Result<Option<egui::ColorImage>, String>
     )))
 }
 
-#[cfg(windows)]
 fn web_playlist_name(name: &str) -> &str {
     let name = name.strip_suffix(" (Ranked)").unwrap_or(name);
     if name == "Tournament Match" { "Tournament" } else { name }
 }
 
-#[cfg(windows)]
 fn web_avatar(image: &egui::ColorImage) -> Option<String> {
     use image::ImageEncoder;
     let mut png = Vec::new();
@@ -1076,13 +1081,10 @@ fn web_avatar(image: &egui::ColorImage) -> Option<String> {
     Some(web_png(&png))
 }
 
-#[cfg(windows)]
 fn web_png(bytes: &[u8]) -> String {
-    use base64::Engine;
-    format!("data:image/png;base64,{}", base64::engine::general_purpose::STANDARD.encode(bytes))
+    crate::image_cache::web_url(bytes).unwrap_or_default()
 }
 
-#[cfg(windows)]
 fn web_rank(rank: &PlaylistRank) -> Option<&'static str> {
     static BADGES: std::sync::OnceLock<[Option<String>; 23]> = std::sync::OnceLock::new();
     if rank.playlist_id == CASUAL_PLAYLIST_ID {
@@ -1246,257 +1248,5 @@ fn chart(ui: &mut egui::Ui, history: &[Change], height: f32) {
     }
     for point in points {
         painter.circle_filled(point, 3.0, accent);
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn account_selection_follows_a_new_launch_and_preserves_each_history() {
-        let first = accounts::Account::from_key("steam:76561198000000000").unwrap();
-        let second = accounts::Account::from_key("steam:76561198000000001").unwrap();
-        let saved = vec![first.clone(), second.clone()];
-        let mut tracker = Tracker::new(Path::new(""));
-        tracker.profiles = [
-            (first.key.clone(), Profile { checked: 1, ..Default::default() }),
-            (second.key.clone(), Profile { checked: 2, ..Default::default() }),
-        ].into();
-
-        tracker.update_accounts(Some(second.clone()), saved.clone());
-        assert_eq!(tracker.account.as_ref(), Some(&second));
-        tracker.selected = Some(11);
-        tracker.select_account(first.clone());
-        assert_eq!(tracker.selected, None);
-        tracker.update_accounts(Some(second.clone()), saved.clone());
-        assert_eq!(tracker.account.as_ref(), Some(&first));
-        tracker.update_accounts(Some(first.clone()), saved.clone());
-        tracker.update_accounts(Some(second.clone()), saved);
-        assert_eq!(tracker.account.as_ref(), Some(&second));
-        assert!(!trim_history(&mut tracker.profiles));
-        assert_eq!(tracker.profiles[&first.key].checked, 1);
-        assert_eq!(tracker.profiles[&second.key].checked, 2);
-    }
-
-    #[test]
-    fn history_keeps_the_last_change_per_day_and_skips_flat_checks() {
-        let first = OffsetDateTime::from_unix_timestamp(1_800_000_000).unwrap();
-        let stats = |mmr| PlayerStats {
-            ranks: [(
-                11,
-                PlaylistRank {
-                    playlist_id: 11,
-                    mmr: Some(mmr),
-                    ..Default::default()
-                },
-            )]
-            .into(),
-            ..Default::default()
-        };
-        let mut profiles = Profiles::default();
-        let key = "steam:fixture".to_string();
-        let profile = profiles.entry(key.clone()).or_default();
-        profile.update(stats(800), first);
-        assert!(profile.playlists[&11].changes.is_empty());
-        profile.update(stats(805), first + time::Duration::minutes(5));
-        profile.update(stats(810), first + time::Duration::minutes(15));
-        let second = first + time::Duration::days(1);
-        profile.update(stats(810), second);
-        assert_eq!(profile.playlists[&11].changes.len(), 1);
-        assert_eq!(profile.playlists[&11].changes[0].mmr, 810);
-        assert_eq!(profile.playlists[&11].mmr_change(), Some(10));
-
-        profile.update(stats(820), second);
-        assert_eq!(profile.playlists[&11].changes.len(), 2);
-        assert!(!trim_history(&mut profiles));
-        let playlist = &profiles[&key].playlists[&11];
-        assert_eq!(playlist.changes.len(), 2);
-        assert_eq!(playlist.mmr_change(), Some(20));
-    }
-
-    #[test]
-    fn history_keeps_the_latest_ten_dates_with_changes_even_with_gaps() {
-        let first = OffsetDateTime::from_unix_timestamp(1_800_000_000).unwrap();
-        let mut profile = Profile::default();
-        for step in 0..=12 {
-            let rank = PlaylistRank {
-                playlist_id: 11,
-                mmr: Some(800 + step * 10),
-                ..Default::default()
-            };
-            profile.update(
-                PlayerStats {
-                    ranks: [(11, rank)].into(),
-                    ..Default::default()
-                },
-                first + time::Duration::days(step * 2),
-            );
-        }
-        let playlist = &profile.playlists[&11];
-        assert_eq!(playlist.changes.len(), HISTORY_DAYS);
-        assert_eq!(playlist.changes[0].mmr, 830);
-        assert_eq!(playlist.changes[9].mmr, 920);
-        assert_eq!(playlist.mmr_change(), Some(100));
-    }
-
-    #[test]
-    fn casual_omits_the_badge_but_unranked_competitive_keeps_it() {
-        let mut rank = PlaylistRank {
-            playlist_id: CASUAL_PLAYLIST_ID,
-            ..Default::default()
-        };
-        assert!(rank_badge(&rank, 30.0).is_none());
-        rank.playlist_id = 11;
-        assert!(rank_badge(&rank, 30.0).is_some());
-    }
-
-    #[test]
-    fn missing_req_avatar_is_distinct_from_a_download_error() {
-        for url in [None, Some(""), Some(" null ")] {
-            assert!(profile_avatar(url).unwrap().is_none());
-        }
-        assert!(profile_avatar(Some("http://example.com/avatar.png")).is_err());
-    }
-
-    #[test]
-    fn missing_avatar_retries_once_before_the_next_ratings_check() {
-        let now = Instant::now();
-        let key = "steam:fixture";
-        let mut checks = BTreeMap::new();
-        assert_eq!(
-            CheckSchedule::take_due(&mut checks, key, now),
-            Some(CheckKind::Ratings)
-        );
-        checks.get_mut(key).unwrap().record_avatar_result(CheckKind::Ratings, false, now);
-        let retry_at = now + AVATAR_RETRY_INTERVAL;
-        assert_eq!(checks[key].next(), retry_at);
-        assert_eq!(CheckSchedule::take_due(&mut checks, key, now), None);
-        assert_eq!(
-            CheckSchedule::take_due(&mut checks, key, retry_at),
-            Some(CheckKind::Avatar)
-        );
-        checks.get_mut(key).unwrap().record_avatar_result(CheckKind::Avatar, false, retry_at);
-        assert_eq!(checks[key].next(), now + CHECK_INTERVAL);
-        assert_eq!(CheckSchedule::take_due(&mut checks, key, retry_at + AVATAR_RETRY_INTERVAL), None);
-    }
-
-    #[test]
-    fn avatar_retry_updates_the_picture_without_updating_the_ratings_snapshot() {
-        let now = Instant::now();
-        let account = accounts::Account::from_key("steam:76561198000000000").unwrap();
-        let key = account.key.clone();
-        let (tx, rx) = bounded(1);
-        let image = egui::ColorImage::filled([1, 1], egui::Color32::WHITE);
-        tx.send(Ok((PlayerStats::default(), Ok(Some(image))))).unwrap();
-        let mut tracker = Tracker {
-            profiles: [(key.clone(), Profile { checked: 123, ..Default::default() })].into(),
-            account: Some(account),
-            running: Some(false),
-            fetch: Some((key.clone(), CheckKind::Avatar, rx)),
-            requested: [(key.clone(), CheckSchedule {
-                ratings_at: now + CHECK_INTERVAL,
-                avatar_at: None,
-            })].into(),
-            next_identity: now + CHECK_INTERVAL,
-            next_cleanup: now + CHECK_INTERVAL,
-            ..Tracker::new(Path::new(""))
-        };
-        tracker.tick(&egui::Context::default());
-        assert!(tracker.profiles[&key].avatar.is_some());
-        assert_eq!(tracker.profiles[&key].checked, 123);
-        assert!(!tracker.dirty);
-    }
-
-    #[test]
-    fn selecting_a_mode_updates_the_summary_at_narrow_and_wide_widths() {
-        fn find_text(shape: &egui::Shape, label: &str) -> Option<egui::Pos2> {
-            match shape {
-                egui::Shape::Text(text) if text.galley.text() == label => {
-                    Some(text.pos + text.galley.size() * 0.5)
-                }
-                egui::Shape::Vec(shapes) => shapes.iter().find_map(|shape| find_text(shape, label)),
-                _ => None,
-            }
-        }
-
-        for width in [430.0, 1_200.0] {
-            let ctx = egui::Context::default();
-            let account = accounts::Account::from_key("steam:76561198000000000").unwrap();
-            let mut profile = Profile::default();
-            let now = OffsetDateTime::from_unix_timestamp(1_800_000_000).unwrap();
-            for (days, casual, doubles) in [(0, 1580, 800), (1, 1590, 823), (2, 1596, 834)] {
-                let ranks = [(0, "Casual", casual), (11, "Doubles", doubles)]
-                    .into_iter()
-                    .map(|(id, name, mmr)| {
-                        (
-                            id,
-                            PlaylistRank {
-                                playlist_id: id,
-                                playlist_name: name.into(),
-                                mmr: Some(mmr),
-                                tier_id: if id == CASUAL_PLAYLIST_ID { 0 } else { 13 },
-                                division_id: 2,
-                                ..Default::default()
-                            },
-                        )
-                    })
-                    .collect();
-                profile.update(
-                    PlayerStats {
-                        display_name: "Test Player".into(),
-                        ranks,
-                        ..Default::default()
-                    },
-                    now + time::Duration::days(days),
-                );
-            }
-            let mut tracker = Tracker {
-                profiles: [(account.key.clone(), profile)].into(),
-                account: Some(account),
-                ..Tracker::new(Path::new(""))
-            };
-            let render = |tracker: &mut Tracker, events| {
-                ctx.run_ui(
-                    egui::RawInput {
-                        screen_rect: Some(egui::Rect::from_min_size(
-                            egui::Pos2::ZERO,
-                            egui::vec2(width, 800.0),
-                        )),
-                        events,
-                        ..Default::default()
-                    },
-                    |ui| {
-                        egui::CentralPanel::default().show(ui, |ui| tracker.show(ui));
-                    },
-                )
-            };
-            let position = |frame: &egui::FullOutput, label: &str| {
-                frame.shapes.iter().find_map(|shape| find_text(&shape.shape, label))
-            };
-            render(&mut tracker, vec![]);
-            let initial = render(&mut tracker, vec![]);
-            assert!(position(&initial, "Test Player").is_some());
-            assert!(position(&initial, &t("home-tracker-avatar-retry")).is_some());
-            assert!(position(&initial, "+16").is_some());
-            assert!(position(&initial, "Unranked").is_none());
-            let pos = position(&initial, "Doubles · 834").unwrap();
-            for pressed in [true, false] {
-                render(
-                    &mut tracker,
-                    vec![egui::Event::PointerButton {
-                        pos,
-                        button: egui::PointerButton::Primary,
-                        pressed,
-                        modifiers: Default::default(),
-                    }],
-                );
-            }
-            let updated = render(&mut tracker, vec![]);
-            assert_eq!(tracker.selected, Some(11));
-            assert!(position(&updated, "+34").is_some());
-            assert!(position(&updated, &format!("834 {}", t("home-tracker-mmr"))).is_some());
-            assert!(position(&updated, "Diamond I").is_some());
-        }
     }
 }

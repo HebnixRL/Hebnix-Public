@@ -40,6 +40,36 @@ pub struct ConsoleState {
     last_input: String,
     stick_to_bottom: bool,
     utc_offset: time::UtcOffset,
+    /// The last patch failure written here, shown as a popup until dismissed.
+    pub patch_error: Option<PatchError>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct PatchError {
+    pub text: String,
+    /// false when no reinstall fixes it, so the troubleshooting guide is no help
+    pub fixable: bool,
+}
+
+const PATCH_TAGS: [&str; 24] = [
+    "Swapper", "Patcher", "Decals", "Cars", "Boost", "Ball", "Colours", "Items", "Recovery",
+    "Speed", "Titles", "Recolour", "Map Swap", "Live Game Mods", "Live Cosmetics", "Game Mods",
+    "Fonts", "Profile Pictures", "Chat Paste", "LAN chat commands", "Workshop Menu", "Presets",
+    "Anthems", "Goal Explosion",
+];
+
+/// A patch failure from a console line, by its tag and wording.
+/// shortcut: matches log text, so a reworded error line stops showing the popup; move
+/// to a typed error message if that gets in the way.
+pub fn patch_error(line: &str) -> Option<PatchError> {
+    let (tag, rest) = line.strip_prefix('[')?.split_once("] ")?;
+    if !PATCH_TAGS.contains(&tag) || !(rest.contains("Error") || rest.contains("failed")) {
+        return None;
+    }
+    if rest.contains("no editable local colour parameters") || rest.contains("Recolouring shared paint assets is not supported") {
+        return Some(PatchError { text: "Failed - Colors are not supported for this item".into(), fixable: false });
+    }
+    Some(PatchError { text: format!("Failed - {rest}"), fixable: true })
 }
 
 const BASE_COMMANDS: [&str; 11] = [
@@ -103,6 +133,7 @@ impl Default for ConsoleState {
             last_input: String::new(),
             stick_to_bottom: true,
             utc_offset,
+            patch_error: None,
         }
     }
 }
@@ -113,6 +144,9 @@ impl ConsoleState {
         for line in message.into().lines() {
             // Mirror every console line into hebnix.log for post-mortems.
             tracing::info!(target: "console", "{line}");
+            if let Some(error) = patch_error(line) {
+                self.patch_error = Some(error);
+            }
             self.lines.push(ConsoleLine {
                 time: time.clone(),
                 text: line.to_string(),
@@ -164,7 +198,6 @@ impl ConsoleState {
         self.suggestions.truncate(5);
     }
 
-    #[cfg(windows)]
     pub(crate) fn edit_web_input(&mut self, value: String, plugin_names: Option<&[String]>) {
         self.input = value;
         self.last_input = self.input.clone();
@@ -215,11 +248,15 @@ impl ConsoleState {
             });
         });
 
-        // Reserve space for the input row at the bottom.
-        let input_height = 40.0;
-        let log_height = (ui.available_height() - input_height - 14.0).max(60.0);
+        // Reserve space for the input row at the bottom: its text plus the 11px
+        // margins below, the log frame's margins, the 4px gap and the spacing
+        // between the three rows. A guess left the input hanging off the page.
+        let log_frame = egui::Frame::group(ui.style());
+        let input_height = ui.text_style_height(&egui::TextStyle::Monospace) + 22.0;
+        let chrome = log_frame.total_margin().sum().y + 4.0 + 2.0 * ui.spacing().item_spacing.y;
+        let log_height = (ui.available_height() - input_height - chrome).max(60.0);
 
-        egui::Frame::group(ui.style())
+        log_frame
             .fill(ui.visuals().extreme_bg_color)
             .show(ui, |ui| {
                 ui.set_min_height(log_height);

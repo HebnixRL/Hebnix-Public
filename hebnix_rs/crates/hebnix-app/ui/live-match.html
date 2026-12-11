@@ -13,15 +13,19 @@
     <section class="tracker-summary live-summary mb-3" aria-label="Match summary">
       <div class="tracker-person"><div><small>Rocket League</small><strong id="running"></strong></div></div>
       <div class="tracker-metric"><small>Stats API</small><strong id="connection"></strong></div>
-      <div class="tracker-metric"><small>Live Cosmetics</small><strong id="live-cosmetics" role="status"></strong>
-        <div id="live-cosmetics-progress" class="progress live-cosmetics-progress" role="progressbar" aria-label="Installing live cosmetics" hidden>
-          <div class="progress-bar"></div>
-        </div>
-      </div>
     </section>
-    <section id="dashboard-actions" class="tracker-detail p-3 d-flex gap-2" hidden>
+      <section id="dashboard-actions" class="tracker-detail p-3 d-flex flex-wrap align-items-center gap-3" hidden>
       <button id="dashboard-start" type="button" class="btn btn-primary">Start Rocket League</button>
+      <label class="form-check d-flex align-items-center gap-2 mb-0"><input id="dashboard-without-eac" type="checkbox" class="form-check-input mt-0">Launch without EAC</label>
     </section>
+    <section id="installed-features" class="tracker-detail installed-features mt-3" aria-labelledby="features-heading">
+      <header class="features-heading">
+        <div class="features-title"><h2 id="features-heading">Installed Features</h2>
+          <label class="form-check mb-0" title="Remove session patches when Hebnix closes. Turn off to keep them installed."><input id="remove-on-close" class="form-check-input" type="checkbox" checked>Remove on close</label></div>
+        <p>Manage the features installed in Rocket League.</p>
+      </header>
+      <p id="features-notice" class="features-notice" hidden>Close Rocket League to install or uninstall features.</p>
+      <div id="feature-rows"></div>    </section>
     <div class="live-columns">
       <div id="scoreboard">
         <div class="d-flex gap-3 align-items-center mb-3" id="match-heading" hidden>

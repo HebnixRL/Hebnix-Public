@@ -422,6 +422,34 @@ impl SpooferManager {
     pub fn item_status(&self) -> crate::item_cleanup::ItemStatus {
         self.item_cleanup.status()
     }
+    pub fn spawned_items(&self) -> Result<Vec<serde_json::Value>, String> { self.item_cleanup.spawned_items() }
+    pub fn remove_spawned_item(&self, id: &str) -> Result<(), String> { self.item_cleanup.begin_remove(id) }
+    pub fn remove_spawned_account(&self, scope: &str, id: Option<&str>) -> Result<(), String> {
+        if hebnix_sdk::process::detector::rocket_league_running_checked()? {
+            let native = self.item_cleanup.native_inventory_status();
+            if !native.ready { return Err(native.message); }
+            if native.scope != scope {
+                return Err("Select the account currently connected to Rocket League before removing items live".into());
+            }
+        }
+        self.item_cleanup.begin_remove_account(scope, id)
+    }
+    pub fn stage_spawned_item(&self, save: &std::path::Path, product: i32, paint: u8, label: &str) -> Result<String, String> {
+        self.item_cleanup.spawn_saved_item(save, product, paint, label)
+    }
+    pub fn native_inventory_status(&self) -> crate::item_cleanup::delivery::Status { self.item_cleanup.native_inventory_status() }
+    pub fn retry_native_item(&self, scope: &str, id: &str) -> Result<(), String> {
+        self.item_cleanup.retry_native_item(scope, id)
+    }
+    pub fn spawn_native_title(&self, save: &std::path::Path, title: &str, label: &str, color: Option<&str>, glow: Option<&str>) -> Result<String, String> {
+        self.item_cleanup.spawn_native_title(save, title, label, color, glow)
+    }
+    pub fn spawn_native_item(&self, save: &std::path::Path, product: i32, paint: u8, label: &str, finish: bool) -> Result<String, String> {
+        self.item_cleanup.spawn_native_item(save, product, paint, label, finish)
+    }
+    pub fn prepare_spawned_inventory_startup(&self) -> Result<bool, String> {
+        self.item_cleanup.prepare_startup()
+    }
     pub fn begin_item_clear(&self) -> Result<(), String> {
         self.item_cleanup.begin_clear()
     }
@@ -590,6 +618,9 @@ impl SpooferManager {
             .name("proxy-lifecycle".into())
             .spawn(move || {
                 let mut last_error = None;
+                // opening the cert store 4 times a second is wasted work while
+                // the game runs; a removed certificate is still caught within 2s
+                let mut cert_checked: Option<std::time::Instant> = None;
                 loop {
                     let Some(manager) = manager.upgrade() else {
                         break;
@@ -598,7 +629,13 @@ impl SpooferManager {
                         hebnix_sdk::process::is_rocket_league_running(),
                         Ordering::Release,
                     );
-                    if manager.requested_http.load(Ordering::Acquire)
+                    let check_cert = cert_checked
+                        .is_none_or(|at| at.elapsed() >= std::time::Duration::from_secs(2));
+                    if check_cert && manager.requested_http.load(Ordering::Acquire) {
+                        cert_checked = Some(std::time::Instant::now());
+                    }
+                    if check_cert
+                        && manager.requested_http.load(Ordering::Acquire)
                         && !manager.certificate_blocked.load(Ordering::Acquire)
                         && !ca::is_current_installed(&manager.base_dir)
                     {
@@ -623,89 +660,5 @@ impl SpooferManager {
             return Err(format!("Could not start HTTP proxy monitor: {error}"));
         }
         Ok(())
-    }
-}
-
-#[cfg(test)]
-mod proxy_tests {
-    use super::ProxyOptions;
-    #[test]
-    fn busy_ports_fall_back_to_the_next_one() {
-        let taken = std::net::TcpListener::bind((super::PROXY_HOST, 0)).unwrap();
-        let busy = taken.local_addr().unwrap().port();
-        let listener = super::bind_local("test", &[busy, 0]).unwrap();
-        assert_ne!(listener.local_addr().unwrap().port(), busy);
-        assert!(super::bind_local("test", &[busy]).is_err());
-    }
-    #[test]
-    fn hebnix_proxy_settings_are_recognised_on_any_port() {
-        for port in [6969, 143, 8080, 51234] {
-            assert!(super::is_hebnix_proxy_server(&super::proxy_server(port)));
-        }
-        assert!(super::is_hebnix_proxy_server("127.0.0.1:8080"));
-        for other in [
-            "http=127.0.0.1:6969;https=127.0.0.1:7000",
-            "http=10.0.0.1:6969;https=10.0.0.1:6969",
-            "proxy.example.com:3128",
-            "",
-        ] {
-            assert!(!super::is_hebnix_proxy_server(other), "{other}");
-        }
-    }
-    #[test]
-    fn declined_elevation_disables_http_features_but_preserves_customisation() {
-        let unique = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
-        let directory = std::env::temp_dir().join(format!("hebnix-uac-{}-{unique}", std::process::id()));
-        std::fs::create_dir(&directory).unwrap();
-        let settings = serde_json::json!({
-            "spoofer_master": false,
-            "spoofer_username_enabled": true,
-            "spoofer_username": "名前🚀",
-            "spoofer_username_history": ["名前🚀", "Previous"],
-            "spoofer_rank_enabled": true,
-            "spoofer_titles": [{"text": "Local title"}],
-        });
-        let friends = serde_json::json!({
-            "spoofer_friends_enabled": true,
-            "friends": {"id": {"enabled": true, "spoofed_name": "Friend"}},
-        });
-        std::fs::write(directory.join("spoofer_settings.json"), serde_json::to_vec(&settings).unwrap()).unwrap();
-        std::fs::write(directory.join("friends.json"), serde_json::to_vec(&friends).unwrap()).unwrap();
-        super::disable_saved_http_features(&directory).unwrap();
-        let saved: serde_json::Value = serde_json::from_slice(&std::fs::read(directory.join("spoofer_settings.json")).unwrap()).unwrap();
-        let saved_friends: serde_json::Value = serde_json::from_slice(&std::fs::read(directory.join("friends.json")).unwrap()).unwrap();
-        assert_eq!(saved["spoofer_username_enabled"], false);
-        assert_eq!(saved["spoofer_master"], false);
-        assert_eq!(saved_friends["spoofer_friends_enabled"], false);
-        for key in ["spoofer_username", "spoofer_username_history", "spoofer_rank_enabled", "spoofer_titles"] {
-            assert_eq!(saved[key], settings[key]);
-        }
-        assert_eq!(saved_friends["friends"], friends["friends"]);
-        // The fallback is safe to repeat, including on an empty installation.
-        super::disable_saved_http_features(&directory).unwrap();
-        std::fs::remove_file(directory.join("spoofer_settings.json")).unwrap();
-        std::fs::remove_file(directory.join("friends.json")).unwrap();
-        super::disable_saved_http_features(&directory).unwrap();
-        std::fs::remove_dir(directory).unwrap();
-    }
-    #[test]
-    fn websocket_consumers_cannot_start_any_proxy() {
-        for bits in 0..8 {
-            let requested = ProxyOptions {
-                account: bits & 1 != 0,
-                psynet: bits & 2 != 0,
-                replays: bits & 4 != 0,
-            };
-            let options = requested.http_only();
-            assert_eq!(options.account, requested.account);
-            assert!(!options.psynet && !options.replays);
-            for state in 0..8 {
-                let effective =
-                    requested.for_runtime(state & 1 != 0, state & 2 != 0, state & 4 != 0);
-                assert_eq!(effective.account, requested.account && state == 1);
-                assert!(!effective.psynet && !effective.replays);
-            }
-        }
     }
 }

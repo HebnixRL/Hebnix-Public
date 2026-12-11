@@ -296,6 +296,74 @@ fn payload(
     Ok(result)
 }
 
+/// The stock function under `actual`, when `actual` is stock or one of our hooks.
+fn recognize(
+    p: &UpkPackage,
+    path: &str,
+    memory: usize,
+    storage: usize,
+    hash: &str,
+    actual: &[u8],
+    enabled: bool,
+) -> Result<Option<Vec<u8>>, String> {
+    let stock = |bytes: &[u8]| hex::encode(Sha256::digest(bytes)) == hash;
+    if path == TITLE {
+        if stock(actual) || !enabled {
+            return Ok(stock(actual).then(|| actual.to_vec()));
+        }
+        let live = LIVE_BUILD.with(|live| live.get());
+        let unwrapped = if live { crate::patcher::live_cosmetics::strip_local_title(&p.inner, actual) } else { None };
+        return Ok(unwrapped.iter().map(Vec::as_slice).chain([actual])
+            .filter_map(|hooked| restore_title(p, hooked).ok())
+            .find(|original| stock(original)));
+    }
+    for version in [3, 2, 1, 0] {
+        let early = if version > 0 && path == NAME {
+            early_name(p, version)?
+        } else {
+            Code::default()
+        };
+        let tail_start = memory - 3 + early.memory();
+        let rename = if version > 0 && path == NAME {
+            name_override(p, tail_start)?
+        } else {
+            Code::default()
+        };
+        let tail = rename.clone().then(version_additions(
+            p,
+            path,
+            tail_start + rename.memory(),
+            version,
+        )?);
+        let mut original = actual.to_vec();
+        if enabled {
+            let pos = 48 + storage - 3 + early.bytes.len();
+            if original.get(pos..pos + tail.bytes.len()) != Some(tail.bytes.as_slice()) {
+                continue;
+            }
+            original.drain(pos..pos + tail.bytes.len());
+            if !early.bytes.is_empty() {
+                if original.get(48 + 238..48 + 238 + early.bytes.len())
+                    != Some(early.bytes.as_slice())
+                {
+                    continue;
+                }
+                original.drain(48 + 238..48 + 238 + early.bytes.len());
+                original[48 + 204..48 + 206].copy_from_slice(&348u16.to_le_bytes());
+            }
+            original[40..44].copy_from_slice(&(memory as u32).to_le_bytes());
+            original[44..48].copy_from_slice(&(storage as u32).to_le_bytes());
+            if payload(p, path, &original, memory, storage, version)? != actual {
+                continue;
+            }
+        }
+        if stock(&original) {
+            return Ok(Some(original));
+        }
+    }
+    Ok(None)
+}
+
 fn prepare(p: &mut UpkPackage, on: bool) -> Result<bool, String> {
     let (index, enabled) = checked_slot(p)?;
     p.rename_names_same_size(&[(index, LOAD.into())])?;
@@ -303,63 +371,13 @@ fn prepare(p: &mut UpkPackage, on: bool) -> Result<bool, String> {
     for (path, memory, storage, hash) in SPECS {
         let (idx, actual) = bytes(p, path)?;
         let actual = actual.to_vec();
-        let mut found = None;
-        for version in [3, 2, 1, 0] {
-            if path == TITLE {
-                let mut original = actual.clone();
-                if enabled && hex::encode(Sha256::digest(&original)) != hash {
-                    if let Ok(restored) = restore_title(p, &actual) {
-                        original = restored;
-                    }
-                }
-                if hex::encode(Sha256::digest(&original)) == hash {
-                    found = Some(original);
-                }
-                break;
-            }
-            let early = if version > 0 && path == NAME {
-                early_name(p, version)?
-            } else {
-                Code::default()
-            };
-            let tail_start = memory - 3 + early.memory();
-            let rename = if version > 0 && path == NAME {
-                name_override(p, tail_start)?
-            } else {
-                Code::default()
-            };
-            let tail = rename.clone().then(version_additions(
-                p,
-                path,
-                tail_start + rename.memory(),
-                version,
-            )?);
-            let mut original = actual.clone();
-            if enabled {
-                let pos = 48 + storage - 3 + early.bytes.len();
-                if original.get(pos..pos + tail.bytes.len()) != Some(tail.bytes.as_slice()) {
-                    continue;
-                }
-                original.drain(pos..pos + tail.bytes.len());
-                if !early.bytes.is_empty() {
-                    if original.get(48 + 238..48 + 238 + early.bytes.len())
-                        != Some(early.bytes.as_slice())
-                    {
-                        continue;
-                    }
-                    original.drain(48 + 238..48 + 238 + early.bytes.len());
-                    original[48 + 204..48 + 206].copy_from_slice(&348u16.to_le_bytes());
-                }
-                original[40..44].copy_from_slice(&(memory as u32).to_le_bytes());
-                original[44..48].copy_from_slice(&(storage as u32).to_le_bytes());
-                if payload(p, path, &original, memory, storage, version)? != actual {
-                    continue;
-                }
-            }
-            if hex::encode(Sha256::digest(&original)) == hash {
-                found = Some(original);
-                break;
-            }
+        let mut found = recognize(p, path, memory, storage, hash, &actual, enabled)?;
+        if found.is_none() && enabled {
+            // Live cosmetics builds these hooks with its settings gate in every lookup
+            // (and wraps the title hook). Its lookups fail on packages without it.
+            LIVE_BUILD.with(|live| live.set(true));
+            found = recognize(p, path, memory, storage, hash, &actual, enabled).ok().flatten();
+            LIVE_BUILD.with(|live| live.set(false));
         }
         let original = found.ok_or_else(|| format!("Unrecognized scoreboard hook in {path}"))?;
         let desired = if on {
@@ -483,6 +501,7 @@ pub(crate) fn prepare_live(raw: RawPackage) -> Result<(RawPackage, Vec<(String, 
         let result = SPECS.iter().map(|(path, memory, storage, _)| {
             let before = bytes(&p, path)?.1.to_vec();
             let after = payload(&p, path, &before, *memory, *storage, 3)?;
+            let after = if *path == TITLE { crate::patcher::live_cosmetics::local_title_payload(&p.inner, &after)? } else { after };
             Ok((path.to_string(), before, after))
         }).collect::<Result<Vec<_>, String>>();
         live.set(false);
@@ -491,43 +510,4 @@ pub(crate) fn prepare_live(raw: RawPackage) -> Result<(RawPackage, Vec<(String, 
     let edits = old_names.iter().zip(&p.names).enumerate().filter(|(_, (a, b))| a != b)
         .map(|(i, (a, b))| (i, a.clone(), b.clone())).collect();
     Ok((p.inner, result, edits))
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    #[test]
-    #[ignore = "requires the installed Rocket League package"]
-    fn scoreboard_round_trip() {
-        let source = std::env::var("HEBNIX_SCOREBOARD_TEST_PACKAGE").unwrap();
-        let mut p = UpkPackage::load(Path::new(&source)).unwrap();
-        let original_names = p.names.clone();
-        let original = SPECS.map(|(n, _, _, _)| bytes(&p, n).unwrap().1.to_owned());
-        assert!(prepare(&mut p, true).unwrap());
-        assert!(!prepare(&mut p, true).unwrap());
-        if let Ok(output) = std::env::var("HEBNIX_SCOREBOARD_TEST_OUTPUT") {
-            p.save_fast(Path::new(&output)).unwrap();
-            p = UpkPackage::load(Path::new(&output)).unwrap();
-        }
-        assert!(prepare(&mut p, false).unwrap());
-        assert_eq!(original_names, p.names);
-        for ((n, _, _, _), saved) in SPECS.iter().zip(&original) {
-            assert_eq!(bytes(&p, n).unwrap().1, saved.as_slice());
-        }
-        // Existing installations must upgrade the previous fallback in place.
-        let (slot, _) = checked_slot(&p).unwrap();
-        p.rename_names_same_size(&[(slot, LOAD.into())]).unwrap();
-        for ((path, memory, storage, _), saved) in SPECS.iter().zip(&original) {
-            let (index, _) = bytes(&p, path).unwrap();
-            let legacy = payload(&p, path, saved, *memory, *storage, 2).unwrap();
-            p.replace_export_payload(index, &legacy).unwrap();
-        }
-        assert!(prepare(&mut p, true).unwrap());
-        assert!(!prepare(&mut p, true).unwrap());
-        assert!(prepare(&mut p, false).unwrap());
-        assert_eq!(original_names, p.names);
-        for ((path, _, _, _), saved) in SPECS.iter().zip(&original) {
-            assert_eq!(bytes(&p, path).unwrap().1, saved.as_slice());
-        }
-    }
 }

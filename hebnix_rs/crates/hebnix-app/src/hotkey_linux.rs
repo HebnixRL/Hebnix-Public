@@ -24,7 +24,7 @@ impl ToggleHotkey {
     /// (re)bind the toggle hotkey. false if the name doesn't map to a known
     /// key, in which case the old binding stays so the menu isn't lost.
     pub fn rebind(&mut self, key_name: &str) -> bool {
-        if hebnix_sdk::input::keyboard::name_to_code(key_name).is_none() {
+        if !hebnix_sdk::input::is_bindable_key(key_name) {
             tracing::warn!("cannot map '{key_name}' to a hotkey");
             return false;
         }

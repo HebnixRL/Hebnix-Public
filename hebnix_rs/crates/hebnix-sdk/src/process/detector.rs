@@ -92,17 +92,66 @@ pub fn get_save_data_path(platform: RlPlatform) -> PathBuf {
     }
 }
 
+/// pids of every process whose exe name contains "rocketleague". reads the
+/// toolhelp snapshot only, so no process gets opened. sysinfo opened a handle
+/// to every process (the eac protected game too) on each call, and the callers
+/// poll several times a second, which made the game stutter.
+fn rocket_league_pids() -> Vec<u32> {
+    use windows::Win32::Foundation::CloseHandle;
+    use windows::Win32::System::Diagnostics::ToolHelp::{
+        CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW,
+        TH32CS_SNAPPROCESS,
+    };
+    let mut pids = Vec::new();
+    unsafe {
+        let Ok(snap) = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) else {
+            return pids;
+        };
+        let mut entry = PROCESSENTRY32W {
+            dwSize: std::mem::size_of::<PROCESSENTRY32W>() as u32,
+            ..Default::default()
+        };
+        if Process32FirstW(snap, &mut entry).is_ok() {
+            loop {
+                let end = entry
+                    .szExeFile
+                    .iter()
+                    .position(|&c| c == 0)
+                    .unwrap_or(entry.szExeFile.len());
+                if String::from_utf16_lossy(&entry.szExeFile[..end])
+                    .to_lowercase()
+                    .contains("rocketleague")
+                {
+                    pids.push(entry.th32ProcessID);
+                }
+                if Process32NextW(snap, &mut entry).is_err() {
+                    break;
+                }
+            }
+        }
+        let _ = CloseHandle(snap);
+    }
+    pids
+}
+
 /// name-only check for a running RocketLeague.exe. works even when the exe
 /// path is unreadable (eac protects it), unlike find_rocket_league.
+///
+/// ui code asks this many times per frame, so one snapshot answers every call
+/// within 200ms. callers that need a fresh answer use rocket_league_running_checked.
 pub fn is_rocket_league_running() -> bool {
-    let mut sys = System::new();
-    sys.refresh_processes_specifics(ProcessesToUpdate::All, true, ProcessRefreshKind::nothing());
-    sys.processes().values().any(|p| {
-        p.name()
-            .to_string_lossy()
-            .to_lowercase()
-            .contains("rocketleague")
-    })
+    use std::sync::Mutex;
+    use std::time::{Duration, Instant};
+    static CACHE: Mutex<Option<(Instant, bool)>> = Mutex::new(None);
+    let mut cache = CACHE.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some((at, running)) = *cache {
+        if at.elapsed() < Duration::from_millis(200) {
+            return running;
+        }
+    }
+    let running = !rocket_league_pids().is_empty();
+    *cache = Some((Instant::now(), running));
+    running
 }
 
 /// Fallible name-only enumeration for operations that require confirmed closure.
@@ -150,9 +199,31 @@ pub fn rocket_league_running_checked() -> Result<bool, String> {
 /// find the running RL process + its info. None if not running or the exe
 /// path isn't readable (eac), use is_rocket_league_running for plain liveness.
 pub fn find_rocket_league() -> Option<RlProcessInfo> {
+    use std::sync::Mutex;
+    use std::time::{Duration, Instant};
+    // a pid's exe never changes, so the game is opened once per launch rather
+    // than on every poll. an unreadable result is retried every few seconds.
+    static CACHE: Mutex<Option<(u32, Option<RlProcessInfo>, Instant)>> = Mutex::new(None);
+    let pids = rocket_league_pids();
+    if pids.is_empty() {
+        return None;
+    }
+    let mut cache = CACHE.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some((pid, info, at)) = cache.as_ref() {
+        if pids.contains(pid) && (info.is_some() || at.elapsed() < Duration::from_secs(5)) {
+            return info.clone();
+        }
+    }
+    let info = find_rocket_league_among(&pids);
+    *cache = Some((info.as_ref().map_or(pids[0], |i| i.pid), info.clone(), Instant::now()));
+    info
+}
+
+fn find_rocket_league_among(pids: &[u32]) -> Option<RlProcessInfo> {
+    let wanted: Vec<sysinfo::Pid> = pids.iter().map(|&p| sysinfo::Pid::from_u32(p)).collect();
     let mut sys = System::new();
     sys.refresh_processes_specifics(
-        ProcessesToUpdate::All,
+        ProcessesToUpdate::Some(&wanted),
         true,
         ProcessRefreshKind::nothing().with_exe(sysinfo::UpdateKind::Always),
     );

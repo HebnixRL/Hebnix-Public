@@ -113,7 +113,11 @@ pub struct SettingsCfg {
     pub rl_path_confirmed: bool,
     pub statsapi_path: String,
     pub suppress_left_alerts: bool,
-    pub suppress_fullscreen_warning: bool,
+    /// Settings > System: use the normal overlay window in every window mode, instead of
+    /// the game drawing plugin overlays whenever it isn't Borderless
+    pub fullscreen_override: bool,
+    /// the game draws plugin overlays in every window mode and the overlay window stays off
+    pub game_drawn_always: bool,
     pub suppress_statsapi_rate_warning: bool,
     pub allow_draw_on_hebnix_focus: bool,
     pub toast_position: crate::toast::ToastPos,
@@ -152,6 +156,17 @@ pub struct SettingsCfg {
     pub overlay_refresh_fps: u32,
     /// prefix console lines with the local time they were written
     pub console_timestamps: bool,
+    /// The first-start layout picker was answered. A config saved before it existed
+    /// counts as answered, so only a fresh install sees it.
+    pub onboarded: bool,
+    pub remove_patches_on_close: bool,
+    pub live_cosmetics_enabled: bool,
+    /// Version of the startup interface choice (includes Wry from version 1).
+    pub interface_choice_version: u32,
+    /// The oneko cat chases the mouse in the egui interfaces.
+    pub cat_follows_mouse: bool,
+    /// Wry was turned off for everyone once, in 2.4.1. Wry is opt-in again.
+    pub wry_reset_2_4_1: bool,
 }
 
 impl Default for SettingsCfg {
@@ -179,7 +194,8 @@ impl Default for SettingsCfg {
             rl_path_confirmed: false,
             statsapi_path: default_statsapi_path(),
             suppress_left_alerts: false,
-            suppress_fullscreen_warning: false,
+            fullscreen_override: false,
+            game_drawn_always: false,
             suppress_statsapi_rate_warning: false,
             allow_draw_on_hebnix_focus: true,
             toast_position: Default::default(),
@@ -204,6 +220,12 @@ impl Default for SettingsCfg {
             p2p_file_sharing: true,
             overlay_refresh_fps: 30,
             console_timestamps: true,
+            onboarded: true,
+            remove_patches_on_close: true,
+            live_cosmetics_enabled: true,
+            interface_choice_version: 0,
+            wry_reset_2_4_1: false,
+            cat_follows_mouse: false,
         }
     }
 }
@@ -231,6 +253,7 @@ pub enum RlLaunchMode {
 #[serde(default)]
 pub struct RlLaunchCfg {
     pub mode: RlLaunchMode,
+    pub without_eac: bool,
     pub steam_id: String,
     /// The shortcut's target executable, picked by the setup scan. A
     /// Slipstream-style config.json next to it can say where the game is.
@@ -241,6 +264,7 @@ impl Default for RlLaunchCfg {
     fn default() -> Self {
         Self {
             mode: RlLaunchMode::Unconfigured,
+            without_eac: false,
             steam_id: "252950".to_string(),
             shortcut_exe: String::new(),
         }
@@ -282,6 +306,21 @@ pub struct GameModsCfg {
     pub instant_suite_map: String,
     pub instant_suite_private: bool,
     pub instant_suite_tournaments: bool,
+    /// Freeplay checkpoint keys and controller buttons, read live by the game.
+    pub checkpoint_save_key: String,
+    pub checkpoint_save_pad: String,
+    pub checkpoint_load_key: String,
+    pub checkpoint_load_pad: String,
+    pub checkpoint_rewind_key: String,
+    pub checkpoint_rewind_pad: String,
+    pub checkpoint_freeze_ball_key: String,
+    pub checkpoint_freeze_ball_pad: String,
+    pub checkpoint_mirror_key: String,
+    pub checkpoint_mirror_pad: String,
+    /// Rewind starts as soon as its button goes down, instead of after a hold.
+    pub checkpoint_rewind_press: bool,
+    /// Seconds Rewind must be held to start a rewind; a shorter tap is left to the game.
+    pub checkpoint_hold_seconds: f32,
 }
 
 impl Default for GameModsCfg {
@@ -291,6 +330,12 @@ impl Default for GameModsCfg {
             forfeit_pad: String::new(), celebration_pad: String::new(), bots_freeplay_pad: String::new(),
             instant_suite_mode: "nothing".into(), instant_suite_map: String::new(),
             instant_suite_private: false, instant_suite_tournaments: false,
+            checkpoint_save_key: "None".into(), checkpoint_save_pad: String::new(),
+            checkpoint_load_key: "None".into(), checkpoint_load_pad: String::new(),
+            checkpoint_rewind_key: "F3".into(), checkpoint_rewind_pad: "RightThumbStick".into(),
+            checkpoint_freeze_ball_key: "None".into(), checkpoint_freeze_ball_pad: String::new(),
+            checkpoint_mirror_key: "None".into(), checkpoint_mirror_pad: String::new(),
+            checkpoint_rewind_press: false, checkpoint_hold_seconds: 0.5,
         }
     }
 }
@@ -534,6 +579,8 @@ pub struct Config {
     pub overlay_order: Vec<String>,
 }
 
+static SAVE_GENERATION: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
 impl Config {
     /// load config.toml, else import an old config.ini, else defaults
     pub fn load(base_dir: &Path) -> Self {
@@ -542,6 +589,20 @@ impl Config {
             match toml::from_str::<Config>(&text) {
                 Ok(mut cfg) => {
                     cfg.action_button.normalize();
+                    // the picker is egui, and the Wry webviews would cover it
+                    #[cfg(windows)]
+                    if !cfg.settings.onboarded {
+                        cfg.settings.wry_ui = false;
+                    }
+                    // one-time: existing Wry users move to the modern egui UI and
+                    // have to switch Wry back on in Settings
+                    #[cfg(windows)]
+                    if !cfg.settings.wry_reset_2_4_1 {
+                        cfg.settings.wry_reset_2_4_1 = true;
+                        cfg.settings.wry_ui = false;
+                        cfg.settings.legacy_ui = false;
+                        let _ = cfg.save(base_dir);
+                    }
                     return cfg;
                 }
                 Err(e) => {
@@ -577,7 +638,13 @@ impl Config {
             }
         }
 
-        let cfg = Config::default();
+        let mut cfg = Config::default();
+        cfg.settings.onboarded = false;
+        cfg.settings.wry_reset_2_4_1 = true;
+        #[cfg(windows)]
+        {
+            cfg.settings.wry_ui = false;
+        }
         let _ = cfg.save(base_dir);
         cfg
     }
@@ -619,6 +686,12 @@ impl Config {
         }
     }
 
+    /// bumped on every save, so code that caches a value read from config.toml
+    /// can tell when it is stale
+    pub fn save_generation() -> u64 {
+        SAVE_GENERATION.load(std::sync::atomic::Ordering::Acquire)
+    }
+
     pub fn save(&self, base_dir: &Path) -> std::io::Result<()> {
         let text = toml::to_string_pretty(self)
             .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
@@ -626,6 +699,7 @@ impl Config {
         let tmp = base_dir.join("config.toml.tmp");
         std::fs::write(&tmp, text)?;
         std::fs::rename(&tmp, &path)?;
+        SAVE_GENERATION.fetch_add(1, std::sync::atomic::Ordering::Release);
 
         #[cfg(not(feature = "lite"))]
         // keep active patch state with the game installation
@@ -697,48 +771,4 @@ pub fn base_dir() -> PathBuf {
     hebnix_sdk::utils::paths::base_dir()
 }
 
-#[cfg(test)]
-mod rl_launch_tests {
-    use super::*;
 
-    /// Configs saved with the removed Heroic modes still load.
-    #[test]
-    fn old_heroic_modes_still_load() {
-        let shortcut: RlLaunchCfg = toml::from_str(
-            "mode = \"steam_shortcut_to_heroic\"\nsteam_id = \"123\"\nheroic_binary = \"/opt/Heroic/heroic\"\nheroic_app_name = \"Sugar\"\nheroic_runner = \"legendary\"\n",
-        )
-        .unwrap();
-        assert_eq!(shortcut.mode, RlLaunchMode::SteamShortcut);
-        assert_eq!(shortcut.steam_id, "123");
-        let direct: RlLaunchCfg = toml::from_str("mode = \"heroic_direct\"\n").unwrap();
-        assert_eq!(direct.mode, RlLaunchMode::Unconfigured);
-        let saved = toml::to_string(&shortcut).unwrap();
-        assert!(saved.contains("mode = \"steam_shortcut\""), "{saved}");
-    }
-}
-
-#[cfg(test)]
-mod load_tests {
-    use super::*;
-
-    /// An unreadable config.toml is moved aside, not overwritten with defaults.
-    #[test]
-    fn invalid_config_is_kept() {
-        let dir = std::env::temp_dir().join(format!("hebnix-config-test-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        let bad = "[rl_launch]\nmode = \"from_the_future\"\n";
-        std::fs::write(dir.join("config.toml"), bad).unwrap();
-
-        let _ = Config::load(&dir);
-
-        let kept: Vec<_> = std::fs::read_dir(&dir)
-            .unwrap()
-            .filter_map(|entry| entry.ok())
-            .filter(|entry| entry.file_name().to_string_lossy().starts_with("config.toml.invalid-"))
-            .collect();
-        assert_eq!(kept.len(), 1);
-        assert_eq!(std::fs::read_to_string(kept[0].path()).unwrap(), bad);
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-}

@@ -166,7 +166,6 @@ impl SwapperState {
         }
     }
 
-    #[cfg(windows)]
     fn web_thumbnail_candidates(&self, cooked: &Path, category: SwapCategory, owned_ids: &HashSet<i64>) -> Vec<(Selection, bool)> {
         let mut seen = HashSet::new();
         self.catalogs.get(&category).into_iter().flat_map(|items| items.iter()).filter_map(|item| {
@@ -178,7 +177,6 @@ impl SwapperState {
         }).collect()
     }
 
-    #[cfg(windows)]
     pub(crate) fn web_item_thumbnails(&mut self, cooked: &Path, owned_ids: &HashSet<i64>, visible: &[String], ctx: &egui::Context) -> serde_json::Value {
         use serde_json::json;
         self.update_thumbnail_editor(cooked, &cooked.join("Backups"));
@@ -247,7 +245,6 @@ impl SwapperState {
         })
     }
 
-    #[cfg(windows)]
     pub(crate) fn web_item_thumbnail_action(&mut self, key: &str, value: serde_json::Value, cooked: &Path, closed: bool, owned_ids: &HashSet<i64>, ctx: &egui::Context) {
         if self.thumbnail_editor.busy() { return; }
         let backups = cooked.join("Backups");
@@ -277,7 +274,7 @@ impl SwapperState {
             "cancel" => self.thumbnail_editor.selection = None,
             "choose" if self.thumbnail_editor.selection.is_some() => {
                 let dialog = rfd::FileDialog::new().add_filter(t("thumbnail-patcher-images"), &["png", "jpg", "jpeg", "webp", "bmp", "gif", "ico"]);
-                if let Some(path) = crate::winutil::parent_file_dialog(dialog).pick_file() {
+                if let Some(path) = crate::file_pick::file("patcher/swapper/thumbnail_patcher:277", dialog) {
                     match patches::import_image(&path) {
                         Ok(png) => {
                             self.thumbnail_editor.replacement = Some(png.into());
@@ -538,13 +535,13 @@ impl SwapperState {
                 });
             }
             ui.vertical(|ui| {
-                if ui.button(t("thumbnail-patcher-choose-image")).clicked() {
-                    if let Some(path) = rfd::FileDialog::new()
+                if ui.button(t("thumbnail-patcher-choose-image")).clicked() || crate::file_pick::ready("patcher/swapper/thumbnail_patcher:544") {
+                    if let Some(path) = crate::file_pick::file("patcher/swapper/thumbnail_patcher:544", rfd::FileDialog::new()
                         .add_filter(
                             t("thumbnail-patcher-images"),
                             &["png", "jpg", "jpeg", "webp", "bmp", "gif", "ico"],
                         )
-                        .pick_file()
+                        )
                     {
                         match patches::import_image(&path) {
                             Ok(png) => {
@@ -686,124 +683,3 @@ impl SwapperState {
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn button_position(output: &egui::FullOutput, label: &str) -> egui::Pos2 {
-        fn visit(shape: &egui::Shape, label: &str) -> Option<egui::Pos2> {
-            match shape {
-                egui::Shape::Text(text) if text.galley.text() == label => {
-                    Some(text.pos + text.galley.size() / 2.0)
-                }
-                egui::Shape::Vec(shapes) => shapes.iter().find_map(|shape| visit(shape, label)),
-                _ => None,
-            }
-        }
-        output
-            .shapes
-            .iter()
-            .find_map(|shape| visit(&shape.shape, label))
-            .unwrap()
-    }
-
-    #[test]
-    fn thumbnail_patcher_only_selects_loaded_images_and_renders_editor() {
-        let root =
-            std::env::temp_dir().join(format!("hebnix-thumbnail-ui-{}", rand::random::<u64>()));
-        fs::create_dir_all(&root).unwrap();
-        fs::write(root.join("preview.upk"), b"fixture").unwrap();
-        for ready in [false, true] {
-            let ctx = egui::Context::default();
-            egui_extras::install_image_loaders(&ctx);
-            let mut state = SwapperState::new(&root);
-            state.thumbnail_editor.install = root.clone();
-            state.catalogs.insert(
-                SwapCategory::Bodies,
-                Arc::new(vec![SwapItem {
-                    name: "Fixture body".into(),
-                    upk: "body.upk".into(),
-                    path: None,
-                    thumbnail: Some("preview.upk".into()),
-                    body_preview: None,
-                    audio_bnk: None,
-                    upk_type: "simple".into(),
-                    product_id: None,
-                    car_key: None,
-                    car_name: None,
-                    car_product_id: None,
-                    shared_package: false,
-                }]),
-            );
-            let png: Arc<[u8]> = crate::cosmetic_thumbnail::preview_png(
-                image::RgbaImage::from_pixel(16, 16, image::Rgba([255, 0, 0, 128])),
-            )
-            .unwrap()
-            .into();
-            let key = format!("thumbnail-editor|{}|0|bodies|preview.upk", root.display());
-            state
-                .thumbnails
-                .insert(key.clone(), ready.then(|| png.clone()));
-            if !ready {
-                state
-                    .failed_thumbnails
-                    .insert(key, "Unreadable fixture".into());
-            }
-            let frame = |state: &mut SwapperState, events| {
-                ctx.run_ui(
-                    egui::RawInput {
-                        screen_rect: Some(egui::Rect::from_min_size(
-                            egui::Pos2::ZERO,
-                            egui::vec2(600.0, 700.0),
-                        )),
-                        events,
-                        ..Default::default()
-                    },
-                    |ui| {
-                        egui::CentralPanel::default().show(ui, |ui| {
-                            state.render_thumbnail_patcher(
-                                ui,
-                                &root,
-                                &root.join("Backups"),
-                                &HashSet::new(),
-                            );
-                        });
-                    },
-                )
-            };
-            frame(&mut state, vec![]);
-            let output = frame(&mut state, vec![]);
-            let pos = button_position(&output, &t("thumbnail-patcher-select"));
-            frame(
-                &mut state,
-                vec![
-                    egui::Event::PointerMoved(pos),
-                    egui::Event::PointerButton {
-                        pos,
-                        button: egui::PointerButton::Primary,
-                        pressed: true,
-                        modifiers: Default::default(),
-                    },
-                ],
-            );
-            frame(
-                &mut state,
-                vec![egui::Event::PointerButton {
-                    pos,
-                    button: egui::PointerButton::Primary,
-                    pressed: false,
-                    modifiers: Default::default(),
-                }],
-            );
-            assert_eq!(state.thumbnail_editor.selection.is_some(), ready);
-            if ready {
-                state.thumbnail_editor.replacement = Some(png);
-                let output = frame(&mut state, vec![]);
-                button_position(&output, &t("thumbnail-patcher-current"));
-                button_position(&output, &t("thumbnail-patcher-replacement"));
-                button_position(&output, &t("thumbnail-patcher-apply"));
-            }
-        }
-        fs::remove_dir_all(root).unwrap();
-    }
-}

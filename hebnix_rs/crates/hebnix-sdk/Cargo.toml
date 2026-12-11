@@ -1,6 +1,6 @@
 [package]
 name = "hebnix-sdk"
-version = "2.4.0"
+version = "2.4.7"
 edition = "2024"
 
 [dependencies]
@@ -30,6 +30,3 @@ nix = { version = "0.29", features = ["process", "signal"] }
 evdev = "0.13"
 libloading = "0.8"
 x11rb = { version = "0.13", features = ["randr"] }
-
-[dev-dependencies]
-tracing-subscriber = { version = "0.3", features = ["env-filter"] }

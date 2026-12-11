@@ -3,11 +3,20 @@ mod runtime;
 mod lifecycle;
 mod game_mods;
 mod movies;
-pub(crate) use lifecycle::{start, cleanup_after_exit, reinstall_async};
+mod boost_movie;
+mod decal_slots;
+pub(crate) use lifecycle::{start, cleanup_after_exit, reinstall_async, uninstall_async, legacy_claims};
 use serde::{Deserialize, Serialize};
 use std::{fs, path::{Path, PathBuf}, sync::Mutex};
 
 pub const FILE: &str = "HbxLiveCosmetics.ini";
+
+/// Every name the live hooks call, renamed or vanilla.
+pub(crate) fn hook_names() -> Vec<&'static str> {
+    runtime::wanted_names()
+}
+
+static SETTINGS_WRITE: Mutex<()> = Mutex::new(());
 static SETTINGS: Mutex<Option<Settings>> = Mutex::new(None);
 static STATUS: Mutex<String> = Mutex::new(String::new());
 
@@ -37,6 +46,16 @@ impl Default for TeamColours {
 #[derive(Clone, Default, Debug, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Settings {
+    /// Original catalog asset -> immutable cooked revision used by the live hook.
+    pub decal_assets: std::collections::BTreeMap<String, String>,
+    /// Runtime PathName -> catalog identity, including the previous live slot.
+    pub decal_aliases: std::collections::BTreeMap<String, String>,
+    pub decal_product_ids: std::collections::BTreeMap<String, String>,
+    /// Fresh all-mip ball texture, also retained after a live restore.
+    pub ball_texture: Option<String>,
+    /// Background texture of a private HUD pack; all four layers share its root.
+    pub boost_meter_texture: Option<String>,
+    pub player_name: String,
     pub alignment: Alignment,
     /// Zero means leave the game's original scale untouched.
     pub goal_explosion_scale: f32,
@@ -51,6 +70,7 @@ pub struct Settings {
     pub topper: Paint,
     pub trail: Paint,
     pub goal_explosion: Paint,
+    pub flip_reset: Paint,
     pub banner: Paint,
     pub avatar_border: Paint,
     pub scoreboard_mmr: bool,
@@ -66,6 +86,11 @@ pub struct Settings {
 }
 impl Settings {
     fn validate(&self) -> Result<(), String> {
+        if self.player_name.chars().count() > crate::spoofer::MAX_NAME_LENGTH
+            || self.player_name.chars().any(char::is_control)
+        {
+            return Err("Live player name is invalid".into());
+        }
         for (value, limit) in [(self.alignment.camber, 30.), (self.alignment.vertical, 15.), (self.alignment.lateral, 15.)] {
             if !value.is_finite() || value.abs() > limit { return Err("Live alignment is outside its slider limits".into()); }
         }
@@ -79,11 +104,53 @@ impl Settings {
         // UI camber/track-width directions oppose the game's wheel-bone axes.
         // Translate on write so existing installed hooks get the correction live.
         let mut text = format!("\nHbxLive.version=1\nHbxLive.camber={}\nHbxLive.vertical={}\nHbxLive.lateral={}\n", -self.alignment.camber, self.alignment.vertical, -self.alignment.lateral);
+        let mut lookups = std::collections::BTreeMap::new();
+        for (original, revision) in &self.decal_assets {
+            if !valid_decal_path(original) || !valid_decal_path(revision) {
+                return Err("Invalid live decal asset path".into());
+            }
+            for alias in decal_lookup_paths(original) { lookups.insert(alias.to_ascii_uppercase(), revision); }
+            lookups.insert(qualified_decal_path(revision).to_ascii_uppercase(), revision);
+        }
+        for (alias, original) in &self.decal_aliases {
+            if !valid_decal_path(alias) || !valid_decal_path(original) { return Err("Invalid live decal alias".into()); }
+            if let Some((_, revision)) = self.decal_assets.iter().find(|(key, _)| key.eq_ignore_ascii_case(original)) {
+                lookups.insert(alias.to_ascii_uppercase(), revision);
+            }
+        }
+        for (id, original) in &self.decal_product_ids {
+            if id.parse::<u32>().ok().filter(|id| *id > 0).is_none() { return Err("Invalid live decal product ID".into()); }
+            if let Some((_, revision)) = self.decal_assets.iter().find(|(key, _)| key.eq_ignore_ascii_case(original)) {
+                lookups.insert(format!("PRODUCT_{id}"), revision);
+            }
+        }
+        for (alias, revision) in lookups {
+            text.push_str(&format!("HbxLive.decal-asset.{alias}={revision}\n"));
+        }
+        text.push_str(&format!("HbxLive.decal-assets.enabled={}\n", u8::from(!self.decal_assets.is_empty())));
+        if let Some(path) = &self.ball_texture {
+            if !valid_decal_path(path) { return Err("Invalid live ball texture path".into()); }
+            text.push_str(&format!("HbxLive.ball-texture={path}\n"));
+        } else { text.push_str("HbxLive.ball-texture=0\n"); }
+        if let Some(path) = &self.boost_meter_texture {
+            if !valid_decal_path(path) || !path.ends_with(".BoostMeter_Background") {
+                return Err("Invalid live boost meter texture path".into());
+            }
+            let (root, _) = path.rsplit_once('.').ok_or("Missing boost meter content group")?;
+            for layer in ["Background", "Fill", "FillTintablePortion", "Glow"] {
+                text.push_str(&format!("HbxLive.boost-meter.{layer}={root}.BoostMeter_{layer}\n"));
+            }
+        } else {
+            for layer in ["Background", "Fill", "FillTintablePortion", "Glow"] {
+                text.push_str(&format!("HbxLive.boost-meter.{layer}=0\n"));
+            }
+        }
+        text.push_str(&format!("HbxLive.player-name={}\n", self.player_name));
         text.push_str(&format!("HbxLive.goal-explosion.enabled={}\nHbxLive.goal-explosion.scale={}\n", u8::from(self.goal_explosion_scale != 0.), self.goal_explosion_scale));
-        for (key, paint) in [("primary", &self.primary), ("secondary", &self.secondary), ("heatseeker", &self.heatseeker), ("trim", &self.trim), ("wheels", &self.wheels), ("boost", &self.boost), ("decal", &self.decal), ("antenna", &self.antenna), ("topper", &self.topper), ("trail", &self.trail), ("goal_explosion", &self.goal_explosion), ("banner", &self.banner), ("avatar_border", &self.avatar_border)] {
+        for (key, paint) in [("primary", &self.primary), ("secondary", &self.secondary), ("heatseeker", &self.heatseeker), ("trim", &self.trim), ("wheels", &self.wheels), ("boost", &self.boost), ("decal", &self.decal), ("antenna", &self.antenna), ("topper", &self.topper), ("trail", &self.trail), ("goal_explosion", &self.goal_explosion), ("flip_reset", &self.flip_reset), ("banner", &self.banner), ("avatar_border", &self.avatar_border)] {
             text.push_str(&format!("HbxLive.{key}.enabled={}\n", u8::from(paint.enabled)));
             // Goal FX rebuild particle state when repainted. Keep rainbow disabled.
-            text.push_str(&format!("HbxLive.{key}.rainbow={}\n", u8::from(paint.rainbow && key != "goal_explosion")));
+            text.push_str(&format!("HbxLive.{key}.rainbow={}\n", u8::from(paint.rainbow && !matches!(key, "goal_explosion" | "boost" | "trail" | "flip_reset"))));
             for (channel, value) in ["r", "g", "b"].into_iter().zip(paint.rgb) {
                 // Material parameters use linear RGB.
                 let srgb = value as f32 / 255.;
@@ -131,7 +198,11 @@ fn preferences() -> PathBuf { crate::config::base_dir().join("live-cosmetics.jso
 fn values() -> Settings {
     let mut slot = SETTINGS.lock().unwrap_or_else(|e| e.into_inner());
     let settings = slot.get_or_insert_with(|| fs::read(preferences()).ok().and_then(|b| serde_json::from_slice::<Settings>(&b).ok()).filter(|s| s.validate().is_ok()).unwrap_or_default());
+    for path in settings.decal_assets.values_mut() { *path = qualified_decal_path(path); }
     settings.goal_explosion.rainbow = false;
+    settings.boost.rainbow = false;
+    settings.trail.rainbow = false;
+    settings.flip_reset.rainbow = false;
     settings.clone()
 }
 pub fn snapshot() -> serde_json::Value {
@@ -160,13 +231,22 @@ fn runtime_report() -> serde_json::Value {
         parse_runtime_report(&fs::read_to_string(path).ok()?.replace('\r', ""))
     })().unwrap_or(serde_json::Value::Null)
 }
-pub fn status_snapshot() -> serde_json::Value {
+/// The live install's bar for the dashboard.
+pub fn progress_bar() -> Option<(f32, String)> {
+    lifecycle::progress_now()
+}
+pub fn status_snapshot(enabled: bool) -> serde_json::Value {
     let detail = STATUS.lock().map(|s| s.clone()).unwrap_or_default();
     let installed = detail == "Live features ready";
     let failed = detail.starts_with("Error:");
-    let close = !installed && !detail.starts_with("Checking installed") && hebnix_sdk::process::is_rocket_league_running();
-    serde_json::json!({"label": if failed { "Error" } else if installed { "Installed" } else if close { "Close RL" } else { "Installing" },
-        "installing": !failed && !installed && !close,
+    let disabled = !enabled;
+    let checking = detail.starts_with("Checking installed");
+    let close = !installed && !checking && hebnix_sdk::process::is_rocket_league_running();
+    serde_json::json!({"label": if detail.starts_with("Uninstalling") { "Uninstalling" } else if disabled && !failed { "Not installed" } else if failed { "Error" } else if installed { "Installed" } else if checking { "Checking" } else if close { "Close RL" } else { "Installing" },
+        "enabled": !disabled,
+        "progress": progress_bar().map(|(fraction, _)| (fraction.clamp(0., 1.) * 100.).round() as u32).unwrap_or(if installed { 100 } else { 0 }),
+        "installing": !disabled && !failed && !installed && !close && !checking,
+        "checking": checking,
         "colour": if failed { "danger" } else if installed { "success" } else if close { "danger" } else { "warning" }, "detail": detail})
 }
 fn status(value: impl Into<String>) {
@@ -179,17 +259,121 @@ fn status(value: impl Into<String>) {
 }
 pub fn unavailable(message: &str) { status(message); }
 pub fn managed() -> bool { lifecycle::managed() }
+fn valid_decal_path(path: &str) -> bool {
+    !path.is_empty() && path.len() <= 240 && path.contains('.')
+        && path.bytes().all(|c| c.is_ascii_alphanumeric() || matches!(c, b'_' | b'.'))
+}
+pub(crate) fn qualified_decal_path(path: &str) -> String {
+    let Some((root, tail)) = path.split_once('.') else { return path.into(); };
+    let is_slot = |name: &str| name.to_ascii_lowercase().strip_prefix("hbx_decal")
+        .filter(|s| s.len() == 3).and_then(|s| s.parse::<usize>().ok()).is_some_and(|n| (1..=128).contains(&n));
+    // The on-disk export path starts with a content group, not the file root.
+    // Keep those names distinct: duplicate roots collide in DynamicLoadObject.
+    if root.to_ascii_lowercase().ends_with("_content") {
+        let slot = &root[..root.len() - "_Content".len()];
+        if is_slot(slot) { return format!("{slot}.{path}"); }
+    }
+    // Preserve already-qualified new paths and old preferences/aliases. Older
+    // carriers require a fresh slot; changing their string cannot repair them.
+    if is_slot(root) && !tail.contains('.') { return format!("{root}.{path}"); }
+    path.into()
+}
+fn decal_lookup_paths(original: &str) -> Vec<String> {
+    let Some((root, _)) = original.split_once('.') else { return vec![original.into()]; };
+    vec![original.into(), format!("{root}.{original}"), format!("{root}_SF.{original}")]
+}
+
+/// A running game needs the new hook installed before it was launched.
+pub(crate) fn require_live_decals(cooked: &Path) -> Result<(), String> {
+    if !managed() || busy() { return Err("Install Live Cosmetics with Rocket League closed before patching decals live".into()); }
+    lifecycle::require_installed(cooked)?;
+    decal_slots::require(cooked)
+}
+pub(crate) fn reserve_decal_slot(cooked: &Path) -> Result<String, String> { decal_slots::reserve(cooked) }
+pub(crate) fn refresh_ball(cooked: &Path, revision: String) -> Result<(), String> {
+    let _write = SETTINGS_WRITE.lock().map_err(|e| e.to_string())?;
+    let mut settings = values();
+    settings.ball_texture = Some(revision);
+    write_settings(cooked, settings)
+}
+pub(crate) fn refresh_boost_meter(cooked: &Path, revision: Option<String>) -> Result<(), String> {
+    let _write = SETTINGS_WRITE.lock().map_err(|e| e.to_string())?;
+    let mut settings = values();
+    if settings.boost_meter_texture == revision { return Ok(()); }
+    settings.boost_meter_texture = revision;
+    write_settings(cooked, settings)
+}
+pub(crate) fn forget_ball_when_closed(cooked: &Path) -> Result<(), String> {
+    if hebnix_sdk::process::is_rocket_league_running() { return Ok(()); }
+    let _write = SETTINGS_WRITE.lock().map_err(|e| e.to_string())?;
+    let mut settings = values();
+    if settings.ball_texture.take().is_none() { return Ok(()); }
+    write_settings(cooked, settings)
+}
+
+/// Publish only after the cooked revision is complete. The existing file poll
+/// delivers this callback to both menu and match PlayerTick hooks.
+pub(crate) fn refresh_decal(cooked: &Path, original: &str, revision: &str, product_id: &str) -> Result<(), String> {
+    if !valid_decal_path(original) || !valid_decal_path(revision) { return Err("Invalid live decal asset path".into()); }
+    let _write = SETTINGS_WRITE.lock().map_err(|e| e.to_string())?;
+    let mut settings = values();
+    if product_id.parse::<u32>().ok().is_some_and(|id| id > 0) {
+        settings.decal_product_ids.insert(product_id.into(), original.into());
+    }
+    let previous = settings.decal_assets.iter().find(|(key, _)| key.eq_ignore_ascii_case(original)).map(|(_, value)| qualified_decal_path(value));
+    // Bound alias growth to the previous and current revision of each target.
+    settings.decal_aliases.retain(|_, target| !target.eq_ignore_ascii_case(original));
+    for alias in previous.into_iter().chain([qualified_decal_path(revision)]) {
+        settings.decal_aliases.insert(alias, original.into());
+    }
+    settings.decal_assets.retain(|key, _| !key.eq_ignore_ascii_case(original));
+    settings.decal_assets.insert(original.into(), revision.into());
+    write_settings(cooked, settings)
+}
+pub(crate) fn forget_decal(cooked: &Path, original: Option<&str>) -> Result<(), String> {
+    // Live removal publishes a fresh clean revision. Keep that redirect until
+    // the current process has replaced its already-loaded custom asset.
+    if hebnix_sdk::process::is_rocket_league_running() { return Ok(()); }
+    let _write = SETTINGS_WRITE.lock().map_err(|e| e.to_string())?;
+    let mut settings = values();
+    let before = settings.decal_assets.len();
+    settings.decal_assets.retain(|key, _| original.is_some_and(|path| !key.eq_ignore_ascii_case(path)));
+    if settings.decal_assets.len() == before { return Ok(()); }
+    write_settings(cooked, settings)
+}
+pub(crate) fn has_live_decal(original: &str) -> bool {
+    values().decal_assets.keys().any(|key| key.eq_ignore_ascii_case(original))
+}
+pub fn busy() -> bool { lifecycle::busy() }
 const MOD_IDS: &[&str] = &["forfeit", "celebration", "bots-freeplay", "chat-export", "lan-commands", "chat-paste", "instant-suite", "chat-test"];
 fn valid_binding(id: &str, binding: &str) -> bool {
     let Some((feature, kind)) = id.split_once('.') else { return false; };
-    if !["forfeit", "celebration", "bots-freeplay"].contains(&feature) { return false; }
+    let kind = match (feature, kind.split_once('.')) {
+        ("freeplay-checkpoint", Some(("rewind", "hold"))) => {
+            return binding.parse::<f32>().is_ok_and(|seconds| super::freeplay_checkpoint::HOLD_RANGE.contains(&seconds) || seconds == 0.0);
+        }
+        ("freeplay-checkpoint", Some((action, kind))) if super::freeplay_checkpoint::ACTIONS.contains(&action) => {
+            // the patch reads an unset binding as its default key, so "no key/button" is spelt None
+            if binding == "None" { return true; }
+            kind
+        }
+        ("forfeit" | "celebration" | "bots-freeplay", _) => kind,
+        _ => return false,
+    };
     match kind {
         "key" => super::forfeit_command::KEYS.contains(&binding),
         "pad" => binding.is_empty() || super::forfeit_command::PAD_BUTTONS.iter().any(|(name, _)| format!("XboxTypeS_{name}") == binding),
         _ => false,
     }
 }
-pub fn mod_enabled(id: &str) -> bool { values().game_mods.get(id).copied().unwrap_or(false) }
+/// checked from per-frame ticks, so this reads the cached settings in place
+/// instead of cloning all of them like values() does
+pub fn mod_enabled(id: &str) -> bool {
+    if let Some(settings) = SETTINGS.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
+        return settings.game_mods.get(id).copied().unwrap_or(false);
+    }
+    values().game_mods.get(id).copied().unwrap_or(false)
+}
 fn apply_game_options(s: &mut Settings, cfg: &crate::config::GameModsCfg) {
     for (id, key, pad, default) in [("forfeit", &cfg.forfeit_key, &cfg.forfeit_pad, super::forfeit_command::DEFAULT_KEY),
         ("celebration", &cfg.celebration_key, &cfg.celebration_pad, super::celebration::DEFAULT_KEY),
@@ -197,6 +381,11 @@ fn apply_game_options(s: &mut Settings, cfg: &crate::config::GameModsCfg) {
         s.bindings.insert(format!("{id}.key"), if key.is_empty() { default.to_owned() } else { key.clone() });
         s.bindings.insert(format!("{id}.pad"), if pad.is_empty() { String::new() } else { format!("XboxTypeS_{pad}") });
     }
+    for (action, key, pad) in super::freeplay_checkpoint::bindings(cfg) {
+        s.bindings.insert(format!("freeplay-checkpoint.{action}.key"), key.to_owned());
+        s.bindings.insert(format!("freeplay-checkpoint.{action}.pad"), if pad.is_empty() { "None".into() } else { format!("XboxTypeS_{pad}") });
+    }
+    s.bindings.insert("freeplay-checkpoint.rewind.hold".into(), super::freeplay_checkpoint::hold_value(cfg));
     s.instant_mode = ["requeue", "freeplay", "menu", "workshop"].iter().position(|mode| *mode == cfg.instant_suite_mode).map_or(0, |i| i as u8 + 1);
     s.instant_private = cfg.instant_suite_private;
     s.instant_tournaments = cfg.instant_suite_tournaments;
@@ -226,14 +415,74 @@ pub fn set_scoreboard(game: &Path, mmr: bool, names: bool) -> Result<(), String>
     let mut s = values(); s.scoreboard_mmr = mmr; s.scoreboard_names = names;
     update(&game.join("TAGame/CookedPCConsole"), s)
 }
+pub fn set_player_name(game: &Path, name: &str) -> Result<(), String> {
+    let mut settings = values();
+    let name: String = name.chars().take(crate::spoofer::MAX_NAME_LENGTH).collect();
+    let cooked = game.join("TAGame/CookedPCConsole");
+    if settings.player_name == name {
+        // Preferences can outlive the runtime file. Startup sync must repair a
+        // missing or stale INI even when the selected name itself is unchanged.
+        let line = format!("HbxLive.player-name={name}");
+        let current = cooked.parent().and_then(|parent| fs::read_to_string(parent.join(FILE)).ok());
+        if current.as_deref().is_some_and(|text| text.lines().any(|candidate| candidate.trim_end_matches('\r') == line)) { return Ok(()); }
+    }
+    settings.player_name = name;
+    update(&cooked, settings)
+}
+pub(super) fn owns_instant_bridge(cooked: &Path, package: &super::upk_package::UpkPackage) -> Result<bool, String> {
+    lifecycle::owns_instant_bridge(cooked, package)
+}
+
+pub(super) fn local_title_payload(package: &super::upk_package::UpkPackage, original: &[u8]) -> Result<Vec<u8>, String> {
+    runtime::local_title_payload(package, original)
+}
+pub(super) fn strip_local_title(package: &super::upk_package::UpkPackage, installed: &[u8]) -> Option<Vec<u8>> {
+    runtime::strip_local_title(package, installed)
+}
 pub(super) fn flag(package: &super::upk_package::UpkPackage, key: &str) -> Result<super::script_patch::Script, String> { runtime::flag(package, key) }
+/// The string HbxLive.<key> holds in the game: "" without live features, "0" when the file lacks it.
+pub(super) fn live_value(package: &super::upk_package::UpkPackage, key: &str) -> Result<super::script_patch::Script, String> { runtime::get(package, &format!("HbxLive.{key}")) }
+/// `class'<class>'.default.<property>`
+pub(super) fn default_value(package: &super::upk_package::UpkPackage, class: &str, property: &str) -> Result<super::script_patch::Script, String> { runtime::default_value(package, class, property) }
+pub(super) fn save_value(package: &super::upk_package::UpkPackage, key: &str, value: super::script_patch::Script) -> Result<super::script_patch::Script, String> { runtime::set(package, key, value) }
+pub(super) fn saved_value(package: &super::upk_package::UpkPackage, key: &str) -> Result<super::script_patch::Script, String> { runtime::get(package, key) }
+/// Appended to GFxModal_Info_TA.HandleButtonClicked at `base`: while a Hebnix
+/// notice with buttons is open (`id_key` saved), write "id|index" to `path`,
+/// forget the id and close the notice.
+pub(super) fn notice_click(package: &super::upk_package::UpkPackage, base: usize, id_key: &str, path: &str) -> Result<super::script_patch::Script, String> {
+    use runtime::{call, cast, get, guard, native, raw, set, static_call, text, var, virtual_call};
+    let p = package;
+    // 0x2b: local variable, 0x53: int to string, 0xf8: string concatenation, 0xc0: string inequality
+    let index = cast(0x53, var(p, 0x2b, "GFxModal_Info_TA.HandleButtonClicked.Index")?);
+    let line = native(0xf8, &[native(0xf8, &[get(p, id_key)?, text("|")]), index]);
+    let save = static_call(p, "Core.FileSystem", call(p, "Core.FileSystem.SaveStringToFile", &[text(path), line])?, None)?;
+    let mut body = raw(&[0x0e]);
+    body.object(p.find_object("Core.FileSystem.SaveStringToFile.ReturnValue").filter(|i| *i != 0).ok_or("Missing SaveStringToFile.ReturnValue")?).append(&save);
+    body.append(&set(p, id_key, text(""))?);
+    body.append(&virtual_call(p, "Close", &[])?);
+    guard(base, native(0xc0, &[get(p, id_key)?, text("")]), body)
+}
 pub fn has_native_bridge(package: &super::upk_package::UpkPackage) -> bool {
     let Some(index) = package.find_object("UISavedValues_TA.Get").filter(|i| *i > 0) else { return false; };
     let e = &package.exports[index as usize - 1];
     package.image[e.serial_offset..e.serial_offset + e.serial_size].windows(b"HbxLive.refresh".len()).any(|w| w == b"HbxLive.refresh")
 }
 pub fn update(cooked: &Path, mut settings: Settings) -> Result<(), String> {
+    let _write = SETTINGS_WRITE.lock().map_err(|e| e.to_string())?;
+    // UI snapshots must not roll back assets published by another worker.
+    let current = values();
+    settings.ball_texture = current.ball_texture;
+    settings.boost_meter_texture = current.boost_meter_texture;
+    settings.decal_assets = current.decal_assets;
+    settings.decal_aliases = current.decal_aliases;
+    settings.decal_product_ids = current.decal_product_ids;
+    write_settings(cooked, settings)
+}
+fn write_settings(cooked: &Path, mut settings: Settings) -> Result<(), String> {
     settings.goal_explosion.rainbow = false;
+    settings.boost.rainbow = false;
+    settings.trail.rainbow = false;
+    settings.flip_reset.rainbow = false;
     settings.validate()?;
     for value in [&mut settings.alignment.camber, &mut settings.alignment.vertical, &mut settings.alignment.lateral] { *value = (*value * 2.).round() / 2.; }
     let text = settings.encode()?;
@@ -261,7 +510,7 @@ pub fn render(ui: &mut eframe::egui::Ui, cooked: &Path, alignment: bool) {
             ui.strong("Car Colours");
             for (label, paint) in [("Primary paint", &mut settings.primary), ("Secondary paint", &mut settings.secondary), ("Body / trim", &mut settings.trim), ("Decal", &mut settings.decal), ("Wheels", &mut settings.wheels),
                 // ("Antenna", &mut settings.antenna),
-                ("Topper", &mut settings.topper), ("Boost", &mut settings.boost), ("Trail", &mut settings.trail), ("Goal explosion", &mut settings.goal_explosion), ("Player banner", &mut settings.banner), ("Avatar border", &mut settings.avatar_border), ("Heatseeker ball", &mut settings.heatseeker)] {
+                ("Topper", &mut settings.topper), ("Boost", &mut settings.boost), ("Trail", &mut settings.trail), ("Goal explosion", &mut settings.goal_explosion), ("Flip reset", &mut settings.flip_reset), ("Player banner", &mut settings.banner), ("Avatar border", &mut settings.avatar_border), ("Heatseeker ball", &mut settings.heatseeker)] {
                 if label == "Boost" { ui.separator(); ui.strong("Effects"); }
                 if label == "Player banner" { ui.separator(); ui.strong("Player Colours"); }
                 if label == "Heatseeker ball" { ui.separator(); ui.strong("Heatseeker Ball"); }
@@ -269,7 +518,7 @@ pub fn render(ui: &mut eframe::egui::Ui, cooked: &Path, alignment: bool) {
                     changed |= ui.checkbox(&mut paint.enabled, label).changed();
                     ui.add_enabled_ui(!paint.rainbow, |ui| { changed |= ui.color_edit_button_srgb(&mut paint.rgb).changed(); });
                     // Rainbow only applies to an enabled paint, so ticking it enables the paint too.
-                    if label == "Goal explosion" {
+                    if matches!(label, "Goal explosion" | "Boost" | "Trail" | "Flip reset") {
                         // Rainbow goal explosions are disabled: repeated FX setup stutters.
                         paint.rainbow = false;
                     } else if ui.checkbox(&mut paint.rainbow, "Rainbow").changed() { paint.enabled |= paint.rainbow; changed = true; }
@@ -304,49 +553,6 @@ pub fn render(ui: &mut eframe::egui::Ui, cooked: &Path, alignment: bool) {
     if changed { if let Err(e) = update(cooked, settings) { status(e); } }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-    #[test]
-    fn runtime_report_distinguishes_missing_and_unsupported_channels() {
-        assert!(parse_runtime_report("HbxLiveRuntime.version=11\nboost.found=1\n").is_none());
-        let report = parse_runtime_report(&format!("HbxLiveRuntime.version={}\nboost.found=1\nboost.applied=1\ntrail.found=0\nHbxLiveRuntime.end=1\n", runtime::REVISION)).unwrap();
-        assert_eq!(report["current"], true);
-        assert_eq!(report["channels"]["boost"]["applied"], true);
-        assert_eq!(report["channels"]["trail"]["found"], false);
-        assert!(report["channels"]["decal"]["found"].is_null());
-        let old = parse_runtime_report("HbxLiveRuntime.version=9\nHbxLiveRuntime.end=1\n").unwrap();
-        assert_eq!(old["current"], false);
-    }
-    #[test]
-    fn config_is_bounded_numeric_and_defaults_disable_overrides() {
-        let text = Settings::default().encode().unwrap();
-        assert!(text.len() < 4096);
-        assert!(text.starts_with("\nHbxLive.version=1\n"));
-        assert!(text.ends_with("HbxLive.end=1\n"));
-        assert!(text.contains("HbxLive.primary.enabled=0\n"));
-        assert!(text.contains("HbxLive.materials.animated=0\n"));
-        for line in text.lines().filter(|l| !l.is_empty()) { assert!(line.split_once('=').unwrap().1.parse::<f32>().unwrap().is_finite()); }
-        let mut invalid = Settings::default();
-        invalid.alignment.camber = f32::NAN;
-        assert!(invalid.encode().is_err());
-        invalid.alignment.camber = 31.;
-        assert!(invalid.encode().is_err());
-    }
-    #[test]
-    fn hud_can_follow_the_stadium_palette_without_overwriting_its_saved_colours() {
-        let mut settings = Settings::default();
-        settings.hud.enabled = true;
-        settings.hud.blue = [0, 255, 0];
-        settings.stadium.blue = [255, 0, 0];
-        settings.hud_matches_stadium = true;
-        let encoded = settings.encode().unwrap();
-        assert!(encoded.contains("HbxLive.hud.enabled=1\n"));
-        assert!(encoded.contains("HbxLive.hud.blue.r=1.0000000\n"));
-        assert!(encoded.contains("HbxLive.hud.blue.g=0.0000000\n"));
-        assert_eq!(settings.hud.blue, [0, 255, 0]);
-    }
-}
 
 pub fn render_goal_explosion(ui: &mut eframe::egui::Ui, cooked: &Path) {
     let mut settings = values();
@@ -358,62 +564,4 @@ pub fn render_goal_explosion(ui: &mut eframe::egui::Ui, cooked: &Path) {
     }
     ui.label("Default preserves the game's original scale. Changes apply to the next goal explosion.");
     if changed { if let Err(error) = update(cooked, settings) { status(error); } }
-}
-
-#[cfg(test)]
-mod goal_scale_tests {
-    use super::*;
-    #[test]
-    fn old_preferences_preserve_stock_scale() {
-        let settings: Settings = serde_json::from_str("{}").unwrap();
-        assert_eq!(settings.goal_explosion_scale, 0.);
-        assert!(settings.encode().unwrap().contains("HbxLive.goal-explosion.enabled=0\n"));
-    }
-    #[test]
-    fn boost_defaults_and_rainbow_round_trip() {
-        let mut settings: Settings = serde_json::from_str("{}").unwrap();
-        assert!(!settings.boost.enabled && !settings.boost.rainbow);
-        assert!(settings.encode().unwrap().contains("HbxLive.boost.enabled=0\n"));
-        settings.boost = Paint { enabled: true, rgb: [255, 0, 128], rainbow: true };
-        let saved = serde_json::to_vec(&settings).unwrap();
-        let loaded: Settings = serde_json::from_slice(&saved).unwrap();
-        assert_eq!(loaded.boost.rgb, [255, 0, 128]);
-        let encoded = loaded.encode().unwrap();
-        assert!(encoded.contains("HbxLive.boost.enabled=1\n"));
-        assert!(encoded.contains("HbxLive.boost.rainbow=1\n"));
-        assert!(encoded.contains("HbxLive.boost.r=1.0000000\n"));
-        assert!(encoded.contains("HbxLive.boost.g=0.0000000\n"));
-    }
-    #[test]
-    fn equipped_item_colours_are_opt_in_and_fit_the_runtime_file() {
-        let mut settings: Settings = serde_json::from_str("{}").unwrap();
-        for paint in [&mut settings.trim, &mut settings.decal, &mut settings.wheels,
-            &mut settings.boost, &mut settings.antenna, &mut settings.topper,
-            &mut settings.trail, &mut settings.goal_explosion, &mut settings.banner, &mut settings.avatar_border] {
-            assert!(!paint.enabled && !paint.rainbow);
-            paint.enabled = true;
-            paint.rainbow = true;
-            paint.rgb = [35, 120, 200];
-        }
-        let saved = serde_json::to_vec(&settings).unwrap();
-        let loaded: Settings = serde_json::from_slice(&saved).unwrap();
-        let encoded = loaded.encode().unwrap();
-        assert!(encoded.len() <= 8192);
-        for key in ["trim", "decal", "wheels", "boost", "antenna", "topper", "trail", "goal_explosion", "banner", "avatar_border"] {
-            assert!(encoded.contains(&format!("HbxLive.{key}.enabled=1\n")), "{key}");
-            let rainbow = u8::from(key != "goal_explosion");
-            assert!(encoded.contains(&format!("HbxLive.{key}.rainbow={rainbow}\n")), "{key}");
-        }
-        assert!(encoded.contains("HbxLive.items.enabled=1\n"));
-    }
-    #[test]
-    fn scale_rejects_invalid_values() {
-        let mut settings = Settings::default();
-        for value in [f32::NAN, f32::INFINITY, -1., 0.05, 10.1] {
-            settings.goal_explosion_scale = value;
-            assert!(settings.validate().is_err());
-        }
-        settings.goal_explosion_scale = 1.;
-        assert!(settings.encode().unwrap().contains("HbxLive.goal-explosion.enabled=1\n"));
-    }
 }

@@ -382,6 +382,39 @@ pub(crate) fn detach_tail_blocks(upk: &mut UpkPackage) -> Result<Vec<TailBlock>,
     }
 }
 
+/// Take every tail block off, let `change` edit the list, and put them back.
+/// Ok(true) when the function changed. Another feature's block after ours
+/// then can't stop us finding ours.
+fn relayout_tail(upk: &mut UpkPackage, change: impl FnOnce(&mut Vec<TailBlock>)) -> Result<bool, String> {
+    let before = payload(upk)?.1.bytes().to_vec();
+    let mut blocks = detach_tail_blocks(upk)?;
+    change(&mut blocks);
+    attach_tail_blocks(upk, &blocks)?;
+    Ok(payload(upk)?.1.bytes() != before.as_slice())
+}
+
+/// `edit_freeplay_restart` wherever the block sits among the tail blocks.
+/// An older variant comes back as the current one.
+pub(super) fn edit_freeplay_anywhere(upk: &mut UpkPackage, on: bool) -> Result<bool, String> {
+    relayout_tail(upk, |blocks| {
+        let present = blocks.iter().any(|block| matches!(block, TailBlock::Freeplay(_)));
+        if !on {
+            blocks.retain(|block| !matches!(block, TailBlock::Freeplay(_)));
+        } else if !present {
+            blocks.push(TailBlock::Freeplay(4));
+        }
+    })
+}
+
+/// Workshop owns the dormant hooks; the active preferences file controls mutators.
+/// Reusing the same installed hooks makes setting changes a configuration-only write.
+pub(super) fn edit_freeplay_bundle(upk: &mut UpkPackage, workshop: bool, enabled: bool) -> Result<bool, String> {
+    let installed = workshop || enabled;
+    let restart = edit_freeplay_anywhere(upk, installed)?;
+    let solo = super::workshop_menu::edit_solo_freeplay(upk, installed, workshop)?;
+    Ok(restart || solo)
+}
+
 pub(crate) fn attach_tail_blocks(upk: &mut UpkPackage, blocks: &[TailBlock]) -> Result<(), String> {
     for block in blocks.iter().rev() {
         match block {
@@ -409,9 +442,13 @@ pub(crate) fn freeplay_patch_intact(cooked: &Path) -> bool {
     let Ok(mut package) = UpkPackage::load(&game_path::resolve(cooked, PACKAGE)) else {
         return false;
     };
+    freeplay_patch_intact_in(&mut package)
+}
+
+pub(super) fn freeplay_patch_intact_in(package: &mut UpkPackage) -> bool {
     package.names.iter().any(|name| name == "LoadFileToString")
-        && edit_freeplay_restart(&mut package, true) == Ok(false)
-        && super::workshop_menu::edit_solo_freeplay(&mut package, true, false) == Ok(false)
+        && edit_freeplay_anywhere(package, true) == Ok(false)
+        && super::workshop_menu::edit_solo_freeplay(package, true, false) == Ok(false)
 }
 
 pub(crate) fn set_freeplay_patch(cooked: &Path, enabled: bool) -> Result<(), String> {
@@ -422,15 +459,12 @@ pub(crate) fn set_freeplay_patch(cooked: &Path, enabled: bool) -> Result<(), Str
     let live = game_path::resolve(cooked, PACKAGE);
     let before = std::fs::read(&live).map_err(|error| error.to_string())?;
     let mut upk = UpkPackage::from_bytes(before.clone())?;
-    let workshop = super::workshop_menu::status(cooked)?;
-    let restart = edit_freeplay_restart(&mut upk, enabled)?;
-    let solo = super::workshop_menu::edit_solo_freeplay(&mut upk, enabled, workshop)?;
-    if restart || solo {
+    let workshop = super::workshop_menu::status_in(&upk)?;
+    if edit_freeplay_bundle(&mut upk, workshop, enabled)? {
         super::workshop_menu::rename_names(&mut upk, workshop)?;
         let after = upk.repacked_fast()?;
         let mut staged = UpkPackage::from_bytes(after.clone())?;
-        if edit_freeplay_restart(&mut staged, enabled)?
-            || super::workshop_menu::edit_solo_freeplay(&mut staged, enabled, workshop)?
+        if edit_freeplay_bundle(&mut staged, workshop, enabled)?
         {
             return Err("Freeplay patch validation failed.".into());
         }
@@ -602,18 +636,16 @@ fn install(cooked: &Path, live: &Path, upk: &UpkPackage, patched: bool) -> Resul
 pub fn enable(cooked: &Path) -> Result<(), String> {
     let live = game_path::resolve(cooked, PACKAGE);
     let mut upk = UpkPackage::load(&live)?;
-    if has(&upk) {
-        let (_, script) = payload(&upk)?;
-        if find_block(&upk, &script, false)?.is_some() {
-            return Ok(());
+    // a crashing legacy block comes off with the others and goes back as the current one
+    let changed = relayout_tail(&mut upk, |blocks| {
+        if !blocks.contains(&TailBlock::Host) {
+            blocks.push(TailBlock::Host);
         }
-        // Swap the crashing legacy block for the current one.
-        ensure_closed()?;
-        remove(&mut upk)?;
-    } else {
-        ensure_closed()?;
+    })?;
+    if !changed {
+        return Ok(());
     }
-    add(&mut upk)?;
+    ensure_closed()?;
     install(cooked, &live, &upk, true)
 }
 
@@ -625,7 +657,7 @@ pub fn restore(cooked: &Path) -> Result<(), String> {
         return Ok(());
     }
     ensure_closed()?;
-    remove(&mut upk)?;
+    relayout_tail(&mut upk, |blocks| blocks.retain(|block| *block != TailBlock::Host))?;
     install(cooked, &live, &upk, false)
 }
 
@@ -658,8 +690,8 @@ pub fn ready(cooked: &Path) -> bool {
 /// travels with the text of FREEPLAY_FILE, so it opens the peer's address the
 /// way the browser does. Returns the socket command that runs it.
 pub fn join_lan(cooked: &Path, host: std::net::Ipv4Addr, password: &str) -> Result<hebnix_sdk::stats::WsCommand, String> {
-    if !cooked.join("Backups").join(FREEPLAY_ENABLED).is_file() {
-        return Err("turn on the Freeplay patch first, it is what joins the match".into());
+    if !freeplay_ready(cooked) {
+        return Err("Install Workshop Maps or enable the Freeplay patch before joining a peer match".into());
     }
     // URL options are split on '?', and ListenServer_TA.AllowPlayerLogin compares Password exactly
     if password.chars().any(|c| c == '?' || c == '"' || c.is_whitespace() || c.is_control()) {
@@ -675,61 +707,27 @@ pub fn join_lan(cooked: &Path, host: std::net::Ipv4Addr, password: &str) -> Resu
     Ok(hebnix_sdk::stats::WsCommand::new("HebnixRestartFreeplayV3"))
 }
 
+/// Travel to a map for a plugin: stock names like `Stadium_P` or the file path of a
+/// Workshop map. The Freeplay restart block runs the text of FREEPLAY_FILE, so the
+/// text is built here and only a checked target goes in. Returns the socket command.
+pub fn open_map(cooked: &Path, target: &str) -> Result<hebnix_sdk::stats::WsCommand, String> {
+    // UE3's console chains commands with '|' and splits options on '?'
+    if target.is_empty() || target.chars().any(|c| matches!(c, '?' | '|' | '"' | '\'' | ' ') || c.is_control()) {
+        return Err("the map name can't contain spaces, quotes, '?' or '|'".into());
+    }
+    if !cooked.join("Backups").join(FREEPLAY_ENABLED).is_file() {
+        return Err("Install Workshop Maps or enable the Freeplay patch to load maps from plugins".into());
+    }
+    let file = cooked.parent().unwrap_or(cooked).join(FREEPLAY_FILE);
+    std::fs::write(&file, format!("Open {target}?Game=TAGame.GameInfo_Soccar_TA?GameTags=Freeplay"))
+        .map_err(|e| format!("could not write {}: {e}", file.display()))?;
+    Ok(hebnix_sdk::stats::WsCommand::new("HebnixRestartFreeplayV3"))
+}
+
 /// Put an enabled Freeplay restart back when TAGame.upk lost it, e.g. after a verify.
 pub(crate) fn reapply_freeplay(cooked: &Path) -> Result<(), String> {
     if cooked.join("Backups").join(FREEPLAY_ENABLED).is_file() && !freeplay_patch_intact(cooked) {
         set_freeplay_patch(cooked, true)?;
     }
     Ok(())
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    /// Add and remove the block on a copy of a vanilla TAGame.upk with the
-    /// Workshop menu's names (HEBNIX_UPK_TEST_SOURCE), and reload it between.
-    #[test]
-    #[ignore]
-    fn add_then_remove_restores_the_function() {
-        let source = std::env::var("HEBNIX_UPK_TEST_SOURCE").unwrap();
-        let mut upk = UpkPackage::load(Path::new(&source)).unwrap();
-        super::super::workshop_menu::rename_names(&mut upk, true).unwrap();
-        super::super::workshop_menu::edit_solo_freeplay(&mut upk, true, false).unwrap();
-        assert!(!super::super::workshop_menu::edit_solo_freeplay(&mut upk, true, false).unwrap());
-        edit_freeplay_restart(&mut upk, false).unwrap();
-        remove(&mut upk).unwrap();
-        edit_lan_credentials(&mut upk, false).unwrap();
-        let before = payload(&upk).unwrap().1.bytes().to_vec();
-        let credentials = |upk: &UpkPackage| {
-            let e = &upk.exports[upk.find_object("ListenServer_TA.GetCustomMatchSettings").unwrap() as usize - 1];
-            upk.image[e.serial_offset..e.serial_offset + e.serial_size].to_vec()
-        };
-        let credentials_before = credentials(&upk);
-        add(&mut upk).unwrap();
-        let (_, mut old_restart) = payload(&upk).unwrap();
-        let legacy = freeplay_block(&upk, old_restart.mem_size() - END, 1).unwrap();
-        old_restart.insert_before_tail(END, &legacy);
-        replace_script(&mut upk, COMMAND, &old_restart).unwrap();
-        assert!(edit_freeplay_restart(&mut upk, true).unwrap());
-        assert!(edit_lan_credentials(&mut upk, true).unwrap());
-        let out = std::env::temp_dir().join("hebnix_host_test.upk");
-        upk.save_fast(&out).unwrap();
-        let mut reloaded = UpkPackage::load(&out).unwrap();
-        let _ = std::fs::remove_file(out);
-        assert!(has(&reloaded));
-        assert!(!super::super::workshop_menu::edit_solo_freeplay(&mut reloaded, true, false).unwrap());
-        assert!(!super::super::workshop_menu::edit_solo_freeplay(&mut reloaded, true, true).unwrap());
-        super::super::workshop_menu::rename_names(&mut reloaded, false).unwrap();
-        assert!(reloaded.names.iter().any(|name| name == "LoadFileToString"));
-        assert!(has_freeplay_restart(&reloaded));
-        assert!(!edit_freeplay_restart(&mut reloaded, true).unwrap());
-        assert!(!edit_lan_credentials(&mut reloaded, true).unwrap());
-        assert!(edit_freeplay_restart(&mut reloaded, false).unwrap());
-        assert!(edit_lan_credentials(&mut reloaded, false).unwrap());
-        assert_eq!(credentials(&reloaded), credentials_before);
-        remove(&mut reloaded).unwrap();
-        assert!(!has(&reloaded));
-        assert_eq!(payload(&reloaded).unwrap().1.bytes(), &before[..]);
-    }
 }

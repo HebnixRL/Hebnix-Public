@@ -41,6 +41,19 @@ enum Cmd {
     },
     Polygon(Vec<(f32, f32)>, Rgba),
     Image(String, f32, f32, f32, f32, f32, f32),
+    /// A rect the game draws from its own input (K, S or B, see `chat_test::DRAW_RECORD`),
+    /// `arg` its g. `live` is where this window draws it, from the plugin's reading of the pad.
+    Input {
+        kind: char,
+        key: String,
+        arg: f32,
+        x: f32,
+        y: f32,
+        w: f32,
+        h: f32,
+        color: Rgba,
+        live: Option<(f32, f32, f32, f32)>,
+    },
     Capture {
         handle: u64,
         serial: u64,
@@ -172,6 +185,11 @@ impl Cmd {
             (Cmd::Image(path, x, y, w, h, opacity, radius), Canvas::D2d(c)) => {
                 return c.image(path, *x, *y, *w, *h, *opacity, *radius);
             }
+            (Cmd::Input { live: Some((x, y, w, h)), color, .. }, canvas) => {
+                let (x, y, w, h, fill) = (*x, *y, *w, *h, *color);
+                return Cmd::Rect { x, y, w, h, fill, border: fill, width: 0.0, filled: true, radius: 0.0 }.paint(canvas);
+            }
+            (Cmd::Input { live: None, .. }, _) => {}
             (
                 Cmd::Capture {
                     handle,
@@ -197,6 +215,13 @@ impl Cmd {
 
 thread_local! {
     static RECORDING: RefCell<Option<Vec<Cmd>>> = const { RefCell::new(None) };
+    /// set while a frame is recorded for the game to draw (Fullscreen compatibility mode)
+    static GAME_FRAME: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// true while the frame being drawn goes to the game, not the overlay window
+pub fn game_frame() -> bool {
+    GAME_FRAME.with(std::cell::Cell::get)
 }
 
 fn record(cmd: Cmd) {
@@ -283,6 +308,11 @@ pub fn image(path: &str, x: f32, y: f32, w: f32, h: f32, opacity: f32, radius: f
     record(Cmd::Image(path.to_owned(), x, y, w, h, opacity, radius));
 }
 
+#[allow(clippy::too_many_arguments)]
+pub fn input_rect(kind: char, key: &str, arg: f32, (x, y, w, h): (f32, f32, f32, f32), color: Rgba, live: Option<(f32, f32, f32, f32)>) {
+    record(Cmd::Input { kind, key: key.to_owned(), arg, x, y, w, h, color, live });
+}
+
 pub fn capture_image(
     handle: u64,
     frame: Arc<CapturedFrame>,
@@ -302,6 +332,167 @@ pub fn capture_image(
         h,
         opacity,
     });
+}
+
+/// The overlay as the game draws it itself, for exclusive fullscreen where this window
+/// can't show: the list `patcher::chat_test`'s `HebnixDraw` takes. Rects (gradients as
+/// their first colour), text, lines, images and input rects; the rest has no game equivalent yet.
+#[derive(Default)]
+struct GameList {
+    latest: String,
+    sent: Option<String>,
+    at: Option<std::time::Instant>,
+}
+
+thread_local! {
+    static GAME: RefCell<GameList> = RefCell::new(GameList::default());
+}
+
+/// Shared by every plugin's overlay. Each record re-reads the whole list in script, so
+/// more costs the game frame time.
+const GAME_RECORDS: usize = 128;
+/// UTF-16 units of text, as the game's Mid counts them.
+const GAME_TEXT: usize = 1500;
+/// The game's Canvas font is about this tall at scale 1.
+const GAME_FONT: f32 = 12.0;
+/// At most one list every this long: each one goes through the Stats API socket.
+const GAME_INTERVAL: std::time::Duration = std::time::Duration::from_millis(66);
+
+// Lite has no Chat functions patch to draw through.
+#[cfg(feature = "lite")]
+fn game_list(_: &[Cmd]) -> String { String::new() }
+
+#[cfg(not(feature = "lite"))]
+fn game_list(cmds: &[Cmd]) -> String {
+    use crate::patcher::chat_test::{DRAW_RECORD, IMAGE_KEY};
+    let number = |v: f32| format!("{:06}", (v.round() as i64).clamp(-99_999, 999_999));
+    // kind, a to d, colour, e, g, and where in the text its words (c) or its key (f) start
+    let mut records: Vec<(char, [f32; 4], Rgba, f32, f32, Option<usize>)> = Vec::new();
+    let mut text: Vec<u16> = Vec::new();
+    let rect = |records: &mut Vec<_>, x: f32, y: f32, w: f32, h: f32, color: Rgba| records.push(('R', [x, y, w, h], color, 0.0, 0.0, None));
+    for cmd in cmds {
+        match cmd {
+            Cmd::Rect { x, y, w, h, fill, border, width, filled, .. } => {
+                if *filled {
+                    rect(&mut records, *x, *y, *w, *h, *fill);
+                }
+                if *width > 0.0 && (!*filled || border != fill) {
+                    let b = width.min(*w / 2.0).min(*h / 2.0);
+                    rect(&mut records, *x, *y, *w, b, *border);
+                    rect(&mut records, *x, *y + *h - b, *w, b, *border);
+                    rect(&mut records, *x, *y, b, *h, *border);
+                    rect(&mut records, *x + *w - b, *y, b, *h, *border);
+                }
+            }
+            Cmd::Gradient(x, y, w, h, c1, ..) => rect(&mut records, *x, *y, *w, *h, *c1),
+            // straight ones are exact as a rect, the game draws the rest as dots
+            Cmd::Line(x1, y1, x2, y2, color, width) if x1 == x2 || y1 == y2 => {
+                let half = width.max(1.0) / 2.0;
+                let (x, y) = (x1.min(*x2) - half, y1.min(*y2) - half);
+                rect(&mut records, x, y, (x1 - x2).abs() + 2.0 * half, (y1 - y2).abs() + 2.0 * half, *color);
+            }
+            Cmd::Line(x1, y1, x2, y2, color, width) => records.push(('L', [*x1, *y1, *x2, *y2], *color, width.max(1.0), 0.0, None)),
+            Cmd::Text { x, y, s, color, size, halign, clip, .. } => {
+                let mut units: Vec<u16> = s.encode_utf16().collect();
+                // shortcut: the width is a guess from the size, the game's font isn't measured
+                let char_width = size * 0.55;
+                let width = units.len() as f32 * char_width;
+                let mut x = match halign.as_str() {
+                    "center" => x - width / 2.0,
+                    "right" => x - width,
+                    _ => *x,
+                };
+                // the game's Canvas can't clip, so a clip window (a marquee, a karaoke fill)
+                // keeps only the characters wholly inside it
+                if let Some((clip_x, clip_w)) = clip {
+                    let first = ((clip_x - x) / char_width).ceil().max(0.0) as usize;
+                    let last = (((clip_x + clip_w - x) / char_width).floor().max(0.0) as usize).min(units.len());
+                    if first >= last {
+                        continue;
+                    }
+                    units = units[first..last].to_vec();
+                    x += first as f32 * char_width;
+                }
+                if text.len() + units.len() > GAME_TEXT {
+                    continue;
+                }
+                records.push(('T', [x, *y, 0.0, units.len() as f32], *color, size / GAME_FONT, 0.0, Some(text.len())));
+                text.extend(units);
+            }
+            // the key changes with the file, so the game downloads an edited image again
+            Cmd::Image(path, x, y, w, h, opacity, _) => {
+                let Ok(meta) = std::fs::metadata(path) else { continue };
+                let modified = meta.modified().ok().and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map_or(0, |d| d.as_nanos());
+                let key = format!("HbxImg{:08x}", crc32fast::hash(format!("{path}|{}|{modified}", meta.len()).as_bytes()));
+                let url = crate::preview_server::overlay_url(&key, std::path::Path::new(path));
+                if key.len() != IMAGE_KEY || text.len() + key.len() + url.len() > GAME_TEXT {
+                    continue;
+                }
+                let alpha = (opacity.clamp(0.0, 1.0) * 255.0).round() as u8;
+                records.push(('I', [*x, *y, *w, *h], Rgba(255, 255, 255, alpha), 0.0, url.len() as f32, Some(text.len())));
+                text.extend(key.encode_utf16().chain(url.encode_utf16()));
+            }
+            // a K record's key name goes in the text, f where it starts and g its length
+            Cmd::Input { kind, key, arg, x, y, w, h, color, .. } => {
+                let units: Vec<u16> = key.encode_utf16().collect();
+                if text.len() + units.len() > GAME_TEXT {
+                    continue;
+                }
+                let (g, at) = if *kind == 'K' { (units.len() as f32, Some(text.len())) } else { (*arg, None) };
+                records.push((*kind, [*x, *y, *w, *h], *color, 0.0, g, at));
+                text.extend(units);
+            }
+            _ => {}
+        }
+    }
+    records.truncate(GAME_RECORDS);
+    let start = 4 + records.len() * DRAW_RECORD;
+    let mut list = format!("{:04}", records.len());
+    for (kind, [a, b, mut c, d], Rgba(red, green, blue, alpha), e, g, at) in records {
+        let mut f = 0.0;
+        match (kind, at) {
+            ('I' | 'K', Some(at)) => f = (start + at) as f32,
+            (_, Some(at)) => c = (start + at) as f32,
+            _ => {}
+        }
+        let e = (e * 10.0).round().clamp(0.0, 999.0) as u16;
+        list.push_str(&format!("{kind}{}{}{}{}{red:03}{green:03}{blue:03}{alpha:03}{e:03}{}{}", number(a), number(b), number(c), number(d), number(f), number(g)));
+    }
+    list.push_str(&String::from_utf16_lossy(&text));
+    if list == "0000" { String::new() } else { list }
+}
+
+/// The game drawn list to send now: the latest frame's, or none when `fullscreen` is off.
+/// None when the game already has it or one went too recently. Call `game_list_sent` once
+/// it went, and `game_list_forget` when the game restarts with nothing.
+pub fn game_list_due(fullscreen: bool) -> Option<String> {
+    GAME.with(|g| {
+        let g = g.borrow();
+        let wanted = if fullscreen { g.latest.clone() } else { String::new() };
+        let recent = g.at.is_some_and(|at| at.elapsed() < GAME_INTERVAL);
+        // never sent counts as unknown: the game can still hold an old Hebnix's list
+        (g.sent.as_deref() != Some(wanted.as_str()) && !recent).then_some(wanted)
+    })
+}
+
+pub fn game_list_sent(list: String) {
+    GAME.with(|g| {
+        let mut g = g.borrow_mut();
+        g.sent = Some(list);
+        g.at = Some(std::time::Instant::now());
+    });
+}
+
+pub fn game_list_forget() {
+    GAME.with(|g| g.borrow_mut().sent = None);
+}
+
+/// what `draw_fn` draws over `rect`, given the overlay size in pixels
+fn recorded(rect: (i32, i32, i32, i32), draw_fn: impl FnOnce(f32, f32)) -> Vec<Cmd> {
+    let (left, top, right, bottom) = rect;
+    RECORDING.with(|r| *r.borrow_mut() = Some(Vec::new()));
+    draw_fn((right - left).max(1) as f32, (bottom - top).max(1) as f32);
+    RECORDING.with(|r| r.borrow_mut().take()).unwrap_or_default()
 }
 
 /// the overlay window, whichever backend the machine supports
@@ -339,15 +530,7 @@ impl NativeOverlay {
     /// the frame changed. nothing drawn hides the window. draw_fn gets the
     /// overlay size in pixels.
     pub fn frame(&mut self, rect: (i32, i32, i32, i32), draw_fn: impl FnOnce(f32, f32)) {
-        let (left, top, right, bottom) = rect;
-        let (w, h) = ((right - left).max(1) as f32, (bottom - top).max(1) as f32);
-
-        RECORDING.with(|r| *r.borrow_mut() = Some(Vec::new()));
-        draw_fn(w, h);
-        let cmds = RECORDING
-            .with(|r| r.borrow_mut().take())
-            .unwrap_or_default();
-
+        let cmds = recorded(rect, draw_fn);
         if cmds.is_empty() {
             self.hide();
             return;
@@ -385,6 +568,18 @@ impl NativeOverlay {
         SHOWN.with(|s| *s.borrow_mut() = shown);
     }
 
+    /// Exclusive fullscreen with Fullscreen compatibility mode: the window can't show over
+    /// the game, so the frame is only recorded for the game to draw, never painted.
+    pub fn frame_for_game(&mut self, rect: (i32, i32, i32, i32), draw_fn: impl FnOnce(f32, f32)) {
+        GAME_FRAME.with(|g| g.set(true));
+        let cmds = recorded(rect, draw_fn);
+        GAME_FRAME.with(|g| g.set(false));
+        if self.is_visible() {
+            self.hide();
+        }
+        GAME.with(|g| g.borrow_mut().latest = game_list(&cmds));
+    }
+
     fn is_visible(&self) -> bool {
         match self {
             NativeOverlay::Dcomp(o) => o.is_visible(),
@@ -399,5 +594,6 @@ impl NativeOverlay {
         }
         // force a repaint next time it shows
         SHOWN.with(|s| *s.borrow_mut() = Shown::default());
+        GAME.with(|g| g.borrow_mut().latest.clear());
     }
 }

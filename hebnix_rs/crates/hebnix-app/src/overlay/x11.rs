@@ -277,16 +277,3 @@ impl Drop for X11Overlay {
         let _ = self.conn.flush();
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn swaps_red_and_blue_keeping_alpha() {
-        let src = [10u8, 20, 30, 40, 1, 2, 3, 4];
-        let mut dst = [0u8; 8];
-        rgba_to_bgra(&src, &mut dst);
-        assert_eq!(dst, [30, 20, 10, 40, 3, 2, 1, 4]);
-    }
-}

@@ -1,0 +1,86 @@
+//! Preserve registered owning-client objects across native inventory refreshes.
+use super::*;
+
+fn count(array: Script) -> Script { let mut s = raw(&[0x57, 1]); s.append(&array); s }
+fn at(index: Script, array: Script) -> Script { let mut s = raw(&[0x57, 0, 0]); s.append(&index).append(&array); s }
+fn cache(p: &UpkPackage) -> R<Script> { field(p, dynamic(p, "Engine.ObjectReferencer", slot(p, 5)?)?, "Engine.ObjectReferencer.ReferencedObjects") }
+fn frame(p: &UpkPackage) -> R<Script> { field(p, dynamic(p, "ProductPaint_TA", slot(p, 6)?)?, "ProductPaint_TA.Label") }
+fn products(p: &UpkPackage) -> R<Script> { field(p, save_data(p)?, "SaveData_TA.OnlineProducts") }
+fn instance(p: &UpkPackage, product: Script) -> R<Script> { field(p, product, "OnlineProduct_TA.InstanceID") }
+fn listed(p: &UpkPackage, product: Script) -> R<Script> {
+    let id = static_call(p, "InstanceIDUtils_TA", call(p, "InstanceIDUtils_TA.ToHexString", &[instance(p, product)?])?, Some("InstanceIDUtils_TA.ToHexString.ReturnValue"))?;
+    let id = virtual_call(p, "Caps", &[id])?;
+    let line = native(0xf8, &[native(0xf8, &[text("\n"), id]), text("\n")]);
+    Ok(native(0x97, &[virtual_call(p, "InStr", &[frame(p)?, line])?, int(-1)]))
+}
+fn push(array: Script, value: Script) -> Script {
+    let size = count(array.clone());
+    let mut s = assign(size.clone(), native(0x92, &[size.clone(), int(1)]));
+    s.append(&assign(at(native(0x93, &[size, int(1)]), array), value)); s
+}
+fn read(p: &UpkPackage, path: &std::path::Path) -> R<Script> {
+    let mut s = assign(frame(p)?, text(""));
+    s.append(&static_call(p, "Core.FileSystem", virtual_call(p, "LoadFileToString", &[path_text(path), frame(p)?])?, None)?);
+    Ok(s)
+}
+fn valid(p: &UpkPackage, prefix: Script) -> R<Script> {
+    let matches = native(0xcc, &[virtual_call(p, "Left", &[frame(p)?, native(0xef, &[prefix.clone()])])?, prefix]);
+    items::choose(native(0x96, &[native(0xef, &[frame(p)?]), int(1_048_576)]), matches, raw(&[0x28]))
+}
+
+fn header(p: &UpkPackage) -> R<Script> {
+    let online = field(p, primary(p)?, "ProjectX.LocalPlayer_X.OnlinePlayer")?;
+    let scope = static_call(p, "ProjectX.Online_X", virtual_call(p, "UniqueNetIdToString", &[field(p, online, "ProjectX.OnlinePlayer_X.PlayerID")?])?, Some("PlayerVanity_TA.PlayerName"))?;
+    Ok(native(0xf8, &[native(0xf8, &[native(0xf8, &[text("HBXR1\n"), items::control_session(p)?]), text("\n")]), native(0xf8, &[scope, text("\n")])]))
+}
+
+pub(super) fn capture(p: &UpkPackage, base: usize, directory: &std::path::Path) -> R<Script> {
+    let prefix = header(p)?;
+    let mut s = read(p, &directory.join("retained.ini"))?;
+    // A replay may deliver an already-acknowledged registry entry, leaving the
+    // registry file unchanged. Refresh the object cache after that task too.
+    let signature = native(0xf8, &[frame(p)?, get(p, "HbxInventorySaving")?]);
+    let at_base = base + s.mem_size();
+    let conditions = vec![valid(p, prefix)?, native(0xc0, &[get(p, "HbxRetainedCapture")?, signature.clone()])];
+    s.append(&guarded(at_base, conditions, |base| {
+        let mut body = assign(count(cache(p)?), int(0));
+        body.append(&boost::repeat(p, base + body.mem_size(), "inventory.capture", count(products(p)?), |base, index| {
+            let product = at(index, products(p)?);
+            guarded(base, vec![nonnull(product.clone()), listed(p, product.clone())?], |_| Ok(push(cache(p)?, product)))
+        })?);
+        body.append(&set(p, "HbxRetainedCapture", signature)?);
+        Ok(body)
+    })?);
+    Ok(s)
+}
+
+pub(in super::super) fn loadout_prefix(p: &UpkPackage, directory: &std::path::Path) -> R<Script> {
+    guarded(0, vec![settings_ready(p)?, nonnull(root(p)?), native(0x97, &[count(references(p)?), int(6)]), nonnull(save_data(p)?),
+        native(0xcf, &[raw(&[0x17]), save_data(p)?]), nonnull(slot(p, 5)?), nonnull(slot(p, 6)?)], |base| {
+        let online = field(p, primary(p)?, "ProjectX.LocalPlayer_X.OnlinePlayer")?;
+        guarded(base, vec![nonnull(online.clone())], |base| {
+            let prefix = header(p)?;
+            let mut s = read(p, &directory.join("retained.ini"))?;
+            s.append(&guarded(base + s.mem_size(), vec![valid(p, prefix)?], |base| {
+                let mut body = boost::repeat(p, base, "inventory.restore", count(cache(p)?), |base, index| {
+                    let product = dynamic(p, "OnlineProduct_TA", at(index, cache(p)?))?;
+                    guarded(base, vec![nonnull(product.clone()), listed(p, product.clone())?], |base| {
+                        let set = field(p, save_data(p)?, "SaveData_TA.OnlineProductSet")?;
+                        let found = context(p, set.clone(), call(p, "IdenticalProductCache_TA.FindProduct", &[instance(p, product.clone())?])?, Some("IdenticalProductCache_TA.FindProduct.ReturnValue"))?;
+                        let mut restore = push(products(p)?, product.clone());
+                        // Publish each restored instance immediately so even a
+                        // duplicate cached reference cannot append it twice.
+                        restore.append(&context(p, set, call(p, "IdenticalProductCache_TA.Add", &[product])?, None)?);
+                        guard(base, native(0xcf, &[found, raw(&[0x2a])]), restore)
+                    })
+                })?;
+                let set = field(p, save_data(p)?, "SaveData_TA.OnlineProductSet")?;
+                body.append(&context(p, set, call(p, "IdenticalProductCache_TA.Set", &[products(p)?])?, None)?);
+                let transactions = field(p, save_data(p)?, "SaveData_TA.ProductTransactions")?;
+                body.append(&context(p, transactions, call(p, "ProductTransactions_TA.SetOnlineProducts", &[products(p)?])?, None)?);
+                Ok(body)
+            })?);
+            Ok(s)
+        })
+    })
+}

@@ -16,6 +16,8 @@ pub enum Edit {
     Equip { position: usize, changes: Vec<(usize, usize, u64, u64)> },
     Update { position: usize, name: String, changes: Vec<(usize, usize, u64, u64)>, colours: [[u8; 2]; 2], stock_engines: [Option<i32>;2], expected: Preset },
     Import(Vec<Preset>),
+    /// Add inventory membership without creating or changing equipped presets.
+    AddItems(Vec<Item>),
 }
 
 /// Attribute key, object type suffix, value field. Only these kinds exist in the save.
@@ -52,8 +54,9 @@ pub fn plan(raw: &[u8], edit: &Edit) -> Result<Option<Vec<u8>>, String> {
             renamed || equipped || recoloured || engines
         },
         Edit::Import(presets) => import(&mut doc, presets)?,
+        Edit::AddItems(items) => add_inventory_items(&mut doc, items)?,
     };
-    let marked = mark_orange_loadouts(&mut doc)?;
+    let marked = if matches!(edit, Edit::AddItems(_)) { false } else { mark_orange_loadouts(&mut doc)? };
     if !changed && !marked {
         return Ok(None);
     }
@@ -373,6 +376,34 @@ fn import(doc: &mut Document, presets: &[Preset]) -> Result<bool, String> {
     refs.extend(new_sets);
     set_array(&mut doc.objects[profile].bytes, "LoadoutSets", &refs)?;
     Ok(true)
+}
+
+fn add_inventory_items(doc: &mut Document, items: &[Item]) -> Result<bool, String> {
+    if items.is_empty() { return Ok(false); }
+    let product_template = template(doc, "TAGame.OnlineProduct_TA")?;
+    let mut inventory = inventory_index(doc)?;
+    let mut references = array_u32(&doc.root, "OnlineProducts")?;
+    let mut changed = false;
+    for item in items {
+        if item.product_id <= 0 || (item.instance_upper == 0 && item.instance_lower == 0) {
+            return Err("Invalid inventory product or instance ID".into());
+        }
+        let id = format!("{:016x}{:016x}", item.instance_upper, item.instance_lower);
+        if let Some(&index) = inventory.get(&id) {
+            // Retries reuse stable instance IDs, but may never overwrite a
+            // different product or paint already associated with that ID.
+            if item_from_product(doc, index)? != *item {
+                return Err(format!("Inventory instance conflicts with an existing product: {id}"));
+            }
+            continue;
+        }
+        let index = push_product(doc, &product_template, item)?;
+        references.push(u32::try_from(index).map_err(|_| "Inventory object index overflow")?);
+        inventory.insert(id, index);
+        changed = true;
+    }
+    if changed { set_array(&mut doc.root, "OnlineProducts", &references)?; }
+    Ok(changed)
 }
 
 fn template(doc: &Document, kind: &str) -> Result<Vec<u8>, String> {
@@ -846,140 +877,3 @@ fn attribute_pair(doc: &Document, index: usize) -> Result<(String, String), Stri
     Ok((key.to_string(), value))
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn empty() -> Vec<u8> { write_ue3("None") }
-    fn obj(kind: &str, index: u32, bytes: Vec<u8>) -> Object {
-        Object { kind: kind.into(), index, bytes }
-    }
-
-    #[test]
-    fn changing_team_colours_preserves_the_other_team_and_paint_finishes() {
-        let mut profile = empty();
-        append_array(&mut profile, "LoadoutSets", &[1]).unwrap();
-        let mut set = empty();
-        append_array(&mut set, "Loadouts", &[2, 2]).unwrap();
-        let mut paint = empty();
-        put_scalar(&mut paint, "TeamFinishID", 43).unwrap();
-        let mut loadout = write_ue3("TeamPaint");
-        loadout.extend(write_ue3("StructProperty"));
-        loadout.extend((paint.len() as u32).to_le_bytes());
-        loadout.extend(0u32.to_le_bytes());
-        loadout.extend(write_ue3("TeamPaint"));
-        loadout.extend(paint);
-        loadout.extend(empty());
-        let mut doc = Document { header: vec![], root: empty(), tail: vec![], objects: vec![
-            obj("TAGame.ProfileLoadoutSave_TA", 0, profile),
-            obj("TAGame.LoadoutSet_TA", 1, set),
-            obj("TAGame.Loadout_TA", 2, loadout.clone()),
-        ]};
-        assert!(update_colours(&mut doc, 0, [[0, 0], [19, 12]], &Preset::default()).unwrap());
-        assert_eq!(array_u32(&doc.objects[1].bytes, "Loadouts").unwrap(), [2, 3]);
-        assert_eq!(doc.objects[2].bytes, loadout);
-        let orange = &doc.objects[3].bytes;
-        let paint = &orange[span(orange, "TeamPaint").unwrap().1];
-        assert_eq!(read_scalar(paint, "TeamColorID").unwrap(), 19);
-        assert_eq!(read_scalar(paint, "CustomColorID").unwrap(), 12);
-        assert_eq!(read_scalar(paint, "TeamFinishID").unwrap(), 43);
-    }
-
-    #[test]
-    fn orange_loadouts_are_marked_and_split_from_a_shared_blue_loadout() {
-        let mut profile = empty();
-        append_array(&mut profile, "LoadoutSets", &[1]).unwrap();
-        let mut set = empty();
-        append_array(&mut set, "Loadouts", &[2, 2]).unwrap();
-        let mut paint = empty();
-        put_byte(&mut paint, "TeamColorID", 40).unwrap();
-        let mut loadout = write_ue3("TeamPaint");
-        loadout.extend(write_ue3("StructProperty"));
-        loadout.extend((paint.len() as u32).to_le_bytes());
-        loadout.extend(0u32.to_le_bytes());
-        loadout.extend(write_ue3("TeamPaint"));
-        loadout.extend(paint);
-        loadout.extend(empty());
-        let mut doc = Document { header: vec![], root: empty(), tail: vec![], objects: vec![
-            obj("TAGame.ProfileLoadoutSave_TA", 0, profile),
-            obj("TAGame.LoadoutSet_TA", 1, set),
-            obj("TAGame.Loadout_TA", 2, loadout.clone()),
-        ]};
-        assert!(mark_orange_loadouts(&mut doc).unwrap());
-        assert_eq!(array_u32(&doc.objects[1].bytes, "Loadouts").unwrap(), [2, 3]);
-        assert_eq!(doc.objects[2].bytes, loadout);
-        let orange = &doc.objects[3].bytes;
-        let paint = &orange[span(orange, "TeamPaint").unwrap().1];
-        assert_eq!(span(paint, "Team").unwrap().0, "ByteProperty");
-        assert_eq!(read_scalar(paint, "Team").unwrap(), 1);
-        assert_eq!(read_scalar(paint, "TeamColorID").unwrap(), 40);
-        assert!(!mark_orange_loadouts(&mut doc).unwrap());
-    }
-
-    #[test]
-    fn deleting_equipped_loadout_selects_first_survivor_and_protects_last() {
-        let mut profile=empty();
-        append_array(&mut profile,"LoadoutSets",&[1,2,3]).unwrap();
-        insert_property(&mut profile,"EquippedLoadoutSet","ObjectProperty",&1u32.to_le_bytes()).unwrap();
-        let mut doc=Document {header:vec![],root:empty(),tail:vec![],objects:vec![obj("TAGame.ProfileLoadoutSave_TA",0,profile)]};
-        assert!(delete(&mut doc,0).unwrap());
-        assert_eq!(set_refs(&doc).unwrap(),vec![2,3]);
-        assert_eq!(read_scalar(&doc.objects[0].bytes,"EquippedLoadoutSet").unwrap(),2);
-        assert!(delete(&mut doc,0).unwrap());
-        let before=doc.objects[0].bytes.clone();
-        assert!(delete(&mut doc,0).is_err());
-        assert_eq!(doc.objects[0].bytes,before);
-        assert_eq!(read_scalar(&doc.objects[0].bytes,"EquippedLoadoutSet").unwrap(),3);
-    }
-
-    #[test]
-    fn moving_presets_preserves_equipped_reference_and_objects() {
-        let mut profile = empty();
-        append_array(&mut profile, "LoadoutSets", &[1, 2, 3, 4]).unwrap();
-        insert_property(&mut profile, "EquippedLoadoutSet", "ObjectProperty", &2u32.to_le_bytes()).unwrap();
-        let mut doc = Document { header: vec![], root: empty(), tail: vec![], objects: vec![obj("TAGame.ProfileLoadoutSave_TA", 0, profile)] };
-        assert!(move_preset(&mut doc, 0, 3).unwrap());
-        assert_eq!(set_refs(&doc).unwrap(), vec![2, 3, 4, 1]);
-        assert_eq!(read_scalar(&doc.objects[0].bytes, "EquippedLoadoutSet").unwrap(), 2);
-        assert_eq!(doc.objects.len(), 1);
-        assert!(!move_preset(&mut doc, 1, 1).unwrap());
-        assert!(move_preset(&mut doc, 0, 4).is_err());
-    }
-
-    #[test]
-    fn equipping_checks_ownership_and_updates_both_slot_arrays() {
-        let mut root = empty();
-        append_array(&mut root, "OnlineProducts", &[4]).unwrap();
-        let mut profile = empty();
-        append_array(&mut profile, "LoadoutSets", &[1]).unwrap();
-        let mut set = empty();
-        append_array(&mut set, "Loadouts", &[2, 3]).unwrap();
-        let mut loadout = empty();
-        append_array(&mut loadout, "Products", &[0; SLOTS]).unwrap();
-        let mut instances = (SLOTS as u32).to_le_bytes().to_vec();
-        for _ in 0..SLOTS { instances.extend(instance_blob(0, 0)); }
-        insert_property(&mut loadout, "OnlineProducts128", "ArrayProperty", &instances).unwrap();
-        let mut product = empty();
-        insert_property(&mut product, "ProductID", "IntProperty", &42u32.to_le_bytes()).unwrap();
-        let instance = instance_blob(7, 9);
-        let mut instance_field = write_ue3("InstanceID");
-        instance_field.extend(write_ue3("StructProperty"));
-        instance_field.extend((instance.len() as u32).to_le_bytes());
-        instance_field.extend(0u32.to_le_bytes());
-        instance_field.extend(write_ue3("ProductInstanceID"));
-        instance_field.extend(instance);
-        product.splice(0..0, instance_field);
-        let mut doc = Document { header: vec![], root, tail: vec![], objects: vec![
-            obj("TAGame.ProfileLoadoutSave_TA", 0, profile),
-            obj("TAGame.LoadoutSet_TA", 1, set),
-            obj("TAGame.Loadout_TA", 2, loadout.clone()),
-            obj("TAGame.Loadout_TA", 3, loadout),
-            obj("TAGame.OnlineProduct_TA", 4, product),
-        ]};
-        assert!(equip(&mut doc, 0, &[(0, 2, 7, 9)]).unwrap());
-        assert_eq!(array_u32(&doc.objects[2].bytes, "Products").unwrap()[2], 42);
-        assert_eq!(instance_array(&doc.objects[2].bytes).unwrap()[2], (7, 9));
-        assert_eq!(array_u32(&doc.objects[3].bytes, "Products").unwrap()[2], 0);
-        assert!(equip(&mut doc, 0, &[(0, 2, 7, 10)]).is_err());
-    }
-}

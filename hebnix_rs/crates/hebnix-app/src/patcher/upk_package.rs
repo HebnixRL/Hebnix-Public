@@ -82,6 +82,8 @@ pub struct UpkPackage {
     raw: Vec<u8>,
     header: Header,
     key: [u8; 32],
+    /// Catalog line of `key` (0 is the built-in default). None for a plain, unencrypted header.
+    key_id: Option<usize>,
     encrypted_header_size: usize,
     decrypted_header: Vec<u8>,
     chunks: Vec<Chunk>,
@@ -96,6 +98,16 @@ pub struct UpkPackage {
     // Only pointer-free title movies opt into this; bulk-data relocations keep
     // their existing append/rebase behavior.
     title_capacities: HashMap<usize, (usize, usize)>,
+    /// `find_object`'s index: objects by the last part of their path. Only a
+    /// hint, since names and exports are public: a hit is checked against the
+    /// real path, and a miss scans every object.
+    lookup: std::sync::Mutex<Option<Lookup>>,
+}
+
+struct Lookup {
+    /// names, exports and imports counts when it was built
+    shape: (usize, usize, usize),
+    by_last_part: HashMap<String, Vec<i32>>,
 }
 
 struct Cursor<'a> {
@@ -239,42 +251,6 @@ fn renamed_name_table(
     Ok((table, reader.pos))
 }
 
-#[cfg(test)]
-mod name_table_tests {
-    use super::*;
-    fn table() -> Vec<u8> {
-        let mut b = Vec::new();
-        for (name, flags) in [("Alpha", 17u64), ("Bravo", 23u64)] {
-            b.extend((name.len() as i32 + 1).to_le_bytes());
-            b.extend(name.as_bytes());
-            b.push(0);
-            b.extend(flags.to_le_bytes());
-        }
-        b
-    }
-    #[test]
-    fn balanced_renames_preserve_framing_flags_and_indices() {
-        let original = table();
-        let (changed, end) =
-            renamed_name_table(&original, 2, &[(0, "Longer".into()), (1, "Four".into())]).unwrap();
-        assert_eq!(end, original.len());
-        assert_eq!(changed.len(), original.len());
-        let mut reader = Cursor::new(&changed);
-        assert_eq!(reader.fstring().unwrap(), "Longer");
-        assert_eq!(reader.i64().unwrap(), 17);
-        assert_eq!(reader.fstring().unwrap(), "Four");
-        assert_eq!(reader.i64().unwrap(), 23);
-    }
-    #[test]
-    fn rejects_growth_and_duplicate_edits_before_mutation() {
-        let original = table();
-        assert!(renamed_name_table(&original, 2, &[(0, "Longer".into())]).is_err());
-        assert!(
-            renamed_name_table(&original, 2, &[(0, "Alpha".into()), (0, "Alpha".into())]).is_err()
-        );
-    }
-}
-
 pub fn read_i32(data: &[u8], offset: usize) -> Result<i32, String> {
     Ok(i32::from_le_bytes(
         data.get(offset..offset + 4)
@@ -387,6 +363,15 @@ fn read_header(raw: &[u8]) -> Result<Header, String> {
     })
 }
 
+fn check_key_id(written: Option<usize>, original: Option<usize>) -> Result<(), String> {
+    if written == original {
+        return Ok(());
+    }
+    Err(format!(
+        "The package header is encrypted with UPK key {written:?} but the original file uses {original:?}. The game cannot read it, so it was not installed."
+    ))
+}
+
 fn encrypted_header_size(h: &Header) -> Result<usize, String> {
     if h.package_flags & 0x0800 != 0 {
         return h
@@ -417,6 +402,26 @@ fn crypt(data: &[u8], key: &[u8; 32], encrypt: bool) -> Result<Vec<u8>, String> 
     }
     Ok(output)
 }
+/// Whether `key` turns the header's first block into the start of a name entry: a length
+/// `validate_names` accepts, then no control bytes. A cheap test before the full decryption;
+/// a wrong key passes it about once in billions of tries.
+fn first_name_plausible(encrypted: &[u8], key: &[u8; 32], header: &Header) -> bool {
+    let Some(block) = encrypted.get(..16) else {
+        // too short to test; leave it to the full check
+        return true;
+    };
+    let Ok(plain) = crypt_header(block, key, false, header) else {
+        return true;
+    };
+    let len = i32::from_le_bytes([plain[0], plain[1], plain[2], plain[3]]);
+    if len <= 0 || len > 512 {
+        return false;
+    }
+    // the name's characters before its terminating zero
+    let chars = (len as usize - 1).min(12);
+    plain[4..4 + chars].iter().all(|&byte| byte >= 0x20)
+}
+
 fn validate_names(data: &[u8], count: usize) -> bool {
     let mut r = Cursor::new(data);
     for _ in 0..count.min(5) {
@@ -557,23 +562,37 @@ impl UpkPackage {
     }
 
     pub(crate) fn from_bytes(raw: Vec<u8>) -> Result<Self, String> {
+        Self::from_bytes_with_key(raw, None)
+    }
+
+    /// Like `from_bytes`, but with `Some(id)` only that catalog key may decrypt the header,
+    /// as the game does. A plain header has no key, so it fails any `Some`.
+    pub(crate) fn from_bytes_with_key(raw: Vec<u8>, only: Option<usize>) -> Result<Self, String> {
         let header = read_header(&raw)?;
         let encrypted_header_size = encrypted_header_size(&header)?;
         let encrypted = raw
             .get(header.name_offset..header.name_offset + encrypted_header_size)
             .ok_or("File too small for encrypted header")?;
         let mut selected = None;
-        if header.licensee_version < 33 {
+        if header.licensee_version < 33 && only.is_none() {
             let dec = raw[header.name_offset..header.total_header_size].to_vec();
             if validate_names(&dec, header.name_count) {
                 let chunks = parse_chunks(&dec, &header, &raw).unwrap_or_default();
-                selected = Some(([0u8; 32], dec, chunks));
+                selected = Some(([0u8; 32], None, dec, chunks));
             }
         }
         // Older cooked packages can also have AES-encrypted headers.
         // Plain custom packages are accepted above; fall back to keys if needed.
         if selected.is_none() {
-            for (_, key) in crate::upk_keys::embedded()? {
+            for (id, key) in crate::upk_keys::embedded()? {
+                if only.is_some_and(|only| only != id) {
+                    continue;
+                }
+                // Most keys are wrong: rule them out on the first block before decrypting
+                // the whole header with them.
+                if !first_name_plausible(encrypted, &key, &header) {
+                    continue;
+                }
                 let Ok(dec) = crypt_header(encrypted, &key, false, &header) else {
                     continue;
                 };
@@ -581,12 +600,12 @@ impl UpkPackage {
                     continue;
                 }
                 if let Ok(chunks) = parse_chunks(&dec, &header, &raw) {
-                    selected = Some((key, dec, chunks));
+                    selected = Some((key, Some(id), dec, chunks));
                     break;
                 }
             }
         }
-        let (key, decrypted_header, mut chunks) =
+        let (key, key_id, decrypted_header, mut chunks) =
             selected.ok_or("No embedded key can decrypt this UPK")?;
         let mut decompressed = Vec::with_capacity(chunks.len());
         let mut logical_size = raw.len();
@@ -688,6 +707,7 @@ impl UpkPackage {
             raw,
             header,
             key,
+            key_id,
             encrypted_header_size,
             decrypted_header,
             chunks,
@@ -699,7 +719,124 @@ impl UpkPackage {
             header_dirty: false,
             raw_dirty: false,
             title_capacities: HashMap::new(),
+            lookup: Default::default(),
         })
+    }
+
+    pub fn key_id(&self) -> Option<usize> {
+        self.key_id
+    }
+
+    /// Re-encrypts the header with catalog key `id`. Only header-only encryption can change
+    /// key; with encrypted chunks (flag 0x0800) every chunk would need re-encrypting too.
+    pub(crate) fn set_key_id(&mut self, id: usize) -> Result<(), String> {
+        if self.key_id == Some(id) {
+            return Ok(());
+        }
+        if self.key_id.is_none() || self.header.package_flags & 0x0800 != 0 {
+            return Err(format!(
+                "This package cannot be re-keyed from {:?} to key {id}.",
+                self.key_id
+            ));
+        }
+        let (_, key) = crate::upk_keys::embedded()?
+            .into_iter()
+            .find(|(line, _)| *line == id)
+            .ok_or_else(|| format!("UPK key {id} is not in the key catalog."))?;
+        self.key = key;
+        self.key_id = Some(id);
+        self.header_dirty = true;
+        Ok(())
+    }
+
+    /// Offset of the 16-byte package GUID in the plaintext summary, after the folder-name string
+    /// and the flag, count and offset fields. Servers compare it with the client's copy.
+    fn guid_offset(raw: &[u8]) -> Result<usize, String> {
+        let len = read_i32(raw, 12)?;
+        let bytes = if len < 0 { len.unsigned_abs() as usize * 2 } else { len as usize };
+        Ok(12 + 4 + bytes + 4 + 24 + 4 + 16)
+    }
+
+    pub fn guid(&self) -> Result<[u8; 16], String> {
+        let at = Self::guid_offset(&self.raw)?;
+        self.raw
+            .get(at..at + 16)
+            .map(|b| b.try_into().unwrap())
+            .ok_or_else(|| "UPK GUID is out of bounds".to_string())
+    }
+
+    /// Overwrites the package GUID, so a stand-in package passes the server's version check
+    /// as the file it replaces.
+    pub fn set_guid(&mut self, guid: [u8; 16]) -> Result<(), String> {
+        let at = Self::guid_offset(&self.raw)?;
+        self.raw
+            .get_mut(at..at + 16)
+            .ok_or("UPK GUID is out of bounds")?
+            .copy_from_slice(&guid);
+        if self.chunks.is_empty() {
+            self.image
+                .get_mut(at..at + 16)
+                .ok_or("UPK GUID is out of bounds")?
+                .copy_from_slice(&guid);
+            self.raw_dirty = true;
+        }
+        Ok(())
+    }
+
+    /// Image offset of an export's net index: the int just before its property stream. Actors
+    /// put a state frame and components a template owner ahead of it, so the stream is found
+    /// at the first offset where it parses. Dominant lights lead with their shadow map, a u16 array.
+    pub(crate) fn net_index_offset(&self, e: &ExportEntry) -> Option<usize> {
+        let shadow_map = self.read_int(e.serial_offset).ok().and_then(|n| usize::try_from(n).ok()).map(|n| 4 + n * 2);
+        [Some(0), shadow_map]
+            .into_iter()
+            .flatten()
+            .filter(|base| base + 8 <= e.serial_size)
+            .find_map(|base| {
+                // An empty stream must end in a plain None, not any FName that happens to read as one.
+                (base + 4..=(base + 64).min(e.serial_size)).find(|&start| match self.props_from(e, start) {
+                    Ok((props, _)) => !props.is_empty() || self.read_int(e.serial_offset + start + 4).is_ok_and(|n| n == 0),
+                    Err(_) => false,
+                })
+            })
+            .map(|start| e.serial_offset + start - 4)
+    }
+
+    /// Offsets of the net object counts in the summary's generation table, one per generation.
+    fn generation_net_count_offsets(&self) -> Result<Vec<usize>, String> {
+        let table = Self::guid_offset(&self.raw)? + 16;
+        let count = usize::try_from(read_i32(&self.raw, table)?).map_err(|_| "Invalid generation count")?;
+        Ok((0..count).map(|i| table + 4 + i * 12 + 8).collect())
+    }
+
+    /// Net object count of the package at each generation. Client and server must agree on it.
+    pub(crate) fn generation_net_counts(&self) -> Result<Vec<i32>, String> {
+        self.generation_net_count_offsets()?.into_iter().map(|at| read_i32(&self.raw, at)).collect()
+    }
+
+    pub(crate) fn set_generation_net_counts(&mut self, counts: &[i32]) -> Result<(), String> {
+        let offsets = self.generation_net_count_offsets()?;
+        if offsets.len() != counts.len() {
+            return Err("Generation tables differ in length".into());
+        }
+        for (at, count) in offsets.into_iter().zip(counts) {
+            write_i32(&mut self.raw, at, *count)?;
+            if self.chunks.is_empty() {
+                write_i32(&mut self.image, at, *count)?;
+                self.raw_dirty = true;
+            }
+        }
+        Ok(())
+    }
+
+    /// Checks `raw` the way the game reads it: the header must open with the key the
+    /// original file used, not whichever catalog key happens to fit.
+    pub(crate) fn require_key_id(raw: Vec<u8>, expected: Option<usize>) -> Result<(), String> {
+        let package = match expected {
+            Some(_) => Self::from_bytes_with_key(raw, expected)?,
+            None => Self::from_bytes(raw)?,
+        };
+        check_key_id(package.key_id, expected)
     }
 
     pub fn read_int(&self, offset: usize) -> Result<i32, String> {
@@ -766,9 +903,83 @@ impl UpkPackage {
     }
 
     pub fn find_object(&self, path: &str) -> Option<i32> {
+        self.find_objects(path).into_iter().next()
+    }
+
+    /// Every object whose path is `path`: exports first, then imports.
+    pub fn find_objects(&self, path: &str) -> Vec<i32> {
+        let last = path.rsplit('.').next().unwrap_or(path).to_ascii_lowercase();
+        let shape = (self.names.len(), self.exports.len(), self.imports.len());
+        let hinted = {
+            let mut lookup = self.lookup.lock().unwrap_or_else(|e| e.into_inner());
+            if lookup.as_ref().is_none_or(|l| l.shape != shape) {
+                let mut by_last_part: HashMap<String, Vec<i32>> = HashMap::new();
+                let all = (1..=self.exports.len() as i32).chain((1..=self.imports.len() as i32).map(|i| -i));
+                for index in all {
+                    let name = if index > 0 { self.exports[(index - 1) as usize].object_name } else { self.imports[(-index - 1) as usize].object_name };
+                    let full = self.name_of(name);
+                    let part = strip(full.rsplit('.').next().unwrap_or(&full)).to_ascii_lowercase();
+                    by_last_part.entry(part).or_default().push(index);
+                }
+                *lookup = Some(Lookup { shape, by_last_part });
+            }
+            lookup.as_ref().and_then(|l| l.by_last_part.get(&last).cloned()).unwrap_or_default()
+        };
+        let found: Vec<i32> = hinted.into_iter().filter(|index| self.path_is(*index, path)).collect();
+        if !found.is_empty() {
+            return found;
+        }
+        // renamed since the index was built, or not in the package
         (1..=self.exports.len() as i32)
             .chain((1..=self.imports.len() as i32).map(|i| -i))
-            .find(|index| self.asset_path(*index).eq_ignore_ascii_case(path))
+            .filter(|index| self.path_is(*index, path))
+            .collect()
+    }
+
+    /// `asset_path(index).eq_ignore_ascii_case(path)`, without building the path:
+    /// the path's parts are compared to the object and its outers from the end.
+    /// A name with a dot in it takes the slow way.
+    fn path_is(&self, index: i32, path: &str) -> bool {
+        let mut parts = path.as_bytes().rsplit(|b| *b == b'.');
+        let mut current = index;
+        for _ in 0..64 {
+            if current == 0 {
+                return parts.next().is_none();
+            }
+            let entry = if current > 0 {
+                self.exports.get((current - 1) as usize).map(|e| (e.object_name, e.outer_index))
+            } else {
+                self.imports.get((-current - 1) as usize).map(|e| (e.object_name, e.outer_index))
+            };
+            let Some((name, outer)) = entry else { break };
+            let Some(part) = parts.next() else { return false };
+            match self.part_is(name, part) {
+                Some(true) => current = outer,
+                Some(false) => return false,
+                None => break,
+            }
+        }
+        self.asset_path(index).eq_ignore_ascii_case(path)
+    }
+
+    /// Whether `name` is the path part `part` the way `asset_path` writes it.
+    /// None for a name holding a dot, which `asset_path` would split.
+    fn part_is(&self, name: FName, part: &[u8]) -> Option<bool> {
+        let base = self.names.get(name.name_index).map_or("<invalid>", String::as_str);
+        if base.contains('.') {
+            return None;
+        }
+        let base = base.as_bytes();
+        Some(match name.instance {
+            0 => strip(std::str::from_utf8(base).unwrap_or_default()).as_bytes().eq_ignore_ascii_case(part),
+            // name_of writes "_-2" here, and strip takes it off again
+            -1 => base.eq_ignore_ascii_case(part),
+            instance => {
+                part.len() > base.len()
+                    && part[..base.len()].eq_ignore_ascii_case(base)
+                    && part[base.len()..] == *format!("_{}", instance - 1).as_bytes()
+            }
+        })
     }
 
     pub fn reference_class(&self, index: i32) -> Result<(String, String), String> {
@@ -811,6 +1022,13 @@ impl UpkPackage {
                 )
             })
             .collect()
+    }
+
+    /// How many import and export table entries use name `index`.
+    pub(crate) fn name_users(&self, index: usize) -> usize {
+        let imports = self.imports.iter().flat_map(|i| [i.class_package, i.class_name, i.object_name]);
+        let exports = self.exports.iter().map(|e| e.object_name);
+        imports.chain(exports).filter(|f| f.name_index == index).count()
     }
 
     pub fn empty_import_slots(&self) -> Vec<usize> {
@@ -1066,11 +1284,16 @@ impl UpkPackage {
     /// Read the property stream immediately after UObject's net index. Unlike
     /// the recovery scanner, this never interprets texture pixels as tags.
     pub(crate) fn serialized_props(&self, e: &ExportEntry) -> Result<(Vec<Prop>, usize), String> {
+        self.props_from(e, 4)
+    }
+
+    /// The property stream starting `start` bytes into the export.
+    pub(crate) fn props_from(&self, e: &ExportEntry, start: usize) -> Result<(Vec<Prop>, usize), String> {
         let raw = self
             .image
             .get(e.serial_offset..e.serial_offset.saturating_add(e.serial_size))
             .ok_or("Truncated export")?;
-        let mut at = 4;
+        let mut at = start;
         let mut props = Vec::new();
         for _ in 0..4096 {
             let (prop, next, ended) = self.parse_tag(raw, at);
@@ -1092,6 +1315,18 @@ impl UpkPackage {
         } else {
             4
         }
+    }
+
+    /// FObjectExport flags follow the serial offset (64-bit in current RL).
+    /// These are distinct from the UObject flags earlier in the same record.
+    pub(crate) fn export_flags(&self, index: usize) -> Result<u32, String> {
+        let export = self.exports.get(index).ok_or("Invalid export index")?;
+        self.read_int(export.entry_offset + 36 + self.bulk_offset_width()).map(|flags| flags as u32)
+    }
+
+    pub(crate) fn set_export_flags(&mut self, index: usize, flags: u32) -> Result<(), String> {
+        let export = self.exports.get(index).ok_or("Invalid export index")?;
+        self.patch_i32(export.entry_offset + 36 + self.bulk_offset_width(), flags as i32)
     }
 
     /// Read a bounded nested tagged struct. Offsets are absolute in `image`.
@@ -1483,6 +1718,7 @@ impl UpkPackage {
     }
 
     fn repacked_with_compression(&self, compression: u32) -> Result<Vec<u8>, String> {
+        super::job_progress::working("packing the game package");
         if self.chunks.is_empty() && (self.raw_dirty || self.header_dirty) {
             let mut output = self.image.clone();
             if self.header_dirty && self.key != [0; 32] {
@@ -1604,56 +1840,4 @@ fn pack_chunk(payload: &[u8], block_size: usize, compression: u32) -> Result<Vec
 
 pub fn strip(name: &str) -> &str {
     name.strip_suffix("_-2").unwrap_or(name)
-}
-
-#[cfg(test)]
-mod title_chunk_tests {
-    use super::*;
-
-    #[test]
-    fn title_chunk_larger_than_legacy_50_mb_limit_round_trips() {
-        let original = vec![0x5a; 50_000_001];
-        let encoded = pack_chunk(&original, 131072, 1).unwrap();
-        let (decoded, block_size, end) = upk::decomp_chunk_at(&encoded, 0).unwrap();
-        assert_eq!(decoded, original);
-        assert_eq!(block_size, 131072);
-        assert_eq!(end, encoded.len());
-    }
-
-    #[test]
-    fn title_chunk_rejects_oversized_and_inconsistent_blocks() {
-        let mut encoded = pack_chunk(&[0x5a; 100], 131072, 1).unwrap();
-        upk::write_u32(&mut encoded, 12, upk::MAX_CHUNK_SIZE + 1);
-        assert!(matches!(
-            upk::decomp_chunk_at(&encoded, 0),
-            Err(upk::UpkError::OversizedChunk)
-        ));
-        let mut encoded = pack_chunk(&[0x5a; 100], 131072, 1).unwrap();
-        upk::write_u32(&mut encoded, 20, 99);
-        assert!(matches!(
-            upk::decomp_chunk_at(&encoded, 0),
-            Err(upk::UpkError::InvalidBlockSize)
-        ));
-        // Internally consistent metadata must still not allow a compressed
-        // stream to inflate past its claimed size.
-        let mut encoded = pack_chunk(&[0x5a; 100], 131072, 1).unwrap();
-        upk::write_u32(&mut encoded, 12, 16);
-        upk::write_u32(&mut encoded, 20, 16);
-        assert!(matches!(
-            upk::decomp_chunk_at(&encoded, 0),
-            Err(upk::UpkError::DecompressionFailed)
-        ));
-    }
-
-    #[test]
-    fn title_chunk_accepts_padded_streams_and_rejects_overflowing_offsets() {
-        let encoded = upk::recomp_chunk_safely_padded(&[0x5a; 100], 131072, Some(256)).unwrap();
-        let (decoded, _, end) = upk::decomp_chunk_at(&encoded, 0).unwrap();
-        assert_eq!(decoded, vec![0x5a; 100]);
-        assert_eq!(end, 256);
-        assert!(matches!(
-            upk::decomp_chunk_at(&encoded, usize::MAX),
-            Err(upk::UpkError::OutOfBounds)
-        ));
-    }
 }

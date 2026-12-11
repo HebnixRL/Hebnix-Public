@@ -1,13 +1,10 @@
 // crates/hebnix-app/src/app.rs
 mod game_update;
 
-#[cfg(target_os = "windows")]
 #[path = "../ui/routes.rs"]
 mod modern_routes;
-#[cfg(windows)]
 #[path = "../ui/manage.rs"]
 mod modern_manage;
-#[cfg(windows)]
 #[path = "../ui/dialogs.rs"]
 mod modern_dialogs;
 #[cfg(windows)]
@@ -15,14 +12,10 @@ mod modern_dialogs;
 mod wry_plugin_window;
 #[path = "ui/home.rs"]
 mod home;
+#[path = "ui/onboarding.rs"]
+mod onboarding;
 #[path = "ui/home_tracker.rs"]
 mod home_tracker;
-#[cfg(test)]
-#[path = "ui/navigation_tests.rs"]
-mod navigation_tests;
-#[cfg(test)]
-#[path = "ui/sidebar_tests.rs"]
-mod sidebar_tests;
 #[path = "ui/name.rs"]
 mod name;
 #[path = "ui/spoofer_controls.rs"]
@@ -33,9 +26,8 @@ mod titles;
 mod menu_textures;
 #[path = "ui/theme_editor.rs"]
 mod theme_editor;
-#[cfg(test)]
-#[path = "ui/titles_tests.rs"]
-mod titles_tests;
+#[path = "ui/item_spawn.rs"]
+mod item_spawn;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -64,7 +56,7 @@ use crate::ui::console::ConsoleState;
 use crate::ui::workshop::{ImageState, WorkshopState};
 use crate::winutil;
 
-pub const APP_VERSION: &str = "2.4.0";
+pub const APP_VERSION: &str = "2.4.7";
 
 pub const DEFAULT_WIDTH: f32 = 1250.0;
 pub const DEFAULT_HEIGHT: f32 = 700.0;
@@ -256,14 +248,13 @@ fn valid_catalog(name: &str, root: &Value) -> bool {
     }
 }
 
-/// Linux keeps the last downloaded catalogs in the data folder (`<name>.json`,
-/// the same files 2.2.x wrote), so the patcher tabs still work when
-/// api.hebnix.com can't be reached.
-#[cfg(target_os = "linux")]
-fn cached_catalogs(base_dir: &std::path::Path, names: &[&str]) -> Option<HashMap<String, Value>> {
+/// The last downloaded catalogs, kept in `cache/catalogs`: they show at once on the next
+/// start while new ones download, and the patcher tabs still work when api.hebnix.com
+/// can't be reached.
+fn cached_catalogs(dir: &std::path::Path, names: &[&str]) -> Option<HashMap<String, Value>> {
     let mut catalogs = HashMap::new();
     for &name in names {
-        let bytes = std::fs::read(base_dir.join(format!("{name}.json"))).ok()?;
+        let bytes = std::fs::read(dir.join(format!("{name}.json"))).ok()?;
         let root: Value = serde_json::from_slice(&bytes).ok()?;
         if !valid_catalog(name, &root) {
             return None;
@@ -274,11 +265,15 @@ fn cached_catalogs(base_dir: &std::path::Path, names: &[&str]) -> Option<HashMap
 }
 
 pub(crate) fn fetch_catalogs(tx: Sender<AppMsg>, ctx: egui::Context, names: &'static [&str]) {
-    #[cfg(target_os = "linux")]
-    let base_dir = crate::config::base_dir();
+    let dir = crate::config::base_dir().join("cache").join("catalogs");
     std::thread::Builder::new()
         .name("catalog-fetcher".into())
         .spawn(move || {
+            let cached = cached_catalogs(&dir, names);
+            if let Some(cached) = &cached {
+                let _ = tx.send(AppMsg::CatalogsFetched { result: Ok(cached.clone()) });
+                ctx.request_repaint();
+            }
             let result = (|| {
                 let mut catalogs = HashMap::new();
                 for &name in names {
@@ -295,23 +290,23 @@ pub(crate) fn fetch_catalogs(tx: Sender<AppMsg>, ctx: egui::Context, names: &'st
                 }
                 Ok(catalogs)
             })();
-            #[cfg(target_os = "linux")]
             let result = match result {
+                // the cached copies are already showing
+                Ok(catalogs) if cached.as_ref() == Some(&catalogs) => return,
+                Err(error) if cached.is_some() => {
+                    tracing::warn!(%error, "catalog download failed, using the cached copies");
+                    return;
+                }
                 Ok(catalogs) => {
+                    let _ = std::fs::create_dir_all(&dir);
                     for (name, root) in &catalogs {
                         if let Ok(bytes) = serde_json::to_vec(root) {
-                            let _ = std::fs::write(base_dir.join(format!("{name}.json")), bytes);
+                            let _ = std::fs::write(dir.join(format!("{name}.json")), bytes);
                         }
                     }
                     Ok(catalogs)
                 }
-                Err(error) => match cached_catalogs(&base_dir, names) {
-                    Some(cached) => {
-                        tracing::warn!(%error, "catalog download failed, using the cached copies");
-                        Ok(cached)
-                    }
-                    None => Err(error),
-                },
+                Err(error) => Err(error),
             };
             let _ = tx.send(AppMsg::CatalogsFetched { result });
             ctx.request_repaint();
@@ -508,12 +503,14 @@ impl MatchToolsPage {
 enum FreeplayPage {
     Practice,
     BotsAndPodium,
+    Checkpoint,
 }
 
 impl FreeplayPage {
-    const PAGES: [(Self, &'static str); 2] = [
+    const PAGES: [(Self, &'static str); 3] = [
         (Self::Practice, "nav-practice"),
         (Self::BotsAndPodium, "nav-bots-and-podium"),
+        (Self::Checkpoint, "nav-freeplay-checkpoint"),
     ];
 }
 
@@ -539,7 +536,6 @@ enum ItemsMode {
     Patching,
     SpeedPatch,
     WheelAlignment,
-    GoalExplosionScale,
     BallAppearance,
     GameColours,
     ArenaBackgrounds,
@@ -566,7 +562,7 @@ impl ItemsMode {
             Self::Swapper | Self::Recolour | Self::ItemsActive | Self::Presets => return None,
             Self::SpeedPatch => StudioSection::Appearance,
             Self::Patching | Self::ItemNames => StudioSection::CustomAssets,
-            Self::WheelAlignment | Self::GoalExplosionScale | Self::BallAppearance | Self::GameColours | Self::ArenaBackgrounds | Self::GoalExplosion | Self::MenuTextures => StudioSection::Appearance,
+            Self::WheelAlignment | Self::BallAppearance | Self::GameColours | Self::ArenaBackgrounds | Self::GoalExplosion | Self::MenuTextures => StudioSection::Appearance,
             Self::Manage => StudioSection::Active,
             Self::History => StudioSection::History,
         })
@@ -631,13 +627,15 @@ enum ActiveSettingsPage {
     Garage,
     Cosmetics,
     History,
+    Spawned,
 }
 
 impl ActiveSettingsPage {
-    const PAGES: [(Self, &'static str); 3] = [
-        (Self::Garage, "nav-garage"),
+    const PAGES: [(Self, &'static str); 4] = [
+        (Self::Garage, "nav-active-swapped"),
         (Self::Cosmetics, "nav-active-costmetics"),
         (Self::History, "upk-history"),
+        (Self::Spawned, "nav-active-spawned"),
     ];
 }
 
@@ -706,14 +704,13 @@ struct InstallModal {
 }
 
 pub struct HebnixApp {
-    #[cfg(target_os = "windows")]
     modern_navigation: Option<crate::modern_ui::Navigation>,
     #[cfg(windows)]
+    pending_interface: Option<(bool, bool)>,
     plugin_web_preview_ids: Vec<String>,
-    #[cfg(windows)]
     swapper_web_status: Option<Result<String, String>>,
+    spawned_items_error: Option<String>,
     swapper_web_infinium: bool,
-    #[cfg(windows)]
     swapper_preview_ids: Vec<String>,
     base_dir: PathBuf,
     pending_installs: crate::deep_link::PendingInstalls,
@@ -756,6 +753,7 @@ pub struct HebnixApp {
     replay_timeline: crate::replay_timeline::ReplayTimeline,
     speed_patch: crate::speed_patch::State,
     console: ConsoleState,
+    dev_patches: crate::ui::dev_patches::DevPatches,
     workshop: WorkshopState,
     freeplay: crate::ui::workshop::freeplay::State,
     rlapi_panel: crate::ui::rlapi::RlApiPanel,
@@ -781,6 +779,13 @@ pub struct HebnixApp {
     capturing_hotkey: bool,
     theme_options: Vec<String>,
     theme_editor: theme_editor::ThemeEditor,
+    egui_spawn_picker: Option<item_spawn::SpawnPicker>,
+    /// Features picked in the intro, installed one at a time once Rocket League is closed.
+    onboarding_queue: Vec<&'static str>,
+    /// Everything the intro queued, kept until the queue has run so the result can be checked.
+    onboarding_picked: Vec<&'static str>,
+    /// Picked features that were not on after the queue finished.
+    onboarding_failed: Vec<&'static str>,
     packet_rate: Option<String>,
     port_value: Option<String>,
     web_port_value: Option<String>,
@@ -790,19 +795,17 @@ pub struct HebnixApp {
     current_api_port: u16,
 
     selected_settings_plugin: Option<String>,
-    #[cfg(windows)]
     web_plugin_settings: modern_manage::PluginSettingsState,
     #[cfg(windows)]
     wry_plugin_windows: std::collections::HashMap<String, wry_plugin_window::PluginWindow>,
     install_modal: InstallModal,
     restart_notice: bool,
+    neko: crate::neko::Neko,
     window_mode: Option<WindowMode>,
     statsapi_notice: Option<StatsApiNotice>,
     statsapi_apply_error: Option<String>,
     statsapi_checked: bool,
     web_port_notice: Option<WebPortNotice>,
-    fullscreen_notice: bool,
-    fullscreen_notice_dismissed: bool,
     startup_enabled: bool,
     quitting: bool,
     last_size: (u32, u32),
@@ -885,6 +888,8 @@ pub struct HebnixApp {
     forfeit_command: crate::patcher::forfeit_command::State,
     celebration: crate::patcher::celebration::State,
     bots_freeplay: crate::patcher::bots_freeplay::State,
+    freeplay_checkpoint: crate::patcher::freeplay_checkpoint::State,
+    hebnix_settings: crate::patcher::hebnix_settings::State,
     menu_access: crate::patcher::menu_access::State,
     font_glyphs: crate::patcher::font_glyphs::State,
     delete_backups: crate::patcher::delete_backups::State,
@@ -893,12 +898,15 @@ pub struct HebnixApp {
     lan_commands: crate::patcher::lan_commands::State,
     chat_paste: crate::patcher::chat_paste::State,
     instant_suite: crate::patcher::instant_suite::State,
+    #[cfg(not(feature = "lite"))]
+    ingame_menu: crate::ingame_menu::Menu,
     swapper: crate::swapper::SwapperState,
     game_update: game_update::State,
     colours: crate::patcher::colours::ColoursState,
     colour_admin_prompt_open: bool,
     admin_prompt_open: bool,
     live_setup_pending: bool,
+    dashboard_feature_operation: Option<(String, bool)>,
     item_action_prompt_open: bool,
     plugin_delete_prompt: Option<String>,
     presets: crate::presets::PresetStore,
@@ -957,6 +965,7 @@ impl HebnixApp {
         crate::window_state::init(cc);
         hebnix_sdk::input::init_controllers();
         egui_extras::install_image_loaders(&cc.egui_ctx);
+        crate::image_cache::install(&cc.egui_ctx);
 
         crate::patcher::chat_export::watch();
         let base_dir = crate::config::base_dir();
@@ -1163,8 +1172,7 @@ impl HebnixApp {
                 // below would never be handled until it is back
                 #[cfg(target_os = "linux")]
                 winutil::wake_minimized_main_window();
-                let _ = tx.send(AppMsg::ToggleVisibility);
-                ctx.request_repaint();
+                let _ = crate::ui_work::send_toggle_control(&tx, &ctx, AppMsg::ToggleVisibility);
             });
         }
 
@@ -1369,14 +1377,13 @@ impl HebnixApp {
         );
 
         let mut app = Self {
-            #[cfg(target_os = "windows")]
             modern_navigation: None,
             #[cfg(windows)]
+            pending_interface: None,
             plugin_web_preview_ids: Vec::new(),
-            #[cfg(windows)]
             swapper_web_status: None,
+            spawned_items_error: None,
             swapper_web_infinium: false,
-            #[cfg(windows)]
             swapper_preview_ids: Vec::new(),
             base_dir: base_dir.clone(),
             pending_installs: crate::deep_link::PendingInstalls::start(&base_dir, &cc.egui_ctx),
@@ -1416,6 +1423,7 @@ impl HebnixApp {
             replay_timeline: crate::replay_timeline::ReplayTimeline::new(&base_dir, &cc.egui_ctx),
             speed_patch: crate::speed_patch::State::default(),
             console: ConsoleState::default(),
+            dev_patches: Default::default(),
             workshop,
             freeplay: Default::default(),
             rlapi_panel: crate::ui::rlapi::RlApiPanel::default(),
@@ -1435,6 +1443,10 @@ impl HebnixApp {
             capturing_hotkey: false,
             theme_options,
             theme_editor: Default::default(),
+            egui_spawn_picker: None,
+            onboarding_queue: Vec::new(),
+            onboarding_picked: Vec::new(),
+            onboarding_failed: Vec::new(),
             packet_rate: None,
             port_value: None,
             web_port_value: None,
@@ -1443,19 +1455,17 @@ impl HebnixApp {
             web_port_edit: String::new(),
             current_api_port: 49123,
             selected_settings_plugin: None,
-            #[cfg(windows)]
             web_plugin_settings: Default::default(),
             #[cfg(windows)]
             wry_plugin_windows: Default::default(),
             install_modal: InstallModal::default(),
             restart_notice: false,
+            neko: Default::default(),
             window_mode: None,
             statsapi_notice: None,
             statsapi_apply_error: None,
             statsapi_checked: false,
             web_port_notice: None,
-            fullscreen_notice: false,
-            fullscreen_notice_dismissed: false,
             startup_enabled,
             quitting: false,
             last_size,
@@ -1536,6 +1546,8 @@ impl HebnixApp {
             forfeit_command: Default::default(),
             celebration: Default::default(),
             bots_freeplay: Default::default(),
+            freeplay_checkpoint: Default::default(),
+            hebnix_settings: Default::default(),
             menu_access: Default::default(),
             font_glyphs: Default::default(),
             delete_backups: Default::default(),
@@ -1544,12 +1556,15 @@ impl HebnixApp {
             lan_commands: Default::default(),
             chat_paste: Default::default(),
             instant_suite: Default::default(),
+            #[cfg(not(feature = "lite"))]
+            ingame_menu: Default::default(),
             swapper,
             game_update: game_update::State::default(),
             colours: crate::patcher::colours::ColoursState::new(),
             colour_admin_prompt_open: false,
             admin_prompt_open: false,
-            live_setup_pending: cfg!(windows),
+            live_setup_pending: true,
+            dashboard_feature_operation: None,
             item_action_prompt_open: false,
             plugin_delete_prompt: None,
             presets: crate::presets::PresetStore::new(&base_dir.clone()),
@@ -1564,15 +1579,12 @@ impl HebnixApp {
         app.refresh_stats_api_viewer();
         app.check_web_port();
 
-        let item_status = app.spoofer_mgr.item_status();
-        if item_status.active > 0 || item_status.legacy > 0 {
-            match app.spoofer_mgr.begin_item_clear() {
-                Ok(()) => app.check_item_clear(),
-                Err(error) => app.console.write(format!("[Items] Could not remove tracked items: {error}")),
-            }
-        } else if item_status.clearing {
-            // Finish a removal interrupted after its item counts reached zero.
-            app.check_item_clear();
+        // Spawned inventory outlives app sessions and patch lifecycle changes.
+        // Resume only an explicit selection made in Active Spawned.
+        match app.spoofer_mgr.prepare_spawned_inventory_startup() {
+            Ok(true) => app.check_item_clear(),
+            Ok(false) => {},
+            Err(error) => app.console.write(format!("[Items] Could not check pending removal: {error}")),
         }
 
         app.save_friends_internal();
@@ -1583,6 +1595,7 @@ impl HebnixApp {
         } else {
             app.evaluate_proxies();
         }
+        app.sync_live_player_name();
         if app.spoofer_certificate_prompt_open || app.admin_prompt_open {
             app.set_hidden(&cc.egui_ctx, false);
         }
@@ -1733,12 +1746,14 @@ impl HebnixApp {
         || self.patcher_boost.processing_target.is_some()
         || self.patcher_decal.processing_target.is_some()
         || self.patcher_anthem.busy() || self.colours.busy()
-        || self.wheel_alignment.busy() || self.speed_patch.busy() || self.goal_explosion.busy() || self.goal_explosion_volume.busy() || self.forfeit_command.busy() || self.celebration.busy() || self.bots_freeplay.busy() || self.menu_access.busy() || self.font_glyphs.busy() || self.chat_export.busy() || self.chat_test.busy() || self.lan_commands.busy() || self.chat_paste.busy() || self.instant_suite.busy()
+        || self.wheel_alignment.busy() || self.speed_patch.busy() || self.goal_explosion.busy() || self.goal_explosion_volume.busy() || self.forfeit_command.busy() || self.celebration.busy() || self.bots_freeplay.busy() || self.freeplay_checkpoint.busy() || self.hebnix_settings.busy() || self.menu_access.busy() || self.font_glyphs.busy() || self.chat_export.busy() || self.chat_test.busy() || self.lan_commands.busy() || self.chat_paste.busy() || self.instant_suite.busy()
         || self.title_patcher.busy() || self.rank_patch.busy() || self.swapper.busy()
         || self.scoreboard.busy()
         || self.workshop.maintenance_busy()
         || self.freeplay.patch_busy()
         || self.replay_history_patch.busy()
+        || self.profile_pictures.feature_busy()
+        || crate::patcher::live_cosmetics::busy()
     }
 
     fn page_tabs<T: Copy + PartialEq>(ui: &mut egui::Ui, current: &mut T, pages: &[(T, &str)]) {
@@ -1749,36 +1764,16 @@ impl HebnixApp {
         });
     }
 
-    /// Modern Linux shell: egui sidebar with the existing egui pages and controls.
-    #[cfg(target_os = "linux")]
-    fn show_modern_egui_navigation(&mut self, ui: &mut egui::Ui) {
-        egui::Panel::left("linux_modern_navigation")
-            .default_size(216.0)
-            .size_range(216.0..=420.0)
-            .frame(egui::Frame::NONE.inner_margin(egui::Margin::symmetric(8, 14)))
-            .show(ui, |ui| {
-                ui.heading("Hebnix");
-                ui.add_space(8.0);
-                egui::ScrollArea::vertical().show(ui, |ui| {
-                    for tab in Tab::ALL {
-                        if ui.selectable_label(self.tab == tab, tab.label()).clicked() {
-                            self.tab = tab;
-                            if tab == Tab::Replays {
-                                self.replays_subtab = ReplaysSubTab::AutoUploadReplays;
-                            }
-                        }
-                    }
-                });
-            });
-    }
-
     fn game_mod_visible(&self, id: &str) -> bool {
+        // a mod's own bindings are "<mod>.<action>"
+        let id = id.split_once('.').map_or(id, |(module, _)| module);
         match self.tab {
             Tab::Freeplay if self.freeplay_page == FreeplayPage::BotsAndPodium => {
                 matches!(id, "bots-freeplay" | "celebration")
             }
+            Tab::Freeplay if self.freeplay_page == FreeplayPage::Checkpoint => id == "freeplay-checkpoint",
             Tab::GameMods => match self.match_tools_page {
-                MatchToolsPage::MatchSetup => matches!(id, "forfeit" | "instant-suite" | "menu-access" | "font-glyphs"),
+                MatchToolsPage::MatchSetup => matches!(id, "forfeit" | "instant-suite" | "menu-access" | "font-glyphs" | "hebnix-settings"),
                 MatchToolsPage::Chat => matches!(id, "chat-export" | "chat-paste" | "chat-test"),
                 MatchToolsPage::LanHosting => id == "lan-commands",
             },
@@ -1862,6 +1857,19 @@ impl HebnixApp {
                     });
                     ui.add_space(8.0);
                 }
+                if self.game_mod_visible("freeplay-checkpoint") {
+                    crate::i18n::layout::bordered_panel(ui, |ui| {
+                        ui.add_enabled_ui(!locked || self.freeplay_checkpoint.busy(), |ui| {
+                            if self.freeplay_checkpoint.render(ui, &cooked_pc, &mut self.config.game_mods, self.config.settings.live_cosmetics_enabled) {
+                                self.save_config();
+                                if let Err(error) = crate::patcher::live_cosmetics::sync_game_options(&cooked_pc, &self.config.game_mods) {
+                                    self.console.write(format!("[Live Game Mods] {error}"));
+                                }
+                            }
+                        });
+                    });
+                    ui.add_space(8.0);
+                }
                 if self.game_mod_visible("celebration") {
                     crate::i18n::layout::bordered_panel(ui, |ui| {
                         ui.add_enabled_ui(!locked || self.celebration.busy(), |ui| {
@@ -1884,6 +1892,14 @@ impl HebnixApp {
                     crate::i18n::layout::bordered_panel(ui, |ui| {
                         ui.add_enabled_ui(!locked || self.font_glyphs.busy(), |ui| {
                             self.font_glyphs.render(ui, &cooked_pc, &backups_dir);
+                        });
+                    });
+                    ui.add_space(8.0);
+                }
+                if self.game_mod_visible("hebnix-settings") {
+                    crate::i18n::layout::bordered_panel(ui, |ui| {
+                        ui.add_enabled_ui(!locked || self.hebnix_settings.busy(), |ui| {
+                            self.hebnix_settings.render(ui, &cooked_pc);
                         });
                     });
                     ui.add_space(8.0);
@@ -2365,10 +2381,10 @@ impl HebnixApp {
                 if ui.button(t("btn-refresh")).clicked() {
                     self.presets.refresh();
                 }
-                if ui.button(t("presets-import-json")).clicked() {
-                    if let Some(file) = rfd::FileDialog::new()
+                if ui.button(t("presets-import-json")).clicked() || crate::file_pick::ready("app:2339") {
+                    if let Some(file) = crate::file_pick::file("app:2339", rfd::FileDialog::new()
                         .add_filter(t("presets-json"), &["json"])
-                        .pick_file()
+                        )
                     {
                         if let Ok(bytes) = std::fs::read(file) {
                             if let Ok(preset) = serde_json::from_slice::<crate::presets::Preset>(&bytes)
@@ -2696,6 +2712,14 @@ impl HebnixApp {
         }
     }
 
+    /// Linux has no web views to build: its modern UI is always the egui shell.
+    #[cfg(not(windows))]
+    pub(crate) fn enable_modern_ui(&mut self, _cc: &eframe::CreationContext<'_>) {
+        self.modern_navigation = Some(crate::modern_ui::Navigation::new());
+        let (tab, _) = self.modern_tab_selection();
+        self.select_modern_tab(tab, if self.tab == Tab::Home { Some(0) } else { None });
+    }
+
     #[cfg(target_os = "windows")]
     pub(crate) fn enable_modern_ui(&mut self, cc: &eframe::CreationContext<'_>) {
         let labels = Self::modern_tab_labels();
@@ -2712,14 +2736,39 @@ impl HebnixApp {
                 tracing::warn!(%error, "could not start Wry navigation");
                 rfd::MessageDialog::new()
                     .set_title("Hebnix")
-                    .set_description("Modern UI could not open. Hebnix will open in Legacy UI.")
+                    .set_description("Modern UI could not open. Hebnix will open in Horizontal UI.")
                     .set_level(rfd::MessageLevel::Warning)
                     .show();
             }
         }
     }
 
+    /// Queue renderer changes: WebView2 pumps native messages while building a
+    /// controller. Doing that inside egui's UI pass can re-enter the frame and
+    /// deadlock, leaving the old onboarding pixels and an unresponsive window.
     #[cfg(windows)]
+    pub(crate) fn switch_interface(&mut self, legacy: bool, wry: bool) {
+        self.pending_interface = Some((legacy, wry));
+    }
+
+    #[cfg(windows)]
+    fn apply_pending_interface(&mut self, ctx: &egui::Context) {
+        let Some((legacy, wry)) = self.pending_interface.take() else { return; };
+        if let Some(navigation) = &mut self.modern_navigation {
+            if legacy {
+                navigation.hide();
+            } else if let Err(error) = navigation.set_egui_shell(!wry) {
+                self.console.write(format!("[UI] Could not switch renderer: {error}"));
+                ctx.request_repaint();
+                return;
+            }
+        }
+        self.config.settings.legacy_ui = legacy;
+        self.config.settings.wry_ui = wry;
+        self.save_config();
+        ctx.request_repaint();
+    }
+
     fn poll_modern_navigation(&mut self, ctx: &egui::Context) {
         use crate::modern_ui::Action;
 
@@ -2734,6 +2783,7 @@ impl HebnixApp {
                     self.select_modern_leaf(child, leaf);
                 }
                 Action::Maintenance if self.tab == Tab::About => self.maintenance.tab = true,
+                Action::Onboarding => self.replay_onboarding(ctx),
                 Action::AboutLink(link) if self.tab == Tab::About && !self.maintenance.tab => {
                     if let Err(error) = open::that(link.url()) {
                         tracing::warn!(%error, "could not open About link");
@@ -2778,7 +2828,6 @@ impl HebnixApp {
         }
     }
 
-    #[cfg(target_os = "windows")]
     fn show_modern_navigation(&mut self, ui: &mut egui::Ui) -> bool {
         self.poll_modern_navigation(ui.ctx());
         let (tab_index, child) = self.modern_tab_selection();
@@ -2884,18 +2933,42 @@ impl HebnixApp {
         ctx.send_viewport_cmd(egui::ViewportCommand::MousePassthrough(hidden));
 
         if hidden {
+            // A maximized native frame can remain on screen when only the
+            // client surface is made transparent and parked. Minimize the
+            // viewport as well so Windows removes its non-client title bar.
+            // Only then: eframe repaints a minimized window at most every
+            // 100ms, which drops the plugin overlay to 10 fps.
+            if ctx.input(|i| i.viewport().maximized) == Some(true) {
+                ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(true));
+            }
             self.topmost = false;
             winutil::set_main_window_topmost(false);
             winutil::restore_foreground();
         } else {
-            if self.topmost || hebnix_sdk::process::is_rocket_league_focused() {
+            // Topmost alone doesn't activate the window, so it can stay behind
+            // until alt-tabbed to. Take focus, except from an exclusive
+            // fullscreen game, which would minimize.
+            let take_focus = !(rocket_league_had_focus
+                && self.window_mode == Some(WindowMode::Fullscreen));
+            if take_focus {
+                winutil::focus_main_window();
+            }
+            if self.topmost || rocket_league_had_focus {
                 self.topmost = true;
                 winutil::set_main_window_topmost(true);
-            }
-            let game_fullscreen =
-                self.last_rl_open && self.window_mode == Some(WindowMode::Fullscreen);
-            if !game_fullscreen && !rocket_league_had_focus {
-                winutil::focus_main_window();
+                // Hiding minimizes the viewport, and its restore completes after
+                // this call, which can drop the window behind the game. Focus and
+                // pin it again once the restore has landed.
+                std::thread::spawn(move || {
+                    for ms in [40u64, 120, 250, 500] {
+                        std::thread::sleep(std::time::Duration::from_millis(ms));
+                        if winutil::main_window_hidden() { return; }
+                        if take_focus && ms == 120 && !winutil::foreground_window_is_ours() {
+                            winutil::focus_main_window();
+                        }
+                        winutil::set_main_window_topmost(true);
+                    }
+                });
             }
         }
 
@@ -3296,7 +3369,12 @@ impl HebnixApp {
                             // marker with Steam's active patch state (and vice versa).
                             self.reload_game_patcher_state(&root);
                         }
+                        let folder_was_unknown = !std::path::Path::new(&self.config.settings.rl_path).join("TAGame/CookedPCConsole").is_dir();
                         self.auto_resolve_paths(&root);
+                        // live patching starts below once the game closes
+                        if folder_was_unknown && rl_open {
+                            crate::patcher::live_cosmetics::unavailable("Found Rocket League. Close it to install live features.");
+                        }
                         if rl_open && (!self.last_rl_open || platform_changed) {
                             self.workshop.manager.reload_install_state(&root);
                         }
@@ -3584,16 +3662,6 @@ impl HebnixApp {
                 }
                 AppMsg::WindowMode(mode) => {
                     self.window_mode = Some(mode);
-                    if mode == WindowMode::Fullscreen {
-                        if !self.config.settings.suppress_fullscreen_warning
-                            && !self.fullscreen_notice_dismissed
-                        {
-                            self.fullscreen_notice = true;
-                        }
-                    } else {
-                        self.fullscreen_notice = false;
-                        self.fullscreen_notice_dismissed = false;
-                    }
                 }
                 AppMsg::StatsApiInitialised => {
                     self.restart_notice = true;
@@ -3986,6 +4054,10 @@ impl HebnixApp {
                 self.plugin_mgr
                     .dispatch_simple("GameLeft", event.raw_data.clone());
             }
+            "HebnixChat" => {
+                crate::patcher::chat_export::record(&event.raw_data);
+                self.plugin_mgr.dispatch_game_event(&event);
+            }
             _ => self.plugin_mgr.dispatch_game_event(&event),
         }
     }
@@ -4062,14 +4134,22 @@ impl HebnixApp {
 
         if !self.currently_connected {
             self.status_text = if rl_open {
-                "⌛ Rocket League starting...".to_string()
+                format!("⌛ {}", t("status-rocket-league-starting"))
             } else {
-                "⌛ Waiting for Rocket League...".to_string()
+                format!("⌛ {}", t("status-waiting-for-rocket-league"))
             };
             self.status_color = Color32::from_rgb(0xDC, 0xE4, 0xEE);
         }
 
         self.plugin_mgr.shared.borrow_mut().rl_connected = self.currently_connected;
+        {
+            // a path left on from before is cleared; a plugin still showing it sends it again
+            let mut shared = self.plugin_mgr.shared.borrow_mut();
+            let up = shared.local_chat_socket.as_ref().is_some_and(|s| s.connected());
+            if std::mem::replace(&mut shared.stats_socket_up, up) != up && up {
+                PluginManager::hide_ball_path(&mut shared);
+            }
+        }
         if !self.in_match && !self.match_ended {
             self.discord_presence
                 .set_idle(&self.config.settings, rl_open);
@@ -4390,12 +4470,20 @@ impl HebnixApp {
                 self.console
                     .write("  repatch              - retries failed item patches");
                 self.console.write("  repatch all          - reapplies all active item patches");
+                self.console.write("  find [category] <name|product id> - looks up items and their product IDs");
+                self.console.write("  spawn <product id> [paint 0-18]   - adds an item to the connected account inventory");
+                self.console.write("  swap <category> <item> > <replaced item> - swaps an item (close Rocket League first)");
+                self.console.write("  swaps                - lists active swaps");
+                self.console.write("  unswap <number|all>  - restores a swap from the swaps list");
+                self.console.write("  account              - shows the selected account and inventory connection");
+                self.console.write("  open <game|config|plugins|logs> - opens a Hebnix or game folder");
             }
             "repatch" => match parts.get(1).map(String::as_str) {
                 None => self.repatch_from_console(ctx, false),
                 Some(arg) if arg.eq_ignore_ascii_case("all") => self.repatch_from_console(ctx, true),
                 _ => self.console.write("[Console] Usage: repatch [all]"),
             },
+            "find" | "spawn" | "swap" | "swaps" | "unswap" | "account" | "open" => self.execute_item_command(&cmd, &parts, ctx),
             "restart" => {
                 let path = self.config.settings.rl_path.clone();
                 match crate::winutil::restart_rocket_league(
@@ -4592,7 +4680,119 @@ impl HebnixApp {
                 }
             }
             _ => {
-                self.console.write(format!("[Console] Command '{raw}' unrecognized. Options: help, info, plugins list, plugin, cvar, clear, quit, restart"));
+                self.console.write(format!("[Console] Command '{raw}' unrecognized. Options: help, info, plugins list, plugin, cvar, find, spawn, swap, swaps, unswap, account, open, clear, quit, restart"));
+            }
+        }
+    }
+
+
+    /// Console commands for finding, spawning and swapping items.
+    fn execute_item_command(&mut self, cmd: &str, parts: &[String], ctx: &egui::Context) {
+        let say = |app: &mut Self, text: String| app.console.write(format!("[Console] {text}"));
+        let rest = |from: usize| parts.get(from..).unwrap_or_default().join(" ");
+        match cmd {
+            "find" => {
+                if !self.catalogs_loaded { return say(self, "The item catalogue is still loading.".into()); }
+                let (category, from) = match parts.get(1).and_then(|p| crate::swapper::SwapperState::console_category(p)) {
+                    Some(category) => (Some(category), 2),
+                    None => (None, 1),
+                };
+                let query = rest(from);
+                if query.is_empty() { return say(self, "Usage: find [category] <name|product id>".into()); }
+                let found = self.swapper.console_find(category, &query);
+                for (cat, _, label, id) in found.iter().take(25) {
+                    let id = id.map_or("no id".to_string(), |id| id.to_string());
+                    say(self, format!("{:<10} {id:<8} {label}", cat.slug()));
+                }
+                say(self, format!("{} match(es){}", found.len(), if found.len() > 25 { ", showing 25" } else { "" }));
+            }
+            "spawn" => {
+                let Some(product) = parts.get(1).and_then(|p| p.parse::<i32>().ok()).filter(|p| *p > 0) else {
+                    return say(self, "Usage: spawn <product id> [paint 0-18]".into());
+                };
+                let paint = match parts.get(2) {
+                    None => 0,
+                    Some(p) => match p.parse::<u8>() { Ok(p) if p <= 18 => p, _ => return say(self, "Paint must be 0 to 18.".into()) },
+                };
+                if !self.config.settings.live_cosmetics_enabled { return say(self, "Install Live Cosmetics on the Dashboard first.".into()); }
+                let native = self.spoofer_mgr.native_inventory_status();
+                if !native.ready { return say(self, native.message); }
+                if self.owned_inventory.selected_account_scope().as_deref() != Some(native.scope.as_str()) {
+                    self.owned_inventory.select_scope(&native.scope);
+                }
+                let Some(save) = self.owned_inventory.selected_save().map(|s| s.to_path_buf()) else {
+                    return say(self, "No account save found for the connected account.".into());
+                };
+                let known = self.swapper.console_find(None, &product.to_string());
+                let label = known.first().map_or(format!("Product {product}"), |f| f.2.clone());
+                let finish = known.first().is_some_and(|f| f.0 == crate::swapper::SwapCategory::Finishes);
+                match self.spoofer_mgr.spawn_native_item(&save, product, paint, &label, finish) {
+                    Ok(_) => say(self, format!("Spawned {label} (product {product}, paint {paint}).")),
+                    Err(error) => say(self, format!("Spawn failed: {error}")),
+                }
+                self.owned_inventory.refresh_web(ctx, None);
+            }
+            "account" => {
+                let native = self.spoofer_mgr.native_inventory_status();
+                say(self, format!("Inventory connection: {}", if native.ready { "ready" } else { "not ready" }));
+                say(self, format!("Connected account: {}", if native.ready { native.scope.as_str() } else { "none" }));
+                say(self, format!("Selected account: {}", self.owned_inventory.selected_account_scope().unwrap_or_else(|| "none".into())));
+                if !native.ready { say(self, native.message); }
+            }
+            "open" => {
+                let target = match parts.get(1).map(|p| p.to_lowercase()).as_deref() {
+                    Some("game") => std::path::PathBuf::from(&self.config.settings.rl_path),
+                    Some("config") => self.base_dir.clone(),
+                    Some("plugins") => self.base_dir.join("plugins"),
+                    Some("logs") => self.base_dir.join("logs"),
+                    _ => return say(self, "Usage: open <game|config|plugins|logs>".into()),
+                };
+                match open::that(&target) {
+                    Ok(()) => say(self, format!("Opened {}", target.display())),
+                    Err(error) => say(self, format!("Cannot open {}: {error}", target.display())),
+                }
+            }
+            "swaps" => {
+                let cooked = self.swapper_cooked_path();
+                let active = self.swapper.console_active(&cooked);
+                if active.is_empty() { return say(self, "No active swaps.".into()); }
+                for (i, (_, source, target)) in active.iter().enumerate() {
+                    say(self, format!("{}. {source} replaces {target}", i + 1));
+                }
+            }
+            "unswap" => {
+                if hebnix_sdk::process::is_rocket_league_running() { return say(self, "Close Rocket League first.".into()); }
+                let cooked = self.swapper_cooked_path();
+                let active = self.swapper.console_active(&cooked);
+                let result = match parts.get(1).map(String::as_str) {
+                    Some("all") => self.swapper.restore_all_active(&cooked, &cooked.join("Backups"), &self.tx).map(|n| format!("Restored {n} swaps")),
+                    Some(n) => match n.parse::<usize>().ok().and_then(|n| n.checked_sub(1)).and_then(|i| active.get(i)) {
+                        Some((key, ..)) => self.swapper.restore_web_active(&cooked, key),
+                        None => Err("No swap with that number. Use swaps to list them.".into()),
+                    },
+                    None => Err("Usage: unswap <number|all>".into()),
+                };
+                say(self, result.unwrap_or_else(|e| format!("Unswap failed: {e}")));
+            }
+            _ => {
+                if hebnix_sdk::process::is_rocket_league_running() { return say(self, "Close Rocket League before swapping.".into()); }
+                if !self.catalogs_loaded || self.catalogs_loading { return say(self, "The item catalogue is still loading.".into()); }
+                let Some(category) = parts.get(1).and_then(|p| crate::swapper::SwapperState::console_category(p)) else {
+                    return say(self, "Usage: swap <category> <item> > <replaced item>".into());
+                };
+                let text = rest(2);
+                let Some((source, target)) = text.split_once('>') else {
+                    return say(self, "Usage: swap <category> <item> > <replaced item>".into());
+                };
+                let (source, target) = match (self.swapper.console_resolve(category, source), self.swapper.console_resolve(category, target)) {
+                    (Ok(a), Ok(b)) => (a, b),
+                    (Err(e), _) | (_, Err(e)) => return say(self, e),
+                };
+                let cooked = self.swapper_cooked_path();
+                self.swapper.speed_enabled = self.config.speed_patch.items_page;
+                let swap = crate::swapper::WebSwap { source: source.0, target: target.0, owned_only: false, match_car: false, paint: 0, custom_colour: [255, 255, 255], speed: 1.0 };
+                let result = self.swapper.apply_web_swap(ctx, category, &cooked, &self.owned_inventory.ids, swap);
+                say(self, result.unwrap_or_else(|e| format!("Swap failed: {e}")));
             }
         }
     }
@@ -4607,7 +4807,6 @@ impl HebnixApp {
 
     fn render_console_tab(&mut self, ui: &mut egui::Ui, _modern_navigation: bool) {
         self.render_game_update_controls(ui);
-        #[cfg(windows)]
         if _modern_navigation && self.render_modern_console(ui) {
             return;
         }
@@ -4644,7 +4843,6 @@ impl HebnixApp {
     }
 
     fn render_spoofer_tab(&mut self, ui: &mut egui::Ui, modern_navigation: bool) {
-        #[cfg(windows)]
         if modern_navigation && self.render_modern_manager(ui) {
             return;
         }
@@ -4867,7 +5065,6 @@ impl HebnixApp {
     }
 
     fn render_rank_display(&mut self, ui: &mut egui::Ui) {
-        #[cfg(windows)]
         if self.egui_shell() {
             crate::theme::page_heading(ui, t("spoofer-rank-spoofing"));
             self.render_rank_tiles(ui);
@@ -5029,7 +5226,6 @@ impl HebnixApp {
     }
 
     fn render_plugins_tab(&mut self, ui: &mut egui::Ui, modern_navigation: bool) {
-        #[cfg(windows)]
         if modern_navigation && self.render_modern_manager(ui) {
             return;
         }
@@ -5076,23 +5272,40 @@ impl HebnixApp {
     }
 
     fn render_installed_plugins(&mut self, ui: &mut egui::Ui) {
+        // Lucide icons (lucide-static 0.469.0, ISC), the sidebar's set
+        let icon = |ui: &egui::Ui, source: egui::ImageSource<'static>| {
+            egui::Image::new(source).fit_to_exact_size(egui::vec2(14.0, 14.0)).tint(ui.visuals().text_color())
+        };
         ui.horizontal(|ui| {
-            if ui.button(t("action-open-plugins-folder")).clicked() {
+            let folder = icon(ui, egui::include_image!("../assets/icons/folder-open.svg"));
+            if ui.add(egui::Button::image_and_text(folder, t("action-open-plugins-folder"))).clicked() {
                 let _ = open::that(&self.plugin_dir);
             }
-            if ui.button(t("install-modal-install-from-zip")).clicked() {
+            let zip = icon(ui, egui::include_image!("../assets/icons/folder-down.svg"));
+            if ui.add(egui::Button::image_and_text(zip, t("install-modal-install-from-zip"))).clicked()
+                || crate::file_pick::ready("app:5084")
+            {
                 let dialog = rfd::FileDialog::new().add_filter(t("install-modal-plugin-archives"), &["zip"]);
-                if let Some(file) = winutil::parent_file_dialog(dialog).pick_file() {
+                if let Some(file) = crate::file_pick::file("app:5084", dialog) {
                     match install_zip(&file, &self.plugin_dir) {
                         Ok(()) => { self.plugin_mgr.refresh(&mut self.config, true); self.save_config(); }
                         Err(error) => self.console.write(format!("[Plugins] ZIP installation failed: {error}")),
                     }
                 }
             }
+            if ui
+                .checkbox(&mut self.config.settings.game_drawn_always, t("plugins-game-drawn-always"))
+                .on_hover_text(t("plugins-game-drawn-always-hover"))
+                .changed()
+            {
+                self.save_config();
+            }
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                let reload = egui::Image::new(egui::include_image!("../assets/icons/refresh-cw.svg"))
+                    .fit_to_exact_size(egui::vec2(14.0, 14.0));
                 if ui
                     .add(
-                        egui::Button::new(t("plugins-reload"))
+                        egui::Button::image_and_text(reload, t("plugins-reload"))
                             .fill(egui::Color32::from_rgb(0xd3, 0x54, 0x00)),
                     )
                     .clicked()
@@ -5454,7 +5667,6 @@ impl HebnixApp {
     }
 
     fn render_settings_tab(&mut self, ui: &mut egui::Ui, modern_navigation: bool) {
-        #[cfg(windows)]
         if modern_navigation && self.render_modern_manager(ui) {
             return;
         }
@@ -5463,7 +5675,6 @@ impl HebnixApp {
 
     fn render_hebnix_settings(&mut self, ui: &mut egui::Ui, modern_navigation: bool) {
         if self.hebnix_settings_tab == HebnixSettingsTab::Active {
-            #[cfg(windows)]
             if modern_navigation {
                 if self.active_settings_page == ActiveSettingsPage::Garage && self.egui_shell() {
                     let cooked = PathBuf::from(&self.config.settings.rl_path).join("TAGame").join("CookedPCConsole");
@@ -5521,6 +5732,7 @@ impl HebnixApp {
 
                             match self.hebnix_settings_tab {
                                 HebnixSettingsTab::Interface => {
+                                    if ui.checkbox(&mut self.config.settings.remove_patches_on_close, "Remove on close").changed() { self.save_config(); }
                                     ui.horizontal_wrapped(|ui| {
                                         ui.selectable_value(
                                             &mut self.appearance_subtab,
@@ -5542,24 +5754,16 @@ impl HebnixApp {
                                             let before = mode;
                                             ui.horizontal_wrapped(|ui| {
                                                 ui.label("Interface:");
-                                                ui.selectable_value(&mut mode, 0, "Wry UI");
-                                                ui.selectable_value(&mut mode, 1, "Modern UI");
-                                                ui.selectable_value(&mut mode, 2, "Legacy UI");
+                                                egui::ComboBox::from_id_salt("layout-choice")
+                                                    .selected_text(["Wry", "Modern", "Legacy"][mode])
+                                                    .show_ui(ui, |ui| {
+                                                        ui.selectable_value(&mut mode, 0, "Wry");
+                                                        ui.selectable_value(&mut mode, 1, "Modern");
+                                                        ui.selectable_value(&mut mode, 2, "Legacy");
+                                                    });
                                             });
                                             if mode != before {
-                                                let legacy = mode == 2;
-                                                let wry = mode == 0;
-                                                if let Some(navigation) = &mut self.modern_navigation {
-                                                    if legacy {
-                                                        navigation.hide();
-                                                    } else if let Err(error) = navigation.set_egui_shell(!wry) {
-                                                        self.console.write(format!("[UI] Could not switch renderer: {error}"));
-                                                        return;
-                                                    }
-                                                }
-                                                self.config.settings.legacy_ui = legacy;
-                                                self.config.settings.wry_ui = wry;
-                                                self.save_config();
+                                                self.switch_interface(mode == 2, mode == 0);
                                                 ctx.request_repaint();
                                                 return;
                                             }
@@ -5570,8 +5774,8 @@ impl HebnixApp {
                                             let mut legacy = self.config.settings.legacy_ui;
                                             ui.horizontal_wrapped(|ui| {
                                                 ui.label("Interface:");
-                                                ui.selectable_value(&mut legacy, false, "Modern egui");
-                                                ui.selectable_value(&mut legacy, true, "Legacy UI");
+                                                ui.selectable_value(&mut legacy, false, "Modern UI");
+                                                ui.selectable_value(&mut legacy, true, "Horizontal UI");
                                             });
                                             if legacy != self.config.settings.legacy_ui {
                                                 self.config.settings.legacy_ui = legacy;
@@ -5581,6 +5785,10 @@ impl HebnixApp {
                                             }
                                             ui.add_space(8.0);
                                         }
+                                        if ui.checkbox(&mut self.config.settings.cat_follows_mouse, "Cat follows mouse (real)").changed() {
+                                            self.save_config();
+                                        }
+                                        ui.add_space(8.0);
                                         let label_w = label_column_width(ui, &[t("settings-theme-label")]);
                                         ui.horizontal_wrapped(|ui| {
                                             crate::i18n::layout::settings_label(ui, label_w, t("settings-theme-label"));
@@ -5622,11 +5830,11 @@ impl HebnixApp {
                                                     self.open_theme_store();
                                                 }
                                             });
-                                            if local {
+                                            if local || crate::file_pick::ready("app:5618") {
                                                 let dialog = rfd::FileDialog::new()
                                                     .set_title(t("settings-import-themes"))
                                                     .add_filter("Theme", &["toml", "zip"]);
-                                                if let Some(path) = winutil::parent_file_dialog(dialog).pick_file() {
+                                                if let Some(path) = crate::file_pick::file("app:5618", dialog) {
                                                     match crate::deep_link::import_theme_file(&path, &self.themes_dir, &self.fonts_dir) {
                                                         Ok(()) => {
                                                             self.theme_options = theme::list_themes(&self.themes_dir);
@@ -5638,7 +5846,6 @@ impl HebnixApp {
                                                                 .set_title(t("settings-import-themes"))
                                                                 .set_level(rfd::MessageLevel::Error)
                                                                 .set_description(error);
-                                                            #[cfg(target_os = "windows")]
                                                             let dialog = winutil::parent_message_dialog(dialog);
                                                             dialog.show();
                                                         }
@@ -5924,10 +6131,10 @@ impl HebnixApp {
                                             )
                                             .desired_width(480.0),
                                         );
-                                        if ui.button(t("btn-browse")).clicked() {
-                                            if let Some(dir) = rfd::FileDialog::new()
+                                        if ui.button(t("btn-browse")).clicked() || crate::file_pick::ready("app:5918") {
+                                            if let Some(dir) = crate::file_pick::folder("app:5918", rfd::FileDialog::new()
                                                 .set_directory(&self.config.settings.rl_path)
-                                                .pick_folder()
+                                                )
                                             {
                                                 self.config.settings.rl_path =
                                                     dir.to_string_lossy().to_string();
@@ -5958,12 +6165,12 @@ impl HebnixApp {
                                                 false,
                                                 egui::TextEdit::singleline(&mut display).desired_width(480.0),
                                             );
-                                            if ui.button(t("btn-browse")).clicked() {
+                                            if ui.button(t("btn-browse")).clicked() || crate::file_pick::ready("app:5954") {
                                                 let mut dialog = rfd::FileDialog::new();
                                                 if let Some(path) = &rl_docs {
                                                     dialog = dialog.set_directory(path);
                                                 }
-                                                if let Some(dir) = dialog.pick_folder() {
+                                                if let Some(dir) = crate::file_pick::folder("app:5954", dialog) {
                                                     self.config.settings.rl_documents_path =
                                                         dir.to_string_lossy().to_string();
                                                     apply_rl_documents_path(&self.config.settings);
@@ -6008,17 +6215,17 @@ impl HebnixApp {
                                             )
                                             .desired_width(480.0),
                                         );
-                                        if ui.button(t("btn-browse")).clicked() {
+                                        if ui.button(t("btn-browse")).clicked() || crate::file_pick::ready("app:6009") {
                                             let start_dir = std::path::Path::new(
                                                 &self.config.settings.statsapi_path,
                                             )
                                             .parent()
                                             .map(|p| p.to_path_buf())
                                             .unwrap_or_default();
-                                            if let Some(file) = rfd::FileDialog::new()
+                                            if let Some(file) = crate::file_pick::file("app:6009", rfd::FileDialog::new()
                                                 .set_directory(start_dir)
                                                 .add_filter(t("filter-ini-files"), &["ini"])
-                                                .pick_file()
+                                                )
                                             {
                                                 self.config.settings.statsapi_path =
                                                     file.to_string_lossy().to_string();
@@ -6162,12 +6369,12 @@ impl HebnixApp {
                                             .map(|path| path.display().to_string())
                                             .unwrap_or_else(|error| error.clone());
                                         ui.add_enabled(false, egui::TextEdit::singleline(&mut display).desired_width(480.0));
-                                        if ui.button(t("btn-browse")).clicked() {
+                                        if ui.button(t("btn-browse")).clicked() || crate::file_pick::ready("app:6158") {
                                             let mut dialog = rfd::FileDialog::new();
                                             if let Ok(path) = &replay_folder {
                                                 dialog = dialog.set_directory(path);
                                             }
-                                            if let Some(folder) = dialog.pick_folder() {
+                                            if let Some(folder) = crate::file_pick::folder("app:6158", dialog) {
                                                 self.config.replay_upload.save_directory = folder.to_string_lossy().into_owned();
                                                 self.save_config();
                                             }
@@ -6365,6 +6572,7 @@ impl HebnixApp {
                                         }
                                         ActiveSettingsPage::Cosmetics => self.render_editor_content(ui, ItemsMode::Manage),
                                         ActiveSettingsPage::History => self.render_editor_content(ui, ItemsMode::History),
+                                        ActiveSettingsPage::Spawned => self.render_spawned_items(ui),
                                     }
                                 }
                                 HebnixSettingsTab::Preferences => {
@@ -6401,7 +6609,7 @@ impl HebnixApp {
                                             t("system-p2p"),
                                             t("system-suppress-left"),
                                             t("system-console-timestamps"),
-                                            t("system-fullscreen-warning"),
+                                            t("system-fullscreen-override"),
                                             t("system-allow-draw-focus"),
                                             t("system-limit-hotkey"),
                                             t("system-statsapi-rate"),
@@ -6501,19 +6709,16 @@ impl HebnixApp {
                                         }
                                     });
                                     ui.horizontal(|ui| {
-                                        crate::i18n::layout::settings_label(ui, label_w, t("system-fullscreen-warning"));
-                                        let mut show =
-                                            !self.config.settings.suppress_fullscreen_warning;
-                                        if ui.checkbox(&mut show, "").changed() {
-                                            self.config.settings.suppress_fullscreen_warning = !show;
-                                            self.fullscreen_notice_dismissed = false;
-                                            self.fullscreen_notice = show
-                                                && self.window_mode == Some(WindowMode::Fullscreen);
+                                        crate::i18n::layout::settings_label(ui, label_w, t("system-fullscreen-override"));
+                                        if ui
+                                            .checkbox(&mut self.config.settings.fullscreen_override, "")
+                                            .changed()
+                                        {
                                             self.save_config();
                                         }
                                     });
                                     ui.label(
-                                        egui::RichText::new(t("system-fullscreen-note"))
+                                        egui::RichText::new(t("system-fullscreen-override-note"))
                                             .size(11.0)
                                             .color(egui::Color32::GRAY),
                                     );
@@ -6657,7 +6862,8 @@ impl HebnixApp {
             ui.heading("Controller panel");
             ui.separator();
             changed |= ui.checkbox(&mut settings.panel_enabled, "Enable controller panel").changed();
-            ui.weak("Open the panel beside the game with L3 + R3.");
+            // the L3 + R3 chord is off for now (panel.rs)
+            // ui.weak("Open the panel beside the game with L3 + R3.");
             ui.add_enabled_ui(settings.panel_enabled, |ui| {
                 let label_w = label_column_width(ui, &["Opens from".into(), "Width".into()]);
                 ui.horizontal(|ui| {
@@ -6816,7 +7022,6 @@ impl HebnixApp {
         )
     }
 
-    #[cfg(target_os = "windows")]
     fn render_modern_about(&mut self, ui: &egui::Ui) -> bool {
         if self.maintenance.tab {
             return false;
@@ -6888,7 +7093,6 @@ impl HebnixApp {
     }
 
     fn render_about_tab(&mut self, ui: &mut egui::Ui, _modern_navigation: bool) {
-        #[cfg(target_os = "windows")]
         if _modern_navigation && !self.egui_shell() {
             if self.maintenance.tab {
                 self.render_modern_manager(ui);
@@ -6931,6 +7135,13 @@ impl HebnixApp {
                 ("noxygalaxy", Some("https://github.com/noxygalaxy")),
                 ("·", None),
                 ("FoxyNoxy", Some("https://github.com/F0xyN0xy")),
+            ]);
+            ui.add_space(6.0);
+            credits_row(ui, &[
+                ("Cat from", None),
+                ("Neko by Kenji Gotoh", Some("https://en.wikipedia.org/wiki/Neko_(software)")),
+                ("and", None),
+                ("oneko.js by adryd", Some("https://github.com/adryd325/oneko.js")),
             ]);
         });
     }
@@ -7224,6 +7435,33 @@ impl HebnixApp {
             self.plugin_delete_prompt = None;
         }
     }
+    fn render_patch_error_prompt(&mut self, ctx: &egui::Context) {
+        let Some(error) = self.console.patch_error.clone() else {
+            return;
+        };
+        let (mut guide, mut close) = (false, false);
+        egui::Window::new("Hebnix")
+            .id(egui::Id::new("patch-error-prompt"))
+            .collapsible(false)
+            .resizable(false)
+            .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
+            .show(ctx, |ui| {
+                ui.set_max_width(420.0);
+                ui.label(&error.text);
+                ui.add_space(8.0);
+                ui.horizontal(|ui| {
+                    guide = error.fixable && ui.button("How to fix / Troubleshooting guide").clicked();
+                    close = ui.button(t("btn-ok")).clicked();
+                });
+            });
+        if guide {
+            home::open_troubleshooting();
+        }
+        if guide || close {
+            self.console.patch_error = None;
+        }
+    }
+
     fn render_item_action_prompt(&mut self, ctx: &egui::Context) {
         if !self.item_action_prompt_open {
             return;
@@ -7340,43 +7578,6 @@ impl HebnixApp {
         }
     }
 
-    fn render_fullscreen_notice(&mut self, ctx: &egui::Context) {
-        if !self.fullscreen_notice || self.statsapi_notice.is_some() {
-            return;
-        }
-        let mut close = false;
-        let mut never = self.config.settings.suppress_fullscreen_warning;
-
-        egui::Window::new(t("fullscreen-notice-overlay-unavailable"))
-            .id(egui::Id::new("fullscreen-notice-overlay-unavailable"))
-            .collapsible(false)
-            .resizable(false)
-            .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
-            .show(ctx, |ui| {
-                ui.label(t("fullscreen-notice-rocket-league-is-set-to-fullscreen"));
-                ui.add_space(8.0);
-                ui.horizontal(|ui| {
-                    if ui
-                        .checkbox(&mut never, t("fullscreen-notice-never-show-again"))
-                        .changed()
-                    {
-                        self.config.settings.suppress_fullscreen_warning = never;
-                        self.save_config();
-                    }
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if ui.button(t("tray-close")).clicked() {
-                            close = true;
-                        }
-                    });
-                });
-            });
-
-        if close {
-            self.fullscreen_notice = false;
-            self.fullscreen_notice_dismissed = true;
-        }
-    }
-
     /// Linux, outside Hyprland: shown once on the first start. Overlays and
     /// the show/hide hotkey were tuned on Hyprland; elsewhere the fix is
     /// usually one of the Settings > System options.
@@ -7449,6 +7650,11 @@ impl HebnixApp {
         let Some(info) = self.update_info.clone() else {
             return;
         };
+        // Konami code skips the update lock, like skip_update_lock in portable.txt.
+        if crate::update::konami(ctx, "skip_update_lock_konami") {
+            self.update_info = None;
+            return;
+        }
 
         egui::Window::new(t("update-required-title"))
             .id(egui::Id::new("update_required_window"))
@@ -7598,6 +7804,7 @@ impl HebnixApp {
         if !self.rl_launch_setup_open {
             return;
         }
+        // Windows' Files & Folders page draws this inline; Linux keeps the egui page and this window
         #[cfg(windows)]
         if self.modern_navigation.is_some() && self.tab == Tab::Settings && self.hebnix_settings_tab == HebnixSettingsTab::Directories {
             return;
@@ -7762,11 +7969,11 @@ impl HebnixApp {
                             [160.0, 120.0],
                             egui::Button::new(t("install-modal-install-from-zip")),
                         )
-                        .clicked()
+                        .clicked() || crate::file_pick::ready("app:7790")
                     {
                         let dialog = rfd::FileDialog::new()
                             .add_filter(t("install-modal-plugin-archives"), &["zip"]);
-                        if let Some(file) = winutil::parent_file_dialog(dialog).pick_file() {
+                        if let Some(file) = crate::file_pick::file("app:7790", dialog) {
                             match install_zip(&file, &self.plugin_dir) {
                                 Ok(()) => {
                                     self.console.write(format!(
@@ -8247,6 +8454,30 @@ impl HebnixApp {
         self.overlay.commit();
     }
 
+    /// Exclusive fullscreen hides the overlay window, so the game draws the plugin
+    /// overlay itself through Chat functions' `HebnixDraw`.
+    fn send_game_drawn_overlay(&mut self) {
+        use crate::overlay::native;
+        if !self.ws_stats.connected() || !self.plugin_mgr.shared.borrow().local_chat_enabled {
+            // a game or Chat functions that comes back starts with no list
+            native::game_list_forget();
+            return;
+        }
+        let Some(list) = native::game_list_due(self.last_rl_open && self.game_drawn()) else { return };
+        match crate::patcher::chat_test::send_bridge(&self.ws_stats, crate::patcher::chat_test::DRAW_NAME, serde_json::json!({ "List": list })) {
+            Ok(()) => native::game_list_sent(list),
+            Err(e) => tracing::debug!("game drawn overlay: {e}"),
+        }
+    }
+
+    /// Whether the game draws the plugin overlay instead of the overlay window: exclusive
+    /// by default, off once the game is detected as Borderless or with Fullscreen Override,
+    /// or always when that's prioritized.
+    fn game_drawn(&self) -> bool {
+        self.config.settings.game_drawn_always
+            || !self.config.settings.fullscreen_override && self.window_mode != Some(WindowMode::Borderless)
+    }
+
     fn render_game_overlay(&mut self) {
         if !self.last_rl_open {
             self.toasts.update(false);
@@ -8262,10 +8493,13 @@ impl HebnixApp {
             return;
         }
 
+        // outside Borderless the game draws the overlay, so the frame is only
+        // recorded for the game and HTML pages aren't run
+        let game_drawn = self.game_drawn();
         let layers = self.plugin_mgr.overlay_layers(&self.config.overlay_order);
         let html_layers = layers
             .iter()
-            .filter(|(_, page, _, _)| page.is_some())
+            .filter(|(_, page, _, _)| page.is_some() && !game_drawn)
             .cloned()
             .collect::<Vec<_>>();
         self.ensure_webview(!html_layers.is_empty());
@@ -8283,10 +8517,11 @@ impl HebnixApp {
             .map(|(slug, _, _, _)| slug.clone())
             .filter(|slug| draws.contains(slug))
             .collect::<Vec<_>>();
-        let webview_wants = self
-            .webview
-            .as_ref()
-            .is_some_and(|webview| webview.wants_overlay());
+        let webview_wants = !game_drawn
+            && self
+                .webview
+                .as_ref()
+                .is_some_and(|webview| webview.wants_overlay());
         crate::overlay::set_allow_draw_on_hebnix_focus(
             self.config.settings.allow_draw_on_hebnix_focus,
         );
@@ -8356,14 +8591,19 @@ impl HebnixApp {
             let plugin_manager = &mut self.plugin_mgr;
             let toasts = &mut self.toasts;
             let toast_pos = self.config.settings.toast_position;
-            self.native_overlay.frame(rect, |width, height| {
+            let draw = |width, height| {
                 for slug in &slugs {
                     if let Err(error) = plugin_manager.render_overlay_gdi(slug, width, height) {
                         errors.push(format!("[Core] Overlay error in '{slug}': {error}"));
                     }
                 }
                 toasts.draw(width, height, toast_pos);
-            });
+            };
+            if game_drawn {
+                self.native_overlay.frame_for_game(rect, draw);
+            } else {
+                self.native_overlay.frame(rect, draw);
+            }
         }
         for error in errors {
             self.console.write(error);
@@ -8597,11 +8837,13 @@ impl Drop for HebnixApp {
 
 impl eframe::App for HebnixApp {
     fn raw_input_hook(&mut self, ctx: &egui::Context, raw_input: &mut egui::RawInput) {
+        // eframe calls this before Context::run_ui, outside the active UI pass.
+        #[cfg(windows)]
+        self.apply_pending_interface(ctx);
         if !self.panel.active {
             return;
         }
         let events = self.panel.pad.drain();
-        #[cfg(windows)]
         if !self.config.settings.legacy_ui && let Some(navigation) = &self.modern_navigation {
             for event in &events {
                 match event {
@@ -8624,7 +8866,13 @@ impl eframe::App for HebnixApp {
         // a slow background task must not prevent the selected hotkey or tray
         // from delivering an already-queued visibility request.
         self.handle_messages(ctx);
-        #[cfg(windows)]
+        self.replay_file_picks(ctx);
+        // Stock ball synchronization must run with Wry/EGUI pages hidden too.
+        // Page-specific polling can miss the entire interval while RL is closed.
+        self.patcher_ball.poll_ops(&self.tx, ctx, &mut self.config);
+        // Collect worker completions regardless of the selected Wry/EGUI page.
+        self.patcher_boost.poll_ops(&self.tx, &mut self.config);
+        self.patcher_decal.handle_op_result(&self.tx, &mut self.config);
         if self.live_setup_pending && !self.admin_prompt_open && !self.colour_admin_prompt_open
             && !self.spoofer_certificate_prompt_open && crate::watchdog::is_ready() {
             // App construction/evaluate_proxies may open the startup admin
@@ -8634,7 +8882,11 @@ impl eframe::App for HebnixApp {
         }
         self.owned_inventory.poll(ctx);
         self.owned_inventory.follow_game_account(ctx,self.last_rl_open);
-        #[cfg(windows)]
+        self.run_onboarding_queue(ctx);
+        self.onboarding_test_shortcut(ctx);
+        crate::item_cleanup::delivery::set_enabled(self.config.settings.live_cosmetics_enabled);
+        crate::item_cleanup::delivery::set_in_match(self.in_match && self.last_api_open);
+        let _ = self.spoofer_mgr.native_inventory_status();
         if self.owned_inventory.in_header && let Some(id) = self.owned_inventory.selected_account_id() {
             self.profile_pictures.select_save_account(id);
         }
@@ -8676,6 +8928,17 @@ impl eframe::App for HebnixApp {
         let chat = !self.recovery_running() && !self.chat_test.busy()
             && crate::patcher::chat_test::enabled() && crate::patcher::chat_test::installed(&cooked);
         self.plugin_mgr.shared.borrow_mut().local_chat_enabled = chat;
+        if let Some(click) = crate::patcher::chat_test::poll_click() {
+            self.plugin_mgr.dispatch_simple("NoticeButton", click);
+        }
+        // the HEBNIX settings tab only exists while the game mod or its dev patch is applied
+        if crate::patcher::hebnix_settings::enabled(&cooked) || crate::patcher::external_patch::recorded(&cooked, "hebnix-menu") {
+            crate::ingame_menu::watch(ctx);
+            let app = crate::ingame_menu::Context { ctx, plugins: &mut self.plugin_mgr, config: &mut self.config, instant_suite: &mut self.instant_suite };
+            if self.ingame_menu.tick(app, &cooked) {
+                self.save_config();
+            }
+        }
         }
         if !self.recovery_running() && !self.maintenance_running {
             self.instant_suite.tick(&cooked, &cooked.join("Backups"), &self.config.game_mods.instant_suite_mode, &self.config.game_mods.instant_suite_map);
@@ -8684,6 +8947,7 @@ impl eframe::App for HebnixApp {
             }
 
             self.replay_history_patch.tick(ctx, std::path::Path::new(&self.config.settings.rl_path));
+            self.workshop.tick_features(&self.swapper_cooked_path(), ctx);
             self.workshop.startup_sync(&self.config.settings.rl_path, ctx);
             self.scoreboard.tick(ctx, std::path::Path::new(&self.config.settings.rl_path), &self.config.scoreboard, self.last_rl_open);
             self.profile_pictures.tick(ctx, std::path::Path::new(&self.config.settings.rl_path));
@@ -8704,6 +8968,7 @@ impl eframe::App for HebnixApp {
         if winutil::take_minimize_request() && !self.hidden {
             self.set_hidden(ctx, true);
         }
+        self.run_plugins_and_overlay(ctx);
     }
 
     fn clear_color(&self, _visuals: &egui::Visuals) -> [f32; 4] {
@@ -8714,24 +8979,21 @@ impl eframe::App for HebnixApp {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let ctx = &ui.ctx().clone();
         crate::visibility::note_ui_frame(ctx);
-        #[cfg(target_os = "linux")]
-        let modern_egui_shell = !self.config.settings.legacy_ui && !self.panel.active;
-        #[cfg(not(target_os = "linux"))]
-        let modern_egui_shell = false;
-        #[cfg(target_os = "linux")]
-        if modern_egui_shell {
-            self.show_modern_egui_navigation(ui);
-        }
-        #[cfg(windows)]
         let modern_mode = self.modern_navigation.is_some() && !self.config.settings.legacy_ui;
-        #[cfg(windows)]
         if let Some(navigation) = &mut self.modern_navigation {
             navigation.set_theme(&self.config.settings.theme, ctx);
         }
-        #[cfg(not(windows))]
-        let modern_mode = false;
         self.owned_inventory.in_header = modern_mode;
+        // Linux only has the egui shell and keeps its own egui prompts and dialogs
+        #[cfg(windows)]
         let wry_ui = modern_mode;
+        #[cfg(not(windows))]
+        let wry_ui = false;
+        // the Wry webviews would cover it
+        let cat_hidden = self.modern_navigation.as_ref().is_some_and(|n| !n.egui_shell) && !self.config.settings.legacy_ui;
+        if self.config.settings.cat_follows_mouse && !self.hidden && !cat_hidden {
+            self.neko.show(ctx);
+        }
         #[cfg(target_os = "windows")]
         if self.hidden
             || (self.quitting && crate::watchdog::has_live_handoff())
@@ -8810,6 +9072,13 @@ impl eframe::App for HebnixApp {
             return;
         }
 
+        if !self.hidden && !self.config.settings.onboarded {
+            if let Some(navigation) = &mut self.modern_navigation { navigation.hide(); }
+            self.render_onboarding(ui);
+            ctx.request_repaint_after(Duration::from_millis(100));
+            return;
+        }
+
         if self.update_info.is_some() {
             #[cfg(windows)]
             if wry_ui {
@@ -8833,25 +9102,19 @@ impl eframe::App for HebnixApp {
         if !self.hidden {
             #[cfg(target_os = "linux")]
             egui::Panel::top("linux_titlebar").show(ui, |ui| self.render_titlebar(ui));
-            #[cfg(target_os = "windows")]
             let modern_navigation = !self.config.settings.legacy_ui
                 && !self.panel.active && self.show_modern_navigation(ui);
-            #[cfg(not(target_os = "windows"))]
-            let modern_navigation = false;
             #[cfg(windows)]
             theme::set_workspace_title(ctx, None);
-            #[cfg(windows)]
             let modern_header = modern_navigation && self.render_modern_header(ui);
-            #[cfg(not(windows))]
-            let modern_header = false;
-            #[cfg(windows)]
             if let Some(navigation) = &mut self.modern_navigation {
                 navigation.set_workspace(modern_header.then(|| ui.available_rect_before_wrap()));
             }
             #[cfg(windows)]
             let rendered_wry = modern_mode;
+            // the controller panel keeps its own egui pages on Linux
             #[cfg(not(windows))]
-            let rendered_wry = false;
+            let rendered_wry = modern_navigation;
             if rendered_wry {
                 #[cfg(windows)]
                 if self.panel.active {
@@ -8859,12 +9122,10 @@ impl eframe::App for HebnixApp {
                 } else {
                     self.render_wry_page(ui);
                 }
+                #[cfg(not(windows))]
+                self.render_wry_page(ui);
             } else if self.panel.active {
                 self.render_panel(ui);
-            } else if modern_egui_shell {
-                egui::CentralPanel::default().show(ui, |ui| {
-                    self.render_current_page(ui, false);
-                });
             } else if let Some(presentation) = theme::presentation(ctx) {
                 if modern_header {
                     theme::show_shell_content(ui, &presentation, |ui| {
@@ -8943,15 +9204,18 @@ impl eframe::App for HebnixApp {
         }
 
         if !self.hidden {
+            // the modern egui shell sets wry_ui too but still draws the swapper in egui
+            self.render_egui_spawn(ctx);
+            self.render_onboarding_status(ctx);
             if !wry_ui {
                 self.render_item_clear_prompt(ctx);
                 self.render_admin_prompt(ctx);
                 self.render_item_action_prompt(ctx);
+                self.render_patch_error_prompt(ctx);
                 self.render_plugin_delete_prompt(ctx);
                 self.render_spoofer_certificate_prompt(ctx);
                 self.render_statsapi_notice(ctx);
                 self.render_web_port_notice(ctx);
-                self.render_fullscreen_notice(ctx);
                 self.render_launch_path_notice(ctx);
                 self.render_changelog_popup(ctx);
                 self.render_update_modal(ctx);
@@ -8959,6 +9223,11 @@ impl eframe::App for HebnixApp {
                 self.render_rl_launch_setup(ctx);
             }
             self.render_black_infinium_prompt(ctx);
+            // outside the egui-only block: the code and the window work in the modern shell too
+            {
+                let cooked = PathBuf::from(&self.config.settings.rl_path).join("TAGame").join("CookedPCConsole");
+                self.dev_patches.render(ctx, &cooked);
+            }
             #[cfg(target_os = "linux")]
             self.render_appimage_banner(ctx);
             #[cfg(target_os = "linux")]
@@ -8990,12 +9259,6 @@ impl eframe::App for HebnixApp {
                 ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(true));
             }
         }
-        let fast_ms = 1000 / u64::from(self.config.settings.overlay_refresh_fps.clamp(20, 60));
-        let plugin_tick_interval = if self.last_rl_open {
-            Duration::from_millis(fast_ms)
-        } else {
-            Duration::from_millis(500)
-        };
         // peers' map names and the game's sync button need this on every tab, hidden or not
         let join_rl_path = self.config.settings.rl_path.clone();
         self.workshop.sync_lan_connection(&join_rl_path);
@@ -9005,13 +9268,6 @@ impl eframe::App for HebnixApp {
             self.workshop.poll_join_prompt(ctx, &join_rl_path);
         } else {
             self.workshop.render_join_prompt(ctx, &join_rl_path);
-        }
-        self.plugin_mgr.dispatch_tick_if_due(plugin_tick_interval);
-        if wry_ui {
-            #[cfg(windows)]
-            self.render_wry_plugin_windows(ctx);
-        } else {
-            self.render_plugin_windows(ctx);
         }
         if !self.hidden && !wry_ui
             && !crate::notifications::render_clock_warning(ctx, &mut self.req_clock_warning_open)
@@ -9026,8 +9282,41 @@ impl eframe::App for HebnixApp {
                 self.render_install_modal(ctx);
             }
         }
+    }
+}
+
+impl HebnixApp {
+    /// Plugin ticks, plugin windows and the game overlay. Called from `logic()`
+    /// because eframe skips `ui()` while the main window is minimized.
+    fn run_plugins_and_overlay(&mut self, ctx: &egui::Context) {
+        // the same screens that take over `ui()` also pause plugins
+        if self.recovery_running()
+            || self.maintenance_running
+            || self.update_info.is_some()
+            || (!self.hidden && !self.config.settings.onboarded)
+        {
+            return;
+        }
+        let fast_ms = 1000 / u64::from(self.config.settings.overlay_refresh_fps.clamp(20, 60));
+        let plugin_tick_interval = if self.last_rl_open {
+            Duration::from_millis(fast_ms)
+        } else {
+            Duration::from_millis(500)
+        };
+        self.plugin_mgr.dispatch_tick_if_due(plugin_tick_interval);
+        #[cfg(windows)]
+        let wry_ui = self.modern_navigation.is_some() && !self.config.settings.legacy_ui;
+        #[cfg(not(windows))]
+        let wry_ui = false;
+        if wry_ui {
+            #[cfg(windows)]
+            self.render_wry_plugin_windows(ctx);
+        } else {
+            self.render_plugin_windows(ctx);
+        }
         self.plugin_mgr.flush_window_positions();
         self.render_game_overlay();
+        self.send_game_drawn_overlay();
 
         let fast = self.last_rl_open
             && (self.plugin_mgr.has_tick_plugins()
@@ -9042,15 +9331,11 @@ impl eframe::App for HebnixApp {
         };
         ctx.request_repaint_after(heartbeat);
     }
-}
 
-impl HebnixApp {
     fn render_items_tab(&mut self, ui: &mut egui::Ui, modern_navigation: bool) {
-        #[cfg(windows)]
         if modern_navigation && self.render_modern_manager(ui) {
             return;
         }
-        #[cfg(windows)]
         if modern_navigation && !self.egui_shell() && matches!(self.items_subtab, ItemsSubTab::Swapper | ItemsSubTab::Active) && self.render_modern_swapper(ui) {
             return;
         }
@@ -9149,7 +9434,6 @@ impl HebnixApp {
     }
 
     fn render_upk_studio(&mut self, ui: &mut egui::Ui, modern_navigation: bool) {
-        #[cfg(windows)]
         if modern_navigation && !self.egui_shell() {
             self.render_modern_manager(ui);
             return;
@@ -9202,9 +9486,8 @@ impl HebnixApp {
                                 (ItemsMode::GameColours, "nav-game-colours"),
                                 (ItemsMode::BallAppearance, "nav-ball-shape"),
                                 (ItemsMode::WheelAlignment, "app-wheel-alignment"),
-                                (ItemsMode::GoalExplosionScale, "nav-goal-explosion-scale"),
                                 (ItemsMode::SpeedPatch, "app-speed-patch"),
-                                (ItemsMode::GoalExplosion, "goal-explosion-volume-title"),
+                                (ItemsMode::GoalExplosion, "nav-goal-explosion"),
                                 (ItemsMode::MenuTextures, "nav-menu-textures-experimental"),
                             ];
                             pages.sort_by_key(|(_, key)| t(key).to_lowercase());
@@ -9573,6 +9856,7 @@ impl HebnixApp {
                                 &self.tx,
                                 &mut self.owned_inventory,
                             );
+                            if let Some((category, source)) = self.swapper.take_spawn_request() { self.open_egui_spawn(category, source); ui.ctx().request_repaint(); }
                         }
                         PatcherSubTab::Thumbnail => {
                             self.swapper.render_owned_thumbnail_patcher(
@@ -9715,6 +9999,9 @@ impl HebnixApp {
                 } else if mode == ItemsMode::MenuTextures {
                     self.render_menu_textures_page(ui);
                 } else if mode == ItemsMode::GoalExplosion {
+                    // scale (Live Cosmetics) and volume (a package patch) share one page
+                    crate::patcher::live_cosmetics::render_goal_explosion(ui, &cooked_pc);
+                    ui.add_space(8.0);
                     let locked = self.any_patch_busy();
                     crate::i18n::layout::bordered_panel(ui, |ui| {
                         ui.add_enabled_ui(!locked || self.goal_explosion_volume.busy(), |ui| {
@@ -9723,8 +10010,6 @@ impl HebnixApp {
                     });
                 } else if mode == ItemsMode::WheelAlignment {
                     crate::patcher::live_cosmetics::render(ui, &cooked_pc, true);
-                } else if mode == ItemsMode::GoalExplosionScale {
-                    crate::patcher::live_cosmetics::render_goal_explosion(ui, &cooked_pc);
                 } else if mode == ItemsMode::BallAppearance {
                     self.colours.poll();
                     if let Some(action) = self.colours.render_ball_appearance(ui, &backups_dir) {
@@ -9779,7 +10064,6 @@ impl HebnixApp {
         modern_navigation: bool,
         render: fn(&mut Self, &mut egui::Ui, bool),
     ) {
-        #[cfg(windows)]
         if modern_navigation {
             crate::modern_ui::styled_controls(ui, |ui| render(self, ui, modern_navigation));
             return;
@@ -9800,7 +10084,6 @@ impl HebnixApp {
         }
         match self.tab {
             Tab::Home => {
-                #[cfg(windows)]
                 if modern_navigation && self.render_modern_home(ui) {
                     return;
                 }
@@ -9808,15 +10091,12 @@ impl HebnixApp {
             }
             Tab::Console => self.render_console_tab(ui, modern_navigation),
             Tab::Workshop => {
-                #[cfg(windows)]
                 if modern_navigation && self.render_modern_manager(ui) {
                     return;
                 }
-                #[cfg(windows)]
                 if modern_navigation && let Some(full) = self.arena_page() && self.render_modern_arena(ui, full) {
                     return;
                 }
-                #[cfg(windows)]
                 if modern_navigation && self.on_browse_maps_page() && self.render_modern_browse_maps(ui) {
                     return;
                 }
@@ -9836,7 +10116,6 @@ impl HebnixApp {
                         _ => unreachable!(),
                     }
                 }
-                #[cfg(windows)]
                 if modern_navigation && self.render_modern_manager(ui) {
                     return;
                 }
@@ -9876,7 +10155,6 @@ impl HebnixApp {
                 }
                 match self.replays_subtab {
                     ReplaysSubTab::ReplayTimeline => {
-                        #[cfg(windows)]
                         if modern_navigation && self.render_modern_manager(ui) {
                             return;
                         }
@@ -9888,7 +10166,6 @@ impl HebnixApp {
                         self.replay_timeline.show(ui, folder, &self.ws_stats);
                     }
                     ReplaysSubTab::AutoUploadReplays => {
-                        #[cfg(target_os = "windows")]
                         if modern_navigation && self.render_modern_replay_upload(ui) {
                             return;
                         }

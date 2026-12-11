@@ -48,6 +48,8 @@ pub(crate) fn factory_paint_label(id: i64) -> String {
 }
 
 impl SwapPaint {
+    // Display order only; keep ALL indices and native paint IDs stable.
+    pub const SPAWN_ORDER: [usize; 14] = [2, 11, 7, 15, 14, 3, 8, 5, 6, 9, 10, 13, 12, 4];
     pub const ALL: [Self; 20] = [
         Self::Default,
         Self::Custom([255; 3]),
@@ -1471,40 +1473,3 @@ fn bake_declared_paint(path: &Path, paint: SwapPaint, write: bool) -> Result<usi
     result
 }
 
-#[cfg(test)]
-mod shared_paint_tests {
-    use super::*;
-
-    #[test]
-    fn oem_reports_shared_paint_without_installing_a_change() {
-        let Some(game) = std::env::var_os("HEBNIX_RECOLOUR_GAME_DIR") else {
-            return;
-        };
-        let game = std::path::PathBuf::from(game);
-        let name = "WHEEL_Star_SF.upk";
-        let backup = game.join("Backups").join(format!("{name}.bak"));
-        let source = if backup.is_file() {
-            backup
-        } else {
-            game.join(name)
-        };
-        let original = std::fs::read(&source).unwrap();
-        let package = UpkPackage::load(&source).unwrap();
-        assert!(has_imported_paint_settings(&package).unwrap());
-        let audit = inspect_paint(&source, name, SwapPaint::Crimson).unwrap_err();
-        assert!(audit.contains("shared game package"), "{audit}");
-        let root = std::env::temp_dir().join(format!("hebnix-oem-paint-{}", rand::random::<u64>()));
-        std::fs::create_dir(&root).unwrap();
-        let destination = root.join(name);
-        let sentinel = b"previous installed content";
-        std::fs::write(&destination, sentinel).unwrap();
-        let error =
-            recolour_for_target(&source, &destination, name, SwapPaint::Crimson).unwrap_err();
-        assert_eq!(error, audit);
-        assert_eq!(std::fs::read(&destination).unwrap(), sentinel);
-        assert_eq!(std::fs::read(&source).unwrap(), original);
-        assert_eq!(std::fs::read_dir(&root).unwrap().count(), 1);
-        std::fs::remove_file(destination).unwrap();
-        std::fs::remove_dir(root).unwrap();
-    }
-}

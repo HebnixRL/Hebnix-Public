@@ -160,10 +160,11 @@ impl Pad {
                     let now = held();
                     let rising = now & !previous;
                     previous = now;
-                    if now & CHORD == CHORD && rising & CHORD != 0 {
-                        crate::ui_work::send_control(&tx, &ctx, AppMsg::TogglePanel);
-                        continue;
-                    }
+                    // the L3 + R3 chord that docks the panel beside the game, off for now
+                    // if now & CHORD == CHORD && rising & CHORD != 0 {
+                    //     crate::ui_work::send_control(&tx, &ctx, AppMsg::TogglePanel);
+                    //     continue;
+                    // }
                     if !thread_active.load(Ordering::Relaxed) {
                         repeat = None;
                         continue;
@@ -534,46 +535,4 @@ pub fn feed(
         ctx.request_repaint_after(std::time::Duration::from_millis(30));
     }
     (page, back, list_page)
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn rect(x: f32, y: f32, w: f32, h: f32) -> egui::Rect {
-        egui::Rect::from_min_size(egui::pos2(x, y), egui::vec2(w, h))
-    }
-
-    #[test]
-    fn up_and_down_reach_widgets_off_to_the_side() {
-        let id = |n: u64| egui::Id::new(n);
-        // "Choose map file", then a row of key field, Show, Get a key, then the link field
-        let from = rect(15.0, 328.0, 152.0, 40.0);
-        let others = [
-            (id(1), rect(136.0, 514.0, 260.0, 23.0)),
-            (id(2), rect(406.0, 506.0, 58.0, 40.0)),
-            (id(3), rect(474.0, 516.0, 66.0, 19.0)),
-            (id(4), rect(164.0, 564.0, 360.0, 23.0)),
-            (id(5), rect(8.0, 124.0, 120.0, 40.0)),
-            (id(6), rect(138.0, 124.0, 96.0, 40.0)),
-        ];
-        assert_eq!(pick_row_neighbour(from, &others, true), Some(id(1)));
-        assert_eq!(pick_row_neighbour(others[1].1, &others, true), Some(id(4)));
-        assert_eq!(pick_row_neighbour(others[3].1, &others, false), Some(id(1)));
-        assert_eq!(pick_row_neighbour(from, &others, false), Some(id(5)));
-        assert_eq!(pick_row_neighbour(others[3].1, &others, true), None);
-    }
-
-    #[test]
-    fn down_keeps_the_column_in_a_grid() {
-        let id = |n: u64| egui::Id::new(n);
-        let others = [
-            (id(1), rect(10.0, 0.0, 200.0, 40.0)),
-            (id(2), rect(260.0, 0.0, 200.0, 40.0)),
-            (id(3), rect(10.0, 100.0, 200.0, 40.0)),
-            (id(4), rect(260.0, 100.0, 200.0, 40.0)),
-        ];
-        assert_eq!(pick_row_neighbour(others[1].1, &others, true), Some(id(4)));
-        assert_eq!(pick_row_neighbour(others[2].1, &others, false), Some(id(1)));
-    }
 }

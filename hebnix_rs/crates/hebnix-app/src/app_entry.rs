@@ -21,6 +21,7 @@ mod colours {
     pub use crate::patcher::colours::*;
 }
 mod config;
+mod image_cache;
 mod cosmetic_thumbnail {
     pub use crate::patcher::cosmetic_thumbnail::*;
 }
@@ -41,6 +42,7 @@ mod dpi_fix;
 mod epic_connection;
 mod panel;
 mod preview_server;
+mod ingame_menu;
 #[cfg(target_os = "windows")]
 mod hotkey;
 #[cfg(target_os = "linux")]
@@ -53,7 +55,6 @@ mod item_cleanup;
 mod messages;
 #[cfg(target_os = "windows")]
 mod monitor;
-#[cfg(target_os = "windows")]
 #[path = "../ui/modern.rs"]
 mod modern_ui;
 #[cfg(target_os = "linux")]
@@ -105,6 +106,7 @@ mod swapper {
     pub use crate::patcher::swapper::*;
 }
 mod fonts;
+mod neko;
 mod theme;
 mod toast;
 mod tray;
@@ -126,6 +128,7 @@ mod webview;
 #[path = "webview_linux.rs"]
 mod webview;
 mod winutil;
+mod file_pick;
 #[cfg(target_os = "windows")]
 mod window_state;
 #[cfg(target_os = "linux")]
@@ -315,7 +318,11 @@ fn main() -> eframe::Result {
     let result = eframe::run_native(
         "Hebnix",
         options,
-        Box::new(|cc| Ok(Box::new(HebnixApp::new(cc)))),
+        Box::new(|cc| {
+            let mut app = HebnixApp::new(cc);
+            app.enable_modern_ui(cc);
+            Ok(Box::new(app))
+        }),
     );
     watchdog::finish_live_handoff();
     result
@@ -323,6 +330,7 @@ fn main() -> eframe::Result {
 
 #[cfg(target_os = "windows")]
 fn main() -> eframe::Result {
+    if patcher::workshop_menu::handle_uninstall_worker() { return Ok(()); }
     if let Some(parent_pid) = watchdog::parent_pid() {
         watchdog::run(parent_pid);
         return Ok(());
@@ -363,6 +371,7 @@ fn main() -> eframe::Result {
         winutil::focus_existing_instance();
         return Ok(());
     };
+    let cfg = config::Config::load(&base_dir);
     let shortcut_base = base_dir.clone();
     std::thread::spawn(move || maintenance::first_launch_shortcut(&shortcut_base));
     tracing::info!("startup single-instance guard acquired");

@@ -78,8 +78,6 @@ pub(super) fn paint(p: &UpkPackage, base: usize) -> R<Script> {
     // paints. Restoring None through ApplyPaintToObject is not a restoration.
     body.append(&attachment_materials(p, base + 3 + local.mem_size() + body.mem_size(), target.clone(), key.clone())?);
     body.append(&unpainted_fx(p, base + 3 + local.mem_size() + body.mem_size(), target.clone(), paint.clone(), key.clone())?);
-    let detected = set_dynamic(p, join(text("HbxNativeFound."), key.clone()), text("1"))?;
-    body.append(&guard(base + 3 + local.mem_size() + body.mem_size(), not_null(settings.clone()), detected)?);
     let condition = enabled(p, key.clone())?;
     let active_base = base + 3 + local.mem_size() + body.mem_size();
     let mut apply = Script::new();
@@ -110,7 +108,6 @@ pub(super) fn paint(p: &UpkPackage, base: usize) -> R<Script> {
     apply.append(&static_call(p, "ProductAttribute_Painted_TA", call(p, "ProductAttribute_Painted_TA.ApplyPaintToObject", &[settings.clone(), paint, target, asset])?, None)?);
     apply.append(&particle_overrides(p, active_base + 3 + condition.mem_size() + 3 + not_null(settings.clone()).mem_size() + apply.mem_size(),
         settings.clone(), var(p, 0x2b, &format!("{owner}.ObjectToPaint"))?)?);
-    apply.append(&set_dynamic(p, join(text("HbxNativeApplied."), key), text("1"))?);
     // Native painting selects the effect's Painted attachment state, including
     // the parameter-driven particle templates used by Classic/Dueling Dragons.
     let has_settings = native(0xce, &[settings, raw(&[0x2a])]);
@@ -122,7 +119,7 @@ pub(super) fn paint(p: &UpkPackage, base: usize) -> R<Script> {
 const PAINT_CLOSURE: &str = "__CarMeshComponentBase_TA__ApplyPaintToObject_0x1";
 fn length(array: Script) -> Script { let mut code = raw(&[0x57, 1]); code.append(&array); code }
 fn element_at(index: Script, array: Script) -> Script { let mut code = raw(&[0x57, 0, 0]); code.append(&index).append(&array); code }
-fn engine(p: &UpkPackage) -> R<Script> {
+pub(super) fn engine(p: &UpkPackage) -> R<Script> {
     dynamic(p, "Engine.GameEngine", static_call(p, "Engine.Engine", call(p, "Engine.Engine.GetEngine", &[])?, Some("Engine.Engine.GetEngine.ReturnValue"))?)
 }
 fn holder(p: &UpkPackage) -> R<Script> {
@@ -215,7 +212,6 @@ fn attachment_materials(p: &UpkPackage, base: usize, target: Script, domain: Scr
     let valid = choose(not_null(bucket(p)?), choose(not_null(mesh.clone()), choose(attachment, tracked, raw(&[0x28]))?, raw(&[0x28]))?, raw(&[0x28]))?;
     let start = base + 3 + valid.mem_size();
     let mut body = create_baseline(p, start, mesh.clone(), SUFFIX)?;
-    body.append(&set_dynamic(p, join(text("HbxNativeFound."), domain.clone()), text("1"))?);
     let refs = baseline_refs(p, mesh.clone(), SUFFIX)?;
     let at = start + body.mem_size();
     let begin = at + 3 + active.mem_size();
@@ -264,7 +260,6 @@ fn attachment_materials(p: &UpkPackage, base: usize, target: Script, domain: Scr
     for name in ["CustomColor", "CustomColorFull"] {
         apply.append(&context(p, mesh.clone(), call(p, "Engine.MeshComponent.SetLinearColorParameter", &[cast(0x60, text(name)), rgb.clone()])?, None)?);
     }
-    apply.append(&set_dynamic(p, join(text("HbxNativeApplied."), domain), text("1"))?);
     body.append(&guard(at, active.clone(), apply)?);
     let disabled = native(0x81, &[active]);
     let at = start + body.mem_size();
@@ -346,8 +341,6 @@ fn unpainted_fx(p: &UpkPackage, base: usize, target: Script, _factory: Script, d
         Ok(apply)
     })?;
     recolour.append(&context(p, fx.clone(), call(p, "ProjectX.FXActor_X.AddState", &[state.clone()])?, None)?);
-    recolour.append(&set_dynamic(p, join(text("HbxNativeFound."), domain.clone()), text("1"))?);
-    recolour.append(&set_dynamic(p, join(text("HbxNativeApplied."), domain.clone()), text("1"))?);
     body.append(&guard(at, active.clone(), recolour)?);
     let disabled = native(0x81, &[active]);
     let at = start + body.mem_size();
@@ -583,12 +576,7 @@ fn capture_arguments(p: &UpkPackage, base: usize, asset: Script, target: Script,
 fn refresh_paints(p: &UpkPackage, base: usize, mesh: Script) -> R<Script> {
     let refs = references(p)?;
     let mut out = ensure_bucket(p, base)?;
-    out.append(&set(p, "HbxNativeRefreshPasses", cast(INT_TO_STRING, native(0x92, &[number(p, "HbxNativeRefreshPasses")?, int(1)])))?);
     out.append(&set(p, "HbxNativePaintReplay", text("1"))?);
-    for key in ["trim", "decal", "wheels", "boost", "antenna", "topper", "trail", "goal_explosion"] {
-        out.append(&set(p, &format!("HbxNativeFound.{key}"), text("0"))?);
-        out.append(&set(p, &format!("HbxNativeApplied.{key}"), text("0"))?);
-    }
     out.append(&set(p, "HbxNativeRefreshCount", cast(INT_TO_STRING, length(refs.clone())))?);
     let ready = not_null(bucket(p)?);
     let at = base + out.mem_size();
@@ -649,10 +637,6 @@ fn refresh_paints(p: &UpkPackage, base: usize, mesh: Script) -> R<Script> {
         let needed = needs_update;
         let at = base + 3 + alive.mem_size() + 3 + owns.mem_size();
         let mut update = set(p, "HbxReplayDomain", domain_value)?;
-        let mut report = set_dynamic(p, join(text("HbxNativeFound."), domain.clone()), text("1"))?;
-        report.append(&set_dynamic(p, join(text("HbxNativeApplied."), domain),
-            choose(is_enabled.clone(), text("1"), text("0"))?)?);
-        update.append(&report);
         let mut apply = context(p, mesh, call(p, "CarMeshComponentBase_TA.ApplyPaintSettingsToObject", &args)?, None)?;
         let mut remember = set_dynamic(p, stamp_key, stamp)?;
         remember.append(&set_dynamic(p, active_key,
@@ -854,16 +838,9 @@ pub(super) fn refresh_vanity(p: &UpkPackage, base: usize) -> R<Script> {
         let exists = not_null(target.clone());
         let start = base + out.mem_size() + 3 + exists.mem_size();
         let mut update = Script::new();
-        let paintable = field(p, target.clone(), "PlayerVanity_TA.PaintableLayer")?;
-        let tintable = field(p, target.clone(), "PlayerVanity_TA.TintableLayer")?;
-        let colourable = bool_field(p, target.clone(), "PlayerVanity_TA.bColorable")?;
-        let supports = choose(not_null(paintable), raw(&[0x27]), choose(not_null(tintable), raw(&[0x27]), colourable)?)?;
-        update.append(&set(p, &format!("HbxNativeFound.{key}"), choose(supports, text("1"), text("0"))?)?);
         let marker = join(vanity_prefix(p, target.clone())?, text(".saved"));
         let previous = native(0xcc, &[get_dynamic(p, marker)?, text("1")]);
         let enabled = flag(p, &format!("{key}.enabled"))?;
-        update.append(&set(p, &format!("HbxNativeApplied.{key}"),
-            choose(enabled.clone(), choose(previous.clone(), text("1"), text("0"))?, text("0"))?)?);
         let stamp_key = join(vanity_prefix(p, target.clone())?, text(".lastApplied"));
         let changed = native(0xc0, &[vanity_stamp(p, key)?, get_dynamic(p, stamp_key.clone())?]);
         let active = choose(enabled, changed, previous)?;
@@ -904,7 +881,6 @@ pub(super) fn vanity(p: &UpkPackage, base: usize) -> R<Script> {
         apply.append(&assign(var(p, 0x01, "PlayerVanity_TA.ColorValue")?, rgb.clone()));
         apply.append(&assign(var(p, 0x01, "PlayerVanity_TA.PaintColor")?, rgb));
         apply.append(&set_bool(p, raw(&[0x17]), "PlayerVanity_TA.bIsDirty", true)?);
-        apply.append(&set(p, &format!("HbxNativeApplied.{key}"), text("1"))?);
         part.append(&guard(at + part.mem_size(), active.clone(), apply)?);
         let disabled = native(0x81, &[active]);
         let mut restore = Script::new();
@@ -930,42 +906,6 @@ pub(super) fn vanity(p: &UpkPackage, base: usize) -> R<Script> {
     Ok(out)
 }
 
-pub(super) fn diagnostics(p: &UpkPackage, base: usize, time: Script, report_path: Script) -> R<Script> {
-    let next = cast(STRING_TO_FLOAT, get(p, "HbxDiagnosticNext")?);
-    let reset = native(0xb0, &[time.clone(), native(0xaf, &[next.clone(), float(2.)])]);
-    let mut out = guard(base, reset, set(p, "HbxDiagnosticNext", text("0"))?)?;
-    let due = native(0xb1, &[time.clone(), cast(STRING_TO_FLOAT, get(p, "HbxDiagnosticNext")?)]);
-    let at = base + out.mem_size() + 3 + due.mem_size();
-    let mut write = ensure_holder(p, at)?;
-    write.append(&prune_buckets(p, at + write.mem_size())?);
-    write.append(&set(p, "HbxDiagnosticNext", cast(FLOAT_TO_STRING, native(0xae, &[time, float(1.)])))?);
-    let mut lines = vec![text(&format!("HbxLiveRuntime.version={}\n", REVISION))];
-    lines.push(join(text("session="), join(control_session(p)?, text("\n"))));
-    let registry = choose(not_null(bucket(p)?), length(references(p)?), int(0))?;
-    lines.push(join(text("registry.entries="), join(cast(INT_TO_STRING, registry), text("\n"))));
-    let meshes = choose(not_null(holder(p)?), native(0x93, &[length(global_references(p)?), int(1)]), int(0))?;
-    lines.push(join(text("registry.meshes="), join(cast(INT_TO_STRING, meshes), text("\n"))));
-    lines.push(join(text("paint.refreshes="), join(get(p, "HbxNativeRefreshPasses")?, text("\n"))));
-    for key in ["trim", "decal", "wheels", "boost", "antenna", "topper", "trail", "goal_explosion", "banner", "avatar_border"] {
-        for (suffix, source) in [("found", "HbxNativeFound"), ("applied", "HbxNativeApplied")] {
-            lines.push(join(text(&format!("{key}.{suffix}=")), join(get(p, &format!("{source}.{key}"))?, text("\n"))));
-        }
-    }
-    lines.push(text("HbxLiveRuntime.end=1\n"));
-    // A balanced expression avoids excessive VM recursion as categories grow.
-    while lines.len() > 1 {
-        lines = lines.chunks(2).map(|pair| if pair.len() == 2 { join(pair[0].clone(), pair[1].clone()) } else { pair[0].clone() }).collect();
-    }
-    let report = lines.pop().unwrap();
-    let save = static_call(p, "Core.FileSystem", call(p, "Core.FileSystem.SaveStringToFile", &[report_path, report])?, None)?;
-    let mut discard = raw(&[0x0e]);
-    discard.object(obj(p, "Core.FileSystem.SaveStringToFile.ReturnValue")?).append(&save);
-    write.append(&discard);
-    out.append(&guard(base + out.mem_size(), due, write)?);
-    Ok(out)
-}
-
-/// GC roots must be pruned even when optional file diagnostics are disabled.
 pub(super) fn maintenance(p: &UpkPackage, base: usize, time: Script) -> R<Script> {
     let next = cast(STRING_TO_FLOAT, get(p, "HbxRegistryMaintenanceNext")?);
     let mut out = guard(base, native(0xb0, &[time.clone(), native(0xaf, &[next.clone(), float(2.)])]),

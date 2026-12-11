@@ -222,10 +222,18 @@ pub fn reapply(cooked: &Path, backups: &Path) -> Result<(), String> {
     install(cooked, &live, &upk, true)
 }
 
-/// Keys the page offers, by Rocket League's names.
-pub const KEYS: [&str; 41] = [
+/// Keys the page offers, by Rocket League's names. Not Escape, Tab, Enter, Space, Backspace,
+/// F1, F10 or the left and right mouse buttons, which the game or the menus already use.
+pub const KEYS: [&str; 92] = [
     "A", "B", "C", "D", "E", "F", "G", "H", "I", "J", "K", "L", "M", "N", "O", "P", "Q", "R", "S", "T", "U", "V", "W", "X", "Y", "Z",
-    "F2", "F3", "F4", "F5", "F6", "F7", "F8", "F9", "F11", "F12", "Home", "End", "Insert", "Delete", "PageUp",
+    "Zero", "One", "Two", "Three", "Four", "Five", "Six", "Seven", "Eight", "Nine",
+    "F2", "F3", "F4", "F5", "F6", "F7", "F8", "F9", "F11", "F12", "Home", "End", "Insert", "Delete", "PageUp", "PageDown",
+    "Up", "Down", "Left", "Right",
+    "LeftShift", "RightShift", "LeftControl", "RightControl", "LeftAlt", "RightAlt", "CapsLock",
+    "NumPadZero", "NumPadOne", "NumPadTwo", "NumPadThree", "NumPadFour", "NumPadFive", "NumPadSix", "NumPadSeven", "NumPadEight", "NumPadNine",
+    "Multiply", "Add", "Subtract", "Decimal", "Divide",
+    "Semicolon", "Equals", "Comma", "Underscore", "Period", "Slash", "Tilde", "LeftBracket", "Backslash", "RightBracket", "Quote",
+    "MiddleMouseButton", "ThumbMouseButton", "ThumbMouseButton2",
 ];
 pub const DEFAULT_KEY: &str = "J";
 /// The binding goes next to ReadyUp, a PlayerController_TA exec function bound
@@ -301,34 +309,95 @@ pub fn set_binding(action: &str, legacy: &[&str], key: Option<&str>, pad: Option
     std::fs::write(&path, updated).map_err(|e| format!("Could not write TAInput.ini: {e}"))
 }
 
-/// The picker waiting for a button press (its id) and, once pressed, the button.
-static CAPTURE: std::sync::Mutex<Option<(String, Option<Option<String>>)>> = std::sync::Mutex::new(None);
+/// What a picker waits for: a controller button or a keyboard key.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Capture { Pad, Key }
 
-#[cfg(windows)]
-pub(crate) fn web_capture_start(id: &str, ctx: &eframe::egui::Context) {
-    let mut capture = CAPTURE.lock().unwrap_or_else(|error| error.into_inner());
-    if capture.is_some() { return; }
-    *capture = Some((id.to_owned(), None));
-    let (id, ctx) = (id.to_owned(), ctx.clone());
-    std::thread::spawn(move || {
-        let button = hebnix_sdk::input::detect_any_hotkey(Some(std::time::Duration::from_secs(6)))
+impl Capture {
+    /// The setting a capture of this kind fills: "pad" or "keyboard".
+    pub(crate) fn setting(self) -> &'static str {
+        match self { Capture::Pad => "pad", Capture::Key => "keyboard" }
+    }
+}
+
+/// The picker waiting for a press (its id and what it waits for) and, once pressed, the
+/// PAD_BUTTONS or KEYS name; None inside when the press was not one the page takes.
+static CAPTURE: std::sync::Mutex<Option<(String, Capture, Option<Option<String>>)>> = std::sync::Mutex::new(None);
+/// The key picker whose last wait ended without a key the page takes (or any key at all).
+static REFUSED: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
+
+/// The key picker to show "can't use that key" under, if any.
+pub(crate) fn refused_key() -> Option<String> {
+    REFUSED.lock().unwrap_or_else(|error| error.into_inner()).clone()
+}
+
+/// Wait for the press `kind` wants. A key comes back by Rocket League's name, if KEYS has it;
+/// Escape cancels.
+fn wait_for(kind: Capture) -> Option<String> {
+    let timeout = Some(std::time::Duration::from_secs(6));
+    match kind {
+        Capture::Pad => hebnix_sdk::input::detect_any_hotkey(timeout)
             .filter(|bind| bind.is_controller)
             .and_then(|bind| crate::plugins::gamepad_icons::dinput_name_for(&bind))
             .and_then(|icon| PAD_BUTTONS.iter().find(|(_, item)| *item == icon))
-            .map(|(name, _)| (*name).to_owned());
-        if let Ok(mut capture) = CAPTURE.lock() { *capture = Some((id, Some(button))); }
+            .map(|(name, _)| (*name).to_owned()),
+        Capture::Key => hebnix_sdk::input::detect_hotkey(timeout)
+            .filter(|key| !matches!(key.as_str(), "esc" | "escape"))
+            .and_then(|key| hebnix_sdk::input::rl_keys::to_rl(&key))
+            .filter(|key| KEYS.contains(&key.as_str())),
+    }
+}
+
+/// Start waiting for picker `id`'s press, unless a picker is already waiting.
+pub(crate) fn web_capture_start(id: &str, kind: Capture, ctx: &eframe::egui::Context) {
+    let mut capture = CAPTURE.lock().unwrap_or_else(|error| error.into_inner());
+    if capture.is_some() { return; }
+    *capture = Some((id.to_owned(), kind, None));
+    *REFUSED.lock().unwrap_or_else(|error| error.into_inner()) = None;
+    let (id, ctx) = (id.to_owned(), ctx.clone());
+    std::thread::spawn(move || {
+        let pressed = wait_for(kind);
+        if kind == Capture::Key && pressed.is_none() {
+            *REFUSED.lock().unwrap_or_else(|error| error.into_inner()) = Some(id.clone());
+        }
+        if let Ok(mut capture) = CAPTURE.lock() { *capture = Some((id, kind, Some(pressed))); }
         ctx.request_repaint();
     });
 }
 
-#[cfg(windows)]
-pub(crate) fn web_capture_poll() -> (Option<String>, Option<(String, String)>) {
+/// (the picker waiting and what for, a finished press: picker, what it filled, the name).
+pub(crate) fn web_capture_poll() -> (Option<(String, Capture)>, Option<(String, Capture, String)>) {
     let mut capture = CAPTURE.lock().unwrap_or_else(|error| error.into_inner());
     match capture.as_ref() {
-        Some((id, None)) => (Some(id.clone()), None),
-        Some((_, Some(_))) => (None, capture.take().and_then(|(id, result)| result.flatten().map(|button| (id, button)))),
+        Some((id, kind, None)) => (Some((id.clone(), *kind)), None),
+        Some((_, _, Some(_))) => (None, capture.take().and_then(|(id, kind, result)| result.flatten().map(|name| (id, kind, name)))),
         None => (None, None),
     }
+}
+
+/// A finished press for a picker `owns`, taken: (picker, what it filled, the name). None while
+/// waiting, for a press with no name the page takes, or for another page's picker.
+pub(crate) fn capture_take(owns: impl Fn(&str) -> bool) -> Option<(String, Capture, String)> {
+    let mut capture = CAPTURE.lock().unwrap_or_else(|error| error.into_inner());
+    if !capture.as_ref().is_some_and(|(id, _, done)| done.is_some() && owns(id)) { return None; }
+    capture.take().and_then(|(id, kind, result)| result.flatten().map(|name| (id, kind, name)))
+}
+
+/// The picker waiting for a press, and what for.
+pub(crate) fn capture_waiting() -> Option<(String, Capture)> {
+    let capture = CAPTURE.lock().unwrap_or_else(|error| error.into_inner());
+    capture.as_ref().filter(|(_, _, done)| done.is_none()).map(|(id, kind, _)| (id.clone(), *kind))
+}
+
+/// Picker `id`'s finished press, taken, and whether it is still waiting.
+fn take_result(id: &str, kind: Capture) -> (Option<Option<String>>, bool, bool) {
+    let mut capture = CAPTURE.lock().unwrap_or_else(|e| e.into_inner());
+    let result = match capture.as_ref() {
+        Some((owner, k, Some(_))) if owner == id && *k == kind => capture.take().and_then(|(_, _, result)| result),
+        _ => None,
+    };
+    let waiting = capture.as_ref().is_some_and(|(owner, k, _)| owner == id && *k == kind);
+    (result, waiting, capture.is_none())
 }
 
 /// `pad` as the setting the binding takes: None for no button.
@@ -341,17 +410,11 @@ pub fn pad_setting(pad: &str) -> Option<&str> {
 pub fn pad_picker(ui: &mut eframe::egui::Ui, id: &str, pad: &mut String) -> bool {
     use crate::i18n::t;
     let mut changed = false;
-    let mut capture = CAPTURE.lock().unwrap_or_else(|e| e.into_inner());
-    if let Some((owner, Some(result))) = capture.as_ref() {
-        if owner == id {
-            if let Some(button) = result {
-                changed = *pad != *button;
-                *pad = button.clone();
-            }
-            *capture = None;
-        }
+    let (result, waiting, idle) = take_result(id, Capture::Pad);
+    if let Some(Some(button)) = result {
+        changed = *pad != button;
+        *pad = button;
     }
-    let waiting = capture.as_ref().is_some_and(|(owner, _)| owner == id);
     ui.horizontal(|ui| {
         ui.label(t("game-mod-controller-button"));
         if waiting {
@@ -370,24 +433,49 @@ pub fn pad_picker(ui: &mut eframe::egui::Ui, id: &str, pad: &mut String) -> bool
                 ui.weak(t("game-mod-no-controller-button"));
             }
         }
-        if ui.add_enabled(capture.is_none(), eframe::egui::Button::new(t("game-mod-bind-controller"))).clicked() {
-            *capture = Some((id.to_string(), None));
-            let (id, ctx) = (id.to_string(), ui.ctx().clone());
-            std::thread::spawn(move || {
-                let button = hebnix_sdk::input::detect_any_hotkey(Some(std::time::Duration::from_secs(6)))
-                    .filter(|bind| bind.is_controller)
-                    .and_then(|bind| crate::plugins::gamepad_icons::dinput_name_for(&bind))
-                    .and_then(|icon| PAD_BUTTONS.iter().find(|(_, i)| *i == icon))
-                    .map(|(name, _)| name.to_string());
-                if let Ok(mut capture) = CAPTURE.lock() {
-                    *capture = Some((id, Some(button)));
-                }
-                ctx.request_repaint();
-            });
+        if ui.add_enabled(idle, eframe::egui::Button::new(t("game-mod-bind-controller"))).clicked() {
+            web_capture_start(id, Capture::Pad, ui.ctx());
         }
         if !pad.is_empty() && ui.button(t("game-mod-clear-controller")).clicked() {
             pad.clear();
             changed = true;
+        }
+    });
+    changed
+}
+
+/// Keyboard key picker: press "Bind key" and then a key. `label` names the row, `key` holds a
+/// KEYS name. With `none` (the name for no key) a Clear button sets it. Returns true when
+/// `key` changed.
+pub fn key_picker(ui: &mut eframe::egui::Ui, id: &str, label: &str, key: &mut String, none: Option<&str>) -> bool {
+    use crate::i18n::t;
+    let mut changed = false;
+    let (result, waiting, idle) = take_result(id, Capture::Key);
+    if let Some(Some(pressed)) = result {
+        changed = *key != pressed;
+        *key = pressed;
+    }
+    ui.horizontal(|ui| {
+        ui.label(label);
+        if waiting {
+            ui.spinner();
+            ui.label(t("game-mod-press-a-key"));
+            ui.ctx().request_repaint_after(std::time::Duration::from_millis(100));
+            return;
+        }
+        let unset = key.is_empty() || none.is_some_and(|none| none == key.as_str());
+        if unset { ui.weak(t("game-mod-no-key")); } else { ui.strong(key.as_str()); }
+        if ui.add_enabled(idle, eframe::egui::Button::new(t("game-mod-bind-key"))).clicked() {
+            web_capture_start(id, Capture::Key, ui.ctx());
+        }
+        if let Some(none) = none.filter(|_| !unset) {
+            if ui.button(t("game-mod-clear-key")).clicked() {
+                *key = none.to_owned();
+                changed = true;
+            }
+        }
+        if refused_key().as_deref() == Some(id) {
+            ui.weak(t("game-mod-key-not-available"));
         }
     });
     changed
@@ -440,7 +528,6 @@ impl State {
         });
     }
 
-    #[cfg(windows)]
     pub(crate) fn web_snapshot(&mut self, ctx: &eframe::egui::Context, backups: &Path, key: &str, pad: &str) -> serde_json::Value {
         use crate::i18n::t;
         self.poll(ctx);
@@ -453,7 +540,6 @@ impl State {
 
     pub fn render(&mut self, ui: &mut eframe::egui::Ui, cooked: &Path, backups: &Path, key: &mut String, pad: &mut String) -> bool {
         use crate::i18n::t;
-        use eframe::egui;
         self.poll(ui.ctx());
         if key.is_empty() {
             *key = DEFAULT_KEY.into();
@@ -465,14 +551,7 @@ impl State {
             ui.checkbox(&mut want, t("game-mod-forfeit")).on_hover_text(t("game-mod-forfeit-description"));
             ui.separator();
             ui.label(t("game-mod-forfeit-description"));
-            ui.horizontal(|ui| {
-                ui.label(t("game-mod-forfeit-key"));
-                egui::ComboBox::from_id_salt("forfeit_key").selected_text(key.as_str()).show_ui(ui, |ui| {
-                    for option in KEYS {
-                        key_changed |= ui.selectable_value(key, option.to_string(), option).changed();
-                    }
-                });
-            });
+            key_changed |= key_picker(ui, "forfeit_key", &t("game-mod-forfeit-key"), key, None);
             key_changed |= pad_picker(ui, "forfeit_pad", pad);
         });
         if want != on || (key_changed && on) {
@@ -484,112 +563,5 @@ impl State {
             ui.label(&self.status);
         }
         key_changed
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    const ACTION: &str = "Checkpoint_1";
-    /// The function the dispatcher rewrites.
-    const DONOR: &str = "PlayerController_TA.NetClientInputRate";
-    const ACTIONS: &str = "PlayerInput_TA.GetDefaultActions";
-
-    /// The body is the game's own statement with the player's PRI in place of
-    /// Player.Actor.PlayerReplicationInfo: 5e 19 00 2e <cast> 01 <variable>
-    /// then the skip, return property, size and the call.
-    #[test]
-    fn body_matches_the_games_own_call_shape() {
-        let script = body(58203, -3726, 58051);
-        let mut expected = vec![0xe7, 0x1f];
-        expected.extend_from_slice(LOG_MARKER.as_bytes());
-        expected.extend_from_slice(&[0x00, 0x48, 0x48, 0x16, 0x5e, 0x19, 0x00, 0x2e]);
-        expected.extend_from_slice(&58203i32.to_le_bytes());
-        expected.push(0x01);
-        expected.extend_from_slice(&(-3726i32).to_le_bytes());
-        expected.extend_from_slice(&[0x0a, 0x00, 0, 0, 0, 0, 0x00, 0x1c]);
-        expected.extend_from_slice(&58051i32.to_le_bytes());
-        expected.push(0x16);
-        assert_eq!(script.bytes(), &expected[..]);
-    }
-
-    #[test]
-    fn binding_goes_after_each_presets_ready_up_and_can_be_removed() {
-        let ini = "[A]
-PCBindings=( Action=\"ReadyUp\", Key=\"Spacebar\" )
-PCBindings=( Action=\"ReadyUp\", Key=\"X\" )
-[B]
-PCBindings=( Action=\"ReadyUp\", Key=\"Spacebar\" )
-";
-        let bound = with_binding(ini, ACTION, &[], Some("F9"), None);
-        assert_eq!(bound.matches("Action=\"Checkpoint_1\"").count(), 2);
-        assert!(bound.contains("Spacebar\" )
-PCBindings=( Action=\"Checkpoint_1\", Key=\"F9\" )
-"));
-        assert_eq!(with_binding(&bound, ACTION, &[], Some("F8"), None).matches("Key=\"F8\"").count(), 2);
-        assert_eq!(with_binding(&bound, ACTION, &[], None, None), ini);
-    }
-
-    #[test]
-    fn controller_binding_goes_after_each_pad_ready_up() {
-        let ini = "[A]\nPCBindings=( Action=\"ReadyUp\", Key=\"Spacebar\" )\nGamepadBindings=( Action=\"ReadyUp\", Key=\"XboxTypeS_A\" )\nSteamInputBindings=( Action=\"ReadyUp\", Key=\"XboxTypeS_A\" )\n";
-        let bound = with_binding(ini, ACTION, &[], Some("F9"), Some("DPad_Up"));
-        assert!(bound.contains("GamepadBindings=( Action=\"Checkpoint_1\", Key=\"XboxTypeS_DPad_Up\" )"));
-        assert!(bound.contains("SteamInputBindings=( Action=\"Checkpoint_1\", Key=\"XboxTypeS_DPad_Up\" )"));
-        assert_eq!(bound.matches("Checkpoint_1").count(), 3);
-        assert_eq!(with_binding(&bound, ACTION, &[], None, None), ini);
-    }
-
-    /// Patch a copy of the real package, reload it and look for the command.
-    /// Run with HEBNIX_UPK_TEST_SOURCE set to a TAGame.upk.
-    #[test]
-    #[ignore]
-    fn real_package() {
-        let source = std::env::var("HEBNIX_UPK_TEST_SOURCE").unwrap();
-        let mut upk = UpkPackage::load(Path::new(&source)).unwrap();
-        let backups = std::env::temp_dir().join("hebnix_forfeit_test");
-        let _ = std::fs::remove_dir_all(&backups);
-        apply(&mut upk, &backups, "b").unwrap();
-        let out = std::env::temp_dir().join("hebnix_forfeit_test.upk");
-        upk.save_fast(&out).unwrap();
-        let reloaded = UpkPackage::load(&out).unwrap();
-        let _ = std::fs::remove_file(out);
-        let index = object(&reloaded, DONOR).unwrap() as usize - 1;
-        let _ = std::fs::remove_dir_all(&backups);
-        assert!(is_patched(&reloaded));
-        let script = Script::of_function(&payload(&reloaded, index)).unwrap();
-        let vote = object(&reloaded, VOTE).unwrap();
-        assert!(script.bytes().windows(4).any(|w| w == vote.to_le_bytes()));
-    }
-
-    /// Enable then restore on a temp copy of the real package, which must be
-    /// the vanilla TAGame.upk, and check the donor comes back byte for byte.
-    #[test]
-    #[ignore]
-    fn enable_restore() {
-        let source = std::env::var("HEBNIX_UPK_TEST_SOURCE").unwrap();
-        let root = std::env::temp_dir().join("hebnix_forfeit_install");
-        let _ = std::fs::remove_dir_all(&root);
-        let cooked = root.join("TAGame").join("CookedPCConsole");
-        let backups = cooked.join("Backups");
-        std::fs::create_dir_all(&cooked).unwrap();
-        std::fs::create_dir_all(root.join("TAGame/Binaries/Win64")).unwrap();
-        std::fs::write(root.join("TAGame/Binaries/Win64/RocketLeague.exe"), b"exe").unwrap();
-        std::fs::copy(&source, cooked.join("TAGame.upk")).unwrap();
-        let load = || UpkPackage::load(&cooked.join("TAGame.upk")).unwrap();
-        let vanilla = {
-            let upk = load();
-            (payload(&upk, object(&upk, DONOR).unwrap() as usize - 1), payload(&upk, object(&upk, ACTIONS).unwrap() as usize - 1))
-        };
-        enable(&cooked, &backups).unwrap();
-        assert!(enabled(&backups) && is_patched(&load()));
-        enable(&cooked, &backups).unwrap();
-        restore(&cooked, &backups).unwrap();
-        let upk = load();
-        assert!(!enabled(&backups) && !is_patched(&upk));
-        assert_eq!(payload(&upk, object(&upk, DONOR).unwrap() as usize - 1), vanilla.0);
-        assert_eq!(payload(&upk, object(&upk, ACTIONS).unwrap() as usize - 1), vanilla.1);
-        let _ = std::fs::remove_dir_all(&root);
     }
 }

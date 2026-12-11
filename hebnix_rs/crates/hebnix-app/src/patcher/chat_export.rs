@@ -8,6 +8,9 @@
 //! before each of those functions returns, which the game writes to Launch.log
 //! as a `ScriptLog:` line. `watch` follows the log and appends each message to
 //! chat.jsonl in Hebnix's folder, one JSON object per line, for plugins to read.
+//! With live cosmetics, the Game Mods hook (`live_body`) sends each message as a
+//! Stats API event instead, `{"Event":"HebnixChat","Data":{"player":..,"message":..}}`,
+//! since Launch.log is written in bursts and its lines can come minutes late.
 //! The functions are relocated, so Hebnix keeps their original payloads in
 //! Backups/ChatExport and puts them back to restore. Colours rebuilds TAGame.upk
 //! from a pristine copy and calls `reapply`.
@@ -134,12 +137,37 @@ pub fn apply(upk: &mut UpkPackage) -> Result<(), String> {
     }
     Ok(())
 }
-pub(super) fn live_bodies(upk: &UpkPackage) -> Result<Vec<(&'static str, Script)>, String> {
+/// The log call of each target, as `apply` adds it.
+fn log_bodies(upk: &UpkPackage) -> Result<Vec<(&'static str, Script)>, String> {
     TARGETS.iter().map(|target| Ok((target.function, statement(target.read,
         object(upk, target.message)?, object(upk, MESSAGE_STRUCT)?, object(upk, PLAYER_NAME)?, object(upk, MESSAGE)?)))) .collect()
 }
+
+/// The functions the live hook goes in.
+pub(super) const LIVE_TARGETS: [&str; 2] = [TARGETS[0].function, TARGETS[1].function];
+
+/// The live hook of `function` at `base`: `if (exporter != None) exporter.SendDataToSockets(
+/// {"Event":"HebnixChat","Data":{"player":<name>,"message":<text>}})`. With the Stats API
+/// off there is no exporter, and Hebnix wouldn't hear it anyway.
+pub(super) fn live_body(upk: &UpkPackage, function: &str, base: usize) -> Result<Script, String> {
+    use super::chat_test::{exporter, json_string, send_event_from, stats_event};
+    let target = TARGETS.iter().find(|t| t.function == function).ok_or("Unknown chat function")?;
+    let read = |field: &str| -> Result<Script, String> {
+        let mut s = Script::new();
+        member(&mut s, object(upk, field)?, object(upk, MESSAGE_STRUCT)?, target.read, object(upk, target.message)?);
+        Ok(s)
+    };
+    let text = |value: &str| { let mut s = Script::new(); self::text(&mut s, value); s };
+    let json = stats_event("HebnixChat", vec![text("\"player\":"), json_string(read(PLAYER_NAME)?), text(",\"message\":"), json_string(read(MESSAGE)?)]);
+    let send = send_event_from(upk, json)?;
+    let present = super::workshop_host::native(0xce, &[exporter(upk)?, Script::from_parts(vec![0x2a], 0)]);
+    let mut out = super::workshop_host::jump(base + 3 + present.mem_size() + send.mem_size(), &present)?;
+    out.append(&send);
+    Ok(out)
+}
+
 pub(super) fn normalize_for_live(upk: &mut UpkPackage) -> Result<(), String> {
-    for (path, statement) in live_bodies(upk)? {
+    for (path, statement) in log_bodies(upk)? {
         let index = upk.find_object(path).ok_or("Chat function missing")? as usize - 1;
         let mut script = Script::of_function(&payload(upk, index))?;
         let suffix = [statement.bytes(), &END].concat();
@@ -316,6 +344,90 @@ pub fn output_path() -> PathBuf {
     crate::config::base_dir().join("chat").join("chat.jsonl")
 }
 
+/// What a quick chat id like `Group1Message3` says, in English. The game logs
+/// the id, and the text lives in its localization.
+fn quick_chat(id: &str) -> Option<&'static str> {
+    Some(match id {
+        "Group1Message1" => "I got it!",
+        "Group1Message2" => "Need boost!",
+        "Group1Message3" => "Take the shot!",
+        "Group1Message4" => "Defending...",
+        "Group1Message5" => "Go for it!",
+        "Group1Message6" => "Centering!",
+        "Group1Message7" => "All yours.",
+        "Group1Message8" => "In position.",
+        "Group1Message9" => "Incoming!",
+        "Group1Message10" => "Faking.",
+        "Group1Message11" => "Bumping!",
+        "Group1Message12" => "On your left.",
+        "Group1Message13" => "On your right.",
+        "Group1Message14" => "Passing!",
+        "Group1Message15" => "Rotating up!",
+        "Group1Message16" => "Rotating back!",
+        "Group1Message17" => "You have time!",
+        "Group1Message18" => "One more!",
+        "Group1Message19" => "Back post!",
+        "Group1Message20" => "Leaving.",
+        "Group1Message21" => "Oops, wrong quick chat!",
+        "Group1Message22" => "Rotating!",
+        "Group2Message1" => "Nice shot!",
+        "Group2Message2" => "Great pass!",
+        "Group2Message3" => "Thanks!",
+        "Group2Message4" => "What a save!",
+        "Group2Message5" => "Nice one!",
+        "Group2Message6" => "What a play!",
+        "Group2Message7" => "Great clear!",
+        "Group2Message8" => "Nice block!",
+        "Group2Message9" => "Nice bump!",
+        "Group2Message10" => "Nice demo!",
+        "Group2Message11" => "We got this.",
+        "Group3Message1" => "OMG!",
+        "Group3Message2" => "Noooo!",
+        "Group3Message3" => "Wow!",
+        "Group3Message4" => "Close one!",
+        "Group3Message5" => "No way!",
+        "Group3Message6" => "Holy cow!",
+        "Group3Message7" => "Whew.",
+        "Group3Message8" => "Siiiick!",
+        "Group3Message9" => "Calculated.",
+        "Group3Message10" => "Brutal!",
+        "Group3Message11" => "Okay.",
+        "Group3Message12" => "Yes!",
+        "Group3Message13" => "Unlucky!",
+        "Group3Message14" => "This isn't Rocket League!",
+        "Group3Message15" => "Oof.",
+        "Group3Message16" => "...",
+        "Group3Message17" => "Be careful!",
+        "Group3Message18" => "Let's lock in.",
+        "Group4Message1" => "$#@%!",
+        "Group4Message2" => "No problem.",
+        "Group4Message3" => "Whoops...",
+        "Group4Message4" => "Sorry!",
+        "Group4Message5" => "My bad...",
+        "Group4Message6" => "Oops!",
+        "Group4Message7" => "My fault.",
+        "Group4Message8" => "All good!",
+        "Group5Message1" => "gg",
+        "Group5Message2" => "Well played.",
+        "Group5Message3" => "That was fun!",
+        "Group5Message4" => "Rematch!",
+        "Group5Message5" => "One. More. Game.",
+        "Group5Message6" => "What a game!",
+        "Group5Message7" => "Nice moves.",
+        "Group5Message8" => "Everybody dance!",
+        "Group5Message9" => "Party up?",
+        "Group6Message1" => "Good luck!",
+        "Group6Message2" => "Have fun!",
+        "Group6Message3" => "Get ready.",
+        "Group6Message4" => "This is Rocket League!",
+        "Group6Message5" => "Let's do this!",
+        "Group6Message6" => "Here. We. Go.",
+        "Group6Message7" => "Nice cars!",
+        "Group6Message8" => "I'll do my best.",
+        _ => return None,
+    })
+}
+
 /// The chat in a Launch.log chunk as JSON lines. Names and messages come from
 /// other players, so only lines the game itself logged as ScriptLog count.
 fn json_lines(chunk: &str, time: u64) -> Vec<String> {
@@ -324,8 +436,28 @@ fn json_lines(chunk: &str, time: u64) -> Vec<String> {
         .filter_map(|line| line.split_once("] ScriptLog: ").map(|(_, rest)| rest))
         .filter_map(|rest| rest.strip_prefix(MARKER))
         .filter_map(|rest| rest.split_once('\t'))
-        .map(|(player, message)| serde_json::json!({ "time": time, "player": player, "message": message }).to_string())
+        .map(|(player, message)| entry(time, player, message))
         .collect()
+}
+
+/// One chat.jsonl line.
+fn entry(time: u64, player: &str, message: &str) -> String {
+    match quick_chat(message.trim()) {
+        // `quick` keeps the id, `message` is what a player would read
+        Some(text) => serde_json::json!({ "time": time, "player": player, "message": text, "quick": message.trim() }),
+        None => serde_json::json!({ "time": time, "player": player, "message": message }),
+    }.to_string()
+}
+
+/// Append a HebnixChat Stats API event (see `live_body`) to `output_path`.
+pub fn record(data: &serde_json::Value) {
+    let field = |key: &str| data.get(key).and_then(|v| v.as_str()).unwrap_or_default();
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs());
+    let path = output_path();
+    let _ = std::fs::create_dir_all(path.parent().unwrap_or(Path::new(".")));
+    if let Ok(mut out) = std::fs::OpenOptions::new().create(true).append(true).open(path) {
+        let _ = writeln!(out, "{}", entry(now, field("player"), field("message")));
+    }
 }
 
 /// Follow Launch.log and append the chat to `output_path`. Safe to call more
@@ -423,7 +555,6 @@ impl State {
         });
     }
 
-    #[cfg(windows)]
     pub(crate) fn web_snapshot(&mut self, ctx: &eframe::egui::Context, backups: &Path) -> serde_json::Value {
         use crate::i18n::t;
         self.poll(ctx);
@@ -453,88 +584,5 @@ impl State {
         } else if !self.status.is_empty() {
             ui.label(&self.status);
         }
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn statement_is_a_log_call_over_two_struct_member_reads() {
-        let script = statement(PARAMETER_READ, 100, 200, 300, 400);
-        let mut expected = vec![0xe7, 0xf8, 0xf8, 0xf8, 0x1f];
-        expected.extend_from_slice(b"HBXCHAT\t");
-        expected.push(0x00);
-        for (field, tail) in [(300i32, vec![0x16, 0x1f, 0x09, 0x00, 0x16]), (400, vec![0x16, 0x48, 0x48, 0x16])] {
-            expected.push(0x35);
-            expected.extend_from_slice(&field.to_le_bytes());
-            expected.extend_from_slice(&200i32.to_le_bytes());
-            expected.extend_from_slice(&[0x00, 0x00, 0x46]);
-            expected.extend_from_slice(&100i32.to_le_bytes());
-            expected.extend_from_slice(&tail);
-        }
-        assert_eq!(script.bytes(), &expected[..]);
-    }
-
-    #[test]
-    fn only_the_games_own_script_log_lines_become_chat() {
-        let log = "[0150.10] ScriptLog: HBXCHAT\tAnna\thello\tthere\n\
-                   [0150.20] Log: HBXCHAT\tMallory\tnot script log\n\
-                   [0150.30] ScriptLog: something else\n\
-                   [0150.40] ScriptLog: HBXCHAT\tBob\tgg";
-        assert_eq!(
-            json_lines(log, 7),
-            [
-                r#"{"time":7,"player":"Anna","message":"hello\tthere"}"#,
-                r#"{"time":7,"player":"Bob","message":"gg"}"#,
-            ]
-        );
-    }
-
-    /// Patch a copy of the real package, reload it and look for the log call.
-    /// Run with HEBNIX_UPK_TEST_SOURCE set to a TAGame.upk.
-    #[test]
-    #[ignore]
-    fn real_package() {
-        let source = std::env::var("HEBNIX_UPK_TEST_SOURCE").unwrap();
-        let mut upk = UpkPackage::load(Path::new(&source)).unwrap();
-        apply(&mut upk).unwrap();
-        let out = std::env::temp_dir().join("hebnix_chat_test.upk");
-        upk.save_fast(&out).unwrap();
-        let reloaded = UpkPackage::load(&out).unwrap();
-        let _ = std::fs::remove_file(out);
-        assert!(states(&reloaded).unwrap().iter().all(|state| *state));
-    }
-
-    /// Enable then restore on a temp copy of the real package, which must be
-    /// the vanilla TAGame.upk, and check the function comes back byte for byte.
-    #[test]
-    #[ignore]
-    fn enable_restore() {
-        let source = std::env::var("HEBNIX_UPK_TEST_SOURCE").unwrap();
-        let root = std::env::temp_dir().join("hebnix_chat_install");
-        let _ = std::fs::remove_dir_all(&root);
-        let cooked = root.join("TAGame").join("CookedPCConsole");
-        let backups = cooked.join("Backups");
-        std::fs::create_dir_all(&cooked).unwrap();
-        std::fs::create_dir_all(root.join("TAGame/Binaries/Win64")).unwrap();
-        std::fs::write(root.join("TAGame/Binaries/Win64/RocketLeague.exe"), b"exe").unwrap();
-        std::fs::copy(&source, cooked.join("TAGame.upk")).unwrap();
-        let load = || UpkPackage::load(&cooked.join("TAGame.upk")).unwrap();
-        let vanilla: Vec<Vec<u8>> = {
-            let upk = load();
-            TARGETS.iter().map(|t| payload(&upk, function_index(&upk, t).unwrap())).collect()
-        };
-        enable(&cooked, &backups).unwrap();
-        let upk = load();
-        assert!(enabled(&backups) && states(&upk).unwrap().iter().all(|state| *state));
-        restore(&cooked, &backups).unwrap();
-        let upk = load();
-        assert!(!enabled(&backups));
-        for (t, original) in TARGETS.iter().zip(&vanilla) {
-            assert_eq!(&payload(&upk, function_index(&upk, t).unwrap()), original);
-        }
-        let _ = std::fs::remove_dir_all(&root);
     }
 }

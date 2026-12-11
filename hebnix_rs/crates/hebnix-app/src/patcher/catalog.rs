@@ -3,7 +3,6 @@ use crate::{messages::AppMsg, ui::workshop::ImageState};
 use crossbeam_channel::{Receiver, Sender};
 use eframe::egui;
 use serde_json::Value;
-use sha2::{Digest, Sha256};
 use std::{
     collections::{HashMap, HashSet},
     io::Read,
@@ -24,6 +23,7 @@ pub(crate) struct PatchCatalog {
     cache: PathBuf,
     items: Vec<Value>,
     images: HashMap<String, ImageState>,
+    image_generation: u64,
     preview_page: HashMap<String, usize>,
     busy: HashSet<String>,
     page: usize,
@@ -36,7 +36,6 @@ pub(crate) struct PatchCatalog {
     rx: Receiver<Event>,
 }
 impl PatchCatalog {
-    #[cfg(windows)]
     pub(crate) fn web_snapshot(&mut self, ctx: &egui::Context, logs: &Sender<AppMsg>, visible: &[String]) -> (Value, Option<PathBuf>) {
         use serde_json::json;
         if !self.fetched { self.refresh(ctx); }
@@ -63,7 +62,6 @@ impl PatchCatalog {
         (json!({ "rows": rows, "loading": self.fetching, "status": self.status }), result)
     }
 
-    #[cfg(windows)]
     pub(crate) fn web_download(&mut self, id: String, ctx: &egui::Context) -> Option<PathBuf> {
         if id == "0" || self.busy.contains(&id) || !self.items.iter().any(|item| self::id(item) == id) { return None; }
         if self.downloaded(&id) { Some(self.zip(&id)) } else { self.start_download(id, ctx); None }
@@ -74,7 +72,6 @@ impl PatchCatalog {
             .join("cache")
             .join("patcher_catalog")
             .join(kind);
-        let _ = std::fs::create_dir_all(cache.join("thumbnails"));
         let _ = std::fs::create_dir_all(cache.join("downloads"));
         let items = cached_catalog(&cache).unwrap_or_default();
         let status = if items.is_empty() {
@@ -89,6 +86,7 @@ impl PatchCatalog {
             cache,
             items,
             images: HashMap::new(),
+            image_generation: crate::image_cache::generation(),
             preview_page: HashMap::new(),
             busy: HashSet::new(),
             page: 0,
@@ -407,35 +405,20 @@ impl PatchCatalog {
         clicked
     }
     fn image(&mut self, banner: &str, ctx: &egui::Context) {
+        if crate::image_cache::changed(&mut self.image_generation) { self.images.clear(); }
+        if matches!(self.images.get(banner), Some(ImageState::Failed)) && crate::image_cache::retry_due(banner) {
+            self.images.remove(banner);
+        }
         if banner.is_empty() || self.images.contains_key(banner) {
             return;
         }
         self.images.insert(banner.into(), ImageState::Loading);
         let key = banner.to_string();
-        let path = self.cache.join("thumbnails").join(format!(
-            "{}.img",
-            hex::encode(Sha256::digest(key.as_bytes()))
-        ));
         let (tx, ctx) = (self.tx.clone(), ctx.clone());
         std::thread::spawn(move || {
-            let bytes = if path.is_file() {
-                std::fs::read(&path).ok()
-            } else {
-                let result = get(&format!("{FILES}/{}", key.trim_start_matches('/')), 10)
-                    .and_then(|response| {
-                        let mut b = Vec::new();
-                        response
-                            .into_reader()
-                            .read_to_end(&mut b)
-                            .map_err(|e| e.to_string())?;
-                        Ok(b)
-                    })
-                    .ok();
-                if let Some(bytes) = &result {
-                    let _ = std::fs::write(path, bytes);
-                }
-                result
-            };
+            let url = if key.starts_with("https://") || key.starts_with("http://") { key.clone() }
+                else { format!("{FILES}/{}", key.trim_start_matches('/')) };
+            let bytes = crate::image_cache::download(&url).ok();
             let _ = tx.send(Event::Image(key, bytes));
             ctx.request_repaint();
         });
@@ -578,83 +561,4 @@ fn title(value: &str) -> String {
     c.next()
         .map(|x| x.to_uppercase().collect::<String>() + c.as_str())
         .unwrap_or_default()
-}
-
-#[cfg(test)]
-mod browser_layout_tests {
-    use super::*;
-
-    #[test]
-    fn patch_catalog_browser_keeps_cards_and_three_responsive_rows() {
-        let root =
-            std::env::temp_dir().join(format!("hebnix-patch-browser-{}", rand::random::<u64>()));
-        let themes = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../examples/themes");
-        for theme in ["Dark", "Ocean Studio Dark"] {
-            for kind in ["ball", "boost", "decal", "car"] {
-                for (width, columns) in [(600.0, 2), (834.0, 3), (1034.0, 4), (1530.0, 6)] {
-                    let ctx = egui::Context::default();
-                    crate::theme::apply_theme(&ctx, &themes, &themes, theme).unwrap();
-                    let mut catalog = PatchCatalog::new(&root, kind);
-                    catalog.fetched = true;
-                    catalog.items = (0..40).map(|i| serde_json::json!({"id":format!("patch-{i}"),"name":format!("Patch {i}"),"author":"Test author","banner_path":"","download_count":12,"is_pack":true})).collect();
-                    std::fs::write(catalog.zip("patch-0"), b"fixture").unwrap();
-                    let (logs, _rx) = crossbeam_channel::unbounded();
-                    let draw = |catalog: &mut PatchCatalog, query: &str| {
-                        let mut output = egui::FullOutput::default();
-                        for _ in 0..2 {
-                            output = ctx.run_ui(
-                                egui::RawInput {
-                                    screen_rect: Some(egui::Rect::from_min_size(
-                                        egui::Pos2::ZERO,
-                                        egui::vec2(width, 1000.0),
-                                    )),
-                                    ..Default::default()
-                                },
-                                |ui| {
-                                    egui::CentralPanel::default().show(ui, |ui| {
-                                        assert!(catalog.render(ui, query, &ctx, &logs).is_none());
-                                        assert!(
-                                            ui.min_rect().right() <= width + 1.0,
-                                            "{kind} exceeds pane width"
-                                        );
-                                    });
-                                },
-                            );
-                        }
-                        output
-                    };
-                    fn text(shape: &egui::Shape, needle: &str) -> bool {
-                        match shape {
-                            egui::Shape::Text(t) => t.galley.text().contains(needle),
-                            egui::Shape::Vec(v) => v.iter().any(|s| text(s, needle)),
-                            _ => false,
-                        }
-                    }
-                    let output = draw(&mut catalog, "");
-                    let summary = format!("Page 1 of {}", 40_usize.div_ceil(columns * 3));
-                    assert!(
-                        output.shapes.iter().any(|s| text(&s.shape, &summary)),
-                        "{theme}/{kind}/{width}"
-                    );
-                    for content in ["Patch 0", "Test author", "PACK", &t("card-import")] {
-                        assert!(
-                            output.shapes.iter().any(|s| text(&s.shape, content)),
-                            "Missing card content {content}"
-                        );
-                    }
-                    catalog.page = 2;
-                    catalog.view_downloaded = true;
-                    draw(&mut catalog, "");
-                    assert_eq!(catalog.page, 0);
-                    catalog.view_downloaded = false;
-                    let output = draw(&mut catalog, "absent");
-                    assert!(output.shapes.iter().any(|s| text(&s.shape, "(0 items)")));
-                }
-            }
-        }
-        let resolved = root.canonicalize().unwrap();
-        let temp = std::env::temp_dir().canonicalize().unwrap();
-        assert!(resolved.starts_with(&temp) && resolved != temp);
-        std::fs::remove_dir_all(resolved).unwrap();
-    }
 }

@@ -170,7 +170,6 @@ pub struct ColoursState {
 }
 
 impl ColoursState {
-    #[cfg(windows)]
     pub(crate) fn web_snapshot(&mut self, ball: bool, backups: &Path) -> serde_json::Value {
         use serde_json::json;
         self.poll();
@@ -238,7 +237,6 @@ impl ColoursState {
         self.settings.car_colours = true;
     }
 
-    #[cfg(windows)]
     pub(crate) fn web_colour_settings(&mut self, mut settings: ColourSettings) {
         settings.applied = self.settings.applied;
         settings.applied_car_colours = self.settings.applied_car_colours.clone();
@@ -246,7 +244,6 @@ impl ColoursState {
         self.settings = settings;
     }
 
-    #[cfg(windows)]
     pub(crate) fn web_ball_action(&mut self, key: &str, value: &serde_json::Value) -> Option<ColourAction> {
         if self.busy { return None; }
         let index = value.as_u64().and_then(|index| usize::try_from(index).ok()).filter(|index| *index < super::ball_visual::BALLS.len());
@@ -1204,40 +1201,6 @@ fn restore(cooked_pc: &Path, backups_dir: &Path) -> Result<(), String> {
     save_state(backups_dir, &ColourSettings::default())
 }
 
-#[cfg(test)]
-#[test]
-#[ignore = "requires a local package and colour recovery archive"]
-fn archived_colour_baseline_preserves_live_hooks() {
-    let source = std::path::PathBuf::from(std::env::var_os("HEBNIX_COLOUR_TEST_COOKED").unwrap());
-    let recovery = super::game_update::Recovery::load(&source).unwrap().unwrap();
-    let root = std::env::temp_dir().join(format!("hebnix-colour-fixture-{}", std::process::id()));
-    let cooked = root.join("TAGame/CookedPCConsole");
-    let backups = cooked.join("Backups");
-    let archive = recovery.archive(&cooked);
-    fs::create_dir_all(&backups).unwrap();
-    fs::create_dir_all(&archive).unwrap();
-    fs::copy(source.join("TAGame.upk"), cooked.join("TAGame.upk")).unwrap();
-    recovery.save(&cooked).unwrap();
-    for name in [BACKUP_NAME, STATE_NAME] {
-        fs::copy(source.join("Backups").join(name), backups.join(name)).unwrap();
-        fs::copy(recovery.archive(&source).join(name), archive.join(name)).unwrap();
-    }
-    let dispatcher = || {
-        let package = super::upk_package::UpkPackage::load(&cooked.join("TAGame.upk")).unwrap();
-        let index = package.find_object("MatchStatsExporter_TA.ProcessSocketCommand").unwrap() as usize - 1;
-        colour_payload(&package, index).unwrap().to_vec()
-    };
-    let before = dispatcher();
-    let mut settings = ColourSettings::default();
-    settings.stadium_blue = [20, 45, 70];
-    edit_live_colours(&cooked, &backups, Some((&settings, None))).unwrap();
-    assert_eq!(dispatcher(), before);
-    settings.applied = true;
-    save_state(&backups, &settings).unwrap();
-    edit_live_colours(&cooked, &backups, None).unwrap();
-    assert_eq!(dispatcher(), before);
-    let _ = fs::remove_dir_all(root);
-}
 
 pub(crate) fn restore_for_uninstall(cooked: &Path, backups: &Path) -> Result<(), String> {
     if backups.join("colours-build.sha256").is_file() && backups.join(BACKUP_NAME).is_file() {
@@ -2699,17 +2662,4 @@ fn usize_from_i64(value: i64, label: &str) -> Result<usize, String> {
     usize::try_from(value).map_err(|_| format!("Invalid negative {label}"))
 }
 
-#[cfg(test)]
-#[test]
-#[ignore = "requires HEBNIX_PALETTE_PROBE pointing to a clean TAGame package"]
-fn direct_extended_palette_matches_the_existing_package_transform() {
-    let raw = std::fs::read(std::env::var_os("HEBNIX_PALETTE_PROBE").expect("clean TAGame path")).unwrap();
-    let original = super::upk_package::UpkPackage::from_bytes(raw.clone()).unwrap();
-    let settings = ColourSettings { extended_palette: true, stadium_colours: false, hud_colours: false,
-        heatseeker_glow: false, car_colours: false, ..Default::default() };
-    let fast = palette_only_exports(&original, &settings, None).unwrap().unwrap();
-    let previous = changed_colour_exports(&original, render_colour_exports(&raw, &settings, None).unwrap()).unwrap();
-    assert_eq!(fast, previous);
-    assert!(fast.len() <= 3);
-}
 

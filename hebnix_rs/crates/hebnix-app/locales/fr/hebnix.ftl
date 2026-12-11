@@ -9,6 +9,9 @@ tab-workshop = Cartes
 tab-spoofer = Personnalisation
 tab-patcher = Objets
 tab-colours = Couleurs
+tab-freeplay = Jeu libre
+status-waiting-for-rocket-league = En attente de Rocket League...
+status-rocket-league-starting = Lancement de Rocket League...
 tab-settings = Paramètres
 tab-plugins = Plugins
 tab-about = À propos
@@ -88,8 +91,8 @@ system-p2p = Partage de fichiers P2P :
 system-p2p-note = Si vous désactivez ceci, les autres joueurs du multijoueur Workshop ne pourront plus télécharger de cartes depuis votre PC. Les cartes personnalisées absentes du Hebnix Workshop ne pourront alors plus être téléchargées par les autres joueurs.
 system-suppress-left = Masquer les alertes de départ :
 system-console-timestamps = Afficher l'horodatage dans la console :
-system-fullscreen-warning = Avertissement plein écran :
-system-fullscreen-note = Avertit lorsque le jeu est en plein écran et que l'overlay ne peut pas s'afficher.
+system-fullscreen-override = Forçage plein écran :
+system-fullscreen-override-note = Toujours utiliser la fenêtre d'overlay normale. Par défaut, le jeu affiche lui-même les overlays des plugins, sauf en mode sans bordure.
 system-allow-draw-focus = Autoriser l'affichage quand Hebnix a le focus :
 system-limit-hotkey = Limiter le raccourci à Hebnix/Rocket League :
 system-statsapi-rate = Avertissement du taux StatsAPI :
@@ -122,7 +125,6 @@ lite-update-required-heading = Hebnix Lite v{ $version } est requis
 lite-update-locked-note = Hebnix Lite est verrouillé jusqu'à l'installation de la mise à jour requise.
 lite-system-start-hidden = Démarrer masqué :
 lite-system-start-hidden-hover = Démarre réduit. Utilisez le raccourci pour l'afficher.
-lite-system-fullscreen-note = Avertit lorsque le jeu est en plein écran et que les overlays ne peuvent pas s'afficher.
 lite-system-statsapi-note = Avertit lorsque PacketSendRate n'est pas à 20.
 lite-refresh-statsapi = Actualiser les valeurs StatsAPI
 items-active-changes =
@@ -211,10 +213,6 @@ owned-proxy-prompt-hebnix-needs-its-local-proxy-to =
     La réponse est observée localement et n'est ni modifiée ni envoyée.
 owned-proxy-prompt-the-hebnix-proxy-certificate-will-also = Le certificat du proxy Hebnix sera également installé.
 owned-proxy-prompt-enable-proxy = Activer le proxy
-fullscreen-notice-rocket-league-is-set-to-fullscreen =
-    Rocket League est en plein écran, l'overlay ne s'affichera donc pas par-dessus.
-    Passez les paramètres vidéo du jeu en mode sans bordure ou fenêtré.
-fullscreen-notice-never-show-again = Ne plus afficher
 rl-launch-setup-how-do-you-actually-launch-rocket = Comment lancez-vous réellement Rocket League ? Cela détermine le fonctionnement du bouton de redémarrage et de Héberger/Rejoindre du LAN Workshop. La détection automatique (par défaut) fonctionne déjà pour les installations Steam et Epic Games Launcher classiques - ne choisissez autre chose ici que si vous le lancez via un raccourci non-Steam.
 rl-launch-setup-auto-detect-steam-or-epic-games = Détection automatique (Steam ou Epic Games Launcher)
 rl-launch-setup-steam-app-id-252950-is-rocket = ID d'application Steam (252950 est l'entrée officielle de Rocket League) :
@@ -277,14 +275,12 @@ admin-prompt-administrator-required = Administrateur requis
 plugin-delete-prompt-delete-plugin = Supprimer le plugin ?
 item-action-prompt-rocket-league-is-open = Rocket League est ouvert
 owned-proxy-prompt-enable-owned-item-catalog = Activer le catalogue des objets possédés
-fullscreen-notice-overlay-unavailable = Overlay indisponible
 launch-path-notice-rocket-league = Rocket League
 rl-launch-setup-rocket-league-launch-setup = Configuration du lancement de Rocket League
 install-modal-install-from-hebnix =
     ☁
     Installer depuis Hebnix
 install-modal-install-from-zip =
-    📁
     Installer depuis un .ZIP
 hebnix-install-no-plugins-found = Aucun plugin trouvé.
 hebnix-install-enable = Activer
@@ -302,7 +298,6 @@ notices-don-t-show-again = Ne plus afficher
 notices-no-game-data-reaches-plugins-until = Aucune donnée de jeu n'est transmise aux plugins tant que ce n'est pas corrigé.
 notices-set-packetsendrate-to-20 = Définir PacketSendRate à 20
 notices-later = Plus tard
-notices-fullscreen-warning = Avertissement plein écran
 patch-source-selector-catalog = Catalogue
 patch-source-selector-local = Local
 render-ball = Balle
@@ -624,7 +619,7 @@ label-engines = Moteurs
 label-goals = Explosions de but
 label-finishes = Finitions
 label-banners = Bannières
-label-decals = Décalques
+label-decals = Stickers
 label-toppers = Chapeaux
 label-trails = Traînées
 label-wheels = Roues

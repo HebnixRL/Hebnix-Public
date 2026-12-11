@@ -292,31 +292,46 @@ fn colour_decal_preview(image: &mut RgbaImage) {
 }
 
 pub fn extract_png(path: &Path, category: &str) -> Result<Vec<u8>, String> {
-    let package = UpkPackage::load(path)?;
-    let (_, mut pixels) = readable_texture(&package, path, category)?;
-    if category == "skins" || category.starts_with("skins|") {
-        colour_decal_preview(&mut pixels);
-    }
-    preview_png(pixels)
+    cached(path, category, || {
+        let package = UpkPackage::load(path)?;
+        let (_, mut pixels) = readable_texture(&package, path, category)?;
+        if category == "skins" || category.starts_with("skins|") {
+            colour_decal_preview(&mut pixels);
+        }
+        preview_png(pixels)
+    })
 }
 
-#[cfg(windows)]
 pub(crate) fn extract_arena_preview(path: &Path) -> Result<Vec<u8>, String> {
-    let package = UpkPackage::load(path)?;
-    let (_, pixels) = readable_texture(&package, path, "arena")?;
-    let image = DynamicImage::ImageRgba8(pixels).thumbnail(320, 200).to_rgb8();
-    let mut bytes = Vec::new();
-    image::codecs::jpeg::JpegEncoder::new_with_quality(&mut bytes, 80)
-        .encode_image(&image)
-        .map_err(|error| error.to_string())?;
-    Ok(bytes)
+    cached(path, "arena", || {
+        let package = UpkPackage::load(path)?;
+        let (_, pixels) = readable_texture(&package, path, "arena")?;
+        let image = DynamicImage::ImageRgba8(pixels).thumbnail(320, 200).to_rgb8();
+        let mut bytes = Vec::new();
+        image::codecs::jpeg::JpegEncoder::new_with_quality(&mut bytes, 80)
+            .encode_image(&image)
+            .map_err(|error| error.to_string())?;
+        Ok(bytes)
+    })
 }
 
 /// The thumbnail editor displays the stored colours, including greyscale artwork.
 pub(crate) fn extract_raw_png(path: &Path, category: &str) -> Result<Vec<u8>, String> {
-    let package = UpkPackage::load(path)?;
-    let (_, pixels) = readable_texture(&package, path, category)?;
-    preview_png(pixels)
+    cached(path, &format!("raw|{category}"), || {
+        let package = UpkPackage::load(path)?;
+        let (_, pixels) = readable_texture(&package, path, category)?;
+        preview_png(pixels)
+    })
+}
+
+/// Bump when the previews these functions make change, so cached ones are made again.
+const PREVIEW_CACHE_VERSION: u32 = 1;
+
+/// Shared with both layouts. Package size/mtime and rendering version identify
+/// the source, so edited or updated packages get fresh previews automatically.
+fn cached(path: &Path, kind: &str, make: impl FnOnce() -> Result<Vec<u8>, String>) -> Result<Vec<u8>, String> {
+    let key = crate::image_cache::file_key(path, &format!("preview-{PREVIEW_CACHE_VERSION}|{kind}"));
+    crate::image_cache::cached(&key, make)
 }
 
 pub(crate) fn preview_png(pixels: RgbaImage) -> Result<Vec<u8>, String> {

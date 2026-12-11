@@ -422,7 +422,6 @@ pub(super) struct Network {
 }
 
 impl Network {
-    #[cfg(windows)]
     pub(super) fn web_snapshot(&self) -> Value {
         let session = self.session.as_ref().filter(|session| !session.token.is_empty());
         let signed_in = session.is_some();
@@ -459,7 +458,6 @@ impl Network {
         })
     }
 
-    #[cfg(windows)]
     pub(super) fn web_action(&mut self, ctx: &egui::Context, action: WebAction) {
         use WebAction::*;
         match action {
@@ -1244,7 +1242,6 @@ impl Network {
     }
 }
 
-#[cfg(windows)]
 #[derive(Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub(crate) enum WebAction {

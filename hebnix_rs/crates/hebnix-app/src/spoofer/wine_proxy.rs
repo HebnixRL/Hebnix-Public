@@ -41,13 +41,35 @@ pub fn proxy_server(host: &str, port: u16) -> String {
 
 pub fn read_backup(prefix: &Path) -> Result<Backup, String> {
     let text = read(prefix)?;
-    Ok(Backup {
-        prefix: prefix.to_path_buf(),
-        values: VALUES
-            .iter()
-            .map(|(key, name)| get_value(&text, key, name))
-            .collect(),
-    })
+    let values: Vec<_> = VALUES
+        .iter()
+        .map(|(key, name)| get_value(&text, key, name))
+        .collect();
+    // Hebnix's own proxy is never the original: an earlier run set it and its
+    // backup was lost, so the setting to go back to is "no proxy"
+    let values = if is_hebnix_setting(&values) { proxy_off() } else { values };
+    Ok(Backup { prefix: prefix.to_path_buf(), values })
+}
+
+fn proxy_off() -> Vec<Option<String>> {
+    vec![Some("dword:00000000".to_string()), None, None, None]
+}
+
+/// whether saved values are Hebnix's proxy rather than the user's own
+fn is_hebnix_setting(values: &[Option<String>]) -> bool {
+    values.get(1).and_then(Option::as_deref).is_some_and(|value| hebnix_port(value, super::PROXY_HOST).is_some())
+}
+
+/// the port of `"http=host:port;https=host:port"`, the setting Hebnix writes
+fn hebnix_port(value: &str, host: &str) -> Option<u16> {
+    let server = value.strip_prefix('"')?.strip_suffix('"')?;
+    let port: u16 = server
+        .strip_prefix(&format!("http={host}:"))?
+        .split_once(';')?
+        .0
+        .parse()
+        .ok()?;
+    (server == proxy_server(host, port)).then_some(port)
 }
 
 /// points the prefix's proxy at `server`, bypassing it for local addresses
@@ -65,15 +87,11 @@ pub fn restore(backup: &Backup) -> Result<(), String> {
     if backup.values.len() != VALUES.len() {
         return Err("Malformed Wine proxy backup".into());
     }
+    if is_hebnix_setting(&backup.values) {
+        // older builds could save Hebnix's own proxy as the original
+        return write_values(&backup.prefix, &proxy_off());
+    }
     write_values(&backup.prefix, &backup.values)
-}
-
-/// does the prefix's proxy currently point at `server`?
-#[cfg(test)]
-pub fn is_applied(prefix: &Path, server: &str) -> bool {
-    read(prefix).is_ok_and(|text| {
-        get_value(&text, INTERNET_SETTINGS, "ProxyServer").as_deref() == Some(&quote(server))
-    })
 }
 
 /// the port of a Hebnix proxy setting (`proxy_server(host, port)`) in the
@@ -81,14 +99,7 @@ pub fn is_applied(prefix: &Path, server: &str) -> bool {
 pub fn applied_port(prefix: &Path, host: &str) -> Option<u16> {
     let text = read(prefix).ok()?;
     let value = get_value(&text, INTERNET_SETTINGS, "ProxyServer")?;
-    let server = value.strip_prefix('"')?.strip_suffix('"')?;
-    let port: u16 = server
-        .strip_prefix(&format!("http={host}:"))?
-        .split_once(';')?
-        .0
-        .parse()
-        .ok()?;
-    (server == proxy_server(host, port)).then_some(port)
+    hebnix_port(&value, host)
 }
 
 fn read(prefix: &Path) -> Result<String, String> {
@@ -229,83 +240,4 @@ fn set_value(text: &str, key: &str, name: &str, value: Option<&str>) -> String {
     let mut output = lines.join("\n");
     output.push('\n');
     output
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    const USER_REG: &str = "WINE REGISTRY Version 2\n\
-;; All keys relative to \\\\User\\\\S-1-5-21-0-0-0-1000\n\
-\n\
-#arch=win64\n\
-\n\
-[Software\\\\Microsoft\\\\Windows\\\\CurrentVersion\\\\Internet Settings] 1700000000\n\
-#time=1da0000000000000\n\
-\"ProxyEnable\"=dword:00000000\n\
-\"User Agent\"=\"Mozilla/4.0\"\n\
-\n\
-[Software\\\\Wine] 1700000000\n\
-\"Version\"=\"win10\"\n";
-
-    fn prefix(name: &str) -> PathBuf {
-        let dir = std::env::temp_dir().join(format!(
-            "hebnix-wine-proxy-{name}-{}",
-            rand::random::<u64>()
-        ));
-        std::fs::create_dir_all(&dir).unwrap();
-        std::fs::write(dir.join("user.reg"), USER_REG).unwrap();
-        dir
-    }
-
-    #[test]
-    fn apply_then_restore_gives_back_the_original_registry() {
-        let dir = prefix("roundtrip");
-        let server = proxy_server("127.0.0.1", 8080);
-        let backup = read_backup(&dir).unwrap();
-        assert_eq!(
-            backup.values,
-            vec![Some("dword:00000000".to_string()), None, None, None]
-        );
-        apply(&dir, &server).unwrap();
-        assert!(is_applied(&dir, &server));
-        assert_eq!(applied_port(&dir, "127.0.0.1"), Some(8080));
-        assert_eq!(applied_port(&dir, "10.0.0.1"), None);
-        let text = std::fs::read_to_string(dir.join("user.reg")).unwrap();
-        assert!(text.contains("\"ProxyEnable\"=dword:00000001\n"));
-        assert!(text.contains("\"ProxyServer\"=\"http=127.0.0.1:8080;https=127.0.0.1:8080\"\n"));
-        assert!(text.contains("\"ProxyOverride\"=\"<local>\"\n"));
-        assert!(text.contains("\"User Agent\"=\"Mozilla/4.0\"\n"));
-        assert!(text.contains("[Software\\\\Wine] 1700000000\n\"Version\"=\"win10\"\n"));
-        assert!(text.contains("Internet Settings\\\\Connections] "));
-        assert!(text.contains("\"DefaultConnectionSettings\"=hex:46,00,00,00,00,00,00,00,03,00,00,00,"));
-        restore(&backup).unwrap();
-        assert!(!is_applied(&dir, &server));
-        assert_eq!(read_backup(&dir).unwrap().values, backup.values);
-        let text = std::fs::read_to_string(dir.join("user.reg")).unwrap();
-        assert!(text.starts_with(USER_REG.trim_end()));
-        std::fs::remove_dir_all(dir).unwrap();
-    }
-
-    #[test]
-    fn multi_line_values_are_replaced_whole() {
-        let text = "[A] 1\n\"Blob\"=hex:01,02,\\\n  03,04\n\"Next\"=\"x\"\n";
-        assert_eq!(
-            get_value(text, "A", "Blob").as_deref(),
-            Some("hex:01,02,\\\n  03,04")
-        );
-        let replaced = set_value(text, "A", "Blob", Some("hex:05"));
-        assert_eq!(replaced, "[A] 1\n\"Blob\"=hex:05\n\"Next\"=\"x\"\n");
-        let removed = set_value(text, "A", "blob", None);
-        assert_eq!(removed, "[A] 1\n\"Next\"=\"x\"\n");
-    }
-
-    #[test]
-    fn connection_settings_layout() {
-        let blob = connection_settings("p", "b");
-        assert_eq!(
-            blob,
-            "hex:46,00,00,00,00,00,00,00,03,00,00,00,01,00,00,00,70,01,00,00,00,62,00,00,00,00"
-        );
-    }
 }

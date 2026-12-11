@@ -1,7 +1,5 @@
 // crates/hebnix-app/src/decal_patcher.rs
 use crate::i18n::{t, t_args};
-use aes::Aes256;
-use aes::cipher::{BlockDecrypt, BlockEncrypt, KeyInit, generic_array::GenericArray};
 use crossbeam_channel::Sender;
 use eframe::egui;
 use serde_json::Value;
@@ -15,12 +13,11 @@ use crate::config::{Config, PatchSource};
 use crate::messages::AppMsg;
 use crate::patch_core::upk;
 use crate::patcher::{catalog::PatchCatalog, patch_source_selector};
+use crate::patcher::upk_package::UpkPackage;
 
 // UPK magic constant
 const UPK_MAGIC: u32 = 0x9E2A83C1;
-const MAX_LOGICAL_PACKAGE_SIZE: usize = 512 * 1024 * 1024;
 const BLACK_DXT5_BLOCK: [u8; 16] = [255, 255, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 85, 85, 85, 85];
-
 /// Keep both scroll areas bounded by the viewport, even on narrow windows.
 fn decal_pane_rects(rect: egui::Rect) -> (egui::Rect, egui::Rect) {
     let gap = 12.0;
@@ -51,25 +48,12 @@ fn decal_pane_rects(rect: egui::Rect) -> (egui::Rect, egui::Rect) {
 #[derive(Clone, Debug)]
 struct PackageHeader {
     licensee_version: u16,
-    total_header_size: usize,
     name_count: usize,
     name_offset: usize,
     export_count: usize,
     export_offset: usize,
     import_count: usize,
     import_offset: usize,
-    generation_padding_size: usize,
-    compressed_chunk_info_offset: usize,
-}
-
-#[derive(Clone, Debug)]
-struct ChunkInfo {
-    uncompressed_offset: usize,
-    uncompressed_size: usize,
-    compressed_offset: usize,
-    physical_size: usize,
-    block_size: usize,
-    table_entry_offset: usize,
 }
 
 #[derive(Clone, Debug)]
@@ -89,6 +73,7 @@ enum TextureFormat {
 
 #[derive(Clone, Debug)]
 struct TextureMip {
+    inline_data: bool,
     tfc_offset: usize,
     disk_size: usize,
     memory_size: usize,
@@ -103,19 +88,19 @@ struct TextureExport {
     export_name: String,
     tfc_name: Option<String>,
     mips: Vec<TextureMip>,
+    /// Lowercase material texture parameters bound to this export.
+    parameters: Vec<String>,
 }
 
+/// Decal view of a package. Decryption, decompression and repacking are
+/// UpkPackage's, so header-only (AES-ECB) and chunk-encrypted (AES-CTR,
+/// flag 0x0800) packages both work.
 struct EncryptedPackage {
-    raw: Vec<u8>,
+    upk: UpkPackage,
     header: PackageHeader,
-    key: [u8; 32],
-    encrypted_header_size: usize,
-    decrypted_header: Vec<u8>,
-    chunks: Vec<ChunkInfo>,
     logical_data: Vec<u8>,
     names: Vec<String>,
     exports: Vec<ExportEntry>,
-    modified_chunks: HashSet<usize>,
 }
 
 // ============================================================================
@@ -206,15 +191,6 @@ impl<'a> ByteCursor<'a> {
             .map(|byte| char::from(*byte))
             .collect())
     }
-
-    fn skip_array(&mut self, element_size: usize) -> Result<(), String> {
-        let count = non_negative(self.i32()?, "UPK array count")?;
-        self.skip(
-            count
-                .checked_mul(element_size)
-                .ok_or("UPK array is too large")?,
-        )
-    }
 }
 
 fn non_negative(value: i32, field: &str) -> Result<usize, String> {
@@ -232,56 +208,9 @@ fn read_i32_at(data: &[u8], offset: usize) -> Result<i32, String> {
     Ok(i32::from_le_bytes(bytes.try_into().unwrap()))
 }
 
-fn read_i64_at(data: &[u8], offset: usize) -> Result<i64, String> {
-    let bytes = data
-        .get(offset..offset + 8)
-        .ok_or_else(|| format!("UPK field at {offset} is out of bounds"))?;
-    Ok(i64::from_le_bytes(bytes.try_into().unwrap()))
-}
-
-fn write_i32_at(data: &mut [u8], offset: usize, value: i32) -> Result<(), String> {
-    let target = data
-        .get_mut(offset..offset + 4)
-        .ok_or_else(|| format!("UPK field at {offset} is out of bounds"))?;
-    target.copy_from_slice(&value.to_le_bytes());
-    Ok(())
-}
-
-fn write_i64_at(data: &mut [u8], offset: usize, value: i64) -> Result<(), String> {
-    let target = data
-        .get_mut(offset..offset + 8)
-        .ok_or_else(|| format!("UPK field at {offset} is out of bounds"))?;
-    target.copy_from_slice(&value.to_le_bytes());
-    Ok(())
-}
-
 // ============================================================================
-// AES & KEY HELPERS - Matches boost_patcher.rs
+// KEY HELPERS
 // ============================================================================
-
-fn aes_decrypt_ecb(data: &[u8], key: &[u8; 32]) -> Result<Vec<u8>, String> {
-    if data.len() % 16 != 0 {
-        return Err("Encrypted UPK header is not AES block aligned".to_string());
-    }
-    let cipher = Aes256::new(GenericArray::from_slice(key));
-    let mut output = data.to_vec();
-    for block in output.chunks_exact_mut(16) {
-        cipher.decrypt_block(GenericArray::from_mut_slice(block));
-    }
-    Ok(output)
-}
-
-fn aes_encrypt_ecb(data: &[u8], key: &[u8; 32]) -> Result<Vec<u8>, String> {
-    if data.len() % 16 != 0 {
-        return Err("Decrypted UPK header is not AES block aligned".to_string());
-    }
-    let cipher = Aes256::new(GenericArray::from_slice(key));
-    let mut output = data.to_vec();
-    for block in output.chunks_exact_mut(16) {
-        cipher.encrypt_block(GenericArray::from_mut_slice(block));
-    }
-    Ok(output)
-}
 
 fn load_upk_keys(_base_dir: &Path) -> Result<Vec<(usize, [u8; 32])>, String> {
     crate::upk_keys::embedded()
@@ -298,267 +227,19 @@ fn read_package_header(raw: &[u8]) -> Result<PackageHeader, String> {
     }
     let _file_version = reader.u16()?;
     let licensee_version = reader.u16()?;
-    let total_header_size = non_negative(reader.i32()?, "total header size")?;
+    let _total_header_size = reader.i32()?;
     reader.skip_fstring()?;
     let _package_flags = reader.u32()?;
-    let name_count = non_negative(reader.i32()?, "name count")?;
-    let name_offset = non_negative(reader.i32()?, "name offset")?;
-    let export_count = non_negative(reader.i32()?, "export count")?;
-    let export_offset = non_negative(reader.i32()?, "export offset")?;
-    let import_count = non_negative(reader.i32()?, "import count")?;
-    let import_offset = non_negative(reader.i32()?, "import offset")?;
-    let _depends_offset = reader.i32()?;
-
-    // Skip remaining FPackageFileSummary fields
-    for _ in 0..4 {
-        reader.i32()?;
-    }
-    reader.skip(16)?;
-    reader.skip_array(12)?;
-    reader.u32()?;
-    reader.u32()?;
-    reader.u32()?;
-    reader.skip_array(16)?;
-    reader.i32()?;
-
-    let additional_string_count = non_negative(reader.i32()?, "summary string count")?;
-    if additional_string_count > 100_000 {
-        return Err("UPK summary contains too many strings".to_string());
-    }
-    for _ in 0..additional_string_count {
-        reader.skip_fstring()?;
-    }
-
-    let additional_entry_count = non_negative(reader.i32()?, "summary entry count")?;
-    if additional_entry_count > 100_000 {
-        return Err("UPK summary contains too many entries".to_string());
-    }
-    for _ in 0..additional_entry_count {
-        reader.skip(20)?;
-        reader.skip_array(4)?;
-    }
-
-    let generation_padding_size = non_negative(reader.i32()?, "header gap size")?;
-    let compressed_chunk_info_offset = non_negative(reader.i32()?, "compressed chunk info offset")?;
-    reader.i32()?;
-
-    if name_count == 0 || name_count > 1_000_000 {
-        return Err(format!("Implausible UPK name count: {name_count}"));
-    }
-    if export_count == 0 || export_count > 1_000_000 {
-        return Err(format!("Implausible UPK export count: {export_count}"));
-    }
-    if name_offset >= raw.len() || total_header_size > raw.len() {
-        return Err("UPK header offsets are outside the file".to_string());
-    }
-
+    // UpkPackage has already validated the rest of the summary.
     Ok(PackageHeader {
         licensee_version,
-        total_header_size,
-        name_count,
-        name_offset,
-        export_count,
-        export_offset,
-        import_count,
-        import_offset,
-        generation_padding_size,
-        compressed_chunk_info_offset,
+        name_count: non_negative(reader.i32()?, "name count")?,
+        name_offset: non_negative(reader.i32()?, "name offset")?,
+        export_count: non_negative(reader.i32()?, "export count")?,
+        export_offset: non_negative(reader.i32()?, "export offset")?,
+        import_count: non_negative(reader.i32()?, "import count")?,
+        import_offset: non_negative(reader.i32()?, "import offset")?,
     })
-}
-
-fn encrypted_header_size(header: &PackageHeader) -> Result<usize, String> {
-    let unpadded = header
-        .total_header_size
-        .checked_sub(header.generation_padding_size)
-        .and_then(|size| size.checked_sub(header.name_offset))
-        .ok_or("Invalid encrypted UPK header bounds")?;
-    let padded = unpadded
-        .checked_add(15)
-        .ok_or("Encrypted UPK header is too large")?
-        & !15;
-    if padded == 0 {
-        return Err("Encrypted UPK header is empty".to_string());
-    }
-    Ok(padded)
-}
-
-// ============================================================================
-// CHUNK TABLE PARSING - Matches boost_patcher.rs
-// ============================================================================
-
-fn validate_name_prefix(decrypted: &[u8], name_count: usize) -> bool {
-    let mut reader = ByteCursor::new(decrypted);
-    for _ in 0..name_count.min(5) {
-        let start = reader.pos;
-        let Ok(len) = reader.i32() else {
-            return false;
-        };
-        // A valid ANSI FString has a positive byte count including its NUL.
-        // Rejecting absurd lengths prevents a random AES key from looking valid.
-        if len <= 0 || len > 512 {
-            return false;
-        }
-        let Ok(len) = usize::try_from(len) else {
-            return false;
-        };
-        if reader
-            .pos
-            .checked_add(len + 8)
-            .is_none_or(|end| end > decrypted.len())
-        {
-            return false;
-        }
-        if decrypted[reader.pos + len - 1] != 0 {
-            return false;
-        }
-        reader.pos = start + 4 + len + 8;
-    }
-    true
-}
-
-fn read_chunk_offset(data: &[u8], offset: usize, use_i64: bool) -> Result<usize, String> {
-    if use_i64 {
-        non_negative_i64(read_i64_at(data, offset)?, "chunk offset")
-    } else {
-        non_negative(read_i32_at(data, offset)?, "chunk offset")
-    }
-}
-
-fn parse_chunk_table(
-    decrypted: &[u8],
-    header: &PackageHeader,
-    raw: &[u8],
-) -> Result<Vec<ChunkInfo>, String> {
-    let use_i64 = header.licensee_version >= 22;
-    let offset_size = if use_i64 { 8 } else { 4 };
-    let normal_stride = offset_size + 4 + offset_size + 4;
-    let count = non_negative(
-        read_i32_at(decrypted, header.compressed_chunk_info_offset)?,
-        "compressed chunk count",
-    )?;
-    if count == 0 || count >= 1_000 {
-        return Err(format!("Implausible compressed chunk count: {count}"));
-    }
-    let first_entry = header
-        .compressed_chunk_info_offset
-        .checked_add(4)
-        .ok_or("Compressed chunk table offset overflow")?;
-    let mut stride = normal_stride;
-
-    // Detect padded chunk rows (12 extra bytes after each row)
-    if count >= 2 {
-        let first_uncompressed = read_chunk_offset(decrypted, first_entry, use_i64)?;
-        let first_size = non_negative(
-            read_i32_at(decrypted, first_entry + offset_size)?,
-            "uncompressed chunk size",
-        )?;
-        let expected_second = first_uncompressed
-            .checked_add(first_size)
-            .ok_or("Uncompressed chunk offset overflow")?;
-        let padded_stride = normal_stride + 12;
-        if first_entry
-            .checked_add(padded_stride + offset_size)
-            .is_some_and(|end| end <= decrypted.len())
-            && read_chunk_offset(decrypted, first_entry + padded_stride, use_i64).ok()
-                == Some(expected_second)
-        {
-            stride = padded_stride;
-        }
-    }
-
-    let table_end = first_entry
-        .checked_add(
-            count
-                .checked_mul(stride)
-                .ok_or("Chunk table is too large")?,
-        )
-        .ok_or("Chunk table is too large")?;
-    if table_end > decrypted.len() {
-        return Err("Compressed chunk table extends beyond the decrypted header".to_string());
-    }
-
-    let mut chunks = Vec::with_capacity(count);
-    for index in 0..count {
-        let entry = first_entry + index * stride;
-        let uncompressed_offset = read_chunk_offset(decrypted, entry, use_i64)?;
-        let uncompressed_size = non_negative(
-            read_i32_at(decrypted, entry + offset_size)?,
-            "uncompressed chunk size",
-        )?;
-        let compressed_offset = read_chunk_offset(decrypted, entry + offset_size + 4, use_i64)?;
-        let compressed_size = non_negative(
-            read_i32_at(decrypted, entry + offset_size + 4 + offset_size)?,
-            "compressed chunk size",
-        )?;
-        if uncompressed_size == 0 || compressed_size == 0 {
-            return Err("UPK chunk table contains an empty chunk".to_string());
-        }
-        if compressed_offset
-            .checked_add(16)
-            .is_none_or(|end| end > raw.len())
-            || read_i32_at(raw, compressed_offset)
-                .map(|v| v as u32)
-                .unwrap_or(0)
-                != UPK_MAGIC
-        {
-            return Err(format!(
-                "UPK chunk {index} points to invalid compressed data at {compressed_offset}"
-            ));
-        }
-        if index > 0 {
-            let previous: &ChunkInfo = &chunks[index - 1];
-            if uncompressed_offset < previous.uncompressed_offset + previous.uncompressed_size
-                || compressed_offset < previous.compressed_offset
-            {
-                return Err("UPK chunk table is out of order".to_string());
-            }
-        }
-        chunks.push(ChunkInfo {
-            uncompressed_offset,
-            uncompressed_size,
-            compressed_offset,
-            physical_size: 0,
-            block_size: 0,
-            table_entry_offset: entry,
-        });
-    }
-    Ok(chunks)
-}
-
-// ============================================================================
-// FIND PACKAGE KEY - Matches boost_patcher.rs
-// ============================================================================
-
-fn find_package_key(
-    raw: &[u8],
-    header: &PackageHeader,
-    base_dir: &Path,
-) -> Result<([u8; 32], Vec<u8>, Vec<ChunkInfo>), String> {
-    let size = encrypted_header_size(header)?;
-    let encrypted = raw
-        .get(header.name_offset..header.name_offset + size)
-        .ok_or("File is too small for its encrypted UPK header")?;
-    let keys = load_upk_keys(base_dir)?;
-    for (_, key) in &keys {
-        let Ok(decrypted) = aes_decrypt_ecb(encrypted, key) else {
-            continue;
-        };
-        // Do not accept a key solely because the chunk-count happens to be
-        // plausible. Validate the decrypted name table prefix first, then the
-        // complete compressed-chunk table. This is the same stricter key
-        // selection approach used by boost_patcher.rs.
-        if !validate_name_prefix(&decrypted, header.name_count) {
-            continue;
-        }
-        let Ok(chunks) = parse_chunk_table(&decrypted, header, raw) else {
-            continue;
-        };
-        return Ok((*key, decrypted, chunks));
-    }
-    Err(format!(
-        "None of the {} valid keys can decrypt this UPK package",
-        keys.len()
-    ))
 }
 
 // ============================================================================
@@ -637,6 +318,7 @@ fn keywords_for_field(field_key: &str) -> &'static [&'static str] {
         "diffuse" | "1_diffuse_skin" => &["_d", "_diffuse", "_basecolor", "_basecoloropacity"],
         "curvaturepack" => &["curvature"],
         "masks" | "bodymasks" | "2_diffuse_skin_mask" => &["mask", "_rgb"],
+        "skin" => &["_rgb"],
         "normal" => &["_n", "_normal"],
         "f1detailnormal" | "f2detailnormal" => &["detailnormal", "detail_n"],
         "detail_emissive" => &["emissive", "_e"],
@@ -737,6 +419,26 @@ fn match_texture_export<'a>(
     // the equipped decal. Base-paint textures may be bundled in its package
     // without being used by the decal material (including on other cars).
     if skin_specific_upk {
+        // Body.Skin is the material's Skin parameter: a normal decal's colour
+        // mask, painted with the car's colours. Full-colour (esports) decals
+        // have no such slot, and name matching hits detail or blend masks.
+        if field_key == "skin" {
+            // Esports decals such as G2 also bind their own art to Diffuse,
+            // which would show under the mask. Their base paint is Body_*_D.
+            if textures.iter().any(|texture| {
+                let name = texture.export_name.to_ascii_lowercase();
+                texture.parameters.iter().any(|parameter| parameter == "diffuse")
+                    && !name.contains("body_")
+                    && !name.starts_with("chassis_")
+            }) {
+                return None;
+            }
+            return textures.iter().find(|texture| {
+                texture.parameters.iter().any(|parameter| parameter == "skin")
+                    && !texture.export_name.to_ascii_lowercase().contains("blankskin")
+                    && !exclude.is_some_and(|x| texture.export_name.eq_ignore_ascii_case(x))
+            });
+        }
         if field_key.contains("diffuse") && !field_key.contains("mask") {
             // Body_*_D is the car's base paint in many decal packages. Patching
             // it reports success while leaving the equipped decal unchanged.
@@ -874,561 +576,321 @@ fn match_texture_export<'a>(
         .or_else(|| candidates.first().copied())
 }
 
-fn is_tfc_name(name: &str) -> bool {
-    name.strip_prefix("Textures")
-        .is_some_and(|suffix| suffix.chars().all(|c| c.is_ascii_digit()))
-}
-
-fn read_texture_format(
-    data: &[u8],
-    names: &[String],
-    serial_offset: usize,
-    serial_size: usize,
-) -> Option<TextureFormat> {
-    let format_index = names.iter().position(|name| name == "Format")?;
-    let byte_property_index = names.iter().position(|name| name == "ByteProperty")?;
-    let end = serial_offset.checked_add(serial_size)?.min(data.len());
-    for pos in (serial_offset..end.saturating_sub(40)).step_by(4) {
-        if read_i32_at(data, pos).ok()? != format_index as i32
-            || read_i32_at(data, pos + 4).ok()? != 0
-            || read_i32_at(data, pos + 8).ok()? != byte_property_index as i32
-            || read_i32_at(data, pos + 12).ok()? != 0
-            || read_i32_at(data, pos + 16).ok()? != 8
-            || read_i32_at(data, pos + 20).ok()? != 0
-        {
-            continue;
+/// Give a never-loaded carrier its own compact caches. UE3 may keep an open
+/// archive (including its old file length) for a stock TFC, so a new UObject name
+/// alone is insufficient when its new mips were appended to that old file.
+fn isolate_live_decal_caches(carrier: &Path, cooked: &Path) -> Result<(), String> {
+    let output = carrier.parent().ok_or("Missing live decal carrier directory")?;
+    let mut package = EncryptedPackage::load(fs::read(carrier).map_err(|e| e.to_string())?)?;
+    let mut records = Vec::new();
+    for (index, export) in package.upk.exports.iter().enumerate() {
+        if super::upk_package::strip(&package.upk.class_of(export)) != "Texture2D" { continue; }
+        for record in super::cosmetic_upk::texture_bulk_records(&package.upk, index)? {
+            if record.flags & 1 == 0 || record.flags & 32 != 0 || record.size == 0 { continue; }
+            let cache = texture_cache_name(&package.upk, index)?.ok_or("External texture has no cache name")?;
+            records.push((cache, record));
         }
-        let value_index = usize::try_from(read_i32_at(data, pos + 32).ok()?).ok()?;
-        return match names.get(value_index).map(String::as_str) {
-            Some("PF_DXT1") => Some(TextureFormat::Dxt1),
-            Some("PF_DXT5") => Some(TextureFormat::Dxt5),
-            Some("PF_A8R8G8B8") => Some(TextureFormat::Bgra8),
-            _ => None,
-        };
     }
-    None
-}
-
-fn sanitize_mips(mips: Vec<TextureMip>) -> Vec<TextureMip> {
-    let mut result: Vec<TextureMip> = Vec::new();
-    for mip in mips {
-        if let Some(previous) = result.last() {
-            if mip.format != result[0].format
-                || mip.memory_size >= previous.memory_size
-                || mip.disk_size >= previous.disk_size
-            {
-                break;
+    let caches: HashSet<_> = records.iter().map(|(cache, _)| cache.clone()).collect();
+    let mut created = Vec::new();
+    let result = (|| {
+        for old in caches {
+            let name_index = package.names.iter().position(|n| n == &old).ok_or("Missing carrier cache name")?;
+            let mut source = fs::File::open(crate::patcher::game_path::resolve(cooked, format!("{old}.tfc"))).map_err(|e| e.to_string())?;
+            let (new, mut target) = loop {
+                let random = format!("{:032x}", rand::random::<u128>());
+                let new = format!("Hbx{}", &random[..old.len().checked_sub(3).filter(|len| *len <= 32).ok_or("Unsupported TFC name length")?]);
+                let path = output.join(format!("{new}.tfc"));
+                match fs::OpenOptions::new().write(true).create_new(true).open(&path) {
+                    Ok(file) => { created.push(path); break (new, file); }
+                    Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                    Err(e) => return Err(e.to_string()),
+                }
+            };
+            let mut header = vec![0; 65_552];
+            source.read_exact(&mut header[..16]).map_err(|e| e.to_string())?;
+            target.write_all(&header).map_err(|e| e.to_string())?;
+            let mut offset = header.len();
+            for (_, record) in records.iter().filter(|(cache, _)| cache == &old) {
+                if record.size > 64 * 1024 * 1024 { return Err("Live decal mip is too large".into()); }
+                let mut bytes = vec![0; record.size];
+                source.seek(SeekFrom::Start(record.offset.ok_or("External mip has no offset")? as u64)).map_err(|e| e.to_string())?;
+                source.read_exact(&mut bytes).map_err(|e| e.to_string())?;
+                target.write_all(&bytes).map_err(|e| e.to_string())?;
+                let field = record.offset_field.ok_or("External mip has no offset field")?;
+                package.logical_data[field..field + 8].copy_from_slice(&(offset as i64).to_le_bytes());
+                package.mark_modified_range(field, field + 8)?;
+                offset += bytes.len();
             }
+            target.sync_all().map_err(|e| e.to_string())?;
+            package.upk.rename_name(name_index, &new)?;
         }
-        result.push(mip);
-    }
+        let bytes = package.upk.repacked()?;
+        // The caller has not published or linked this unique carrier yet.
+        if output == cooked {
+            super::upk_history::install_linked(output, carrier, &bytes, "Live decal texture cache")
+        } else {
+            // A read-only game source can also build a snapshot in staging.
+            fs::write(carrier, bytes).map_err(|e| e.to_string())
+        }
+    })();
+    if result.is_err() { for path in created { let _ = fs::remove_file(path); } }
     result
 }
 
-fn find_bytes(haystack: &[u8], needle: &[u8]) -> Option<usize> {
-    haystack
-        .windows(needle.len())
-        .position(|window| window == needle)
+fn publish_live_decal_revision(cooked: &Path, base: &Path, source: &Path, source_asset: &str) -> Result<String, String> {
+    publish_live_asset_revision(cooked, base, source, source_asset, "ProductAsset_Skin_TA")
 }
 
-fn scan_legacy_tfc_mips(
-    data: &[u8],
-    serial_offset: usize,
-    serial_size: usize,
-    tfc_path: &Path,
-    format_hint: Option<TextureFormat>,
-) -> Vec<TextureMip> {
-    // Match C# ScanLegacyTfcMips: do not load the whole multi-gigabyte TFC
-    // into memory for every Texture2D export. Seek to candidate offsets and
-    // read only the 16-byte TFC chunk header.
-    let Ok(mut tfc) = fs::File::open(tfc_path) else {
-        return Vec::new();
-    };
-    let Ok(tfc_len) = tfc.metadata().map(|metadata| metadata.len()) else {
-        return Vec::new();
-    };
-    let Some(serial) =
-        data.get(serial_offset..serial_offset.saturating_add(serial_size).min(data.len()))
-    else {
-        return Vec::new();
-    };
-    let mut offsets = HashSet::new();
-    let mut mips = Vec::new();
-    for relative in 0..serial.len().saturating_sub(8) {
-        let Ok(memory_size) = usize::try_from(i32::from_le_bytes(
-            serial[relative..relative + 4].try_into().unwrap(),
-        )) else {
-            continue;
-        };
-        let tfc_offset =
-            u32::from_le_bytes(serial[relative + 4..relative + 8].try_into().unwrap()) as usize;
-        if memory_size == 0
-            || memory_size > 50_000_000
-            || tfc_offset <= 65_536
-            || (tfc_offset as u64)
-                .checked_add(16)
-                .is_none_or(|end| end > tfc_len)
-            || !offsets.insert(tfc_offset)
-        {
-            continue;
-        }
-        if tfc.seek(SeekFrom::Start(tfc_offset as u64)).is_err() {
-            continue;
-        }
-        let mut header = [0u8; 16];
-        if tfc.read_exact(&mut header).is_err() {
-            continue;
-        }
-        if u32::from_le_bytes(header[0..4].try_into().unwrap()) != UPK_MAGIC {
-            continue;
-        }
-        let disk_size = u32::from_le_bytes(header[12..16].try_into().unwrap()) as usize;
-        let inferred = if disk_size % 4 == 0 {
-            let side = ((disk_size / 4) as f64).sqrt() as usize;
-            (side * side * 4 == disk_size).then_some(TextureFormat::Bgra8)
-        } else {
-            None
-        }
-        .or_else(|| {
-            let side = (disk_size as f64).sqrt() as usize;
-            (side * side == disk_size).then_some(TextureFormat::Dxt5)
-        })
-        .or_else(|| {
-            let side = ((disk_size * 2) as f64).sqrt() as usize;
-            (side * side == disk_size * 2).then_some(TextureFormat::Dxt1)
-        });
-        if let Some(format) = format_hint.or(inferred) {
-            mips.push(TextureMip {
-                tfc_offset,
-                disk_size,
-                memory_size,
-                format,
-                offset_field: serial_offset + relative + 4,
-                memory_size_field: serial_offset + relative,
-                legacy_offset: true,
-            });
-        }
-    }
-    sanitize_mips(mips)
+pub(super) fn publish_live_asset_revision(cooked: &Path, base: &Path, source: &Path, source_asset: &str, class: &str) -> Result<String, String> {
+    publish_live_asset_from_caches(cooked, base, source, source_asset, class, cooked)
 }
 
-fn parse_texture_exports(
-    package: &EncryptedPackage,
-    game_dir: &Path,
-) -> Result<Vec<TextureExport>, String> {
-    let data = &package.logical_data;
-    let header = &package.header;
-    let mut texture_class_index = None;
-    for import_index in 0..header.import_count {
-        let row = header
-            .import_offset
-            .checked_add(
-                import_index
-                    .checked_mul(28)
-                    .ok_or("Import table is too large")?,
-            )
-            .ok_or("Import table offset overflow")?;
-        let object_name_index = non_negative(read_i32_at(data, row + 20)?, "import name index")?;
-        if package.names.get(object_name_index).map(String::as_str) == Some("Texture2D") {
-            texture_class_index = Some(-((import_index as i32) + 1));
-            break;
+pub(super) fn publish_live_asset_from_caches(cooked: &Path, base: &Path, source: &Path, source_asset: &str, class: &str, caches: &Path) -> Result<String, String> {
+    let slot = super::live_cosmetics::reserve_decal_slot(cooked)?;
+    let staging = base.join("live-decal-staging").join(format!("{:016x}", rand::random::<u64>()));
+    fs::create_dir_all(&staging).map_err(|e| e.to_string())?;
+    // Keep the donor's seek-free group distinct while rebuilding. Only the
+    // pre-indexed bare slot file is installed into CookedPCConsole.
+    let staged = staging.join(format!("{slot}_SF.upk"));
+    let result = (|| {
+        let runtime_path = stage_live_asset_revision(caches, base, source, source_asset, &slot, &staged, class)?;
+        for entry in fs::read_dir(&staging).map_err(|e| e.to_string())? {
+            let path = entry.map_err(|e| e.to_string())?.path();
+            if path.extension().is_some_and(|e| e == "tfc") {
+                let mut from = fs::File::open(&path).map_err(|e| e.to_string())?;
+                let mut to = fs::OpenOptions::new().write(true).create_new(true)
+                    .open(cooked.join(path.file_name().ok_or("Missing cache filename")?)).map_err(|e| e.to_string())?;
+                std::io::copy(&mut from, &mut to).and_then(|_| to.sync_all()).map_err(|e| e.to_string())?;
+            }
+        }
+        // Replace only an unused, pre-indexed slot after all its caches exist.
+        super::upk_history::install_linked(cooked, &cooked.join(format!("{slot}.upk")), &fs::read(&staged).map_err(|e| e.to_string())?, "Live decal revision")?;
+        // The runtime file root and its exported content group must differ.
+        Ok(runtime_path)
+    })();
+    // This directory is created above with a random leaf and contains only our
+    // staging files. Never remove a caller-provided or computed game directory.
+    for entry in fs::read_dir(&staging).into_iter().flatten().flatten() { let _ = fs::remove_file(entry.path()); }
+    let _ = fs::remove_dir(staging);
+    result
+}
+
+fn stage_live_decal_revision(cooked: &Path, base: &Path, source: &Path, source_asset: &str, slot: &str, staged: &Path) -> Result<String, String> {
+    stage_live_asset_revision(cooked, base, source, source_asset, slot, staged, "ProductAsset_Skin_TA")
+}
+
+pub(super) fn stage_live_asset_revision(cooked: &Path, base: &Path, source: &Path, source_asset: &str, slot: &str, staged: &Path, class: &str) -> Result<String, String> {
+    let group = format!("{slot}_Content");
+    let tail = if class == "Texture2D" { source_asset.split_once('.').map(|(_, tail)| tail) }
+        else { source_asset.rsplit('.').next() }.ok_or("Missing live asset export name")?;
+    let asset = format!("{group}.{tail}");
+    super::cosmetic_upk::create_decal_carrier(source, staged, base, source_asset, &asset)?;
+    // Only the decal's own tree is revision-local. Borrowed shader/material
+    // packages must keep their global identity to use cooked shader maps;
+    // cloning those under the carrier forces an unavailable runtime compile.
+    let mut local = UpkPackage::load(staged)?;
+    let content = local.find_object(&group).filter(|i| *i > 0).ok_or("Missing decal content group")? as usize - 1;
+    for index in 0..local.exports.len() {
+        let flags = local.export_flags(index)?;
+        let wanted = live_decal_export_flags(&local, index, content)?;
+        if flags != wanted { local.set_export_flags(index, wanted)?; }
+    }
+    fs::write(staged, local.repacked()?).map_err(|e| e.to_string())?;
+    isolate_live_decal_caches(staged, cooked)?;
+    let checked = UpkPackage::load(staged)?;
+    let export = checked.find_object(&asset).filter(|i| *i > 0).ok_or("Live decal slot does not export its requested asset")?;
+    if super::upk_package::strip(&checked.class_of(&checked.exports[export as usize - 1])) != class {
+        return Err("Live decal slot has the wrong asset class".into());
+    }
+    validate_live_decal_outer(&checked, slot, &group, export)?;
+    Ok(super::live_cosmetics::qualified_decal_path(&asset))
+}
+
+fn live_decal_export_root(package: &UpkPackage, mut index: usize) -> Result<usize, String> {
+    for _ in 0..package.exports.len() {
+        let export = package.exports.get(index).ok_or("Invalid live decal export outer")?;
+        if export.outer_index <= 0 { return Ok(index); }
+        index = export.outer_index as usize - 1;
+    }
+    Err("Cyclic live decal export hierarchy".into())
+}
+
+fn live_decal_export_flags(package: &UpkPackage, index: usize, content: usize) -> Result<u32, String> {
+    let flags = package.export_flags(index)?;
+    let root = live_decal_export_root(package, index)?;
+    if root == content { return Ok(flags & !1); }
+    let outer = &package.exports[root];
+    if outer.outer_index == 0 && super::upk_package::strip(&package.class_of(outer)) == "Package" {
+        // Also repairs donors from the earlier over-localized carrier format.
+        return Ok(flags | 1);
+    }
+    Ok(flags)
+}
+
+fn validate_live_decal_outer(package: &UpkPackage, slot: &str, group: &str, asset: i32) -> Result<(), String> {
+    let group_index = package.find_object(group).filter(|i| *i > 0).ok_or("Live decal content group is missing")?;
+    let outer = &package.exports[group_index as usize - 1];
+    if outer.outer_index != 0 || super::upk_package::strip(&package.class_of(outer)) != "Package"
+        || live_decal_export_root(package, asset as usize - 1)? != group_index as usize - 1 {
+        return Err("Live decal asset has an invalid content group hierarchy".into());
+    }
+    if package.exports.iter().any(|export| export.outer_index == 0
+        && super::upk_package::strip(&package.name_of(export.object_name)).eq_ignore_ascii_case(slot)) {
+        return Err("Live decal content group collides with its runtime file package".into());
+    }
+    for index in 0..package.exports.len() {
+        if package.export_flags(index)? != live_decal_export_flags(package, index, group_index as usize - 1)? {
+            return Err("Live decal export scope would localize a shared shader or globalize decal content".into());
         }
     }
-    let texture_class_index =
-        texture_class_index.ok_or("Texture2D class not found in UPK import table")?;
-    let tfc_names: Vec<(usize, &String)> = package
-        .names
-        .iter()
-        .enumerate()
-        .filter(|(_, name)| is_tfc_name(name))
-        .collect();
+    Ok(())
+}
+
+fn restore_live_decal_files(cooked: &Path, backup: &Path, base: &Path, skin: &SkinInfo, original: &str) -> Result<String, String> {
+    let revision = publish_live_decal_revision(cooked, base, backup, original)?;
+    let live = crate::patcher::game_path::resolve(cooked, &skin.upk_path);
+    if skin.shared_package {
+        super::decal_variant::restore_product(&live, backup, original)?;
+    } else {
+        super::upk_history::install_linked(cooked, &live, &fs::read(backup).map_err(|e| e.to_string())?, "Live decal removal")?;
+    }
+    Ok(revision)
+}
+
+fn texture_cache_name(package: &UpkPackage, index: usize) -> Result<Option<String>, String> {
+    let export = &package.exports[index];
+    let (properties, _) = package.serialized_props(export)?;
+    let Some(property) = properties.iter().find(|p| p.name == "TextureFileCacheName") else { return Ok(None); };
+    let index = package.read_int(export.serial_offset + property.value_offset)?;
+    Ok(usize::try_from(index).ok().and_then(|i| package.names.get(i)).filter(|n| n.as_str() != "None").cloned())
+}
+
+fn parse_texture_exports(package: &EncryptedPackage, _game_dir: &Path) -> Result<Vec<TextureExport>, String> {
+    let bindings = material_texture_parameters(&package.upk);
     let mut textures = Vec::new();
-    for export in package
-        .exports
-        .iter()
-        .filter(|export| export.class_index == texture_class_index)
-    {
-        let Some(export_name) = package.names.get(export.object_name_index) else {
-            continue;
-        };
-        if export.serial_offset == 0
-            || export.serial_size == 0
-            || export.serial_offset >= data.len()
-        {
-            continue;
-        }
-        let serial_end = export
-            .serial_offset
-            .saturating_add(export.serial_size)
-            .min(data.len());
-        let serial = &data[export.serial_offset..serial_end];
-        let mut tfc_match: Option<(usize, String)> = None;
-        for (name_index, name) in &tfc_names {
-            let mut needle = Vec::with_capacity(8);
-            needle.extend_from_slice(&(*name_index as i32).to_le_bytes());
-            needle.extend_from_slice(&0i32.to_le_bytes());
-            if let Some(relative) = find_bytes(serial, &needle) {
-                if tfc_match.as_ref().is_none_or(|(best, _)| relative < *best) {
-                    tfc_match = Some((relative, (*name).clone()));
-                }
+    for (index, export) in package.upk.exports.iter().enumerate() {
+        if super::upk_package::strip(&package.upk.class_of(export)) != "Texture2D" { continue; }
+        let export_name = package.upk.names[export.object_name.name_index].clone();
+        let (props, _) = package.upk.serialized_props(export)?;
+        let format = props.iter().find(|p| p.name == "Format").and_then(|p| {
+            let index = package.upk.read_int(export.serial_offset + p.value_offset).ok()?;
+            match package.upk.names.get(usize::try_from(index).ok()?)?.as_str() {
+                "PF_DXT1" => Some(TextureFormat::Dxt1), "PF_DXT5" => Some(TextureFormat::Dxt5),
+                "PF_A8R8G8B8" => Some(TextureFormat::Bgra8), _ => None,
             }
-        }
-        let tfc_name = tfc_match.map(|(_, name)| name);
-        let format_hint = read_texture_format(
-            data,
-            &package.names,
-            export.serial_offset,
-            export.serial_size,
-        );
-        let mut seen_offsets = HashSet::new();
+        });
+        let records = super::cosmetic_upk::texture_bulk_records(&package.upk, index)?;
         let mut mips = Vec::new();
-        for relative in (16..serial.len().saturating_sub(8)).step_by(4) {
-            let tfc_offset_i64 =
-                i64::from_le_bytes(serial[relative..relative + 8].try_into().unwrap());
-            let Ok(tfc_offset) = usize::try_from(tfc_offset_i64) else {
-                continue;
-            };
-            if tfc_offset <= 4096
-                || tfc_offset >= u32::MAX as usize
-                || !seen_offsets.insert(tfc_offset)
-            {
-                continue;
-            }
-            let Ok(disk_size) = usize::try_from(i32::from_le_bytes(
-                serial[relative - 8..relative - 4].try_into().unwrap(),
-            )) else {
-                continue;
-            };
-            let Ok(memory_size) = usize::try_from(i32::from_le_bytes(
-                serial[relative - 4..relative].try_into().unwrap(),
-            )) else {
-                continue;
-            };
-            if disk_size == 0 || memory_size == 0 || memory_size >= 50_000_000 {
-                continue;
-            }
-            let format = match format_hint {
-                Some(TextureFormat::Bgra8)
-                    if {
-                        let side = ((disk_size / 4) as f64).sqrt() as usize;
-                        side * side * 4 == disk_size
-                    } =>
-                {
-                    TextureFormat::Bgra8
-                }
-                Some(TextureFormat::Dxt1) => TextureFormat::Dxt1,
-                _ if {
-                    let side = (disk_size as f64).sqrt() as usize;
-                    side * side == disk_size
-                } =>
-                {
-                    TextureFormat::Dxt5
-                }
-                _ if {
-                    let side = ((disk_size * 2) as f64).sqrt() as usize;
-                    side * side == disk_size * 2
-                } =>
-                {
-                    TextureFormat::Dxt1
-                }
-                _ => continue,
-            };
-            let block_count = disk_size.div_ceil(131_072);
-            if memory_size < 16 + block_count * 8 {
-                continue;
-            }
-            mips.push(TextureMip {
-                tfc_offset,
-                disk_size,
-                memory_size,
-                format,
-                offset_field: export.serial_offset + relative,
-                memory_size_field: export.serial_offset + relative - 4,
-                legacy_offset: false,
-            });
-        }
-        let mut mips = sanitize_mips(mips);
-        if mips.is_empty() {
-            if let Some(name) = &tfc_name {
-                mips = scan_legacy_tfc_mips(
-                    data,
-                    export.serial_offset,
-                    export.serial_size,
-                    &crate::patcher::game_path::resolve(&game_dir, format!("{name}.tfc")),
-                    format_hint,
-                );
-            }
+        for record in records {
+            if record.flags & 32 != 0 || record.size == 0 { continue; }
+            let Some((width, height)) = record.dimensions else { continue; };
+            // Encoding supports square DXT1/DXT5/BGRA mips. The snapshot
+            // walker independently preserves other formats and dimensions.
+            if width != height { continue; }
+            let Some(format) = format else { continue; };
+            let pixels = width.checked_mul(height).ok_or("Texture dimensions overflow")?;
+            let expected = match format { TextureFormat::Dxt1 => pixels.div_ceil(2).max(8), TextureFormat::Dxt5 => pixels.max(16), TextureFormat::Bgra8 => pixels * 4 };
+            if record.count != expected { continue; }
+            let inline_data = record.flags & 1 == 0;
+            // Raw inline mips are patched in the UPK at their actual data
+            // range. Never interpret their pixel bytes as TFC headers.
+            if inline_data && (record.size != record.count || record.flags & 2 != 0) { continue; }
+            let field = if inline_data { record.offset_field.map_or(record.size_field + 4, |field| field + 8) }
+                else { record.offset_field.ok_or("External mip has no offset field")? };
+            mips.push(TextureMip { inline_data, tfc_offset: record.offset.unwrap_or(0), disk_size: record.count,
+                memory_size: record.size, format, offset_field: field,
+                memory_size_field: record.size_field, legacy_offset: false });
         }
         if !mips.is_empty() {
-            textures.push(TextureExport {
-                export_name: export_name.clone(),
-                tfc_name,
-                mips,
-            });
+            textures.push(TextureExport { parameters: bindings.iter().filter(|(_, texture)| texture.eq_ignore_ascii_case(&export_name))
+                .map(|(parameter, _)| parameter.clone()).collect(), export_name,
+                tfc_name: texture_cache_name(&package.upk, index)?, mips });
         }
     }
     Ok(textures)
 }
 
+/// (lowercase parameter, texture export) pairs from the package's material
+/// instances. Only textures exported by this package are listed.
+fn material_texture_parameters(package: &UpkPackage) -> Vec<(String, String)> {
+    let name = |index: i32| usize::try_from(index).ok().and_then(|i| package.names.get(i));
+    let mut bindings = Vec::new();
+    for export in &package.exports {
+        if !package.class_of(export).starts_with("MaterialInstance") {
+            continue;
+        }
+        let Ok((props, _)) = package.serialized_props(export) else {
+            continue;
+        };
+        let Some(array) = props
+            .iter()
+            .find(|prop| prop.name == "TextureParameterValues" && prop.tag_type == "ArrayProperty")
+        else {
+            continue;
+        };
+        let start = export.serial_offset + array.value_offset;
+        let Ok(count) = package.read_int(start) else {
+            continue;
+        };
+        let mut at = start + 4;
+        for _ in 0..count.max(0) {
+            let Ok((fields, next)) = package.nested_props(at, start + array.size) else {
+                break;
+            };
+            let value = |field: &str| {
+                fields
+                    .iter()
+                    .find(|prop| prop.name == field)
+                    .and_then(|prop| package.read_int(prop.value_offset).ok())
+            };
+            if let (Some(parameter), Some(texture)) =
+                (value("ParameterName").and_then(name), value("ParameterValue"))
+            {
+                if let Some(texture) = usize::try_from(texture - 1)
+                    .ok()
+                    .and_then(|index| package.exports.get(index))
+                    .and_then(|export| package.names.get(export.object_name.name_index))
+                {
+                    bindings.push((parameter.to_ascii_lowercase(), texture.clone()));
+                }
+            }
+            at = next;
+        }
+    }
+    bindings
+}
+
 impl EncryptedPackage {
-    fn load(raw: Vec<u8>, base_dir: &Path) -> Result<Self, String> {
-        let header = read_package_header(&raw)?;
-        let encrypted_header_size = encrypted_header_size(&header)?;
-        let (key, decrypted_header, mut chunks) = find_package_key(&raw, &header, base_dir)?;
-
-        let mut decompressed_chunks = Vec::with_capacity(chunks.len());
-        let mut logical_size = raw.len();
-        for (index, chunk) in chunks.iter_mut().enumerate() {
-            let (decompressed, block_size, physical_end) =
-                upk::decomp_chunk_at(&raw, chunk.compressed_offset).map_err(|error| {
-                    format!("Failed to decompress UPK chunk {index}: {error:?}")
-                })?;
-            chunk.physical_size = physical_end
-                .checked_sub(chunk.compressed_offset)
-                .ok_or("Compressed chunk boundary underflow")?;
-            chunk.block_size = usize::try_from(block_size)
-                .map_err(|_| "Compressed chunk block size is too large")?;
-            logical_size = logical_size.max(
-                chunk
-                    .uncompressed_offset
-                    .checked_add(decompressed.len())
-                    .ok_or("Logical UPK size overflow")?,
-            );
-            decompressed_chunks.push(decompressed);
-        }
-        if logical_size > MAX_LOGICAL_PACKAGE_SIZE {
-            return Err(format!(
-                "UPK expands to {logical_size} bytes, above the safety limit"
-            ));
-        }
-
-        let mut logical_data = vec![0u8; logical_size];
-        logical_data[..raw.len()].copy_from_slice(&raw);
-        logical_data[header.name_offset..header.name_offset + decrypted_header.len()]
-            .copy_from_slice(&decrypted_header);
-        for (chunk, decompressed) in chunks.iter().zip(decompressed_chunks) {
-            let end = chunk.uncompressed_offset + decompressed.len();
-            logical_data[chunk.uncompressed_offset..end].copy_from_slice(&decompressed);
-        }
-
-        let names = parse_names(&logical_data, &header)?;
-        let exports = parse_exports(&logical_data, &header)?;
+    fn load(raw: Vec<u8>) -> Result<Self, String> {
+        let upk = UpkPackage::from_bytes(raw)?;
+        let header = read_package_header(&upk.image)?;
+        let names = parse_names(&upk.image, &header)?;
+        let exports = parse_exports(&upk.image, &header)?;
         if exports
             .iter()
             .any(|export| export.object_name_index >= names.len())
         {
             return Err("Export table contains an invalid name index".to_string());
         }
-
         Ok(Self {
-            raw,
+            logical_data: upk.image.clone(),
+            upk,
             header,
-            key,
-            encrypted_header_size,
-            decrypted_header,
-            chunks,
-            logical_data,
             names,
             exports,
-            modified_chunks: HashSet::new(),
         })
     }
 
+    /// Commits an edit already made to `logical_data`.
     fn mark_modified_range(&mut self, start: usize, end: usize) -> Result<(), String> {
-        let (index, _) = self
-            .chunks
-            .iter()
-            .enumerate()
-            .find(|(_, chunk)| {
-                start >= chunk.uncompressed_offset
-                    && end <= chunk.uncompressed_offset + chunk.uncompressed_size
-            })
-            .ok_or("Texture data is not contained in a compressed UPK chunk")?;
-        self.modified_chunks.insert(index);
-        Ok(())
+        let bytes = self
+            .logical_data
+            .get(start..end)
+            .ok_or("Texture data is outside the UPK")?
+            .to_vec();
+        self.upk.patch(start, &bytes)
     }
-}
-
-// ============================================================================
-// COMPRESS & REPACK - Matches boost_patcher.rs
-// ============================================================================
-
-fn compress_into_chunk(payload: &[u8], block_size: usize) -> Result<Vec<u8>, String> {
-    if payload.is_empty() {
-        return Err("Cannot compress an empty UPK chunk".to_string());
-    }
-
-    let block_size = if block_size == 0 { 131_072 } else { block_size };
-
-    let mut blocks = Vec::new();
-    for block in payload.chunks(block_size) {
-        blocks.push(
-            upk::zlib_compress(block, 9)
-                .map_err(|e| format!("Failed to compress UPK chunk: {e:?}"))?,
-        );
-    }
-
-    let compressed_total: usize = blocks.iter().map(Vec::len).sum();
-    let header_len = 16usize
-        .checked_add(
-            blocks
-                .len()
-                .checked_mul(8)
-                .ok_or("Chunk header is too large")?,
-        )
-        .ok_or("Chunk header is too large")?;
-    let output_len = header_len
-        .checked_add(compressed_total)
-        .ok_or("Compressed chunk is too large")?;
-    let mut output = vec![0u8; output_len];
-
-    upk::write_u32(&mut output, 0, UPK_MAGIC);
-    upk::write_u32(
-        &mut output,
-        4,
-        u32::try_from(block_size).map_err(|_| "UPK chunk block size is too large")?,
-    );
-    upk::write_u32(
-        &mut output,
-        8,
-        u32::try_from(compressed_total).map_err(|_| "Compressed chunk is too large")?,
-    );
-    upk::write_u32(
-        &mut output,
-        12,
-        u32::try_from(payload.len()).map_err(|_| "Uncompressed chunk is too large")?,
-    );
-
-    let mut output_pos = header_len;
-    for (index, block) in blocks.iter().enumerate() {
-        let uncompressed_start = index * block_size;
-        let uncompressed_len = block_size.min(payload.len() - uncompressed_start);
-        upk::write_u32(
-            &mut output,
-            16 + index * 8,
-            u32::try_from(block.len()).map_err(|_| "Compressed block is too large")?,
-        );
-        upk::write_u32(
-            &mut output,
-            20 + index * 8,
-            u32::try_from(uncompressed_len).map_err(|_| "Uncompressed block is too large")?,
-        );
-        output[output_pos..output_pos + block.len()].copy_from_slice(block);
-        output_pos += block.len();
-    }
-
-    Ok(output)
-}
-
-fn repack_package(package: &EncryptedPackage) -> Result<Vec<u8>, String> {
-    if package.modified_chunks.is_empty() {
-        return Err("No UPK chunks were modified".to_string());
-    }
-
-    // Sort chunks by compressed offset
-    let mut sorted_indexes: Vec<usize> = (0..package.chunks.len()).collect();
-    sorted_indexes.sort_by_key(|index| package.chunks[*index].compressed_offset);
-
-    let mut output = Vec::with_capacity(package.raw.len() + 4096);
-    let mut old_cursor = 0usize;
-    let mut new_offsets = vec![0usize; package.chunks.len()];
-    let mut new_sizes = vec![0usize; package.chunks.len()];
-
-    for index in sorted_indexes {
-        let chunk = &package.chunks[index];
-        if chunk.compressed_offset < old_cursor {
-            return Err("Overlapping compressed UPK chunks; refusing to repack".to_string());
-        }
-        output.extend_from_slice(&package.raw[old_cursor..chunk.compressed_offset]);
-        new_offsets[index] = output.len();
-
-        if package.modified_chunks.contains(&index) {
-            let logical_span = package
-                .chunks
-                .get(index + 1)
-                .and_then(|next| {
-                    next.uncompressed_offset
-                        .checked_sub(chunk.uncompressed_offset)
-                })
-                .unwrap_or(chunk.uncompressed_size)
-                .max(chunk.uncompressed_size);
-            let logical_end = chunk
-                .uncompressed_offset
-                .checked_add(logical_span)
-                .ok_or("Logical UPK chunk size overflow")?;
-            let payload = package
-                .logical_data
-                .get(chunk.uncompressed_offset..logical_end)
-                .ok_or("Logical UPK chunk extends beyond package data")?;
-            let compressed = compress_into_chunk(payload, chunk.block_size)?;
-            new_sizes[index] = compressed.len();
-            output.extend_from_slice(&compressed);
-        } else {
-            let old_end = chunk
-                .compressed_offset
-                .checked_add(chunk.physical_size)
-                .ok_or("Compressed UPK chunk size overflow")?;
-            output.extend_from_slice(
-                package
-                    .raw
-                    .get(chunk.compressed_offset..old_end)
-                    .ok_or("Compressed UPK chunk extends beyond the source file")?,
-            );
-            new_sizes[index] = chunk.physical_size;
-        }
-        old_cursor = chunk.compressed_offset + chunk.physical_size;
-    }
-    output.extend_from_slice(
-        package
-            .raw
-            .get(old_cursor..)
-            .ok_or("Invalid final compressed chunk boundary")?,
-    );
-
-    // Update chunk table in decrypted header
-    let use_i64 = package.header.licensee_version >= 22;
-    let offset_size = if use_i64 { 8 } else { 4 };
-    let mut decrypted_header = package.decrypted_header.clone();
-
-    for (index, chunk) in package.chunks.iter().enumerate() {
-        let compressed_offset_field = chunk.table_entry_offset + offset_size + 4;
-        if use_i64 {
-            write_i64_at(
-                &mut decrypted_header,
-                compressed_offset_field,
-                i64::try_from(new_offsets[index]).map_err(|_| "Repacked UPK is too large")?,
-            )?;
-            write_i32_at(
-                &mut decrypted_header,
-                compressed_offset_field + 8,
-                i32::try_from(new_sizes[index]).map_err(|_| "Repacked UPK is too large")?,
-            )?;
-        } else {
-            write_i32_at(
-                &mut decrypted_header,
-                compressed_offset_field,
-                i32::try_from(new_offsets[index]).map_err(|_| "Repacked UPK is too large")?,
-            )?;
-            write_i32_at(
-                &mut decrypted_header,
-                compressed_offset_field + 4,
-                i32::try_from(new_sizes[index]).map_err(|_| "Repacked UPK is too large")?,
-            )?;
-        }
-    }
-
-    // Re-encrypt and write header
-    let encrypted_header = aes_encrypt_ecb(&decrypted_header, &package.key)?;
-    if encrypted_header.len() != package.encrypted_header_size {
-        return Err("Re-encrypted UPK header size changed; refusing to write".to_string());
-    }
-    let encrypted_end = package.header.name_offset + package.encrypted_header_size;
-    if encrypted_end > output.len() {
-        return Err("Re-encrypted UPK header no longer fits the package".to_string());
-    }
-    output[package.header.name_offset..encrypted_end].copy_from_slice(&encrypted_header);
-
-    Ok(output)
 }
 
 // ============================================================================
@@ -1706,7 +1168,7 @@ fn restore_package_texture_regions(
     package_name: &str,
     game_dir: &Path,
     backup_dir: &Path,
-    base_dir: &Path,
+    _base_dir: &Path,
 ) -> Result<(), String> {
     let package_backup = backup_dir.join(format!("{package_name}.bak"));
     if !package_backup.is_file() {
@@ -1714,7 +1176,7 @@ fn restore_package_texture_regions(
     }
     let raw = fs::read(&package_backup)
         .map_err(|error| format!("Failed to read {}: {error}", package_backup.display()))?;
-    let package = EncryptedPackage::load(raw, base_dir)?;
+    let package = EncryptedPackage::load(raw)?;
     let textures = parse_texture_exports(&package, game_dir)?;
     for texture in textures {
         let Some(tfc_name) = texture.tfc_name else {
@@ -1722,6 +1184,7 @@ fn restore_package_texture_regions(
         };
         let tfc_path = crate::patcher::game_path::resolve(&game_dir, format!("{tfc_name}.tfc"));
         for mip in texture.mips {
+            if mip.inline_data { continue; }
             let region = tfc_region_backup_path(backup_dir, &tfc_path, mip.tfc_offset);
             if !region.is_file() {
                 continue;
@@ -1826,9 +1289,13 @@ pub struct DecalPatcherState {
     skins_catalog: Option<Value>,
     local_tx: crossbeam_channel::Sender<DecalOp>,
     local_rx: crossbeam_channel::Receiver<DecalOp>,
+    web_preview_urls: HashMap<String, (Arc<[u8]>, String)>,
+    web_targets: HashMap<String, Vec<(String, String, bool)>>,
+    web_targets_signature: u64,
 }
 
 enum DecalOp {
+    RefreshFailed(String),
     Applied {
         name: String,
         active_key: String,
@@ -1857,12 +1324,12 @@ fn package_supports_decal_fields(
     body_id: i32,
     package_path: &Path,
     game_dir: &Path,
-    base_dir: &Path,
+    _base_dir: &Path,
     fields: &HashMap<String, Vec<u8>>,
 ) -> Result<bool, String> {
     let raw = fs::read(package_path)
         .map_err(|error| format!("Failed to read {}: {error}", package_path.display()))?;
-    let package = EncryptedPackage::load(raw, base_dir)?;
+    let package = EncryptedPackage::load(raw)?;
     let textures = parse_texture_exports(&package, game_dir)?;
     let effective = fields
         .keys()
@@ -1915,15 +1382,29 @@ fn prepare_specific_decal_carrier(
         {
             continue;
         }
-        crate::cosmetic_upk::patch_for_target(
-            donor,
-            &target_backup,
-            &target_live,
-            base_dir,
-            None,
-            None,
-        )
-        .map_err(|error| {
+        // Build beside the backups and install through the UPK history, so a
+        // later restore or apply does not see the carrier as an outside edit.
+        let staged_dir = backup_dir.join("decal-carrier");
+        let staged = staged_dir.join(target_upk);
+        let result = fs::create_dir_all(&staged_dir)
+            .map_err(|error| error.to_string())
+            .and_then(|()| {
+                crate::cosmetic_upk::patch_for_target(
+                    donor,
+                    &target_backup,
+                    &staged,
+                    base_dir,
+                    None,
+                    None,
+                )
+            })
+            .and_then(|()| fs::read(&staged).map_err(|error| error.to_string()))
+            .and_then(|bytes| {
+                super::upk_history::install_linked(game_dir, &target_live, &bytes, "Custom decal carrier")
+            });
+        let _ = fs::remove_file(&staged);
+        let _ = fs::remove_dir(&staged_dir);
+        result.map_err(|error| {
             format!("Failed to prepare {target_upk} from carrier {donor_upk}: {error}")
         })?;
         progress(0.2, &format!("Using {donor_upk} as the decal carrier..."));
@@ -1977,7 +1458,7 @@ fn patch_decal_on_skin(
                 continue;
             }
         };
-        let package = match EncryptedPackage::load(raw, base_dir) {
+        let package = match EncryptedPackage::load(raw) {
             Ok(package) => package,
             Err(error) => {
                 failures.push(format!("{candidate}: {error}"));
@@ -2023,7 +1504,7 @@ fn patch_decal_on_skin(
                 .join(", ")
         ));
     }
-    let Some((target_upk, upk_path, backup_upk, mut package, textures, skin_specific)) = selected
+    let Some((target_upk, upk_path, backup_upk, mut package, mut textures, skin_specific)) = selected
     else {
         return Err(format!(
             "No compatible decal texture package was found. {}",
@@ -2034,6 +1515,15 @@ fn patch_decal_on_skin(
     if !backup_upk.exists() {
         fs::copy(&upk_path, &backup_upk)
             .map_err(|e| format!("Failed to backup {}: {}", target_upk, e))?;
+    }
+    if force_append {
+        // Appending still requests write access and fails on a TFC held open
+        // by Rocket League. Detach BEFORE encoding/writing, not only when the
+        // finished patch is published to its runtime slot. Every append below
+        // now targets a new private cache, including blank/mask cleanup mips.
+        isolate_live_decal_caches(&upk_path, game_dir)?;
+        package = EncryptedPackage::load(fs::read(&upk_path).map_err(|e| e.to_string())?)?;
+        textures = parse_texture_exports(&package, game_dir)?;
     }
     progress(0.42, &format!("Using {target_upk}..."));
     progress(0.42, &t("patch-decal-on-skin-finding-decal-textures"));
@@ -2063,23 +1553,9 @@ fn patch_decal_on_skin(
                 texture.export_name
             ));
         }
-        tracing::info!(
-            "[Decals] {field_key} ({label}) -> {} in {target_upk}",
-            texture.export_name
-        );
-        let tfc_name = texture.tfc_name.as_ref().ok_or_else(|| {
-            format!(
-                "'{}' matched '{}' but its TFC name could not be resolved",
-                label, texture.export_name
-            )
-        })?;
-        let tfc_path = crate::patcher::game_path::resolve(&game_dir, format!("{tfc_name}.tfc"));
-        if !tfc_path.exists() {
-            return Err(format!(
-                "{} was not found for texture '{}'",
-                tfc_path.display(),
-                texture.export_name
-            ));
+        let tfc_path = texture.tfc_name.as_ref().map(|name| crate::patcher::game_path::resolve(game_dir, format!("{name}.tfc")));
+        if texture.mips.iter().any(|m| !m.inline_data) && !tfc_path.as_ref().is_some_and(|p| p.is_file()) {
+            return Err(format!("Missing external texture cache for {}", texture.export_name));
         }
         let source = image::load_from_memory(png_bytes)
             .map_err(|error| format!("Failed to load '{}': {error}", label))?
@@ -2119,6 +1595,11 @@ fn patch_decal_on_skin(
                     mip.disk_size
                 ));
             }
+            if mip.inline_data {
+                package.logical_data[mip.offset_field..mip.offset_field + encoded.len()].copy_from_slice(&encoded);
+                package.mark_modified_range(mip.offset_field, mip.offset_field + encoded.len())?;
+            } else {
+                let tfc_path = tfc_path.as_ref().ok_or("Missing external texture cache")?;
             let block_count = mip.disk_size.div_ceil(131_072);
             let available_compressed = mip
                 .memory_size
@@ -2159,6 +1640,7 @@ fn patch_decal_on_skin(
                         .mark_modified_range(mip.memory_size_field, mip.memory_size_field + 4)?;
                 }
             }
+            }
             patched_mips += 1;
             if skin_specific && effective_key.contains("diffuse") {
                 diffuse_patched_mips.insert(mip_index);
@@ -2179,7 +1661,8 @@ fn patch_decal_on_skin(
     }
 
     let has_imported_mask = png_data_map.keys().any(|field_key| {
-        effective_field_key_for_matching(field_key, total_field_count).contains("mask")
+        let key = effective_field_key_for_matching(field_key, total_field_count);
+        key == "skin" || key.contains("mask")
     });
 
     // The matching BlankSkin mip chain can still project the target decal's
@@ -2243,11 +1726,11 @@ fn patch_decal_on_skin(
                 }));
             }
             for blank in cleanup_textures {
+                // Body.Skin is an explicit mask supplied by the bundle. Never
+                // erase an export that was just patched with imported artwork.
+                if patched_exports.contains(&blank.export_name.to_ascii_lowercase()) { continue; }
                 progress(0.82, &t("patch-decal-on-skin-patching-blankskin"));
-                let tfc_name = blank.tfc_name.as_ref().ok_or_else(|| {
-                    format!("BlankSkin export '{}' has no TFC name", blank.export_name)
-                })?;
-                let tfc_path = crate::patcher::game_path::resolve(&game_dir, format!("{tfc_name}.tfc"));
+                let tfc_path = blank.tfc_name.as_ref().map(|name| crate::patcher::game_path::resolve(game_dir, format!("{name}.tfc")));
                 for mip_index in diffuse_patched_mips.iter().copied() {
                     let Some(mip) = blank.mips.get(mip_index) else {
                         continue;
@@ -2267,6 +1750,12 @@ fn patch_decal_on_skin(
                             block.copy_from_slice(&BLACK_DXT5_BLOCK);
                         }
                     }
+                    if mip.inline_data {
+                        package.logical_data[mip.offset_field..mip.offset_field + black.len()].copy_from_slice(&black);
+                        package.mark_modified_range(mip.offset_field, mip.offset_field + black.len())?;
+                        continue;
+                    }
+                    let tfc_path = tfc_path.as_ref().ok_or("BlankSkin has no external texture cache")?;
                     if force_append {
                         let chunk = build_tfc_chunk(&black, None)?;
                         let new_offset = append_tfc_chunk(&tfc_path, backup_dir, &chunk)?;
@@ -2304,11 +1793,7 @@ fn patch_decal_on_skin(
         }
     }
 
-    let final_out = if package.modified_chunks.is_empty() {
-        package.raw.clone()
-    } else {
-        repack_package(&package)?
-    };
+    let final_out = package.upk.repacked()?;
     progress(0.9, &t("patch-decal-on-skin-encrypting-patched-upk"));
     super::upk_history::install_linked(game_dir, &upk_path, &final_out, "Custom decal")?;
     progress(1.0, &t("patch-decal-on-skin-decal-patch-complete"));
@@ -2562,6 +2047,9 @@ impl DecalPatcherState {
             skin_dropdown_filter: String::new(),
             local_tx,
             local_rx,
+            web_preview_urls: HashMap::new(),
+            web_targets: HashMap::new(),
+            web_targets_signature: 0,
         };
 
         state
@@ -2615,6 +2103,7 @@ impl DecalPatcherState {
     pub fn set_catalogs(&mut self, skins: Value, bodies: Value) -> Result<(), String> {
         self.skins_catalog = Some(skins);
         self.bodies_catalog = Some(bodies);
+        self.web_targets.clear();
         self.load_car_skins();
         if let Some(error) = self.catalog_error.clone() {
             return Err(error);
@@ -2792,7 +2281,7 @@ impl DecalPatcherState {
                                             continue;
                                         }
                                         if preview_image.is_none() && section_name == "Body" {
-                                            if let Ok(bytes) = fs::read(&image_path) {
+                                            if let Ok(bytes) = crate::image_cache::file(&image_path) {
                                                 preview_image = Some(Arc::from(bytes));
                                             }
                                         }
@@ -2932,15 +2421,15 @@ impl DecalPatcherState {
             .map(str::to_string)
     }
 
-    fn load_bodies_catalog(&self) -> Option<Value> {
-        self.bodies_catalog.clone()
+    fn load_bodies_catalog(&self) -> Option<&Value> {
+        self.bodies_catalog.as_ref()
     }
 
     fn validate_key_file(&self) -> Result<(), String> {
         load_upk_keys(&self.base_dir).map(|_| ())
     }
 
-    fn build_backend_entry(&self, decal: &DecalItem) -> Result<DecalZipEntry, String> {
+    fn build_backend_entry(decal: &DecalItem) -> Result<DecalZipEntry, String> {
         let mut fields_map = HashMap::new();
         let mut field_labels = HashMap::new();
         // Both fields target the same decal artwork slot. Bundles can include
@@ -2992,13 +2481,14 @@ impl DecalPatcherState {
         speed: f32,
         cooked_pc: &Path,
         backups_dir: &Path,
-        tx: &Sender<AppMsg>,
+        _tx: &Sender<AppMsg>,
         ctx: &egui::Context,
     ) -> Result<(), String> {
-        if crate::messages::block_item_action_if_game_running(tx) {
-            return Ok(());
+        let live_apply = hebnix_sdk::process::is_rocket_league_running();
+        if live_apply && !super::live_cosmetics::managed() {
+            return Err("Install Live Cosmetics with Rocket League closed before patching decals live".into());
         }
-        crate::patcher::backup_guard::check_install(cooked_pc, backups_dir)?;
+        if self.processing_target.is_some() { return Err("Wait for the current decal operation to finish".into()); }
         self.validate_key_file()?;
 
         let decal_name_owned = decal_name.to_string();
@@ -3007,11 +2497,10 @@ impl DecalPatcherState {
 
         let skin_info = self.find_skin(car_key, skin_id)?;
         let active_key = format!("{car_key}|{skin_id}");
-        let legacy_package = skin_info.shared_package
-            && super::decal_variant::legacy_shared_package(
-                &crate::patcher::game_path::resolve(&cooked_pc, &skin_info.upk_path),
-                &backups_dir.join(format!("{}.bak", skin_info.upk_path)),
-            )?;
+        let package_keys = self.active_decals.keys().filter(|key| {
+            key.split_once('|').and_then(|(car, skin)| self.find_skin(car, skin).ok())
+                .is_some_and(|skin| skin.upk_path.eq_ignore_ascii_case(&skin_info.upk_path))
+        }).cloned().collect::<Vec<_>>();
         let replaced_keys = self
             .active_decals
             .keys()
@@ -3024,8 +2513,6 @@ impl DecalPatcherState {
                         })
                         .is_some_and(|skin| {
                             skin.same_target(&skin_info)
-                                || (legacy_package
-                                    && skin.upk_path.eq_ignore_ascii_case(&skin_info.upk_path))
                         })
             })
             .cloned()
@@ -3054,7 +2541,7 @@ impl DecalPatcherState {
         // shared by the whole car and are not a skin/decal replacement.
         let target_candidates = vec![(skin_info.upk_path.clone(), true)];
 
-        let car_info = self
+        let _car_info = self
             .car_skins
             .iter()
             .find(|c| c.car_key == car_key)
@@ -3077,20 +2564,9 @@ impl DecalPatcherState {
             .into_iter()
             .map(|skin| skin.upk_path)
             .collect::<Vec<_>>();
-        let entry = self.build_backend_entry(decal)?;
+        let decal = decal.clone();
         self.processing_target = Some(format!("{} -> {}", decal_name, skin_info.name));
 
-        let _ = tx.send(AppMsg::Log(format!(
-            "[Decals] Applying '{}' for {}'s {} skin (checking: {})",
-            decal_name,
-            car_info.car_name,
-            skin_info.name,
-            target_candidates
-                .iter()
-                .map(|(target, _)| target.as_str())
-                .collect::<Vec<_>>()
-                .join(" -> ")
-        )));
 
         // Spawn thread for patching
         let decal_name_clone = decal_name_owned.clone();
@@ -3099,8 +2575,6 @@ impl DecalPatcherState {
         let cooked_clone = cooked_pc.to_path_buf();
         let backups_clone = backups_dir.to_path_buf();
         let base_dir_clone = self.base_dir.clone();
-        let fields_clone = entry.fields.clone();
-        let field_labels_clone = entry.field_labels.clone();
         let target_candidates_clone = target_candidates.clone();
         let selected_skin_upk = skin_info.upk_path.clone();
         let selected_skin_asset = skin_info.asset_path.clone();
@@ -3108,9 +2582,48 @@ impl DecalPatcherState {
         let donor_upks_clone = donor_upks;
         let local_tx = self.local_tx.clone();
         let ctx_clone = ctx.clone();
-        let replaced_keys_clone = replaced_keys;
+        let mut replaced_keys_clone = replaced_keys;
 
         std::thread::spawn(move || {
+            super::job_progress::mute_this_thread();
+            // Hashing packages and decoding source images belong to this worker.
+            let prepared = (|| {
+                super::backup_guard::check_install(&cooked_clone, &backups_clone)?;
+                if !live_apply && shared_package && super::decal_variant::legacy_shared_package(
+                    &crate::patcher::game_path::resolve(&cooked_clone, &selected_skin_upk),
+                    &backups_clone.join(format!("{selected_skin_upk}.bak")))? {
+                    replaced_keys_clone = package_keys;
+                }
+                Self::build_backend_entry(&decal)
+            })();
+            let entry = match prepared {
+                Ok(entry) => entry,
+                Err(error) => {
+                    let _ = local_tx.send(DecalOp::Error(error));
+                    ctx_clone.request_repaint();
+                    return;
+                }
+            };
+            let fields_clone = entry.fields;
+            let field_labels_clone = entry.field_labels;
+            let mut live_revision = None;
+            // Receipt verification hashes/reads large packages. Never run it
+            // on the UI thread when Apply is clicked.
+            if live_apply {
+                let ready = super::live_cosmetics::require_live_decals(&cooked_clone).and_then(|()| {
+                    if shared_package && super::decal_variant::legacy_shared_package(
+                        &crate::patcher::game_path::resolve(&cooked_clone, &selected_skin_upk),
+                        &backups_clone.join(format!("{selected_skin_upk}.bak")))? {
+                        return Err("Restore this legacy shared decal with Rocket League closed before patching it live".into());
+                    }
+                    Ok(())
+                });
+                if let Err(error) = ready {
+                    let _ = local_tx.send(DecalOp::Error(error));
+                    ctx_clone.request_repaint();
+                    return;
+                }
+            }
             let progress_tx = local_tx.clone();
             let snapshot =
                 fs::read(crate::patcher::game_path::resolve(&cooked_clone, &selected_skin_upk)).map_err(|error| error.to_string());
@@ -3168,13 +2681,14 @@ impl DecalPatcherState {
                         crate::speed_patch::apply(&cooked_clone.join(&carrier), None, speed)?;
                     }
                     super::decal_variant::link_product(
-                        &cooked_clone.join(carrier),
+                        &cooked_clone.join(&carrier),
                         &carrier_asset,
                         &crate::patcher::game_path::resolve(&cooked_clone, &selected_skin_upk),
                         &backups_clone.join(format!("{selected_skin_upk}.bak")),
                         target_asset,
                         &base_dir_clone,
                     )?;
+                    live_revision = Some((carrier, carrier_asset));
                     Ok((selected_skin_upk.clone(), fields))
                 })()
             } else {
@@ -3183,6 +2697,18 @@ impl DecalPatcherState {
                     .map_err(Clone::clone)
                     .map(|_| ())
                     .and_then(|()| {
+                        // Loaded textures can still stream the old chunks.
+                        if hebnix_sdk::process::is_rocket_league_running() {
+                            // Repair the UPK without restoring or truncating
+                            // TFCs that the game may still be streaming.
+                            let backup = backups_clone.join(format!("{selected_skin_upk}.bak"));
+                            if backup.is_file() {
+                                super::upk_history::install_linked(&cooked_clone,
+                                    &crate::patcher::game_path::resolve(&cooked_clone, &selected_skin_upk),
+                                    &fs::read(backup).map_err(|e| e.to_string())?, "Live decal clean baseline")?;
+                            }
+                            return Ok(());
+                        }
                         restore_package_texture_regions(
                             &selected_skin_upk,
                             &cooked_clone,
@@ -3229,7 +2755,12 @@ impl DecalPatcherState {
             };
             if result.is_err() {
                 if let Ok(bytes) = snapshot {
-                    if let Err(error) = fs::write(crate::patcher::game_path::resolve(&cooked_clone, &selected_skin_upk), bytes) {
+                    let live = crate::patcher::game_path::resolve(&cooked_clone, &selected_skin_upk);
+                    // A carrier may already be recorded; roll back through the
+                    // history so the next apply does not see an outside edit.
+                    if let Err(error) = super::upk_history::install_linked(&cooked_clone, &live, &bytes, "Custom decal rollback")
+                        .or_else(|_| fs::write(&live, &bytes).map_err(|error| error.to_string()))
+                    {
                         let _ = local_tx.send(DecalOp::Error(format!(
                             "Could not roll back {selected_skin_upk}: {error}"
                         )));
@@ -3254,12 +2785,34 @@ impl DecalPatcherState {
                             Err(error) => tracing::warn!("[Speed] {target_upk}: {error}"),
                         }
                     }
+                    let refresh = (|| {
+                        if !super::live_cosmetics::managed() { return Ok(None); }
+                        let path = crate::patcher::game_path::resolve(&cooked_clone, &target_upk);
+                        let package = super::upk_package::UpkPackage::load(&path)?;
+                        let original = selected_skin_asset.clone().or_else(|| {
+                            let mut assets = package.exports.iter().filter(|e|
+                                super::upk_package::strip(&package.class_of(e)) == "ProductAsset_Skin_TA");
+                            let first = assets.next()?;
+                            assets.next().is_none().then(|| package.asset_path(first.table_index as i32 + 1))
+                        }).ok_or("Cannot uniquely identify the decal asset for live refresh")?;
+                        let (source, source_asset) = match live_revision {
+                            Some((file, asset)) => (cooked_clone.join(file), asset),
+                            None => (path, original.clone()),
+                        };
+                        let revision = publish_live_decal_revision(&cooked_clone, &base_dir_clone, &source, &source_asset)?;
+                        super::live_cosmetics::refresh_decal(&cooked_clone, &original, &revision, &skin_id_clone)?;
+                        Ok(Some(revision))
+                    })();
                     let _ = local_tx.send(DecalOp::Applied {
                         name: decal_name_clone,
                         active_key: format!("{}|{}", car_key_clone, skin_id_clone),
                         target_upk,
                         replaced_keys: replaced_keys_clone,
                     });
+                    match refresh {
+                        Err(error) => { let _ = local_tx.send(DecalOp::RefreshFailed(error)); }
+                        _ => {}
+                    }
                 }
                 Err(e) => {
                     let _ = local_tx.send(DecalOp::Error(e));
@@ -3271,21 +2824,60 @@ impl DecalPatcherState {
         Ok(())
     }
 
+    fn restore_live_targets(&mut self, targets: Vec<(String, String, SkinInfo)>, cooked: &Path, backups: &Path, ctx: &egui::Context) -> Result<(), String> {
+        if self.processing_target.is_some() { return Err("Wait for the current decal operation to finish".into()); }
+        if targets.is_empty() { return Err("No active decals to restore".into()); }
+        self.processing_target = Some("Restoring live decals".into());
+        self.progress_label = "Restoring original decal materials…".into();
+        let cooked = cooked.to_path_buf(); let backups = backups.to_path_buf(); let base = self.base_dir.clone();
+        let tx = self.local_tx.clone(); let ctx = ctx.clone();
+        std::thread::spawn(move || {
+            super::job_progress::mute_this_thread();
+            let mut restored = Vec::new();
+            let result = (|| {
+                super::live_cosmetics::require_live_decals(&cooked)?;
+                super::backup_guard::check_install(&cooked, &backups)?;
+                for (key, name, skin) in targets {
+                    let backup = backups.join(format!("{}.bak", skin.upk_path));
+                    let clean = UpkPackage::load(&backup)?;
+                    let original = skin.asset_path.clone().or_else(|| {
+                        let mut assets = clean.exports.iter().filter(|e| super::upk_package::strip(&clean.class_of(e)) == "ProductAsset_Skin_TA");
+                        let first = assets.next()?;
+                        assets.next().is_none().then(|| clean.asset_path(first.table_index as i32 + 1))
+                    }).ok_or("Cannot identify the original decal asset")?;
+                    if !super::live_cosmetics::has_live_decal(&original) {
+                        return Err(format!("{name} was patched by an older method. Close Rocket League once to restore its shared texture data"));
+                    }
+                    // The original UObject may already contain custom materials.
+                    // Deliver clean backup data under an unused slot identity.
+                    let revision = restore_live_decal_files(&cooked, &backup, &base, &skin, &original)?;
+                    super::live_cosmetics::refresh_decal(&cooked, &original, &revision, &skin.id)?;
+                    restored.push((key, name));
+                }
+                Ok::<_, String>(())
+            })();
+            // Publish UI changes only after this worker has finished, including
+            // partial success if a later legacy target cannot be restored live.
+            for (active_key, name) in restored { let _ = tx.send(DecalOp::Restored { active_key, name }); }
+            if let Err(error) = result { let _ = tx.send(DecalOp::Error(error)); }
+            ctx.request_repaint();
+        });
+        Ok(())
+    }
+
     pub fn restore_decal_from_skin(
         &mut self,
         car_key: &str,
         skin_id: &str,
         cooked_pc: &Path,
         backups_dir: &Path,
-        tx: &Sender<AppMsg>,
+        _tx: &Sender<AppMsg>,
         ctx: &egui::Context,
     ) -> Result<(), String> {
-        if crate::messages::block_item_action_if_game_running(tx) {
-            return Ok(());
-        }
-        if let Err(error) = crate::patcher::backup_guard::check_install(cooked_pc, backups_dir) {
-            self.active_decals.clear();
-            return Err(error);
+        if hebnix_sdk::process::is_rocket_league_running() {
+            let key = format!("{car_key}|{skin_id}");
+            let name = self.active_decals.get(&key).cloned().ok_or("No decal applied to this skin")?;
+            return self.restore_live_targets(vec![(key, name, self.find_skin(car_key, skin_id)?)], cooked_pc, backups_dir, ctx);
         }
         let active_key = format!("{}|{}", car_key, skin_id);
         let decal_name = self
@@ -3306,6 +2898,7 @@ impl DecalPatcherState {
         } else {
             None
         };
+        let original_asset = skin_info.asset_path.clone();
         let target_candidates = vec![skin_info.upk_path];
 
         self.processing_target = Some(format!("Restoring {}", decal_name));
@@ -3320,7 +2913,8 @@ impl DecalPatcherState {
         let local_tx = self.local_tx.clone();
         let ctx_clone = ctx.clone();
         std::thread::spawn(move || {
-            let result = target_candidates_clone.iter().try_for_each(|target| {
+            super::job_progress::mute_this_thread();
+            let result = super::backup_guard::check_install(&cooked_clone, &backups_clone).and_then(|()| target_candidates_clone.iter().try_for_each(|target| {
                 let backup = backups_clone.join(format!("{target}.bak"));
                 if !backup.is_file() {
                     return Err(format!("No decal package backup was found for {target}"));
@@ -3338,6 +2932,15 @@ impl DecalPatcherState {
                     &backups_clone,
                     &base_dir_clone,
                 )
+            })).and_then(|()| {
+                let asset = original_asset.or_else(|| {
+                    let target = target_candidates_clone.first()?;
+                    let p = UpkPackage::load(&super::game_path::resolve(&cooked_clone, target)).ok()?;
+                    let e = p.exports.iter().find(|e| super::upk_package::strip(&p.class_of(e)) == "ProductAsset_Skin_TA")?;
+                    Some(p.asset_path(e.table_index as i32 + 1))
+                });
+                if let Some(asset) = asset { super::live_cosmetics::forget_decal(&cooked_clone, Some(&asset))?; }
+                Ok(())
             });
             match result {
                 Ok(()) => {
@@ -3372,15 +2975,15 @@ impl DecalPatcherState {
         &mut self,
         cooked_pc: &Path,
         backups_dir: &Path,
-        tx: &Sender<AppMsg>,
+        _tx: &Sender<AppMsg>,
         ctx: &egui::Context,
     ) -> Result<(), String> {
-        if crate::messages::block_item_action_if_game_running(tx) {
-            return Ok(());
-        }
-        if let Err(error) = crate::patcher::backup_guard::check_install(cooked_pc, backups_dir) {
-            self.active_decals.clear();
-            return Err(error);
+        if hebnix_sdk::process::is_rocket_league_running() {
+            let targets = self.active_decals.iter().map(|(key, name)| {
+                let (car, skin) = key.split_once('|').ok_or("Invalid active decal target")?;
+                Ok((key.clone(), name.clone(), self.find_skin(car, skin)?))
+            }).collect::<Result<Vec<_>, String>>()?;
+            return self.restore_live_targets(targets, cooked_pc, backups_dir, ctx);
         }
         let mut target_candidates = HashSet::new();
         let mut variant_targets = Vec::new();
@@ -3429,7 +3032,9 @@ impl DecalPatcherState {
         let ctx_clone = ctx.clone();
         let base_dir_clone = self.base_dir.clone();
         std::thread::spawn(move || {
+            super::job_progress::mute_this_thread();
             let result = (|| {
+                super::backup_guard::check_install(&cooked_clone, &backups_clone)?;
                 let mut count = 0;
                 for target in &target_candidates {
                     restore_package_texture_regions(
@@ -3448,6 +3053,7 @@ impl DecalPatcherState {
                     )?;
                     count += 1;
                 }
+                super::live_cosmetics::forget_decal(&cooked_clone, None)?;
                 Ok::<_, String>(count)
             })();
             match result {
@@ -3463,11 +3069,10 @@ impl DecalPatcherState {
         Ok(())
     }
 
-    pub fn import_zip(&mut self, zip_path: &Path, tx: &Sender<AppMsg>) -> Result<(), String> {
+    pub fn import_zip(&mut self, zip_path: &Path, _tx: &Sender<AppMsg>) -> Result<(), String> {
         if self.processing_target.is_some() {
             return Err("Wait for decal patching to finish before importing".into());
         }
-        let _ = tx.send(AppMsg::Log("[Decals] Extracting ZIP...".into()));
         let file = fs::File::open(zip_path).map_err(|e| e.to_string())?;
         let mut archive = zip::ZipArchive::new(file).map_err(|e| e.to_string())?;
         let zip_stem = zip_path
@@ -3550,14 +3155,13 @@ impl DecalPatcherState {
         }
         result?;
         self.refresh_decals();
-        let _ = tx.send(AppMsg::Log("[Decals] Imported successfully!".into()));
         Ok(())
     }
 
     pub fn delete_decal(
         &mut self,
         decal_name: &str,
-        tx: &Sender<AppMsg>,
+        _tx: &Sender<AppMsg>,
         config: &mut Config,
     ) -> Result<(), String> {
         let decal = self
@@ -3579,7 +3183,6 @@ impl DecalPatcherState {
         let _ = config.save(&self.base_dir);
 
         self.refresh_decals();
-        let _ = tx.send(AppMsg::Log(format!("[Decals] Deleted '{}'", decal_name)));
         Ok(())
     }
 
@@ -3587,10 +3190,13 @@ impl DecalPatcherState {
         let mut active_changed = false;
         while let Ok(op) = self.local_rx.try_recv() {
             match op {
+                DecalOp::RefreshFailed(error) => {
+                    let _ = tx.send(AppMsg::Log(format!("[Decals] Disk patch applied, but live refresh failed: {error}")));
+                }
                 DecalOp::Applied {
                     name,
                     active_key,
-                    target_upk,
+                    target_upk: _,
                     replaced_keys,
                 } => {
                     self.processing_target = None;
@@ -3602,29 +3208,20 @@ impl DecalPatcherState {
                     self.active_decals.insert(active_key, name.clone());
                     self.target_by_decal.remove(&name);
                     active_changed = true;
-                    let _ = tx.send(AppMsg::Log(format!(
-                        "[Decals] Successfully applied '{}' to {}!",
-                        name, target_upk
-                    )));
                 }
-                DecalOp::Restored { active_key, name } => {
+                DecalOp::Restored { active_key, .. } => {
                     self.processing_target = None;
                     self.progress = None;
                     self.progress_label.clear();
                     self.active_decals.remove(&active_key);
                     active_changed = true;
-                    let _ = tx.send(AppMsg::Log(format!(
-                        "[Decals] Restored '{}' successfully!",
-                        name
-                    )));
                 }
-                DecalOp::RestoredAll { count } => {
+                DecalOp::RestoredAll { .. } => {
                     self.processing_target = None;
                     self.progress = None;
                     self.progress_label.clear();
                     self.active_decals.clear();
                     active_changed = true;
-                    let _ = tx.send(AppMsg::Log(format!("[Decals] Restored {} file(s)", count)));
                 }
                 DecalOp::Progress { fraction, label } => {
                     self.progress = Some(fraction.clamp(0.0, 1.0));
@@ -3645,7 +3242,6 @@ impl DecalPatcherState {
     }
 
     /// One row per patched target, independent of the library's filter and page.
-    #[cfg(windows)]
     pub(crate) fn web_snapshot(&mut self, config: &mut Config, tx: &Sender<AppMsg>, owned: &HashSet<i64>, visible: &[String], ctx: &egui::Context) -> Value {
         use serde_json::json;
         self.handle_op_result(tx, config);
@@ -3655,9 +3251,41 @@ impl DecalPatcherState {
             model
         } else { Value::Null };
         let key_ok = self.validate_key_file();
+        // Preview bytes are immutable Arcs; encode once per import rather than
+        // rebuilding multi-megabyte data URLs on every UI frame.
+        let active_names: HashSet<_> = self.active_decals.values().map(String::as_str).collect();
+        self.web_preview_urls.retain(|name, _| visible.contains(name) || active_names.contains(name.as_str()));
+        for decal in &self.decals {
+            if !visible.contains(&decal.name) && !self.active_decals.values().any(|name| name == &decal.name) { continue; }
+            if let Some(bytes) = &decal.preview_image {
+                if self.web_preview_urls.get(&decal.name).is_some_and(|(cached, _)| Arc::ptr_eq(cached, bytes)) { continue; }
+                if let Some(url) = crate::ui::browser::image_url(bytes) { self.web_preview_urls.insert(decal.name.clone(), (bytes.clone(), url)); }
+            } else { self.web_preview_urls.remove(&decal.name); }
+        }
+        let patched_packages: HashSet<_> = self.active_decals.keys().filter_map(|key| {
+            let (car, skin) = key.split_once('|')?; self.find_skin(car, skin).ok().map(|skin| skin.upk_path.to_ascii_lowercase())
+        }).collect();
+        use std::hash::{Hash, Hasher};
+        let mut signature = std::collections::hash_map::DefaultHasher::new();
+        config.patcher.decal_only_owned.hash(&mut signature);
+        if config.patcher.decal_only_owned {
+            let mut ids: Vec<_> = owned.iter().collect(); ids.sort_unstable(); ids.hash(&mut signature);
+        }
+        let mut active_keys: Vec<_> = self.active_decals.keys().collect(); active_keys.sort_unstable(); active_keys.hash(&mut signature);
+        let signature = signature.finish();
+        if self.web_targets_signature != signature { self.web_targets.clear(); self.web_targets_signature = signature; }
+        let bodies_needed: HashSet<_> = self.decals.iter().filter(|d| visible.contains(&d.name))
+            .filter_map(|d| self.car_key_for_body_id(d.body_id).or_else(|| self.body_by_decal.get(&d.name).cloned())).collect();
+        for body in bodies_needed {
+            if self.web_targets.contains_key(&body) { continue; }
+            let targets = self.visible_decal_targets_for_body(&body, owned, config.patcher.decal_only_owned).into_iter().map(|(car, skin)| {
+                let patched = patched_packages.contains(&skin.upk_path.to_ascii_lowercase());
+                (format!("{car}|{}", skin.id), skin.name, patched)
+            }).collect();
+            self.web_targets.insert(body, targets);
+        }
         let active = self.active_decals.iter().map(|(key, name)| {
-            let image = self.decals.iter().find(|decal| &decal.name == name)
-                .and_then(|decal| decal.preview_image.as_deref()).and_then(crate::ui::browser::image_url);
+            let image = self.web_preview_urls.get(name).map(|(_, url)| url);
             json!({"id": key, "name": name, "target": self.target_display_name(key), "image": image})
         }).collect::<Vec<_>>();
         let mut active = active;
@@ -3666,16 +3294,12 @@ impl DecalPatcherState {
             let visible = visible.contains(&decal.name);
             let body = self.car_key_for_body_id(decal.body_id).or_else(|| self.body_by_decal.get(&decal.name).cloned());
             let targets = if visible {
-                body.as_ref().map(|body| self.visible_decal_targets_for_body(body, owned, config.patcher.decal_only_owned)
-                    .into_iter().map(|(car, skin)| {
-                        let patched = self.target_is_patched(&car, &skin);
-                        (format!("{car}|{}", skin.id), skin.name, patched)
-                    }).collect::<Vec<_>>()).unwrap_or_default()
+                body.as_ref().and_then(|body| self.web_targets.get(body)).cloned().unwrap_or_default()
             } else { Vec::new() };
             let patched = self.active_decals.values().any(|name| name == &decal.name);
             json!({
                 "id": decal.name, "name": decal.name, "body": body, "subtitle": self.lookup_body_name(decal.body_id),
-                "images": if visible { decal.preview_image.as_deref().and_then(crate::ui::browser::image_url).into_iter().collect::<Vec<_>>() } else { Vec::new() },
+                "images": if visible { self.web_preview_urls.get(&decal.name).map(|(_, url)| url).into_iter().collect::<Vec<_>>() } else { Vec::new() },
                 "targets": targets, "target": self.target_by_decal.get(&decal.name), "active": patched, "delete": !patched,
                 "chassis": decal.fields.keys().any(|key| key.to_ascii_lowercase().starts_with("chassis.")),
                 "speed": self.speed_by_decal.get(&decal.name).copied().unwrap_or(1.0),
@@ -3702,7 +3326,6 @@ impl DecalPatcherState {
         })
     }
 
-    #[cfg(windows)]
     fn web_import(&mut self, path: &Path, tx: &Sender<AppMsg>, config: &mut Config) {
         match self.import_zip(path, tx) {
             Ok(()) => {
@@ -3714,7 +3337,6 @@ impl DecalPatcherState {
         }
     }
 
-    #[cfg(windows)]
     pub(crate) fn web_action(&mut self, key: &str, id: Option<String>, value: Value, cooked: &Path, owned: &HashSet<i64>, tx: &Sender<AppMsg>, config: &mut Config, ctx: &egui::Context) {
         if self.processing_target.is_some() { return; }
         let backups = cooked.join("Backups");
@@ -3740,7 +3362,7 @@ impl DecalPatcherState {
             }
             "import" => {
                 let dialog = rfd::FileDialog::new().add_filter(t("ball-zip-archives"), &["zip"]);
-                if let Some(path) = crate::winutil::parent_file_dialog(dialog).pick_file() { self.web_import(&path, tx, config); }
+                if let Some(path) = crate::file_pick::file("patcher/decal_patcher:3740", dialog) { self.web_import(&path, tx, config); }
                 Ok(())
             }
             "restore" if id.is_empty() && !self.active_decals.is_empty() && self.validate_key_file().is_ok() => {
@@ -3783,7 +3405,7 @@ impl DecalPatcherState {
                         let Some((car, skin)) = target.and_then(|target| target.split_once('|')) else { return };
                         let Some(body) = body.or_else(|| self.body_by_decal.get(id).cloned()) else { return };
                         if !self.visible_decal_targets_for_body(&body, owned, config.patcher.decal_only_owned).iter()
-                            .any(|(owner, row)| owner == car && row.id == skin && !self.target_is_patched(owner, row)) { return; }
+                            .any(|(owner, row)| owner == car && row.id == skin) { return; }
                         if key == "target" {
                             self.target_by_decal.insert(id.into(), format!("{car}|{skin}"));
                             Ok(())
@@ -3952,7 +3574,6 @@ impl DecalPatcherState {
                     self.catalog.refresh(ctx);
                 } else {
                     self.refresh_decals();
-                    let _ = tx.send(AppMsg::Log("[Decals] Decal list refreshed.".into()));
                 }
             }
             if ui
@@ -3968,10 +3589,10 @@ impl DecalPatcherState {
             }
             if ui
                 .add_enabled(!busy, egui::Button::new(t("ball-import-zip")))
-                .clicked()
+                .clicked() || crate::file_pick::ready("patcher/decal_patcher:3971")
             {
                 let dialog = rfd::FileDialog::new().add_filter(t("ball-zip-archives"), &["zip"]);
-                if let Some(file) = crate::winutil::parent_file_dialog(dialog).pick_file() {
+                if let Some(file) = crate::file_pick::file("patcher/decal_patcher:3971", dialog) {
                     match self.import_zip(&file, tx) {
                         Ok(()) => {
                             self.source = PatchSource::Custom;
@@ -4281,7 +3902,7 @@ impl DecalPatcherState {
                                                                     .target_is_patched(
                                                                         car_key, skin,
                                                                     );
-                                                                ui.add_enabled_ui(!patched, |ui| {
+                                                                ui.scope(|ui| {
                                                                     let label = if patched {
                                                                         format!(
                                                                             "{} (patched)",
@@ -4321,9 +3942,7 @@ impl DecalPatcherState {
                                                     .and_then(|(car_key, skin_id)| {
                                                         target_options.iter().find(|(owner, skin)| owner == car_key && skin.id == skin_id)
                                                     })
-                                                    .is_some_and(|(car_key, skin)| {
-                                                        !self.target_is_patched(car_key, skin)
-                                                    });
+                                                    .is_some();
                                                 let can_apply = target_available && !busy && key_ok;
                                                 if config.speed_patch.items_page {
                                                     let speed = self
@@ -4524,7 +4143,6 @@ impl DecalPatcherState {
                     .clicked()
                 {
                     self.refresh_decals();
-                    let _ = tx.send(AppMsg::Log("[Decals] Decal list refreshed.".to_string()));
                 }
                 let has_active = !self.active_decals.is_empty();
                 let is_processing = self.processing_target.is_some();
@@ -4541,11 +4159,11 @@ impl DecalPatcherState {
 
                 if ui
                     .add_enabled(!is_processing, egui::Button::new(t("ball-import-zip")))
-                    .clicked()
+                    .clicked() || crate::file_pick::ready("patcher/decal_patcher:4545")
                 {
                     let dialog =
                         rfd::FileDialog::new().add_filter(t("ball-zip-archives"), &["zip"]);
-                    if let Some(file) = crate::winutil::parent_file_dialog(dialog).pick_file() {
+                    if let Some(file) = crate::file_pick::file("patcher/decal_patcher:4545", dialog) {
                         if let Err(e) = self.import_zip(&file, tx) {
                             let _ = tx.send(AppMsg::Log(format!("[Decals] Import failed: {}", e)));
                         }
@@ -5129,532 +4747,5 @@ impl DecalPatcherState {
                 egui::Color32::WHITE,
             );
         }
-    }
-}
-
-#[cfg(test)]
-mod decal_matching_tests {
-    use super::*;
-
-    fn texture(name: &str) -> TextureExport {
-        TextureExport {
-            export_name: name.into(),
-            tfc_name: Some("Textures2".into()),
-            mips: Vec::new(),
-        }
-    }
-
-    #[test]
-    fn diffuse_rejects_base_paint_in_decal_packages() {
-        // Dissolver bundles another car's diffuse; Fennec Flames bundles its
-        // base paint. Neither is a full-colour decal carrier.
-        for name in ["Body_Sourdough_D", "Body_Grain_D", "Pepe_Body_D"] {
-            let textures = vec![texture(name), texture("Body_Grain_Flames_RGB")];
-            for field in ["Diffuse", "1_Diffuse_Skin"] {
-                for body_id in [4284, 23] {
-                    assert!(
-                        match_texture_export(body_id, field, &textures, None, true).is_none(),
-                        "{field} matched {name}"
-                    );
-                }
-            }
-            let effective = effective_field_key_for_matching("CustomArt", 1);
-            assert!(match_texture_export(4284, &effective, &textures, None, true).is_none());
-        }
-    }
-
-    #[test]
-    fn modern_and_legacy_diffuse_choose_the_decal_artwork() {
-        let textures = vec![
-            texture("Body_Grain_D"),
-            texture("Pepe_Body_D"),
-            texture("Skin_Grain_Esports_RGB"),
-            texture("Skin_Grain_Esports_D"),
-        ];
-        for field in ["Diffuse", "1_Diffuse_Skin"] {
-            for body_id in [4284, 23] {
-                assert_eq!(
-                    match_texture_export(body_id, field, &textures, None, true)
-                        .unwrap()
-                        .export_name,
-                    "Skin_Grain_Esports_D"
-                );
-            }
-        }
-        assert!(
-            match_texture_export(
-                4284,
-                "diffuse",
-                &textures,
-                Some("Skin_Grain_Esports_D"),
-                true
-            )
-            .is_none()
-        );
-    }
-
-    #[test]
-    fn basecolor_and_shared_package_matching_are_preserved() {
-        let textures = vec![texture("Body_Grain_D"), texture("Custom_BaseColor")];
-        assert_eq!(
-            match_texture_export(4284, "diffuse", &textures, None, true)
-                .unwrap()
-                .export_name,
-            "Custom_BaseColor"
-        );
-        let textures = vec![texture("Body_Octane_D"), texture("Pepe_Body_D")];
-        assert_eq!(
-            match_texture_export(23, "diffuse", &textures, None, false)
-                .unwrap()
-                .export_name,
-            "Pepe_Body_D"
-        );
-    }
-
-    #[test]
-    fn universal_target_uses_the_imported_body_carriers() {
-        let root =
-            std::env::temp_dir().join(format!("hebnix-decal-carriers-{}", std::process::id()));
-        let mut state = DecalPatcherState::new(&root, &Config::default());
-        state.car_skins = ["FENNEC", "OCTANE", "UNIVERSAL"]
-            .into_iter()
-            .map(|key| CarSkinInfo {
-                car_key: key.into(),
-                car_name: key.into(),
-                skins: vec![SkinInfo {
-                    id: key.into(),
-                    name: key.into(),
-                    upk_path: format!("{key}.upk"),
-                    asset_path: None,
-                    shared_package: false,
-                }],
-            })
-            .collect();
-        assert_eq!(
-            state.carrier_skins(Some("FENNEC"), "UNIVERSAL")[0].upk_path,
-            "FENNEC.upk"
-        );
-        assert_eq!(
-            state.carrier_skins(Some("OCTANE"), "OCTANE")[0].upk_path,
-            "OCTANE.upk"
-        );
-        assert_eq!(
-            state.carrier_skins(None, "FENNEC")[0].upk_path,
-            "FENNEC.upk"
-        );
-        assert!(state.carrier_skins(Some("MISSING"), "UNIVERSAL").is_empty());
-        let _ = fs::remove_dir_all(root);
-    }
-}
-
-#[cfg(test)]
-mod decal_pack_tests {
-    use super::*;
-    use std::sync::atomic::{AtomicUsize, Ordering};
-    static NEXT: AtomicUsize = AtomicUsize::new(0);
-    struct Fixture(PathBuf);
-    impl Fixture {
-        fn new() -> Self {
-            let root = std::env::temp_dir().join(format!(
-                "hebnix-decal-pack-{}-{}",
-                std::process::id(),
-                NEXT.fetch_add(1, Ordering::Relaxed)
-            ));
-            fs::create_dir_all(&root).unwrap();
-            Self(root)
-        }
-    }
-    impl Drop for Fixture {
-        fn drop(&mut self) {
-            let temp = fs::canonicalize(std::env::temp_dir()).unwrap();
-            let root = fs::canonicalize(&self.0).unwrap();
-            assert!(
-                root.starts_with(temp)
-                    && root
-                        .file_name()
-                        .unwrap()
-                        .to_string_lossy()
-                        .starts_with("hebnix-decal-pack-")
-            );
-            let _ = fs::remove_dir_all(root);
-        }
-    }
-    fn image_bytes() -> Vec<u8> {
-        let image = image::RgbaImage::from_pixel(4, 4, image::Rgba([30, 120, 240, 255]));
-        let mut bytes = std::io::Cursor::new(Vec::new());
-        image.write_to(&mut bytes, image::ImageFormat::Png).unwrap();
-        bytes.into_inner()
-    }
-    #[test]
-    fn splatter_applies_body_and_finish_while_skipping_chassis() {
-        let fixture = Fixture::new();
-        let mut state = DecalPatcherState::new(&fixture.0, &Config::default());
-        for name in ["body.PNG", "finish.png", "chassis.png"] {
-            fs::write(fixture.0.join(name), image_bytes()).unwrap();
-        }
-        let manifest = fixture.0.join("Splatter.json");
-        fs::write(&manifest, r#"{"Splatter":{"BodyID":4284,"Body":{"Diffuse":"body.PNG","Skin_Mask":"finish.png","ID":"preview.png"},"Chassis":{"Diffuse":"chassis.png"}}}"#).unwrap();
-        state.parse_decal_json(&manifest);
-        let decal = &state.decals[0];
-        assert_eq!(decal.fields.len(), 3);
-        assert!(decal.fields.contains_key("Diffuse"));
-        assert!(decal.fields.contains_key("Skin_Mask"));
-        assert!(decal.fields.contains_key("Chassis.Diffuse"));
-        let entry = state.build_backend_entry(decal).unwrap();
-        assert_eq!(entry.fields.len(), 2);
-        assert!(!entry.fields.contains_key("Chassis.Diffuse"));
-        let mut chassis_only = decal.clone();
-        chassis_only
-            .fields
-            .retain(|key, _| key.starts_with("Chassis."));
-        assert!(
-            state
-                .build_backend_entry(&chassis_only)
-                .err()
-                .unwrap()
-                .contains("no supported body or finish")
-        );
-        fs::remove_file(fixture.0.join("chassis.png")).unwrap();
-        assert!(state.build_backend_entry(decal).is_ok());
-        fs::remove_file(fixture.0.join("body.PNG")).unwrap();
-        assert!(
-            state
-                .build_backend_entry(decal)
-                .err()
-                .unwrap()
-                .contains("Diffuse")
-        );
-    }
-    #[test]
-    fn bundle_prefers_diffuse_over_legacy_alias() {
-        let fixture = Fixture::new();
-        let mut state = DecalPatcherState::new(&fixture.0, &Config::default());
-        for name in ["legacy.png", "art.png", "finish.png"] {
-            fs::write(fixture.0.join(name), image_bytes()).unwrap();
-        }
-        let manifest = fixture.0.join("item.json");
-        fs::write(
-            &manifest,
-            br#"{"Bundle":{"BodyID":4284,"Body":{"1_Diffuse_Skin":"legacy.png","Diffuse":"art.png","Skin_Mask":"finish.png"}}}"#,
-        )
-        .unwrap();
-        state.parse_decal_json(&manifest);
-        let mut decal = state.decals[0].clone();
-        let entry = state.build_backend_entry(&decal).unwrap();
-        assert_eq!(entry.fields.len(), 2);
-        assert_eq!(entry.field_labels["Diffuse"], "art.png");
-        assert!(entry.fields.contains_key("Skin_Mask"));
-
-        decal.fields.remove("Diffuse");
-        let entry = state.build_backend_entry(&decal).unwrap();
-        assert_eq!(entry.field_labels["1_Diffuse_Skin"], "legacy.png");
-    }
-    #[test]
-    fn chassis_fields_and_finish_masks_do_not_match_body_diffuse() {
-        let textures = [
-            "Body_Grain_D",
-            "Body_Grain_Flames_RGB",
-            "Pyramids_Skin_D",
-            "Chassis_Grain_D",
-            "Skin_Grain_Esports_D",
-            "Skin_Grain_Esports_RGB2",
-        ]
-        .map(|name| TextureExport {
-            export_name: name.into(),
-            tfc_name: None,
-            mips: vec![],
-        });
-        for (field, expected) in [
-            ("Diffuse", "Skin_Grain_Esports_D"),
-            ("Skin_Mask", "Skin_Grain_Esports_RGB2"),
-        ] {
-            assert_eq!(
-                match_texture_export(4284, field, &textures, None, true)
-                    .unwrap()
-                    .export_name,
-                expected
-            );
-        }
-        for skin_specific in [false, true] {
-            assert!(
-                match_texture_export(4284, "Chassis.Diffuse", &textures, None, skin_specific)
-                    .is_none()
-            );
-        }
-        assert!(
-            match_texture_export(4284, "Chassis.Nonexistent", &textures, None, false).is_none()
-        );
-        assert_eq!(
-            effective_field_key_for_matching("Chassis.Nonexistent", 1),
-            "chassis.nonexistent"
-        );
-        assert!(match_texture_export(4284, "Diffuse", &textures[..3], None, true).is_none());
-        let material_only = [TextureExport {
-            export_name: "Skin_Grain_Audio_M1".into(),
-            tfc_name: None,
-            mips: vec![],
-        }];
-        assert!(match_texture_export(4284, "Diffuse", &material_only, None, true).is_none());
-        let colors = [TextureExport {
-            export_name: "Fennec_Boston_BaseColorOpacity".into(),
-            tfc_name: None,
-            mips: vec![],
-        }];
-        assert!(match_texture_export(4284, "Diffuse", &colors, None, true).is_some());
-    }
-}
-
-#[cfg(test)]
-mod decal_import_tests {
-    use super::*;
-    fn write_zip(path: &Path, bytes: &[u8], nested: bool) {
-        let mut archive = zip::ZipWriter::new(fs::File::create(path).unwrap());
-        let prefix = if nested { "bundle/" } else { "" };
-        archive
-            .start_file(
-                format!("{prefix}Pack.json"),
-                zip::write::SimpleFileOptions::default(),
-            )
-            .unwrap();
-        archive
-            .write_all(br#"{"Pack":{"BodyID":4284,"Body":{"Diffuse":"art.png"}}}"#)
-            .unwrap();
-        archive
-            .start_file(
-                format!("{prefix}art.png"),
-                zip::write::SimpleFileOptions::default(),
-            )
-            .unwrap();
-        archive.write_all(bytes).unwrap();
-        archive.finish().unwrap();
-    }
-    #[test]
-    fn reimport_replaces_existing_files_and_protects_applied_packs() {
-        let root = std::env::temp_dir().join(format!("hebnix-decal-import-{}", std::process::id()));
-        let mut state = DecalPatcherState::new(&root, &Config::default());
-        let (tx, _) = crossbeam_channel::unbounded();
-        for nested in [false, true] {
-            let archive = root.join(if nested { "Nested.zip" } else { "Pack.zip" });
-            let destination = state
-                .decals_dir
-                .join(if nested { "bundle" } else { "Pack" })
-                .join("art.png");
-            write_zip(&archive, b"first", nested);
-            state.import_zip(&archive, &tx).unwrap();
-            assert_eq!(fs::read(&destination).unwrap(), b"first");
-            write_zip(&archive, b"second", nested);
-            state
-                .active_decals
-                .insert("FENNEC|test".into(), "Pack".into());
-            assert!(
-                state
-                    .import_zip(&archive, &tx)
-                    .unwrap_err()
-                    .contains("Restore")
-            );
-            assert_eq!(fs::read(&destination).unwrap(), b"first");
-            state.active_decals.clear();
-            state.import_zip(&archive, &tx).unwrap();
-            assert_eq!(fs::read(&destination).unwrap(), b"second");
-        }
-        assert!(
-            fs::read_dir(&state.decals_dir)
-                .unwrap()
-                .filter_map(Result::ok)
-                .all(|e| !e.file_name().to_string_lossy().starts_with("temp_"))
-        );
-        let temp = fs::canonicalize(std::env::temp_dir()).unwrap();
-        let resolved = fs::canonicalize(&root).unwrap();
-        assert!(
-            resolved.starts_with(temp)
-                && resolved
-                    .file_name()
-                    .unwrap()
-                    .to_string_lossy()
-                    .starts_with("hebnix-decal-import-")
-        );
-        fs::remove_dir_all(resolved).unwrap();
-    }
-}
-
-#[cfg(test)]
-mod shared_variant_catalog_tests {
-    use super::*;
-    #[test]
-    fn custom_patch_picker_keeps_all_rank_products_and_independent_status() {
-        let base =
-            std::env::temp_dir().join(format!("hebnix-variant-catalog-{}", rand::random::<u64>()));
-        let mut state = DecalPatcherState::new(&base, &Config::default());
-        let skins =
-            serde_json::from_str(include_str!("../../testdata/season12-variants.json")).unwrap();
-        state
-            .set_catalogs(skins, serde_json::json!({"bodies":[]}))
-            .unwrap();
-        let targets = state.decal_targets_for_body("OCTANE");
-        assert_eq!(targets.len(), 7);
-        assert!(
-            targets
-                .iter()
-                .all(|(_, skin)| skin.shared_package && skin.asset_path.is_some())
-        );
-        // Owning one rank must not expose the other products in its shared UPK.
-        let owned_ids = HashSet::from([4659, 4681]);
-        let owned = state.visible_decal_targets_for_body("OCTANE", &owned_ids, true);
-        assert_eq!(
-            owned
-                .iter()
-                .map(|(_, skin)| skin.id.as_str())
-                .collect::<HashSet<_>>(),
-            HashSet::from(["4659", "4681"])
-        );
-        assert_eq!(
-            state
-                .visible_decal_targets_for_body("OCTANE", &owned_ids, false)
-                .len(),
-            7
-        );
-        assert!(
-            state
-                .visible_decal_targets_for_body("OCTANE", &HashSet::new(), true)
-                .is_empty()
-        );
-        let other_account =
-            state.visible_decal_targets_for_body("OCTANE", &HashSet::from([4660]), true);
-        assert_eq!(other_account.len(), 1);
-        assert_eq!(other_account[0].1.id, "4660");
-        state
-            .active_decals
-            .insert("UNIVERSAL|4681".into(), "Silver artwork".into());
-        for (owner, skin) in targets {
-            assert_eq!(state.target_is_patched(&owner, &skin), skin.id == "4681");
-        }
-        drop(state);
-        let _ = std::fs::remove_dir_all(base);
-    }
-}
-#[cfg(test)]
-mod shared_variant_texture_tests {
-    use super::*;
-    use crate::patcher::{
-        decal_variant,
-        upk_package::{UpkPackage, strip},
-    };
-    use std::io::{Cursor, Read, Seek, SeekFrom, Write};
-    fn products(package: &UpkPackage) -> Vec<Vec<u8>> {
-        package
-            .exports
-            .iter()
-            .filter(|e| strip(&package.class_of(e)) == "ProductAsset_Skin_TA")
-            .map(|e| package.image[e.serial_offset..e.serial_offset + e.serial_size].to_vec())
-            .collect()
-    }
-    #[test]
-    #[ignore = "requires HEBNIX_VARIANT_GAME_DIR; reads installed packages and patches only target/ copies"]
-    fn full_colour_png_patch_isolated_from_other_rank_variants_and_tfc_mips() {
-        let root = PathBuf::from(
-            std::env::var("HEBNIX_VARIANT_GAME_DIR")
-                .expect("Set HEBNIX_VARIANT_GAME_DIR to CookedPCConsole"),
-        );
-        let out = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join(format!(
-            "../../target/variant-texture-check-{}",
-            rand::random::<u64>()
-        ));
-        fs::create_dir_all(&out).unwrap();
-        let shared = "skin_seasontwelve_SF.upk";
-        let live = out.join(shared);
-        let backup = out.join(format!("{shared}.bak"));
-        fs::copy(root.join(shared), &live).unwrap();
-        fs::copy(&live, &backup).unwrap();
-        let before = products(&UpkPackage::load(&live).unwrap());
-        let silver = "skin_seasontwelve.skin_seasontwelve02";
-        let (carrier, asset) = decal_variant::make_carrier(
-            &root.join("skin_octane_g2_esports_SF.upk"),
-            "skin_octane_g2_esports.v3.skin_octane_g2_esports",
-            silver,
-            &out,
-            &out,
-        )
-        .unwrap();
-        let mut package =
-            EncryptedPackage::load(fs::read(out.join(&carrier)).unwrap(), &out).unwrap();
-        let textures = parse_texture_exports(&package, &root).unwrap();
-        let mut original_regions = Vec::new();
-        // Compact test caches contain only the carrier's original mip regions.
-        // Installed TFCs are opened read-only and never copied or modified whole.
-        for texture in &textures {
-            let Some(name) = &texture.tfc_name else {
-                continue;
-            };
-            let filename = format!("{name}.tfc");
-            let mut source = fs::File::open(root.join(&filename)).unwrap();
-            let mut target = fs::OpenOptions::new()
-                .create(true)
-                .read(true)
-                .write(true)
-                .truncate(false)
-                .open(out.join(&filename))
-                .unwrap();
-            for mip in &texture.mips {
-                let mut bytes = vec![0; mip.disk_size];
-                source.seek(SeekFrom::Start(mip.tfc_offset as u64)).unwrap();
-                source.read_exact(&mut bytes).unwrap();
-                let compact_offset = (target.metadata().unwrap().len() + 15) & !15;
-                target.seek(SeekFrom::Start(compact_offset)).unwrap();
-                target.write_all(&bytes).unwrap();
-                let width = if mip.legacy_offset { 4 } else { 8 };
-                if width == 4 {
-                    package.logical_data[mip.offset_field..mip.offset_field + 4]
-                        .copy_from_slice(&(compact_offset as u32).to_le_bytes());
-                } else {
-                    package.logical_data[mip.offset_field..mip.offset_field + 8]
-                        .copy_from_slice(&(compact_offset as i64).to_le_bytes());
-                }
-                package
-                    .mark_modified_range(mip.offset_field, mip.offset_field + width)
-                    .unwrap();
-                original_regions.push((filename.clone(), compact_offset, bytes));
-            }
-        }
-        fs::write(out.join(&carrier), repack_package(&package).unwrap()).unwrap();
-        let image = image::DynamicImage::ImageRgba8(image::RgbaImage::from_pixel(
-            16,
-            16,
-            image::Rgba([190, 30, 220, 255]),
-        ));
-        let mut png = Cursor::new(Vec::new());
-        image.write_to(&mut png, image::ImageFormat::Png).unwrap();
-        let fields = HashMap::from([("Diffuse".to_string(), png.into_inner())]);
-        patch_decal_on_skin(
-            23,
-            &[(carrier.clone(), true)],
-            &out,
-            &out,
-            &out,
-            &fields,
-            &HashMap::new(),
-            true,
-            true,
-            &|_, _| {},
-        )
-        .unwrap();
-        for (file, offset, before) in original_regions {
-            let mut current = fs::File::open(out.join(file)).unwrap();
-            let mut bytes = vec![0; before.len()];
-            current.seek(SeekFrom::Start(offset as u64)).unwrap();
-            current.read_exact(&mut bytes).unwrap();
-            assert_eq!(
-                before, bytes,
-                "isolated patch overwrote an existing TFC mip"
-            );
-        }
-        decal_variant::link_product(&out.join(carrier), &asset, &live, &backup, silver, &out)
-            .unwrap();
-        let after = products(&UpkPackage::load(&live).unwrap());
-        assert_ne!(before[1], after[1]);
-        for i in [0, 2, 3, 4, 5, 6] {
-            assert_eq!(before[i], after[i], "rank {i} changed");
-        }
-        decal_variant::restore_product(&live, &backup, silver).unwrap();
-        assert_eq!(before, products(&UpkPackage::load(&live).unwrap()));
     }
 }

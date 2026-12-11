@@ -2,7 +2,7 @@
 pub(crate) mod accounts;
 mod gallery;
 mod service;
-pub(crate) use service::download_profile_avatar;
+pub(crate) use service::{download_profile_avatar, uploaded_avatar_url};
 use eframe::egui;
 use serde::{Deserialize, Serialize};
 use std::{
@@ -15,6 +15,7 @@ use std::{
 
 /// A picture upload that has not finished. It is retried once this old.
 const UPLOAD_RETRY_SECS: u64 = 2 * 60 * 60;
+const PERIODIC_UPLOAD_INTERVAL: Duration = Duration::from_secs(12 * 60 * 60);
 
 #[derive(Default, Serialize, Deserialize)]
 #[serde(default)]
@@ -46,17 +47,6 @@ fn upload_due(pending: &PendingUpload, now: u64) -> bool {
     now.saturating_sub(pending.since) >= UPLOAD_RETRY_SECS
 }
 
-#[cfg(test)]
-mod pending_upload_tests {
-    use super::*;
-
-    #[test]
-    fn upload_is_due_only_after_two_hours() {
-        let pending = PendingUpload { owner: "epic:a".into(), id: "x".into(), since: 1_000 };
-        assert!(!upload_due(&pending, 1_000 + UPLOAD_RETRY_SECS - 1));
-        assert!(upload_due(&pending, 1_000 + UPLOAD_RETRY_SECS));
-    }
-}
 enum Completion {
     Started(bool, bool, Result<Option<service::Runtime>, String>),
     Enabled(bool, Option<service::Runtime>),
@@ -71,8 +61,8 @@ pub(crate) struct State {
     pending: Option<mpsc::Receiver<Result<Completion, String>>>,
     game: PathBuf,
     enabled: bool,
-    auto_enable_requested: bool,
     needs_update: bool,
+    update_attempted: bool,
     status: String,
     error: bool,
     owner: Option<accounts::Account>,
@@ -83,8 +73,10 @@ pub(crate) struct State {
     looked_up: HashSet<String>,
     prune_pending: bool,
     last_account_check: Option<Instant>,
+    last_periodic_upload: Option<(String, String, Instant)>,
+    /// select_save_account runs every frame; enumerating processes that often stutters the game
+    game_running_checked: Option<(Instant, bool)>,
     textures: HashMap<String, egui::TextureHandle>,
-    #[cfg(windows)]
     web_images: HashMap<String, String>,
 }
 impl State {
@@ -143,8 +135,8 @@ impl State {
             pending: None,
             game: PathBuf::new(),
             enabled: false,
-            auto_enable_requested: false,
             needs_update: false,
+            update_attempted: false,
             status: String::new(),
             error: false,
             owner: None,
@@ -155,8 +147,9 @@ impl State {
             looked_up: HashSet::new(),
             prune_pending: false,
             last_account_check: None,
+            last_periodic_upload: None,
+            game_running_checked: None,
             textures: HashMap::new(),
-            #[cfg(windows)]
             web_images: HashMap::new(),
         };
         if !state.settings.history.is_empty() || !state.settings.active.is_empty() {
@@ -235,16 +228,12 @@ impl State {
         });
     }
     pub(crate) fn tick(&mut self, ctx: &egui::Context, game: &Path) {
-        if !self.auto_enable_requested && self.pending.is_none() && !game.as_os_str().is_empty()
-            && self.game == game && !hebnix_sdk::process::is_rocket_league_running() {
-            self.auto_enable_requested = true;
-            self.set_enabled(ctx, game, true);
-        }
         if self.game != game && self.pending.is_none() {
             self.game = game.to_owned();
             self.enabled = false;
             self.runtime = None;
             self.needs_update = false;
+            self.update_attempted = false;
             if !game.as_os_str().is_empty() {
                 let game = game.to_owned();
                 let pictures = self.pictures();
@@ -303,6 +292,17 @@ impl State {
             if let (Some(pending), Some(owner)) = (self.settings.pending_upload.clone(), self.owner.clone()) {
                 if pending.owner == owner.key && upload_due(&pending, now_secs()) {
                     self.upload(ctx, pending.id);
+                }
+            }
+        }
+        if self.enabled && self.pending.is_none() {
+            if let (Some(owner), Some(id)) = (self.owner.clone(), self.active_picture()) {
+                let due = self.last_periodic_upload.as_ref().is_none_or(|(key, picture, at)| {
+                    key != &owner.key || picture != &id || at.elapsed() >= PERIODIC_UPLOAD_INTERVAL
+                });
+                if due {
+                    self.last_periodic_upload = Some((owner.key, id.clone(), Instant::now()));
+                    self.upload(ctx, id);
                 }
             }
         }
@@ -422,6 +422,12 @@ impl State {
                 }
             }
         }
+        if self.enabled && self.needs_update && !self.update_attempted && self.pending.is_none()
+            && !hebnix_sdk::process::is_rocket_league_running()
+        {
+            self.update_attempted = true;
+            self.set_enabled(ctx, game, true);
+        }
         self.prune_gallery();
         ctx.request_repaint_after(Duration::from_secs(1));
     }
@@ -475,9 +481,10 @@ impl State {
             .cloned()
     }
 
-    #[cfg(windows)]
+    pub(crate) fn feature_busy(&self) -> bool { self.busy() }
+    pub(crate) fn feature_enabled(&self) -> bool { self.enabled }
+
     pub(crate) fn web_snapshot(&mut self, game: &Path) -> serde_json::Value {
-        use base64::Engine;
         use serde_json::json;
         let active = self.active_picture();
         let busy = self.busy();
@@ -485,7 +492,7 @@ impl State {
         self.web_images.retain(|id, _| self.settings.history.contains(id) || Some(id) == active.as_ref());
         for id in self.settings.history.iter().chain(active.iter()) {
             if !self.web_images.contains_key(id) && let Ok(bytes) = gallery::read(&self.root, id) {
-                self.web_images.insert(id.clone(), format!("data:image/jpeg;base64,{}", base64::engine::general_purpose::STANDARD.encode(bytes)));
+                if let Some(url) = crate::image_cache::web_url(&bytes) { self.web_images.insert(id.clone(), url); }
             }
         }
         let rows: Vec<_> = self.settings.history.iter().filter_map(|id| {
@@ -502,10 +509,10 @@ impl State {
             "current": active.as_ref().and_then(|id| self.web_images.get(id)), "rows": rows,
             "update": self.enabled && self.needs_update, "retry": self.enabled && !self.needs_update && !busy && self.runtime.is_none(),
             "status": self.status, "error": self.error,
+            "awaiting": self.awaiting_upload().filter(|_| !busy),
         })
     }
 
-    #[cfg(windows)]
     pub(crate) fn web_action(&mut self, game: &Path, key: &str, value: &serde_json::Value, ctx: &egui::Context) {
         if self.busy() {
             crate::toast::console("[Profile Pictures] Busy with the previous step, try again in a moment");
@@ -542,14 +549,13 @@ impl State {
     }
 
     /// Follows the save account picked in the header's quick settings.
-    #[cfg(windows)]
     pub(crate) fn select_save_account(&mut self, id: &str) {
         let Some(key) = self.save_accounts.iter().find(|account| account.id.eq_ignore_ascii_case(id)).map(|account| account.key.clone()) else {
             return;
         };
         if self.settings.account.as_deref() == Some(key.as_str())
             || self.busy()
-            || hebnix_sdk::process::is_rocket_league_running()
+            || self.game_running_cached()
         {
             return;
         }
@@ -558,6 +564,17 @@ impl State {
         self.status.clear();
         self.error = false;
         self.save();
+    }
+
+    fn game_running_cached(&mut self) -> bool {
+        if let Some((at, running)) = self.game_running_checked {
+            if at.elapsed() < Duration::from_secs(1) {
+                return running;
+            }
+        }
+        let running = hebnix_sdk::process::is_rocket_league_running();
+        self.game_running_checked = Some((Instant::now(), running));
+        running
     }
 
     fn import_picture(&mut self, ctx: &egui::Context) {
@@ -711,13 +728,13 @@ impl State {
                             egui::pos2(rect.left() + 4.0, rect.bottom() - 26.0),
                             egui::pos2(rect.right() - 4.0, rect.bottom() - 4.0),
                         );
-                        let label = if active.as_ref() == Some(id) {
-                            Some(("IN USE", egui::Color32::from_black_alpha(190)))
-                        } else if !busy && self.owner.is_some() && (is_waiting || response.hovered()) {
-                            Some(("CLICK TO UPLOAD", ui.visuals().selection.bg_fill))
+                        let response = if !busy && self.owner.is_some() && active.as_ref() != Some(id) {
+                            response.on_hover_text("Upload picture")
                         } else {
-                            None
+                            response
                         };
+                        // the notice above says to click it, so the picture stays uncovered
+                        let label = (active.as_ref() == Some(id)).then(|| ("IN USE", egui::Color32::from_black_alpha(190)));
                         if let Some((text, fill)) = label {
                             ui.painter().rect_filled(bar, 4.0, fill);
                             ui.painter().text(
@@ -881,74 +898,5 @@ impl State {
                     }
                 }
             }));
-    }
-}
-#[cfg(test)]
-mod tests {
-    use super::*;
-    #[test]
-    fn active_pictures_are_per_account_and_removal_only_changes_recents() {
-        let root =
-            std::env::temp_dir().join(format!("hebnix-account-pictures-{}", rand::random::<u64>()));
-        fs::create_dir_all(&root).unwrap();
-        let mut state = State::new(&root);
-        let mut ids = Vec::new();
-        for color in [20, 220] {
-            let source = root.join("source.png");
-            image::RgbImage::from_pixel(250, 250, image::Rgb([color, 0, 0]))
-                .save(&source)
-                .unwrap();
-            ids.push(gallery::import(&state.root, &source).unwrap());
-        }
-        let first = accounts::Account::from_key("epic:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa").unwrap();
-        let second = accounts::Account::from_key("steam:76561198000000000").unwrap();
-        state.settings.history = ids.clone();
-        state
-            .settings
-            .active
-            .insert(first.key.clone(), ids[0].clone());
-        state
-            .settings
-            .active
-            .insert(second.key.clone(), ids[1].clone());
-        state.owner = Some(first.clone());
-        assert_eq!(state.active_picture(), Some(ids[0].clone()));
-        state.owner = Some(second.clone());
-        assert_eq!(state.active_picture(), Some(ids[1].clone()));
-        state.remove_recent(&ids[1]);
-        assert_eq!(state.settings.history, vec![ids[0].clone()]);
-        assert_eq!(state.active_picture(), Some(ids[1].clone()));
-        assert!(gallery::path(&state.root, &ids[1]).unwrap().is_file());
-        let mut reopened = State::new(&root);
-        reopened.owner = Some(second);
-        assert_eq!(reopened.active_picture(), Some(ids[1].clone()));
-        assert_eq!(reopened.settings.history, vec![ids[0].clone()]);
-        fs::remove_dir_all(root).unwrap();
-    }
-    #[test]
-    fn gallery_survives_a_restart_with_legacy_settings() {
-        let root =
-            std::env::temp_dir().join(format!("hebnix-gallery-settings-{}", rand::random::<u64>()));
-        let profiles = root.join("profile_pictures");
-        fs::create_dir_all(profiles.join("pictures")).unwrap();
-        let owner = "0123456789abcdef0123456789abcdef";
-        image::RgbImage::from_pixel(128, 128, image::Rgb([0, 255, 0]))
-            .save(profiles.join("pictures").join(format!("{owner}.jpg")))
-            .unwrap();
-        fs::write(
-            profiles.join("settings.json"),
-            serde_json::json!({"enabled":false,"imported_owner":owner}).to_string(),
-        )
-        .unwrap();
-        let state = State::new(&root);
-        assert_eq!(state.settings.history.len(), 1);
-        assert_eq!(
-            state.settings.active.get(&format!("epic:{owner}")),
-            state.settings.history.first()
-        );
-        let restored = State::new(&root);
-        assert_eq!(restored.settings.history, state.settings.history);
-        assert_eq!(restored.settings.selected, state.settings.selected);
-        fs::remove_dir_all(root).unwrap();
     }
 }

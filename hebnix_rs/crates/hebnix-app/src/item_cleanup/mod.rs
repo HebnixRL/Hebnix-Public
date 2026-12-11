@@ -1,5 +1,8 @@
-//! Count and remove tracked items. No spawning, replay, or match transport.
+//! Account-scoped local inventory records and recoverable save edits.
 mod save_cleanup;
+mod spawn;
+pub(crate) mod delivery;
+pub(crate) mod retention;
 
 pub use save_cleanup::{
     apply_loadout_edit, loadout_export, loadout_export_bakkes, loadout_order, loadout_owned_instances, loadout_preset, loadout_summaries,
@@ -20,7 +23,7 @@ pub struct ItemStatus {
     pub text: String,
 }
 struct Session {
-    // Windows exclusive handles prevent Item Swapper from publishing while clearing.
+    // Exclusive handles prevent another Hebnix instance publishing during cleanup.
     _locks: Vec<File>,
     stores: Vec<(PathBuf, ItemStore)>,
 }
@@ -31,15 +34,8 @@ pub struct Cleaner {
 }
 impl Cleaner {
     pub fn new(hebnix: &Path) -> Self {
-        let mut bases = vec![hebnix.to_owned()];
-        if let Some(roaming) = dirs::data_dir() {
-            let swapper = roaming.join("Item Swapper").join("data");
-            if swapper != hebnix {
-                bases.push(swapper);
-            }
-        }
         Self {
-            bases,
+            bases: vec![hebnix.to_owned()],
             session: Mutex::new(None),
             message: Mutex::new(String::new()),
         }
@@ -61,7 +57,7 @@ impl Cleaner {
                     active.extend(store.active.keys().cloned());
                     legacy.extend(store.legacy_ids);
                     clearing |= store.pending_clear;
-                    can_cancel &= !store.clear_committed;
+                    can_cancel &= !store.clear_committed && !store.active.values().any(|item| item.product["RemovalIssued"] == true);
                 }
                 Err(error) => text = format!("Cannot read tracked items: {error}"),
             }
@@ -75,6 +71,64 @@ impl Cleaner {
             can_cancel,
             text,
         }
+    }
+    pub fn spawned_items(&self) -> Result<Vec<serde_json::Value>, String> {
+        let mut items = std::collections::BTreeMap::new();
+        let mut removed = BTreeSet::new();
+        for base in &self.bases {
+            let store = load(base)?;
+            removed.extend(store.tombstones.difference(&store.legacy_ids).cloned());
+            for (id, item) in store.active {
+                let paint = item.product["Attributes"].as_array().into_iter().flatten()
+                    .find(|attribute| attribute["Key"] == "Painted")
+                    .and_then(|attribute| attribute["Value"].as_i64()).unwrap_or(0);
+                items.insert(id.clone(), serde_json::json!({"id": id,
+                    "product": item.product["ProductID"], "paint": paint, "account": item.scope,
+                    "label": item.product["HebnixLabel"], "pending": item.product["DeliveryPending"],
+                    "delivery_error": item.product["DeliveryError"], "title": item.product["HebnixTitle"],
+                    "title_id": item.product["Attributes"].as_array().into_iter().flatten()
+                        .find(|attribute| attribute["Key"] == "TitleId").and_then(|attribute| attribute["Value"].as_str())}));
+            }
+            for id in store.legacy_ids {
+                items.entry(id.clone()).or_insert_with(|| serde_json::json!({"id": id, "product": null, "paint": 0, "account": "Legacy"}));
+            }
+        }
+        items.retain(|id, _| !removed.contains(id));
+        Ok(items.into_values().collect())
+    }
+    pub fn begin_remove(&self, id: &str) -> Result<(), String> {
+        if !store::valid_id(id) { return Err("Invalid spawned item instance".into()); }
+        self.begin_remove_ids(BTreeSet::from([id.to_ascii_lowercase()]))
+    }
+    pub fn begin_remove_account(&self, scope: &str, id: Option<&str>) -> Result<(), String> {
+        if !store::valid_scope(scope) { return Err("Select an account first".into()); }
+        let selected: BTreeSet<_> = self.spawned_items()?.into_iter()
+            .filter(|item| item["account"].as_str().is_some_and(|account| account.eq_ignore_ascii_case(scope)))
+            .filter_map(|item| item["id"].as_str().map(str::to_owned))
+            .filter(|candidate| id.is_none_or(|id| candidate.eq_ignore_ascii_case(id))).collect();
+        self.begin_remove_ids(selected)
+    }
+    fn begin_remove_ids(&self, selected: BTreeSet<String>) -> Result<(), String> {
+        if selected.is_empty() { return Err("No spawned items selected for this account".into()); }
+        let mut slot = self.session.lock().map_err(|_| "Cleanup lock poisoned")?;
+        if slot.is_none() { *slot = Some(self.acquire()?); }
+        let session = slot.as_mut().unwrap();
+        if session.stores.iter().any(|(_, store)| store.pending_clear) {
+            return Err("Finish or cancel the pending removal first".into());
+        }
+        if selected.iter().any(|id| !session.stores.iter().any(|(_, store)| store.active.contains_key(id) || store.legacy_ids.contains(id))) {
+            *slot = None;
+            return Err("The selected spawned item is no longer active".into());
+        }
+        for (path, store) in &mut session.stores {
+            store.pending_instances = Some(selected.clone());
+            store.pending_clear = true;
+            atomic_save(path, store)?;
+        }
+        drop(slot);
+        *self.message.lock().unwrap() = "Removal queued. Waiting for Rocket League to acknowledge it.".into();
+        for base in &self.bases { delivery::cancel_queued(base)?; }
+        Ok(())
     }
     fn acquire(&self) -> Result<Session, String> {
         let mut locks = Vec::new();
@@ -91,7 +145,7 @@ use std::os::windows::fs::OpenOptionsExt;
                 options.share_mode(0);
             }
             locks.push(options.open(base.join("items.lock")).map_err(|_| {
-                "Close Item Spawner before removing items, then try again.".to_string()
+                "Another Hebnix inventory operation is active; finish it and try again.".to_string()
             })?);
         }
         for base in &self.bases {
@@ -102,16 +156,35 @@ use std::os::windows::fs::OpenOptionsExt;
             stores,
         })
     }
+    /// Startup never starts a removal. Retire uncommitted all-item clears
+    /// queued by older startups; explicit account/instance removals can resume.
+    pub fn prepare_startup(&self) -> Result<bool, String> {
+        let mut session = self.acquire()?;
+        for (path, store) in &mut session.stores {
+            if store.pending_clear && !store.clear_committed && store.pending_instances.is_none() {
+                store.pending_clear = false;
+                store.generation = store.generation.checked_add(1).ok_or("Generation exhausted")?;
+                atomic_save(path, store)?;
+            }
+        }
+        Ok(session.stores.iter().any(|(_, store)| store.pending_clear && store.pending_instances.is_some()))
+    }
     pub fn begin_clear(&self) -> Result<(), String> {
         let mut slot = self.session.lock().map_err(|_| "Cleanup lock poisoned")?;
         if slot.is_none() {
             *slot = Some(self.acquire()?);
         }
+        if slot.as_ref().unwrap().stores.iter().any(|(_, store)| store.pending_clear && store.pending_instances.is_some()) {
+            return Err("Finish or cancel the selected item removal before removing all items".into());
+        }
         for (path, store) in &mut slot.as_mut().unwrap().stores {
+            store.pending_instances = None;
             store.pending_clear = true;
             atomic_save(path, store)?;
         }
-        *self.message.lock().unwrap() = "Close Rocket League to remove tracked items.".into();
+        drop(slot);
+        *self.message.lock().unwrap() = "Removal queued. Waiting for Rocket League to acknowledge it.".into();
+        for base in &self.bases { delivery::cancel_queued(base)?; }
         Ok(())
     }
     pub fn cancel_clear(&self) -> Result<(), String> {
@@ -124,14 +197,16 @@ use std::os::windows::fs::OpenOptionsExt;
             .unwrap()
             .stores
             .iter()
-            .any(|(_, s)| s.clear_committed)
+            .any(|(_, s)| s.clear_committed || s.active.values().any(|item| item.product["RemovalIssued"] == true))
         {
             return Err(
-                "Items already removed from the store; Check Again to finish save cleanup.".into(),
+                "Removal has already been committed. Finish it before starting another inventory operation.".into(),
             );
         }
+        for base in &self.bases { delivery::cancel_removal(base)?; }
         for (path, store) in &mut slot.as_mut().unwrap().stores {
             store.pending_clear = false;
+            store.pending_instances = None;
             store.generation = store
                 .generation
                 .checked_add(1)
@@ -159,11 +234,13 @@ use std::os::windows::fs::OpenOptionsExt;
         }
         let session = slot.as_mut().unwrap();
         if !session.stores.iter().any(|(_, s)| s.pending_clear) {
-            return Err("Begin removal first.".into());
+            *slot = None;
+            return Ok(false);
         }
         if !closed()? {
             return Ok(false);
         }
+        for base in &self.bases { delivery::cancel_removal(base)?; }
         let mut targets = BTreeSet::new();
         let mut generation = 0;
         for (path, store) in &mut session.stores {
@@ -173,10 +250,12 @@ use std::os::windows::fs::OpenOptionsExt;
                 .generation
                 .checked_add(1)
                 .ok_or("Generation exhausted")?;
-            store.tombstones.extend(store.active.keys().cloned());
-            store.tombstones.extend(store.legacy_ids.iter().cloned());
-            store.active.clear();
-            store.legacy_ids.clear();
+            let selected = store.pending_instances.clone();
+            let removing: BTreeSet<_> = store.active.keys().chain(store.legacy_ids.iter())
+                .filter(|id| selected.as_ref().is_none_or(|ids| ids.contains(*id))).cloned().collect();
+            store.tombstones.extend(removing.iter().cloned());
+            store.active.retain(|id, _| !removing.contains(id));
+            store.legacy_ids.retain(|id| !removing.contains(id));
             atomic_save(path, store)?;
             targets.extend(store.tombstones.iter().cloned());
             generation = generation.max(store.generation);
@@ -206,8 +285,8 @@ use std::os::windows::fs::OpenOptionsExt;
             }
         }
         *slot = None;
-        *self.message.lock().unwrap() = format!("Tracked items removed. {summary}");
+        tracing::info!(%summary, "Spawned-item save cleanup completed");
+        self.message.lock().unwrap().clear();
         Ok(true)
     }
 }
-

@@ -4,58 +4,11 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, RwLock};
 use std::time::Duration;
 
+/// `name` lowercased, if it is a key the toggle can use: any key Hebnix knows,
+/// Ctrl, Alt and the numpad included, but not the left or right mouse button.
 fn normalize_key(name: &str) -> Option<String> {
     let key = name.trim().to_lowercase();
-    let mut chars = key.chars();
-    if let (Some(character), None) = (chars.next(), chars.next()) {
-        if character.is_ascii_alphanumeric() {
-            return Some(key);
-        }
-    }
-
-    matches!(
-        key.as_str(),
-        "f1" | "f2"
-            | "f3"
-            | "f4"
-            | "f5"
-            | "f6"
-            | "f7"
-            | "f8"
-            | "f9"
-            | "f10"
-            | "f11"
-            | "f12"
-            | "tab"
-            | "space"
-            | "enter"
-            | "return"
-            | "backspace"
-            | "esc"
-            | "escape"
-            | "insert"
-            | "delete"
-            | "home"
-            | "end"
-            | "page up"
-            | "page down"
-            | "up"
-            | "down"
-            | "left"
-            | "right"
-            | "`"
-            | "-"
-            | "="
-            | "["
-            | "]"
-            | "\\"
-            | ";"
-            | "'"
-            | ","
-            | "."
-            | "/"
-    )
-    .then_some(key)
+    hebnix_sdk::input::is_bindable_key(&key).then_some(key)
 }
 
 pub struct ToggleHotkey {

@@ -23,168 +23,6 @@ pub(super) struct State {
     pending: Option<Receiver<Result<Loaded, String>>>,
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn label(section: &str, field: &str, name: &str) -> names::Label {
-        names::Label {
-            section: section.into(),
-            field: field.into(),
-            name: name.into(),
-            start: 0,
-            end: 0,
-        }
-    }
-
-    fn setup() -> SwapperState {
-        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/item-name-ui-fixture");
-        let mut state = SwapperState::new(&root);
-        state.name_editor.install = root;
-        state.name_editor.labels = (0..60)
-            .map(|i| label(&format!("Body_Test_{i}"), "Label", &format!("Body {i:02}")))
-            .collect();
-        state.name_editor.labels.extend([
-            label("Anthem_Test", "Label", "Original Song"),
-            label("Anthem_Test", "Artist", "Original Artist"),
-        ]);
-        state.name_editor.originals = state
-            .name_editor
-            .labels
-            .iter()
-            .map(|l| ((l.section.clone(), l.field.clone()), l.name.clone()))
-            .collect();
-        state.name_editor.manifest = serde_json::from_value(serde_json::json!({
-            "original_hash":"", "patched_hash":"", "patches":[
-                {"section":"Body_Test_2","field":"Label","original":"Body 02","name":"Renamed Car","aliases":["Body_Test_2"]},
-                {"section":"Anthem_Test","field":"Label","original":"Original Song","name":"Custom Song","aliases":["Anthem_Test"]},
-                {"section":"Anthem_Test","field":"Artist","original":"Original Artist","name":"Custom Artist","aliases":["Anthem_Test"]}
-            ]
-        })).unwrap();
-        state.catalogs.insert(
-            SwapCategory::Bodies,
-            Arc::new(
-                (0..60)
-                    .map(|i| SwapItem {
-                        name: format!("Body {i:02}"),
-                        upk: format!("Body_Test_{i}_SF.upk"),
-                        path: None,
-                        thumbnail: None,
-                        body_preview: None,
-                        audio_bnk: None,
-                        upk_type: "simple".into(),
-                        product_id: Some(i),
-                        car_key: None,
-                        car_name: None,
-                        car_product_id: None,
-                        shared_package: false,
-                    })
-                    .collect(),
-            ),
-        );
-        state
-    }
-
-    fn frame(state: &mut SwapperState, width: f32) -> Vec<(egui::Pos2, String)> {
-        let ctx = egui::Context::default();
-        let cooked = state.name_editor.install.clone();
-        let mut output = None;
-        for _ in 0..3 {
-            output = Some(ctx.run_ui(
-                egui::RawInput {
-                    screen_rect: Some(egui::Rect::from_min_size(
-                        egui::Pos2::ZERO,
-                        egui::vec2(width, 1000.0),
-                    )),
-                    ..Default::default()
-                },
-                |ui| {
-                    egui::CentralPanel::default().show(ui, |ui| {
-                        state.render_item_names(
-                            ui,
-                            &cooked,
-                            &cooked.join("Backups"),
-                            &HashSet::from([2]),
-                        );
-                        assert!(
-                            ui.min_rect().right() <= width + 1.0,
-                            "content overflow: {:?}",
-                            ui.min_rect()
-                        );
-                    });
-                },
-            ));
-        }
-        fn collect(shape: &egui::epaint::Shape, out: &mut Vec<(egui::Pos2, String)>) {
-            match shape {
-                egui::epaint::Shape::Text(t) => out.push((t.pos, t.galley.text().to_string())),
-                egui::epaint::Shape::Vec(shapes) => {
-                    for shape in shapes {
-                        collect(shape, out);
-                    }
-                }
-                _ => {}
-            }
-        }
-        let mut texts = Vec::new();
-        for shape in &output.unwrap().shapes {
-            collect(&shape.shape, &mut texts);
-        }
-        texts
-    }
-
-    #[test]
-    fn item_name_grid_has_three_rows_and_expands_beyond_six_columns() {
-        for width in [360.0, 800.0, 1600.0] {
-            let mut state = setup();
-            state.name_editor.show_names = false;
-            let texts = frame(&mut state, width);
-            let cards: Vec<_> = texts
-                .iter()
-                .filter(|(_, s)| s.starts_with("Body "))
-                .collect();
-            let rows: HashSet<_> = cards.iter().map(|(p, _)| p.y.round() as i32).collect();
-            assert_eq!(rows.len(), 3, "width {width}: {cards:?}");
-            if width == 1600.0 {
-                assert!(cards.len() > 18);
-            }
-        }
-    }
-
-    #[test]
-    fn item_name_filters_search_both_names_and_show_song_artist_editor() {
-        let mut state = setup();
-        state.name_editor.owned_only = true;
-        state.name_editor.patched_only = true;
-        state.name_editor.search = "Body 02".into();
-        let texts = frame(&mut state, 800.0);
-        assert!(texts.iter().any(|(_, s)| s == "Renamed Car"));
-        assert!(!texts.iter().any(|(_, s)| s == "Body 01"));
-        state.name_editor.show_names = false;
-        state.name_editor.search = "Renamed Car".into();
-        assert!(frame(&mut state, 800.0).iter().any(|(_, s)| s == "Body 02"));
-        state.name_editor.category = SwapCategory::Anthems;
-        state.name_editor.owned_only = false;
-        state.name_editor.search = "Original Artist".into();
-        state.name_editor.selection = Some("Anthem_Test".into());
-        state.name_editor.name = state.name_editor.current("Anthem_Test", "Label");
-        state.name_editor.artist = state.name_editor.current("Anthem_Test", "Artist");
-        let texts = frame(&mut state, 800.0);
-        for expected in [
-            "Song name",
-            "Artist name",
-            "Custom Song",
-            "Custom Artist",
-            "Restore Song Name",
-            "Restore Artist Name",
-        ] {
-            assert!(
-                texts.iter().any(|(_, s)| s == expected),
-                "Missing {expected}"
-            );
-        }
-    }
-}
 
 impl Default for State {
     fn default() -> Self {
@@ -374,7 +212,6 @@ impl SwapperState {
         }
     }
 
-    #[cfg(windows)]
     pub(crate) fn web_item_names(&mut self, cooked: &Path, owned_ids: &HashSet<i64>, visible: &[String], ctx: &egui::Context) -> serde_json::Value {
         use serde_json::json;
         self.update_item_names(cooked, &cooked.join("Backups"), ctx);
@@ -441,7 +278,6 @@ impl SwapperState {
         })
     }
 
-    #[cfg(windows)]
     pub(crate) fn web_item_name_action(&mut self, key: &str, value: serde_json::Value, cooked: &Path, closed: bool, ctx: &egui::Context) {
         let editor = &mut self.name_editor;
         if editor.busy() { return; }

@@ -1,5 +1,9 @@
+// Linux builds only use the egui shell: the shared types below plus a Navigation without web views.
+#![cfg_attr(not(windows), allow(dead_code))]
+
 use eframe::egui;
 use std::borrow::Cow;
+#[cfg(windows)]
 use wry::{
     Rect, WebView, WebViewBuilder, WebViewBuilderExtWindows, WebViewExtWindows,
     dpi::{PhysicalPosition, PhysicalSize},
@@ -105,6 +109,7 @@ const SCHEME: &str = "hebnix-ui";
 // pages are transparent in the egui shell so see-through themes reach them; the CSS supplies the opaque default
 static SEE_THROUGH_PAGES: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 const PAGE: &str = "hebnix-ui://app/index.html";
+
 const ABOUT_PAGE: &str = "hebnix-ui://app/about.html";
 const REPLAY_PAGE: &str = "hebnix-ui://app/replay-upload.html";
 const SWAPPER_PAGE: &str = "hebnix-ui://app/swapper.html";
@@ -126,6 +131,8 @@ const BROWSE_MAPS_URL: &str = "https://hebnix-ui.app/browse-maps.html";
 
 #[derive(serde::Serialize)]
 pub(crate) struct TabLabels {
+    /// the tab's untranslated config key, which picks its icon
+    pub(crate) key: &'static str,
     pub(crate) label: String,
     pub(crate) children: Vec<String>,
     pub(crate) descendants: Vec<Vec<(usize, String)>>,
@@ -178,6 +185,7 @@ enum NavigationMessage {
         action: ReplayUploadAction,
     },
     Maintenance,
+    Onboarding,
     AboutLink {
         link: AboutLink,
     },
@@ -197,6 +205,8 @@ pub(crate) enum AboutLink {
     Rlyvision,
     Noxygalaxy,
     Foxynoxy,
+    Neko,
+    Oneko,
 }
 
 impl AboutLink {
@@ -209,6 +219,8 @@ impl AboutLink {
             Self::Rlyvision => "https://github.com/rlyvision",
             Self::Noxygalaxy => "https://github.com/noxygalaxy",
             Self::Foxynoxy => "https://github.com/F0xyN0xy",
+            Self::Neko => "https://en.wikipedia.org/wiki/Neko_(software)",
+            Self::Oneko => "https://github.com/adryd325/oneko.js",
         }
     }
 }
@@ -220,6 +232,7 @@ pub(crate) enum Action {
     PanelAdvanced { enabled: bool },
     Select { tab: usize, child: Option<usize> },
     Maintenance,
+    Onboarding,
     AboutLink(AboutLink),
     Header(HeaderAction),
     Dialog { id: String, key: String },
@@ -287,6 +300,7 @@ pub(crate) enum HeaderAction {
     TrackerAccount { account: String },
     RefreshSave,
     OwnedOnly { enabled: bool },
+    LaunchWithoutEac { enabled: bool },
     MoreSettings,
     ClearNotifications,
     Network {
@@ -297,6 +311,9 @@ pub(crate) enum HeaderAction {
 #[derive(serde::Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub(crate) enum ManageAction {
+    ThemeEditor { theme: String, key: String, #[serde(default)] path: Vec<String>, #[serde(default)] value: serde_json::Value },
+    SpawnedItems { key: String, id: Option<String>, #[serde(default)] scope: String },
+    SpawnedPreviews { ids: Vec<String> },
     MenuTextures { key: String, value: serde_json::Value },
     UpkHistory { key: String, index: Option<usize>, value: serde_json::Value },
     Anthem { key: String, id: Option<String>, value: serde_json::Value },
@@ -376,9 +393,17 @@ pub(crate) enum ManageAction {
     },
 }
 
+impl ManageAction {
+    pub(crate) fn is_dashboard_feature_action(&self) -> bool {
+        matches!(self, Self::Appearance { key, value } if value.is_boolean() && matches!(key.as_str(),
+            "live_cosmetics" | "remove_on_close" | "feature_profile" | "feature_workshop" | "feature_replays" | "feature_ranks"))
+    }
+}
+
 #[derive(serde::Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub(crate) enum TitlesAction {
+    Spawn { id: String, scope: String },
     Reload,
     Account { id: Option<String> },
     Owned { enabled: bool },
@@ -425,6 +450,7 @@ pub(crate) enum TrackerAction {
 #[derive(serde::Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub(crate) enum SwapperAction {
+    Spawn { source: String, paint: usize, scope: String },
     Category {
         index: usize,
     },
@@ -514,13 +540,16 @@ impl ContentPage {
     }
 }
 
+#[cfg(windows)]
 struct ContentView {
     page: ContentPage,
     surface: WebSurface,
 }
 
+#[cfg(windows)]
 type TabSelection = (usize, Option<usize>, Option<usize>);
 
+#[cfg(windows)]
 struct WebSurface {
     webview: WebView,
     ready: bool,
@@ -532,8 +561,13 @@ struct WebSurface {
     wait_for_paint: bool,
     revision: u64,
     painted: u64,
+    /// When the current revision was handed to the page. If the page never reports it
+    /// prepared (a script error, a lost message), it is shown anyway after a moment
+    /// rather than leaving the tab blank.
+    prepared_at: Option<std::time::Instant>,
 }
 
+#[cfg(windows)]
 pub(crate) struct Navigation {
     // None when egui draws the sidebar and header
     webview: Option<WebView>,
@@ -564,8 +598,10 @@ pub(crate) struct Navigation {
 }
 
 /// the main window's HWND, kept so views can be built after startup
+#[cfg(windows)]
 struct ParentWindow(std::num::NonZeroIsize);
 
+#[cfg(windows)]
 impl raw_window_handle::HasWindowHandle for ParentWindow {
     fn window_handle(&self) -> Result<raw_window_handle::WindowHandle<'_>, raw_window_handle::HandleError> {
         let handle = raw_window_handle::Win32WindowHandle::new(self.0);
@@ -573,6 +609,7 @@ impl raw_window_handle::HasWindowHandle for ParentWindow {
     }
 }
 
+#[cfg(windows)]
 impl Navigation {
     pub(crate) fn new(cc: &eframe::CreationContext<'_>, tabs: &[TabLabels], egui_shell: bool) -> wry::Result<Self> {
         SEE_THROUGH_PAGES.store(egui_shell, std::sync::atomic::Ordering::Relaxed);
@@ -631,6 +668,8 @@ impl Navigation {
     pub(crate) fn set_egui_shell(&mut self, egui_shell: bool) -> wry::Result<()> {
         if self.egui_shell == egui_shell { return Ok(()); }
         self.hide();
+        // Messages from discarded controllers must not mark the new pages ready.
+        while self.messages.try_recv().is_ok() {}
         SEE_THROUGH_PAGES.store(egui_shell, std::sync::atomic::Ordering::Relaxed);
         self.content = None;
         self.cached_content.clear();
@@ -675,6 +714,7 @@ impl Navigation {
                 wait_for_paint: false,
                 revision: 0,
                 painted: 0,
+                prepared_at: None,
             }),
             Err(error) => {
                 tracing::warn!(%error, page, "could not initialize the Modern UI web view");
@@ -704,9 +744,27 @@ impl Navigation {
             } else {
                 r#"document.addEventListener("pointerdown", () => window.ipc.postMessage('{"type":"dismiss_header"}'));"#
             })
+            // the webviews take the keys egui would see, so forward the onboarding shortcut
+            .with_initialization_script(r#"document.addEventListener("keydown", event => {
+  if (event.ctrlKey && event.altKey && event.shiftKey && event.code === "KeyO" && !event.repeat) {
+    event.preventDefault();
+    window.ipc.postMessage('{"type":"onboarding"}');
+  }
+}, true);"#)
             .with_initialization_script(include_str!("controller.js"))
+            .with_initialization_script(include_str!("colour-picker.js"))
+            .with_initialization_script(include_str!("preview-requests.js"))
             .with_https_scheme(true)
-            .with_custom_protocol(SCHEME.into(), move |_, request| {
+            .with_custom_protocol(SCHEME.into(), {
+                let font_ctx = ctx.clone();
+                move |_, request| {
+                if request.method() == Method::GET && let Some(hash) = request.uri().path().strip_prefix("/thumbnail/") {
+                    return match crate::image_cache::web_image(hash) {
+                        Some((mime, bytes)) => Response::builder().header(CONTENT_TYPE, mime)
+                            .header("Cache-Control", "no-store").body(Cow::Owned(bytes)),
+                        None => Response::builder().status(StatusCode::NOT_FOUND).body(Cow::Borrowed(&[][..])),
+                    }.expect("thumbnail response");
+                }
                 let asset: Option<(&str, Cow<'static, [u8]>)> =
                     match (request.method(), request.uri().path()) {
                         (&Method::GET, "/index.html") => Some((
@@ -818,6 +876,8 @@ impl Navigation {
                         (&Method::GET, "/manage.js") => Some((
                             "text/javascript; charset=utf-8", Cow::Borrowed(include_bytes!("manage.js")),
                         )),
+                        (&Method::GET, "/theme-font") => crate::theme::web_font(&font_ctx).and_then(|font| font.bytes)
+                            .map(|bytes| ("font/ttf", Cow::Owned(bytes.as_ref().clone()))),
                         (&Method::GET, "/navigation.js") => Some((
                             "text/javascript; charset=utf-8",
                             Cow::Owned(script.as_bytes().to_vec()),
@@ -827,14 +887,17 @@ impl Navigation {
                     };
                 match asset {
                     Some((mime, bytes)) => {
-                        Response::builder().header(CONTENT_TYPE, mime).body(bytes)
+                        let bytes = if mime.starts_with("text/html") {
+                            Cow::Owned(String::from_utf8_lossy(&bytes).replace("default-src 'none';", "default-src 'none'; font-src 'self';").into_bytes())
+                        } else { bytes };
+                        Response::builder().header(CONTENT_TYPE, mime).header("Cache-Control", "no-store").body(bytes)
                     }
                     None => Response::builder()
                         .status(StatusCode::NOT_FOUND)
                         .body(Cow::<[u8]>::Borrowed(&[])),
                 }
                 .expect("static asset response")
-            })
+            }})
             .with_navigation_handler(move |url| {
                 if matches!(page, PAGE | HEADER_PAGE | DIALOG_PAGE) {
                     url == page || url == browser_page
@@ -910,7 +973,8 @@ impl Navigation {
                 Ok(NavigationMessage::LiveMatchReady) => self.content_ready(ContentPage::LiveMatch),
                 Ok(NavigationMessage::ManageReady) => self.content_ready(ContentPage::Manage),
                 Ok(NavigationMessage::Manage { action })
-                    if self.content_visible(ContentPage::Manage) =>
+                    if self.content_visible(ContentPage::Manage) || (self.content_visible(ContentPage::LiveMatch)
+                        && action.is_dashboard_feature_action()) =>
                 {
                     if let Some(content) = &mut self.content {
                         content.surface.data = None;
@@ -958,6 +1022,7 @@ impl Navigation {
                 Ok(NavigationMessage::Maintenance) if self.content_visible(ContentPage::About) => {
                     actions.push(Action::Maintenance);
                 }
+                Ok(NavigationMessage::Onboarding) => actions.push(Action::Onboarding),
                 Ok(NavigationMessage::AboutLink { link })
                     if self.content_visible(ContentPage::About) =>
                 {
@@ -1126,6 +1191,11 @@ impl Navigation {
             if a == 255 { format!("#{r:02x}{g:02x}{b:02x}") } else { format!("rgba({r},{g},{b},{:.3})", f32::from(a) / 255.0) }
         };
         let presentation = crate::theme::presentation(ctx);
+        let font = crate::theme::web_font(ctx);
+        let widgets: serde_json::Map<String, serde_json::Value> = [
+            ("inactive", &visuals.widgets.inactive), ("hovered", &visuals.widgets.hovered),
+            ("active", &visuals.widgets.active), ("open", &visuals.widgets.open), ("noninteractive", &visuals.widgets.noninteractive),
+        ].into_iter().map(|(name, widget)| (name.into(), json!({"fill": color(widget.bg_fill), "weak": color(widget.weak_bg_fill), "border": color(widget.bg_stroke.color), "text": color(widget.fg_stroke.color)}))).collect();
         let values = json!({
             "mode": if ctx.theme() == egui::Theme::Light { "light" } else { "dark" },
             "background": color(visuals.panel_fill),
@@ -1134,7 +1204,14 @@ impl Navigation {
             "text": color(visuals.text_color()),
             "muted": color(visuals.weak_text_color.unwrap_or_else(|| visuals.widgets.noninteractive.fg_stroke.color)),
             "border": color(visuals.window_stroke.color),
-            "accent": color(visuals.hyperlink_color),
+            "accent": color(visuals.selection.bg_fill),
+            "link": color(visuals.hyperlink_color),
+            "warn": color(visuals.warn_fg_color), "error": color(visuals.error_fg_color),
+            "code": color(visuals.code_bg_color), "faint": color(visuals.faint_bg_color),
+            "widgets": widgets,
+            "font": font.as_ref().map(|font| &font.family),
+            "fontVersion": font.as_ref().map(|font| font.version.to_string()),
+            "fontFile": font.as_ref().is_some_and(|font| font.bytes.is_some()),
             "radius": visuals.window_corner_radius.nw,
             "padding": presentation.as_ref().map(|p| p.layout.content_padding),
             "navigation": presentation.as_ref().map(|p| (&p.components.navigation.surface, &p.components.navigation.selected, &p.components.navigation.text)),
@@ -1291,6 +1368,7 @@ impl Navigation {
     }
 }
 
+#[cfg(windows)]
 fn clip_header_window(
     hwnd: windows::Win32::Foundation::HWND,
     region: Option<(i32, i32, i32, i32, i32)>,
@@ -1331,6 +1409,7 @@ fn clip_header_window(
     Ok(())
 }
 
+#[cfg(windows)]
 impl WebSurface {
     fn apply_theme(&mut self, theme: &str) -> wry::Result<()> {
         if self.theme.as_deref() != Some(theme) {
@@ -1375,9 +1454,17 @@ impl WebSurface {
         }
         let json = serde_json::to_string(data).expect("content data is serializable");
         if self.data.as_ref() != Some(&json) {
-            let mut script = format!("document.documentElement.style.pointerEvents='auto';window.{update}({json});");
+            let activation = if self.data.is_none() {
+                "window.dispatchEvent(new Event('hebnix-content-activated'));"
+            } else { "" };
+            // A throwing page update must not stop the prepared message below, or the
+            // view would wait for it forever and the tab would never open again.
+            let mut script = format!(
+                "{activation}document.documentElement.style.pointerEvents='auto';try{{window.{update}({json});}}catch(error){{console.error(error);}}"
+            );
             if self.wait_for_paint && !self.shown {
                 self.revision = self.revision.wrapping_add(1);
+                self.prepared_at = Some(std::time::Instant::now());
                 // Hidden WebView2 surfaces suspend animation frames. Flush DOM
                 // layout before the handover without waiting on a hidden rAF.
                 script.push_str(&format!("queueMicrotask(()=>{{document.body.getBoundingClientRect();window.ipc.postMessage(JSON.stringify({{type:'content_prepared',url:location.href,revision:{}}}));}});", self.revision));
@@ -1385,20 +1472,82 @@ impl WebSurface {
             self.webview.evaluate_script(&script)?;
             self.data = Some(json);
         }
-        if !self.shown && (!self.wait_for_paint || self.painted == self.revision) {
-            self.webview.set_visible(true)?;
-            self.shown = true;
+        const PREPARE_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(400);
+        if !self.shown {
+            let overdue = self.prepared_at.is_some_and(|at| at.elapsed() >= PREPARE_TIMEOUT);
+            if !self.wait_for_paint || self.painted == self.revision || overdue {
+                if overdue && self.painted != self.revision {
+                    tracing::debug!("Modern UI content did not report prepared in time; showing it anyway");
+                }
+                self.webview.set_visible(true)?;
+                self.shown = true;
+                self.prepared_at = None;
+            } else {
+                // nothing else may repaint while the page is still preparing
+                ctx.request_repaint_after(PREPARE_TIMEOUT);
+            }
         }
         Ok(())
     }
 
     fn hide(&mut self) {
+        // A view can be left while its first frame is still being prepared.
+        // Cancel its preview requests too, and require a fresh activation when
+        // it returns, even if it never reached set_visible(true).
+        if self.data.take().is_some() {
+            let _ = self.webview.evaluate_script("window.dispatchEvent(new Event('hebnix-content-hidden'));");
+        }
+        self.prepared_at = None;
         if self.shown {
             self.shown = false;
-            self.data = None;
             if let Err(error) = self.webview.set_visible(false) {
                 tracing::warn!(%error, "could not hide the Modern UI content view");
             }
         }
     }
 }
+
+/// Linux has no Wry UI: the modern shell is always the egui sidebar and header, so this
+/// only keeps the state routes.rs and manage.rs share with the Windows navigation.
+#[cfg(not(windows))]
+pub(crate) struct Navigation {
+    pub(crate) egui_shell: bool,
+    pub(crate) header_panel: Option<HeaderPanel>,
+    pub(crate) action_inset: u16,
+    pub(crate) action_width: u16,
+}
+
+#[cfg(not(windows))]
+impl Navigation {
+    pub(crate) fn new() -> Self {
+        SEE_THROUGH_PAGES.store(true, std::sync::atomic::Ordering::Relaxed);
+        Self { egui_shell: true, header_panel: None, action_inset: 0, action_width: default_action_width() }
+    }
+
+    pub(crate) fn keep_content(&mut self, _page: Option<ContentPage>) {}
+    pub(crate) fn take_actions(&mut self) -> Vec<Action> { Vec::new() }
+    pub(crate) fn set_theme(&mut self, _name: &str, _ctx: &egui::Context) {}
+    pub(crate) fn set_workspace(&mut self, _rect: Option<egui::Rect>) {}
+    pub(crate) fn panel_input(&self, _events: &[crate::panel::PadEvent]) {}
+    pub(crate) fn hide(&mut self) { self.header_panel = None; }
+    pub(crate) fn hide_shell(&mut self) { self.header_panel = None; }
+    pub(crate) fn hide_header(&mut self) { self.header_panel = None; }
+
+    pub(crate) fn show(&mut self, _ctx: &egui::Context, _selected: (usize, Option<usize>, Option<usize>)) -> Result<(), std::convert::Infallible> {
+        Ok(())
+    }
+
+    pub(crate) fn show_dialog(&mut self, _ctx: &egui::Context, _data: Option<&serde_json::Value>) -> Result<(), std::convert::Infallible> {
+        Ok(())
+    }
+
+    /// Never reached in the egui shell, which draws every page itself.
+    pub(crate) fn show_content(&mut self, _ui: &egui::Ui, _page: ContentPage, _data: &impl serde::Serialize) -> Result<bool, std::convert::Infallible> {
+        Ok(false)
+    }
+
+    pub(crate) fn show_header(&mut self, _ui: &egui::Ui, _data: &impl serde::Serialize, _action_count: usize) -> Result<Option<f32>, std::convert::Infallible> {
+        Ok(None)
+    }
+}
+

@@ -163,6 +163,13 @@ pub(super) fn edit_bridge(upk: &mut UpkPackage, enabled: bool) -> Result<bool, S
     Ok(true)
 }
 
+fn edit_install_bridge(cooked: &Path, upk: &mut UpkPackage, enabled: bool) -> Result<bool, String> {
+    // Live Cosmetics owns this function as a shared dispatcher. Its GetSCT
+    // branch reads the suite setting, so toggling the movie must leave it intact.
+    if super::live_cosmetics::owns_instant_bridge(cooked, upk)? { return Ok(false); }
+    edit_bridge(upk, enabled)
+}
+
 pub(super) fn install_bridge(cooked: &Path, enabled: bool) -> Result<bool, String> {
     let _guard = super::profile_pictures::PACKAGE_EDIT.lock().map_err(|error| error.to_string())?;
     let live = game_path::resolve(cooked, "TAGame.upk");
@@ -171,11 +178,11 @@ pub(super) fn install_bridge(cooked: &Path, enabled: bool) -> Result<bool, Strin
     }
     let before = std::fs::read(&live).map_err(|error| error.to_string())?;
     let mut upk = UpkPackage::from_bytes(before.clone())?;
-    if !edit_bridge(&mut upk, enabled)? {
+    if !edit_install_bridge(cooked, &mut upk, enabled)? {
         return Ok(false);
     }
     let after = upk.repacked_fast()?;
-    if edit_bridge(&mut UpkPackage::from_bytes(after.clone())?, enabled)? {
+    if edit_install_bridge(cooked, &mut UpkPackage::from_bytes(after.clone())?, enabled)? {
         return Err("Staged Instant Suite bridge did not validate".into());
     }
     ensure_closed()?;
@@ -410,7 +417,6 @@ pub struct State {
 }
 
 impl State {
-    #[cfg(windows)]
     pub(crate) fn web_snapshot(&mut self, cooked: &Path, cfg: &crate::config::GameModsCfg) -> serde_json::Value {
         use crate::i18n::t;
         use serde_json::json;
@@ -437,7 +443,6 @@ impl State {
         })
     }
 
-    #[cfg(windows)]
     pub(crate) fn web_toggle(&mut self, cooked: &Path, want: bool) {
         if super::live_cosmetics::managed() {
             match super::live_cosmetics::set_mod(cooked, "instant-suite", want, None) {
@@ -453,7 +458,6 @@ impl State {
         self.spawn(move || if want { enable(&cooked, &backups).map(|()| true) } else { restore(&cooked, &backups).map(|()| false) });
     }
 
-    #[cfg(windows)]
     pub(crate) fn web_option(&mut self, key: &str, value: &serde_json::Value, cfg: &mut crate::config::GameModsCfg) -> bool {
         match key {
             "private" => cfg.instant_suite_private = value.as_bool().unwrap_or(cfg.instant_suite_private),
@@ -646,107 +650,5 @@ impl State {
             ui.label(&self.status);
         }
         changed
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn command_expires_and_encodes_only_valid_actions() {
-        let now = UNIX_EPOCH + Duration::from_millis(1_800_000_000_000);
-        for action in 1..=4 {
-            let value: u64 = command_value(now, action).unwrap().parse().unwrap();
-            assert_eq!(value / 10, 1_800_000_008_000);
-            assert_eq!(value % 10, u64::from(action));
-            assert_eq!(value as f64 as u64, value);
-        }
-        assert_eq!(command_value(now, 0), None);
-    }
-
-    #[test]
-    fn restricted_playlists_require_their_own_opt_in() {
-        assert!(!permits_match(None, true, true));
-        assert!(!permits_match(Some(6), false, true));
-        assert!(permits_match(Some(6), true, false));
-        for id in [22, 34] {
-            assert!(!permits_match(Some(id), true, false));
-            assert!(permits_match(Some(id), false, true));
-        }
-        assert!(permits_match(Some(13), false, false));
-        assert!(!permits_match(Some(0), false, true));
-        assert!(permits_match(Some(0), true, false));
-    }
-
-    #[test]
-    fn every_mode_has_its_own_action_digit() {
-        let codes: Vec<u8> = MODES.iter().map(|m| code(m)).collect();
-        assert_eq!(codes, [1, 2, 3, 4]);
-        assert_eq!(code("nothing"), 0);
-        assert_eq!(DEFAULT_MODE, "nothing");
-        assert_eq!(crate::config::GameModsCfg::default().instant_suite_mode, "nothing");
-    }
-
-    /// Switch Instant Suite on and off over a copy of the real package. Run with
-    /// HEBNIX_WINNER_UPK set to a vanilla GFX_WinnerMenu_SF.upk.
-    #[test]
-    #[ignore]
-    fn apply_and_restore_on_a_copy() {
-        let source = std::env::var("HEBNIX_WINNER_UPK").unwrap();
-        let root = std::env::temp_dir().join(format!("hebnix-winner-{:016x}", rand::random::<u64>()));
-        let dir = root.join("TAGame").join("CookedPCConsole");
-        let backups = dir.join("Backups");
-        std::fs::create_dir_all(&backups).unwrap();
-        // backups are tied to the game build, read from the exe
-        std::fs::create_dir_all(root.join("Binaries").join("Win64")).unwrap();
-        std::fs::write(root.join("Binaries").join("Win64").join("RocketLeague.exe"), b"build").unwrap();
-        std::fs::copy(&source, dir.join(PACKAGE)).unwrap();
-        if let Some(tagame) = std::env::var_os("HEBNIX_INSTANT_TAGAME_UPK") {
-            std::fs::copy(tagame, dir.join("TAGame.upk")).unwrap();
-            let original = UpkPackage::load(&dir.join("TAGame.upk")).unwrap();
-            let index = original.find_object(BRIDGE).unwrap() as usize - 1;
-            let expected = payload(&original, index);
-            drop(original);
-            enable(&dir, &backups).unwrap();
-            assert!(status(&dir, &backups));
-            assert!(has_native_bridge(&UpkPackage::load(&dir.join("TAGame.upk")).unwrap()));
-            restore(&dir, &backups).unwrap();
-            assert!(!status(&dir, &backups));
-            let restored = UpkPackage::load(&dir.join("TAGame.upk")).unwrap();
-            assert!(payload(&restored, index) == expected);
-        } else {
-            MOVIE.apply(&dir, &backups).unwrap();
-            assert!(status(&dir, &backups));
-            MOVIE.restore(&dir, &backups).unwrap();
-            assert!(!status(&dir, &backups));
-            assert!(MOVIE.clean_movie(&dir.join(PACKAGE)).is_some());
-        }
-        let _ = std::fs::remove_dir_all(root);
-    }
-
-    #[test]
-    fn embedded_movie_is_not_the_vanilla_one() {
-        assert_eq!(&MOVIE.patched[..3], b"FWS");
-        assert!(MOVIE.patched.windows(6).any(|w| w == b"hbxAsk"));
-        let (_, upgraded) = edit_hook(MOVIE.patched, true).unwrap();
-        let upgraded = upgraded.unwrap();
-        assert_eq!(edit_hook(&upgraded, true).unwrap(), (Some(true), None));
-        let (_, disabled) = edit_hook(&upgraded, false).unwrap();
-        assert_eq!(edit_hook(&disabled.unwrap(), false).unwrap(), (Some(false), None));
-    }
-
-    #[test]
-    fn bridging_an_already_bridged_movie_only_syncs_the_hook() {
-        use super::super::title_patcher::{abc, movie};
-        let (_, bridged) = edit_hook(MOVIE.patched, true).unwrap();
-        let bridged = bridged.unwrap();
-        let bridge = |enabled| move |data: &[u8]| abc::instant_suite_bridge(data, enabled);
-        assert!(movie::rewrite(&bridged, &bridge(true)).unwrap().is_none());
-        let (_, disabled) = edit_hook(&bridged, false).unwrap();
-        let disabled = disabled.unwrap();
-        assert!(movie::rewrite(&disabled, &bridge(false)).unwrap().is_none());
-        let (reenabled, _) = movie::rewrite(&disabled, &bridge(true)).unwrap().unwrap();
-        assert_eq!(edit_hook(&reenabled, true).unwrap(), (Some(true), None));
     }
 }

@@ -181,7 +181,7 @@ impl LoadoutsPanel {
                     json!([slot_name(row.slot), row.others, you, row.affects.join(", ")])
                 }).collect();
                 json!({ "rows": rows, "name": plan.name,
-                    "note": t_args("loadouts-bakkes-plan-note", &[("base", self.names[plan.base].as_str().into())]) })
+                    "note": t_args("loadouts-bakkes-plan-note", &[("base", self.names.get(plan.base).map_or("", String::as_str).into())]) })
             }
             Err(error) => json!({ "error": error }),
         });
@@ -264,10 +264,15 @@ impl LoadoutsPanel {
             self.code.as_ref(),
             self.names.len().checked_sub(1),
         ) else {
+            // the save is reloading (an import just wrote it): a plan for the old list
+            // would point past the empty one
+            self.plan = None;
             return;
         };
         self.base = self.base.min(last);
-        self.target = self.target.min(last);
+        // the import replaces the base preset itself
+        self.mode = SaveMode::Replace;
+        self.target = self.base;
         let key = (self.base, self.mode, self.target, self.name.clone());
         if self.plan.as_ref().is_none_or(|(built, _)| *built != key) {
             let plan = build_plan(save, code, swapper, &self.names, key.clone());

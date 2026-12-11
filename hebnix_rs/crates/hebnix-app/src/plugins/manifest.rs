@@ -18,6 +18,8 @@ pub struct PluginManifest {
     pub plugin_id: Option<String>,
     /// capabilities the plugin declares it needs, enforced by the host.
     pub permissions: PluginPermissions,
+    /// `extended = true`: the plugin needs the Extended Plugin API (see `needs_extended`).
+    pub extended: bool,
 }
 
 /// per-plugin capability grants, declared under [permissions] in plugin.toml.
@@ -40,6 +42,7 @@ impl Default for PluginManifest {
             entry: String::new(),
             plugin_id: None,
             permissions: PluginPermissions::default(),
+            extended: false,
         }
     }
 }
@@ -99,11 +102,14 @@ pub fn discover_plugins(plugin_dir: &Path) -> Vec<DiscoveredPlugin> {
             Ok(manifest) => {
                 let entry_path = path.join(&manifest.entry);
                 if entry_path.is_file() {
+                    // Lite has no game patches, so a plugin needing them can't be turned on
+                    let error = (cfg!(feature = "lite") && needs_extended(&manifest, &path))
+                        .then(|| EXTENDED_IN_LITE.to_string());
                     found.push(DiscoveredPlugin {
                         slug: name,
                         entry_path,
                         manifest,
-                        error: None,
+                        error,
                     });
                 } else {
                     let missing = manifest.entry.clone();
@@ -146,4 +152,40 @@ fn read_manifest(path: &Path) -> Result<PluginManifest, String> {
         return Err("plugin.toml has no entry".to_string());
     }
     Ok(manifest)
+}
+
+/// Why Hebnix Lite won't turn on a plugin that `needs_extended`.
+pub const EXTENDED_IN_LITE: &str =
+    "Extended Plugin API is not available in Hebnix Lite. Use the full Hebnix to run this plugin.";
+
+/// The Extended Plugin API: the calls only the full Hebnix has, because they
+/// drive Rocket League through its patches (lua_api.rs, `not(feature = "lite")`).
+const EXTENDED_CALLS: [&str; 10] = [
+    "hebnix.queue", "hebnix.party", "hebnix.settings", "hebnix.game",
+    "hebnix.chat.msg", "hebnix.chat.say", "hebnix.chat.history",
+    "hebnix.map", "hebnix.workshop", "hebnix.ball",
+];
+
+/// Whether a plugin uses the Extended Plugin API: it says `extended = true` in
+/// plugin.toml, or one of its Lua files calls an `EXTENDED_CALLS` table.
+/// shortcut: a text search, so a comment naming a call counts and `hebnix["queue"]` doesn't; set `extended` in plugin.toml to be sure
+pub fn needs_extended(manifest: &PluginManifest, dir: &Path) -> bool {
+    fn lua_uses(dir: &Path, depth: u8) -> bool {
+        let Ok(entries) = std::fs::read_dir(dir) else { return false };
+        entries.flatten().any(|entry| {
+            let path = entry.path();
+            if path.is_dir() {
+                return depth < 4 && lua_uses(&path, depth + 1);
+            }
+            if path.extension().is_none_or(|ext| !ext.eq_ignore_ascii_case("lua"))
+                || entry.metadata().is_ok_and(|m| m.len() > 4 * 1024 * 1024)
+            {
+                return false;
+            }
+            // `hebnix . queue` is still a call
+            let text: String = std::fs::read_to_string(&path).unwrap_or_default().split_whitespace().collect();
+            EXTENDED_CALLS.iter().any(|call| text.contains(call))
+        })
+    }
+    manifest.extended || lua_uses(dir, 0)
 }
