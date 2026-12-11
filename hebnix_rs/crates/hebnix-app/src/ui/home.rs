@@ -548,11 +548,11 @@ impl HebnixApp {
         use serde_json::json;
         let live = crate::patcher::live_cosmetics::status_snapshot(self.config.settings.live_cosmetics_enabled);
         [
-            ("live_cosmetics", "Live Cosmetics", "Item spawning, live colours and cosmetic controls.", live["label"] == "Installed"),
-            ("feature_profile", "Profile Pictures", "Custom player avatars in Rocket League.", self.profile_pictures.feature_enabled()),
-            ("feature_workshop", "Workshop Maps", "Access installed maps from the in-game Workshop menu.", self.workshop.feature_enabled()),
-            ("feature_replays", "Replay Saving", "Save match replays for your replay library.", self.replay_history_patch.enabled()),
-        ].into_iter().map(|(key, name, description, enabled)| {
+            ("live_cosmetics", "Live Cosmetics", "Item spawning, live colours and cosmetic controls.", live["label"] == "Installed", crate::patcher::live_cosmetics::REVISION),
+            ("feature_profile", "Profile Pictures", "Custom player avatars in Rocket League.", self.profile_pictures.feature_enabled(), crate::patcher::profile_pictures::PATCH_VERSION),
+            ("feature_workshop", "Workshop Maps", "Access installed maps from the in-game Workshop menu.", self.workshop.feature_enabled(), crate::patcher::workshop_menu_ui::REVISION),
+            ("feature_replays", "Replay Saving", "Save match replays for your replay library.", self.replay_history_patch.enabled(), crate::replay_history_patch::REVISION),
+        ].into_iter().map(|(key, name, description, enabled, revision)| {
             let operation = self.dashboard_feature_operation.as_ref().filter(|(target, _)| target == key && self.dashboard_feature_busy(key));
             let phase = if key == "live_cosmetics" { live["label"].as_str().unwrap_or("Not installed") }
                 else if let Some((_, installing)) = operation { if *installing { "Installing" } else { "Uninstalling" } }
@@ -562,7 +562,11 @@ impl HebnixApp {
             } else if operation.is_some() {
                 Some(crate::patcher::job_progress::current().unwrap_or((0.05, phase.to_owned())))
             } else { None };
-            json!({"key": key, "name": name, "description": description, "enabled": enabled,
+            // the game can still hold an older Workshop menu build than this Hebnix ships
+            let revision = if key == "feature_workshop" && enabled && self.workshop.feature_outdated() {
+                format!("v{revision} (update needed: Update Workshop patch)")
+            } else { format!("v{revision}") };
+            json!({"key": key, "name": name, "revision": revision, "description": description, "enabled": enabled,
                 "phase": phase, "progress": progress.as_ref().map(|(fraction, _)| fraction.clamp(0.0, 1.0)),
                 "progress_detail": progress.map(|(_, text)| text)})
         }).collect()
@@ -592,7 +596,10 @@ impl HebnixApp {
                 ui.add_space(6.0);
                 ui.columns(3, |columns| {
                     let enabled = feature["enabled"].as_bool().unwrap_or(false);
-                    columns[0].strong(feature["name"].as_str().unwrap_or_default());
+                    columns[0].horizontal(|ui| {
+                        ui.strong(feature["name"].as_str().unwrap_or_default());
+                        ui.label(egui::RichText::new(feature["revision"].as_str().unwrap_or_default()).weak());
+                    });
                     columns[0].label(egui::RichText::new(feature["description"].as_str().unwrap_or_default()).weak());
                     if let Some(fraction) = feature["progress"].as_f64() {
                         columns[1].add(egui::ProgressBar::new(fraction as f32).show_percentage())

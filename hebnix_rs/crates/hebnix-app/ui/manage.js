@@ -1123,8 +1123,7 @@ function workshopMenu() {
     window.patchProgress(menu, !!state.busy, state.progress, state.status || "Updating Workshop in-game menu");
     const downloader = panel();
     downloader.append(element("h2", "h6", "Map downloader"),
-      toggle("Enable map downloader", state.downloader, enabled => sendMenu("downloader", { enabled }), state.busy || state.enabled !== true),
-      element("p", "small text-body-secondary mb-0", "With the downloader enabled, press L3 in the Workshop menu to browse maps."));
+      element("p", "small text-body-secondary mb-0", "Press L3 in the Workshop menu to browse maps."));
     const maps = panel();
     maps.append(element("h2", "h6", "Local maps"), element("p", "small text-break", state.folder),
       button("Rescan", () => sendMenu("rescan")), element("p", "small mt-2 mb-0", state.count + " maps found."));
@@ -3900,16 +3899,20 @@ function renderContent() {
     return;
   }
   if (state.page === "installed") {
-    const compat = element("label", "form-check d-inline-flex align-items-center gap-2 mb-0 small plugin-fullscreen-compat");
-    compat.title = state.fullscreen_compat_hover;
-    const compatBox = element("input", "form-check-input mt-0");
-    compatBox.type = "checkbox";
-    compatBox.checked = !!state.fullscreen_compat;
-    compatBox.addEventListener("change", () => command("fullscreen_compat"));
-    compat.append(compatBox, element("span", "", state.fullscreen_compat_label));
+    const tick = (name) => {
+      const label = element("label", "form-check d-inline-flex align-items-center gap-2 mb-0 small plugin-fullscreen-compat");
+      label.title = state[`${name}_hover`];
+      const box = element("input", "form-check-input mt-0");
+      box.type = "checkbox";
+      box.checked = !!state[name];
+      box.addEventListener("change", () => command(name));
+      label.append(box, element("span", "", state[`${name}_label`]));
+      return label;
+    };
     controls.append(pluginAction("folder", "Plugins Folder", () => command("folder")),
       pluginAction("zip", "Install from ZIP", () => command("zip")),
-      compat,
+      tick("fullscreen_compat"),
+      tick("game_drawn_always"),
       pluginAction("reload", "Reload", () => command("reload")));
     const tools = [...controls.children];
     controls.replaceChildren();

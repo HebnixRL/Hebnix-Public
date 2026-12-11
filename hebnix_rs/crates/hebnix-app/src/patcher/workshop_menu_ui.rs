@@ -18,6 +18,9 @@ pub(super) struct Movie {
     pub(super) vanilla: &'static str,
 }
 
+/// The Workshop menu movie's build (assets/workshop-menu), shown on the Dashboard.
+pub const REVISION: u32 = 32;
+
 const MOVIES: [Movie; 2] = [
     Movie {
         package: "GFX_WorkshopMenu_SF.upk",
@@ -33,13 +36,23 @@ const MOVIES: [Movie; 2] = [
     },
 ];
 
-/// Earlier Hebnix builds of these movies, with and without the downloader.
+/// Earlier Hebnix builds of these movies, with and without the downloader (it
+/// could be turned off before v28).
 /// They differ from the current build in the constant pool, which the ABC
 /// merge cannot carry over, so they are replaced outright.
-const OLD_BUILDS: [&str; 2] = [
+const OLD_BUILDS: [&str; 7] = [
+    // workshop menu v31
+    "53810c75ac32b7c7c51cd6c1576fd4266ebbca0a9c2df13f3a84a04f3a63f25e",
     // workshop menu v26
     "6e04c6d0cc9c8869c8193587d13e3ca4c712211596606d51b27c706eb6787a7d",
     "e2068f6d87aa6104dd99f97172316ad691d2994de8c54f9e2f4778057a690bdf",
+    // workshop menu v27, also shipped as v30
+    "30f5385a098aaf86a0c6094a2f4f149b81adeb9d61e82d481482f1f06bf50fc9",
+    "22721be897c265656226a4c86b0ff67e8dec790fb57b4ef715ac9ebc7debe5f7",
+    // workshop menu v28
+    "7a5bcdb9f4bca33dfea35f1a37c007bdf07001a6823c9cefaaabccc0db555462",
+    // workshop menu v29
+    "8e256378a082401468014d7708a2264c2cd64b443f7e53c0c0e346348ee1a66b",
 ];
 
 pub(super) fn managed_movie(file: &str, upk: &UpkPackage, index: usize) -> Option<&'static Movie> {
@@ -64,6 +77,51 @@ fn normal(swf: &[u8]) -> Vec<u8> {
     swf
 }
 
+/// where `export`'s movie sits in `package`: export index, property tag offset,
+/// start of the array data and its size
+fn locate(upk: &UpkPackage, package: &str, export: &str) -> Result<(usize, usize, usize, usize), String> {
+    let index = upk
+        .find_object(export)
+        .and_then(|object| usize::try_from(object).ok()?.checked_sub(1))
+        .filter(|&index| index < upk.exports.len())
+        .ok_or_else(|| format!("{export} not found in {package}"))?;
+    let (props, _) = upk.serialized_props(&upk.exports[index])?;
+    let raw = props
+        .iter()
+        .find(|p| p.name == "RawData" && p.tag_type == "ArrayProperty")
+        .ok_or_else(|| format!("{package} has no RawData"))?;
+    if raw.value_offset != raw.tag_offset + 24 {
+        return Err(format!("{package} has an unexpected layout"));
+    }
+    Ok((index, raw.tag_offset, raw.value_offset, raw.size))
+}
+
+pub(super) fn read_movie(upk: &UpkPackage, package: &str, export: &str) -> Result<Vec<u8>, String> {
+    let (index, _, value, size) = locate(upk, package, export)?;
+    let entry = &upk.exports[index];
+    let bytes = &upk.image[entry.serial_offset..entry.serial_offset + entry.serial_size];
+    bytes
+        .get(value + 4..value + size)
+        .map(<[u8]>::to_vec)
+        .ok_or_else(|| format!("{package} is truncated"))
+}
+
+pub(super) fn swap_movie(upk: &mut UpkPackage, package: &str, export: &str, swf: &[u8]) -> Result<(), String> {
+    let (index, tag, value, size) = locate(upk, package, export)?;
+    let entry = &upk.exports[index];
+    let old = upk.image[entry.serial_offset..entry.serial_offset + entry.serial_size].to_vec();
+    let mut swf = normal(swf);
+    let signature = if swf.starts_with(b"CWS") { b"CFX" } else { b"GFX" };
+    swf[..3].copy_from_slice(signature);
+    let len = swf.len() as u32;
+    let mut bytes = old[..value].to_vec();
+    bytes[tag + 16..tag + 20].copy_from_slice(&(len + 4).to_le_bytes());
+    bytes.extend(len.to_le_bytes());
+    bytes.extend(swf);
+    bytes.extend_from_slice(&old[value + size..]);
+    upk.replace_title_export(index, &bytes)
+}
+
 pub(super) fn digest(swf: &[u8]) -> String {
     Sha256::digest(normal(swf))
         .iter()
@@ -72,33 +130,8 @@ pub(super) fn digest(swf: &[u8]) -> String {
 }
 
 impl Movie {
-    fn menu_only(&self) -> Result<Option<&'static [u8]>, String> {
-        if self.package != MOVIES[0].package {
-            return Ok(None);
-        }
-        static MENU_ONLY: std::sync::OnceLock<Result<Vec<u8>, String>> = std::sync::OnceLock::new();
-        MENU_ONLY
-            .get_or_init(|| {
-                super::title_patcher::movie::rewrite(
-                    self.patched,
-                    &super::title_patcher::abc::disable_workshop_downloader,
-                )?
-                .map(|(movie, _)| movie)
-                .ok_or_else(|| "Workshop downloader method was not found".into())
-            })
-            .as_deref()
-            .map(Some)
-            .map_err(Clone::clone)
-    }
-
     fn is_patched(&self, current: &str) -> bool {
-        current == digest(self.patched)
-            || OLD_BUILDS.contains(&current)
-            || self
-                .menu_only()
-                .ok()
-                .flatten()
-                .is_some_and(|swf| current == digest(swf))
+        current == digest(self.patched) || OLD_BUILDS.contains(&current)
     }
 
     pub(super) fn has_known_movie(&self, upk: &UpkPackage) -> bool {
@@ -132,33 +165,12 @@ impl Movie {
         None
     }
 
-    /// where the movie sits in the package: export index, property tag offset,
-    /// start of the array data and its size
     fn locate(&self, upk: &UpkPackage) -> Result<(usize, usize, usize, usize), String> {
-        let index = upk
-            .find_object(self.export)
-            .and_then(|object| usize::try_from(object).ok()?.checked_sub(1))
-            .filter(|&index| index < upk.exports.len())
-            .ok_or_else(|| format!("{} not found in {}", self.export, self.package))?;
-        let (props, _) = upk.serialized_props(&upk.exports[index])?;
-        let raw = props
-            .iter()
-            .find(|p| p.name == "RawData" && p.tag_type == "ArrayProperty")
-            .ok_or_else(|| format!("{} has no RawData", self.package))?;
-        if raw.value_offset != raw.tag_offset + 24 {
-            return Err(format!("{} has an unexpected layout", self.package));
-        }
-        Ok((index, raw.tag_offset, raw.value_offset, raw.size))
+        locate(upk, self.package, self.export)
     }
 
     pub(super) fn movie(&self, upk: &UpkPackage) -> Result<Vec<u8>, String> {
-        let (index, _, value, size) = self.locate(upk)?;
-        let export = &upk.exports[index];
-        let bytes = &upk.image[export.serial_offset..export.serial_offset + export.serial_size];
-        bytes
-            .get(value + 4..value + size)
-            .map(<[u8]>::to_vec)
-            .ok_or_else(|| format!("{} is truncated", self.package))
+        read_movie(upk, self.package, self.export)
     }
 
     /// the package with the movie swapped, saved to a new file
@@ -173,20 +185,7 @@ impl Movie {
     }
 
     pub(super) fn replace_movie(&self, upk: &mut UpkPackage, swf: &[u8]) -> Result<(), String> {
-        let (index, tag, value, size) = self.locate(upk)?;
-        let export = &upk.exports[index];
-        let old =
-            upk.image[export.serial_offset..export.serial_offset + export.serial_size].to_vec();
-        let mut swf = normal(swf);
-        let signature = if swf.starts_with(b"CWS") { b"CFX" } else { b"GFX" };
-        swf[..3].copy_from_slice(signature);
-        let len = swf.len() as u32;
-        let mut bytes = old[..value].to_vec();
-        bytes[tag + 16..tag + 20].copy_from_slice(&(len + 4).to_le_bytes());
-        bytes.extend(len.to_le_bytes());
-        bytes.extend(swf);
-        bytes.extend_from_slice(&old[value + size..]);
-        upk.replace_title_export(index, &bytes)
+        swap_movie(upk, self.package, self.export, swf)
     }
 
     /// whether the live package holds the patched movie
@@ -204,14 +203,7 @@ impl Movie {
     }
 
     fn remove_from_movie(&self, current: &[u8], vanilla: &[u8]) -> Result<Option<Vec<u8>>, String> {
-        let remove = |template| super::title_patcher::movie::apply_template(current, template, vanilla);
-        match remove(self.patched) {
-            Err(error) => match self.menu_only()? {
-                Some(template) => remove(template),
-                None => Err(error),
-            },
-            result => result,
-        }
+        super::title_patcher::movie::apply_template(current, self.patched, vanilla)
     }
 
     /// one marker per movie, so one movie's check can't vouch for the other's backup
@@ -255,9 +247,7 @@ impl Movie {
     pub(super) fn apply(&self, cooked: &Path, backups: &Path) -> Result<(), String> {
         let live = game_path::resolve(cooked, self.package);
         let source_digest = super::profile_pictures::file_digest(&live)?;
-        let desired = if super::workshop_menu::downloader_on(cooked) {
-            self.patched
-        } else { self.menu_only()?.unwrap_or(self.patched) };
+        let desired = self.patched;
         let cache_scope = format!("workshop-movie-v1-{}-{}", self.package, digest(desired));
         let backup = self.backup_path(backups);
         if backup.is_file() && backup_guard::check(cooked, backups, &self.marker(), |name| self.is_backup(name)).is_ok() {
@@ -403,13 +393,6 @@ impl Movie {
     }
 }
 
-pub(super) fn update_downloader(cooked: &Path, backups: &Path) -> Result<(), String> {
-    let _guard = super::title_patcher::UI_PATCH_LOCK
-        .lock()
-        .map_err(|_| "UI patch lock unavailable")?;
-    MOVIES[0].apply(cooked, backups)
-}
-
 /// every menu is tried even when an earlier one fails; the errors come back together
 fn each(op: impl Fn(&Movie) -> Result<(), String>) -> Result<(), String> {
     let errors: Vec<String> = MOVIES.iter().filter_map(|movie| op(movie).err()).collect();
@@ -420,11 +403,31 @@ fn each(op: impl Fn(&Movie) -> Result<(), String>) -> Result<(), String> {
     }
 }
 
+/// Set when a movie went in, so a status read before that is stale.
+static INSTALLED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
 pub fn apply(cooked: &Path, backups: &Path) -> Result<(), String> {
     let _guard = super::title_patcher::UI_PATCH_LOCK
         .lock()
         .map_err(|_| "UI patch lock unavailable")?;
     each(|movie| movie.apply(cooked, backups))
+        .inspect(|()| INSTALLED.store(true, std::sync::atomic::Ordering::Relaxed))
+}
+
+/// Whether a movie went in since the last call. The startup update runs beside
+/// the Workshop page's first status read.
+pub fn take_installed() -> bool {
+    INSTALLED.swap(false, std::sync::atomic::Ordering::Relaxed)
+}
+
+/// Whether a live package still holds an earlier build of a patched movie, so the
+/// installed menu is older than this Hebnix's REVISION.
+pub fn outdated(cooked: &Path) -> bool {
+    MOVIES.iter().any(|movie| {
+        UpkPackage::load(&game_path::resolve(cooked, movie.package))
+            .and_then(|upk| movie.movie(&upk))
+            .is_ok_and(|swf| OLD_BUILDS.contains(&digest(&swf).as_str()))
+    })
 }
 
 pub fn restore(cooked: &Path, backups: &Path) -> Result<(), String> {

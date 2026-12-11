@@ -13,7 +13,7 @@ use std::{
     time::Instant,
 };
 const CALLBACK: &str = "GFxData_Workshop_TA.OnEventImageDownloaded";
-const PATCH_VERSION: u32 = 6;
+pub(crate) const PATCH_VERSION: u32 = 6;
 #[path = "profile_pictures/native.rs"]
 mod native;
 #[path = "scoreboard.rs"]

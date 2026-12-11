@@ -20,7 +20,7 @@ const DEFAULTS: [(&str, &str, &str); 5] = [
 ];
 
 /// The key picker's choices: no key, then the bindable keys.
-fn key_choices() -> impl Iterator<Item = &'static str> {
+pub(crate) fn key_choices() -> impl Iterator<Item = &'static str> {
     std::iter::once("None").chain(KEYS)
 }
 

@@ -892,6 +892,7 @@ pub struct HebnixApp {
     celebration: crate::patcher::celebration::State,
     bots_freeplay: crate::patcher::bots_freeplay::State,
     freeplay_checkpoint: crate::patcher::freeplay_checkpoint::State,
+    hebnix_settings: crate::patcher::hebnix_settings::State,
     menu_access: crate::patcher::menu_access::State,
     font_glyphs: crate::patcher::font_glyphs::State,
     delete_backups: crate::patcher::delete_backups::State,
@@ -900,6 +901,8 @@ pub struct HebnixApp {
     lan_commands: crate::patcher::lan_commands::State,
     chat_paste: crate::patcher::chat_paste::State,
     instant_suite: crate::patcher::instant_suite::State,
+    #[cfg(not(feature = "lite"))]
+    ingame_menu: crate::ingame_menu::Menu,
     swapper: crate::swapper::SwapperState,
     game_update: game_update::State,
     colours: crate::patcher::colours::ColoursState,
@@ -981,6 +984,10 @@ impl HebnixApp {
         if !config.settings.home_default_migrated {
             config.settings.default_tab = "Home".to_string();
             config.settings.home_default_migrated = true;
+        }
+        if !config.settings.fullscreen_compat_default_applied {
+            config.settings.fullscreen_compat = true;
+            config.settings.fullscreen_compat_default_applied = true;
         }
 
         let error_file = base_dir.join("theme_errors.txt");
@@ -1549,6 +1556,7 @@ impl HebnixApp {
             celebration: Default::default(),
             bots_freeplay: Default::default(),
             freeplay_checkpoint: Default::default(),
+            hebnix_settings: Default::default(),
             menu_access: Default::default(),
             font_glyphs: Default::default(),
             delete_backups: Default::default(),
@@ -1557,6 +1565,8 @@ impl HebnixApp {
             lan_commands: Default::default(),
             chat_paste: Default::default(),
             instant_suite: Default::default(),
+            #[cfg(not(feature = "lite"))]
+            ingame_menu: Default::default(),
             swapper,
             game_update: game_update::State::default(),
             colours: crate::patcher::colours::ColoursState::new(),
@@ -1745,7 +1755,7 @@ impl HebnixApp {
         || self.patcher_boost.processing_target.is_some()
         || self.patcher_decal.processing_target.is_some()
         || self.patcher_anthem.busy() || self.colours.busy()
-        || self.wheel_alignment.busy() || self.speed_patch.busy() || self.goal_explosion.busy() || self.goal_explosion_volume.busy() || self.forfeit_command.busy() || self.celebration.busy() || self.bots_freeplay.busy() || self.freeplay_checkpoint.busy() || self.menu_access.busy() || self.font_glyphs.busy() || self.chat_export.busy() || self.chat_test.busy() || self.lan_commands.busy() || self.chat_paste.busy() || self.instant_suite.busy()
+        || self.wheel_alignment.busy() || self.speed_patch.busy() || self.goal_explosion.busy() || self.goal_explosion_volume.busy() || self.forfeit_command.busy() || self.celebration.busy() || self.bots_freeplay.busy() || self.freeplay_checkpoint.busy() || self.hebnix_settings.busy() || self.menu_access.busy() || self.font_glyphs.busy() || self.chat_export.busy() || self.chat_test.busy() || self.lan_commands.busy() || self.chat_paste.busy() || self.instant_suite.busy()
         || self.title_patcher.busy() || self.rank_patch.busy() || self.swapper.busy()
         || self.scoreboard.busy()
         || self.workshop.maintenance_busy()
@@ -1772,7 +1782,7 @@ impl HebnixApp {
             }
             Tab::Freeplay if self.freeplay_page == FreeplayPage::Checkpoint => id == "freeplay-checkpoint",
             Tab::GameMods => match self.match_tools_page {
-                MatchToolsPage::MatchSetup => matches!(id, "forfeit" | "instant-suite" | "menu-access" | "font-glyphs"),
+                MatchToolsPage::MatchSetup => matches!(id, "forfeit" | "instant-suite" | "menu-access" | "font-glyphs" | "hebnix-settings"),
                 MatchToolsPage::Chat => matches!(id, "chat-export" | "chat-paste" | "chat-test"),
                 MatchToolsPage::LanHosting => id == "lan-commands",
             },
@@ -1891,6 +1901,14 @@ impl HebnixApp {
                     crate::i18n::layout::bordered_panel(ui, |ui| {
                         ui.add_enabled_ui(!locked || self.font_glyphs.busy(), |ui| {
                             self.font_glyphs.render(ui, &cooked_pc, &backups_dir);
+                        });
+                    });
+                    ui.add_space(8.0);
+                }
+                if self.game_mod_visible("hebnix-settings") {
+                    crate::i18n::layout::bordered_panel(ui, |ui| {
+                        ui.add_enabled_ui(!locked || self.hebnix_settings.busy(), |ui| {
+                            self.hebnix_settings.render(ui, &cooked_pc);
                         });
                     });
                     ui.add_space(8.0);
@@ -5296,6 +5314,13 @@ impl HebnixApp {
             {
                 self.save_config();
             }
+            if ui
+                .checkbox(&mut self.config.settings.game_drawn_always, t("plugins-game-drawn-always"))
+                .on_hover_text(t("plugins-game-drawn-always-hover"))
+                .changed()
+            {
+                self.save_config();
+            }
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 let reload = egui::Image::new(egui::include_image!("../assets/icons/refresh-cw.svg"))
                     .fit_to_exact_size(egui::vec2(14.0, 14.0));
@@ -6861,7 +6886,8 @@ impl HebnixApp {
             ui.heading("Controller panel");
             ui.separator();
             changed |= ui.checkbox(&mut settings.panel_enabled, "Enable controller panel").changed();
-            ui.weak("Open the panel beside the game with L3 + R3.");
+            // the L3 + R3 chord is off for now (panel.rs)
+            // ui.weak("Open the panel beside the game with L3 + R3.");
             ui.add_enabled_ui(settings.panel_enabled, |ui| {
                 let label_w = label_column_width(ui, &["Opens from".into(), "Width".into()]);
                 ui.horizontal(|ui| {
@@ -8500,14 +8526,18 @@ impl HebnixApp {
             native::game_list_forget();
             return;
         }
-        let fullscreen = self.config.settings.fullscreen_compat
-            && self.last_rl_open
-            && self.window_mode == Some(WindowMode::Fullscreen);
-        let Some(list) = native::game_list_due(fullscreen) else { return };
+        let Some(list) = native::game_list_due(self.last_rl_open && self.game_drawn()) else { return };
         match crate::patcher::chat_test::send_bridge(&self.ws_stats, crate::patcher::chat_test::DRAW_NAME, serde_json::json!({ "List": list })) {
             Ok(()) => native::game_list_sent(list),
             Err(e) => tracing::debug!("game drawn overlay: {e}"),
         }
+    }
+
+    /// Whether the game draws the plugin overlay instead of the overlay window: exclusive
+    /// fullscreen with Fullscreen compatibility mode, or always when that's prioritized.
+    fn game_drawn(&self) -> bool {
+        self.config.settings.game_drawn_always
+            || self.config.settings.fullscreen_compat && self.window_mode == Some(WindowMode::Fullscreen)
     }
 
     fn render_game_overlay(&mut self) {
@@ -8527,9 +8557,7 @@ impl HebnixApp {
 
         // the window can't show over exclusive fullscreen, so with Fullscreen compatibility
         // mode the frame is only recorded for the game and HTML pages aren't run
-        let game_drawn = cfg!(windows)
-            && self.config.settings.fullscreen_compat
-            && self.window_mode == Some(WindowMode::Fullscreen);
+        let game_drawn = self.game_drawn();
         let layers = self.plugin_mgr.overlay_layers(&self.config.overlay_order);
         let html_layers = layers
             .iter()
@@ -8964,6 +8992,14 @@ impl eframe::App for HebnixApp {
         self.plugin_mgr.shared.borrow_mut().local_chat_enabled = chat;
         if let Some(click) = crate::patcher::chat_test::poll_click() {
             self.plugin_mgr.dispatch_simple("NoticeButton", click);
+        }
+        // the HEBNIX settings tab only exists while the game mod or its dev patch is applied
+        if crate::patcher::hebnix_settings::enabled(&cooked) || crate::patcher::external_patch::recorded(&cooked, "hebnix-menu") {
+            crate::ingame_menu::watch(ctx);
+            let app = crate::ingame_menu::Context { ctx, plugins: &mut self.plugin_mgr, config: &mut self.config, instant_suite: &mut self.instant_suite };
+            if self.ingame_menu.tick(app, &cooked) {
+                self.save_config();
+            }
         }
         }
         if !self.recovery_running() && !self.maintenance_running {

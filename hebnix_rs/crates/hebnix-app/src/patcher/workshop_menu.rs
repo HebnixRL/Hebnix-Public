@@ -123,25 +123,9 @@ pub fn set_next(map: &Path) {
     }
 }
 
-/// Present while the downloader is on. It only works with the menu enabled.
-const DOWNLOADER: &str = "WorkshopMenu.downloader";
-
+/// The downloader is part of the in-game menu: on whenever the menu is.
 pub fn downloader_on(cooked: &Path) -> bool {
-    cooked.join("Backups").join(DOWNLOADER).is_file()
-}
-
-pub fn set_downloader(cooked: &Path, on: bool) -> Result<(), String> {
-    let marker = cooked.join("Backups").join(DOWNLOADER);
-    if on {
-        fs::create_dir_all(cooked.join("Backups")).map_err(|e| e.to_string())?;
-        fs::write(marker, b"on").map_err(|e| e.to_string())
-    } else {
-        match fs::remove_file(marker) {
-            Ok(()) => Ok(()),
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
-            Err(error) => Err(error.to_string()),
-        }
-    }
+    cooked.join("Backups").join(ENABLED).is_file()
 }
 
 struct Targets {
@@ -1074,7 +1058,7 @@ fn with_section(ini: &str, maps: &[WorkshopMap], lan: &[LanFields]) -> String {
                 quote(author),
                 quote(&lan.item_path),
                 quote(&lan.flags),
-                quote(&map.path.to_string_lossy()),
+                quote(&super::game_path::for_game(&map.path)),
                 quote(&map.preview_url),
             ));
         }
@@ -1120,7 +1104,7 @@ fn lan_fields(cooked: &Path, maps: &[WorkshopMap]) -> Vec<LanFields> {
             if map.path == next {
                 flags.push('n');
             }
-            LanFields { item_path: format!("{}?{HOST}", lan.display()), flags }
+            LanFields { item_path: format!("{}?{HOST}", super::game_path::for_game(&lan)), flags }
         })
         .collect()
 }
@@ -1138,7 +1122,7 @@ fn list_json(maps: &[WorkshopMap], lan: &[LanFields], downloads: &[Downloadable]
                 "AuthorName": if map.author.is_empty() { "Local" } else { &map.author },
                 "ItemPath": lan.item_path,
                 "Filename": lan.flags,
-                "FullPath": map.path.to_string_lossy(),
+                "FullPath": super::game_path::for_game(&map.path),
                 "PreviewURL": map.preview_url,
             })
         })
@@ -1301,15 +1285,9 @@ fn restore_with_list(cooked: &Path, backups: &Path, clear_list: impl FnOnce() ->
     let _ = fs::remove_file(parked_path(cooked));
     let _ = fs::remove_dir_all(cooked.join(OLD_PREVIEWS));
     let _ = fs::remove_file(backups.join(ENABLED));
-    let _ = fs::remove_file(backups.join(DOWNLOADER));
+    // the old downloader switch's marker
+    let _ = fs::remove_file(backups.join("WorkshopMenu.downloader"));
     Ok("Workshop menu restored".into())
-}
-
-pub fn update_downloader(cooked: &Path) -> Result<(), String> {
-    if hebnix_sdk::process::is_rocket_league_running() {
-        return Err("Close Rocket League before changing the downloader.".into());
-    }
-    super::workshop_menu_ui::update_downloader(cooked, &cooked.join("Backups"))
 }
 
 /// Put the current in-game menu movie in when the menu is on, so a newer Hebnix's
@@ -1374,7 +1352,6 @@ pub(super) fn recover_after_update(cooked: &Path, archive: &Path) -> Result<(), 
     }
     let folder = fs::read_to_string(&source).map_err(|error| error.to_string())?;
     super::backup_guard::check_install(cooked, &backups)?;
-    set_downloader(cooked, archive.join(DOWNLOADER).is_file() || downloader_on(cooked))?;
     set_all(cooked, true)?;
     super::workshop_menu_ui::apply(cooked, &backups)?;
     super::workshop_lan_trial::recover_after_update(cooked, archive)?;

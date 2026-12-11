@@ -15,6 +15,7 @@
 //! like waybar live) specifically so it stays visible regardless of what
 //! else the compositor is hiding.
 
+mod game_list;
 pub mod gif;
 mod wayland;
 mod x11;
@@ -22,6 +23,8 @@ mod x11;
 use std::cell::RefCell;
 
 use tiny_skia::{Color, FillRule, Paint, PathBuilder, Pixmap, Stroke, Transform};
+
+use game_list::{GameCmd, record};
 
 /// rgba color, straight (non-premultiplied) alpha 0-255
 #[derive(Clone, Copy, PartialEq)]
@@ -60,6 +63,7 @@ fn paint_for(color: Rgba) -> Paint<'static> {
 // frame (canvas unset, i.e. overlay not configured yet / hidden).
 
 pub fn line(x1: f32, y1: f32, x2: f32, y2: f32, color: Rgba, width: f32) {
+    record(|| GameCmd::Line(x1, y1, x2, y2, color, width));
     with_canvas(|canvas| {
         let mut pb = PathBuilder::new();
         pb.move_to(x1, y1);
@@ -75,6 +79,8 @@ pub fn line(x1: f32, y1: f32, x2: f32, y2: f32, color: Rgba, width: f32) {
 }
 
 pub fn rect(x: f32, y: f32, w: f32, h: f32, color: Rgba, width: f32, filled: bool) {
+    let border = if filled { 0.0 } else { width.max(1.0) };
+    record(|| GameCmd::Rect { x, y, w, h, fill: color, border: color, width: border, filled });
     with_canvas(|canvas| {
         let Some(r) = tiny_skia::Rect::from_xywh(x, y, w, h) else {
             return;
@@ -134,6 +140,7 @@ pub fn rect_styled(
     filled: bool,
     radius: f32,
 ) {
+    record(|| GameCmd::Rect { x, y, w, h, fill, border, width, filled });
     with_canvas(|canvas| {
         let Some(path) = rounded_rect_path(x, y, w, h, radius) else {
             return;
@@ -153,6 +160,7 @@ pub fn rect_styled(
 
 #[allow(clippy::too_many_arguments)]
 pub fn gradient(x: f32, y: f32, w: f32, h: f32, c1: Rgba, c2: Rgba, radius: f32, angle: f32) {
+    record(|| GameCmd::Gradient(x, y, w, h, c1));
     with_canvas(|canvas| {
         let Some(path) = rounded_rect_path(x, y, w, h, radius) else {
             return;
@@ -352,6 +360,11 @@ pub fn text(
 ) {
     use ab_glyph::Font;
 
+    if game_list::recording() {
+        record(|| GameCmd::Text { x, y, s: s.to_owned(), color, size, halign: halign.to_owned(), clip });
+        return;
+    }
+
     let line = layout(s, size, bold);
     let start_x = match halign {
         "center" => x - line.width / 2.0,
@@ -467,10 +480,26 @@ struct Decoded {
 }
 
 /// draws an image file scaled into the (x, y, w, h) box. decoded once per
+/// a rect the game draws from its own input (K, S or B, see `chat_test::DRAW_RECORD`) when
+/// it draws the overlay; otherwise the overlay draws it at `live`
+pub fn input_rect(kind: char, key: &str, arg: f32, (x, y, w, h): (f32, f32, f32, f32), color: Rgba, live: Option<(f32, f32, f32, f32)>) {
+    if game_list::recording() {
+        record(|| GameCmd::Input { kind, key: key.to_owned(), arg, x, y, w, h, color });
+        return;
+    }
+    if let Some((x, y, w, h)) = live {
+        rect(x, y, w, h, color, 0.0, true);
+    }
+}
+
 /// path and cached for the process lifetime (plugin overlays tend to draw
 /// the same handful of icons every frame). animated gifs pick their frame
 /// from a shared clock, so every copy on screen stays in step.
 pub fn image(path: &str, x: f32, y: f32, w: f32, h: f32, opacity: f32, radius: f32) {
+    if game_list::recording() {
+        record(|| GameCmd::Image(path.to_owned(), x, y, w, h, opacity));
+        return;
+    }
     thread_local! {
         static CACHE: RefCell<std::collections::HashMap<String, Option<std::rc::Rc<Decoded>>>> =
             RefCell::new(std::collections::HashMap::new());
@@ -659,8 +688,15 @@ impl NativeOverlay {
         }
     }
 
+    /// Fullscreen compatibility mode: the game draws the overlay itself, so the surface
+    /// stays down and the frame only becomes the list for the game (`native::game_list_due`)
     pub fn frame_for_game(&mut self, rect: (i32, i32, i32, i32), draw_fn: impl FnOnce(f32, f32)) {
-        self.frame(rect, draw_fn);
+        self.last_frame = None;
+        if let Some(backend) = self.backend.as_mut() {
+            backend.hide();
+        }
+        let (left, top, right, bottom) = rect;
+        game_list::record_frame((right - left).max(1) as f32, (bottom - top).max(1) as f32, draw_fn);
     }
 
     /// paint one frame. `rect` is the RL window (left, top, right, bottom):
@@ -743,6 +779,7 @@ impl NativeOverlay {
         if let Some(backend) = self.backend.as_mut() {
             backend.hide();
         }
+        game_list::clear_latest();
     }
 }
 
@@ -772,10 +809,7 @@ pub fn take_force_hide() -> bool {
 pub mod native {
     pub use super::NativeOverlay;
 
-    // The game-drawn overlay is for Windows' exclusive fullscreen; Linux never sends a list.
-    pub fn game_list_due(_fullscreen: bool) -> Option<String> { None }
-    pub fn game_list_sent(_list: String) {}
-    pub fn game_list_forget() {}
+    pub use super::game_list::{game_list_due, game_list_forget, game_list_sent};
 }
 
 /// Windows hosts the HTML plugin overlays in a DirectComposition window. The

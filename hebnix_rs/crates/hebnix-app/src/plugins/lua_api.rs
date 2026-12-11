@@ -4128,6 +4128,59 @@ fn build_draw_table(lua: &Lua, host: Rc<HostCtx>) -> mlua::Result<Table> {
         )?,
     )?;
 
+    // Input rects: drawn by the game from its own input every frame when it draws the
+    // overlay (Fullscreen compatibility mode), so they keep up without a round trip.
+    // The overlay window draws them from the plugin's own reading, the `pressed` / `x`,
+    // `y` / `value` options.
+
+    // draw.input_key(x, y, w, h, "XboxTypeS_A", {color=, pressed=false}) -- filled while the
+    // key is held. Any of the game's key names: XboxTypeS_DPad_Up, SpaceBar, LeftMouseButton, ...
+    draw.set(
+        "input_key",
+        lua.create_function(
+            |_, (x, y, w, h, key, opts): (f32, f32, f32, f32, String, Option<Table>)| {
+                if key.is_empty() || !key.is_ascii() {
+                    return Err(mlua::Error::RuntimeError("draw.input_key needs a key name".into()));
+                }
+                let live = opt_bool(&opts, "pressed", false).then_some((x, y, w, h));
+                overlay::input_rect('K', &key, 0.0, (x, y, w, h), opt_rgba(&opts, "color", WHITE), live);
+                Ok(())
+            },
+        )?,
+    )?;
+
+    // draw.input_stick(x, y, w, h, range, {color=, x=0, y=0}) -- moved by the left stick,
+    // `range` pixels at full tilt. The game reads its car's steer and pitch; x and y are -1
+    // to 1, up positive.
+    draw.set(
+        "input_stick",
+        lua.create_function(
+            |_, (x, y, w, h, range, opts): (f32, f32, f32, f32, f32, Option<Table>)| {
+                let sx = opt_f32(&opts, "x", 0.0).clamp(-1.0, 1.0);
+                let sy = opt_f32(&opts, "y", 0.0).clamp(-1.0, 1.0);
+                let live = Some((x + sx * range, y - sy * range, w, h));
+                overlay::input_rect('S', "", range, (x, y, w, h), opt_rgba(&opts, "color", WHITE), live);
+                Ok(())
+            },
+        )?,
+    )?;
+
+    // draw.input_trigger(x, y, w, h, "left"|"right", {color=, value=0}) -- filled from the
+    // left, `w` wide when fully pressed. The game reads its car's throttle (reverse for
+    // "left"); value is 0 to 1.
+    draw.set(
+        "input_trigger",
+        lua.create_function(
+            |_, (x, y, w, h, side, opts): (f32, f32, f32, f32, String, Option<Table>)| {
+                let value = opt_f32(&opts, "value", 0.0).clamp(0.0, 1.0);
+                let live = (value > 0.0).then_some((x, y, w * value, h));
+                let right = if side == "right" { 1.0 } else { 0.0 };
+                overlay::input_rect('B', "", right, (x, y, w, h), opt_rgba(&opts, "color", WHITE), live);
+                Ok(())
+            },
+        )?,
+    )?;
+
     Ok(draw)
 }
 

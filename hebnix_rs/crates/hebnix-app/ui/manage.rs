@@ -525,6 +525,7 @@ impl HebnixApp {
             self.freeplay_checkpoint.web_snapshot(ctx, &cooked, cfg, self.config.settings.live_cosmetics_enabled),
             self.menu_access.web_snapshot(ctx, &backups),
             self.font_glyphs.web_snapshot(ctx, &backups),
+            self.hebnix_settings.web_snapshot(ctx, &cooked),
         ];
         let rows: Vec<_> = mods.into_iter()
             .filter(|row| row["id"].as_str().is_some_and(|id| self.game_mod_visible(id)))
@@ -573,6 +574,7 @@ impl HebnixApp {
                 "menu-access" => { self.menu_access.set_enabled(&cooked, &backups, enabled); return; }
                 "font-glyphs" => { self.font_glyphs.set_enabled(&cooked, &backups, enabled); return; }
                 "freeplay-checkpoint" => { self.freeplay_checkpoint.set_enabled(&cooked, enabled); return; }
+                "hebnix-settings" => { self.hebnix_settings.set_enabled(&cooked, enabled); return; }
                 "chat-paste" => {
                     let rules = self.title_rules();
                     self.chat_paste.set_enabled(&cooked, &backups, enabled, rules);
@@ -874,6 +876,7 @@ impl HebnixApp {
             "lan-commands" => crate::patcher::lan_commands::enabled(&backups),
             "chat-paste" => crate::patcher::chat_paste::enabled(&backups),
             "freeplay-checkpoint" => crate::patcher::freeplay_checkpoint::enabled(&self.swapper_cooked_path()),
+            "hebnix-settings" => crate::patcher::hebnix_settings::enabled(&self.swapper_cooked_path()),
             // dormant mods flipped by a game flag: no state to read back here
             _ => true,
         }
@@ -1426,6 +1429,9 @@ impl HebnixApp {
                 "fullscreen_compat": self.config.settings.fullscreen_compat,
                 "fullscreen_compat_label": t("plugins-fullscreen-compat"),
                 "fullscreen_compat_hover": t("plugins-fullscreen-compat-hover"),
+                "game_drawn_always": self.config.settings.game_drawn_always,
+                "game_drawn_always_label": t("plugins-game-drawn-always"),
+                "game_drawn_always_hover": t("plugins-game-drawn-always-hover"),
             });
         }
         let banners: Vec<_> = self
@@ -2072,6 +2078,10 @@ impl HebnixApp {
                 "refresh" => self.fetch_hebnix_plugin(),
                 "fullscreen_compat" => {
                     self.config.settings.fullscreen_compat = !self.config.settings.fullscreen_compat;
+                    self.save_config();
+                }
+                "game_drawn_always" => {
+                    self.config.settings.game_drawn_always = !self.config.settings.game_drawn_always;
                     self.save_config();
                 }
                 "refresh_installed" => {
@@ -3640,11 +3650,7 @@ impl HebnixApp {
                     ui.add_space(8.0);
                     web_card(ui, |ui| {
                         web_heading(ui, "Map downloader");
-                        let enabled = data["enabled"].as_bool() == Some(true);
-                        if let Some(value) = web_toggle(ui, "Enable map downloader", data["downloader"].as_bool().unwrap_or(false), !busy && enabled) {
-                            actions.push(send("downloader", json!({ "enabled": value })));
-                        }
-                        web_muted(ui, "With the downloader enabled, press L3 in the Workshop menu to browse maps.");
+                        web_muted(ui, "Press L3 in the Workshop menu to browse maps.");
                     });
                     ui.add_space(8.0);
                     web_card(ui, |ui| {
@@ -4512,7 +4518,8 @@ impl HebnixApp {
             if let Some(value) = web_toggle(ui, "Enable controller panel", enabled, true) {
                 actions.push(update("panel_enabled", json!(value)));
             }
-            web_muted(ui, "Open the panel beside the game with L3 + R3.");
+            // the L3 + R3 chord is off for now (panel.rs)
+            // web_muted(ui, "Open the panel beside the game with L3 + R3.");
             let sides = vec![("left".to_owned(), "Left".to_owned()), ("right".to_owned(), "Right".to_owned())];
             let current = if panel["left"].as_bool().unwrap_or(false) { "left" } else { "right" };
             web_row(ui, "Opens from", |ui| {

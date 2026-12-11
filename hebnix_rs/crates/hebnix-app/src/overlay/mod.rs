@@ -174,6 +174,11 @@ pub fn image(path: &str, x: f32, y: f32, w: f32, h: f32, opacity: f32, radius: f
     native::image(path, x, y, w, h, opacity, radius);
 }
 
+/// a rect the game draws from its own input; this window draws it at `live`
+pub fn input_rect(kind: char, key: &str, arg: f32, game: (f32, f32, f32, f32), color: Rgba, live: Option<(f32, f32, f32, f32)>) {
+    native::input_rect(kind, key, arg, game, color, live);
+}
+
 pub fn capture_image(
     handle: u64,
     frame: std::sync::Arc<crate::plugins::window_capture::CapturedFrame>,

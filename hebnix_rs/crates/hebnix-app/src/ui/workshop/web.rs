@@ -238,6 +238,7 @@ impl WorkshopState {
         self.ingame_menu.tick(cooked, ctx);
     }
     pub(crate) fn feature_enabled(&self) -> bool { self.ingame_menu.is_enabled().unwrap_or(false) }
+    pub(crate) fn feature_outdated(&self) -> bool { self.ingame_menu.is_outdated() }
     pub(crate) fn feature_busy(&self) -> bool { self.ingame_menu.busy() }
 
     pub(crate) fn menu_web_snapshot(&mut self, cooked: &Path, ctx: &egui::Context) -> Value {

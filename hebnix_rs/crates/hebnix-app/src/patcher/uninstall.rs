@@ -84,6 +84,7 @@ pub fn restore_group(
             super::celebration::restore(&cooked, &backups)?;
             super::bots_freeplay::restore(&cooked, &backups)?;
             super::freeplay_checkpoint::restore(&cooked)?;
+            super::hebnix_settings::restore(&cooked)?;
             super::menu_access::restore(&cooked, &backups)?;
             super::font_glyphs::restore(&cooked, &backups)?;
             let _ = super::celebration::unbind();

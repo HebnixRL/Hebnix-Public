@@ -12,6 +12,8 @@ use std::{
     sync::mpsc,
 };
 
+/// Bump when the patch changes; shown on the Dashboard.
+pub const REVISION: u32 = 1;
 const INIT: &str = "GFxData_MatchHistory_TA.Init";
 const COMMAND: &str = "MatchStatsExporter_TA.ProcessSocketCommand";
 const MANAGER: &str = "GFxData_MatchHistoryManager_TA";
