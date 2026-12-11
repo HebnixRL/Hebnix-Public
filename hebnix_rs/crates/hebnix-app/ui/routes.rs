@@ -51,6 +51,7 @@ pub(super) fn subtabs(tab: Tab) -> &'static [(Subtab, &'static str)] {
             (Items(ItemsSubTab::Loadouts), "loadouts-title"),
             (Items(ItemsSubTab::PresetCreator), "nav-preset-creator"),
             (Items(ItemsSubTab::Presets), "nav-swapper-presets"),
+            (Items(ItemsSubTab::SaveFile), "nav-save-file-items"),
         ],
         Tab::Patcher => &[
             (Studio(StudioSection::CustomAssets), "studio-custom-assets"),

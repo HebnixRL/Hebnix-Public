@@ -102,6 +102,15 @@ impl SwapCategory {
     }
 }
 
+/// A catalog product for pickers that are not swaps.
+#[derive(Clone)]
+pub struct CatalogEntry {
+    pub product_id: i64,
+    pub name: String,
+    pub paintable: bool,
+    pub category: SwapCategory,
+}
+
 #[derive(Clone)]
 struct SwapItem {
     name: String,
@@ -2016,6 +2025,20 @@ impl SwapperState {
             preview = browser::Preview::Ready(crate::ui::browser::fallback_image(Path::new("")));
         }
         browser::preview(ui, &format!("loadout-body-{id}"), preview, 64.0, false);
+    }
+
+    /// Every catalog product with an id, once each.
+    pub fn catalog_entries(&self, category: SwapCategory) -> Vec<CatalogEntry> {
+        let mut seen = HashSet::new();
+        self.catalogs.get(&category).into_iter().flat_map(|items| items.iter())
+            .filter_map(|item| Some(CatalogEntry {
+                product_id: item.product_id?,
+                name: item.name.clone(),
+                paintable: item.spawn_paintable(category),
+                category,
+            }))
+            .filter(|entry| entry.product_id > 0 && seen.insert(entry.product_id))
+            .collect()
     }
 
     /// Catalog name of a product, if it is in the local catalog.

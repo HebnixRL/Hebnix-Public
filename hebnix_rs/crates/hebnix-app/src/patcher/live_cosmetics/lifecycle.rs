@@ -417,6 +417,9 @@ pub fn reconcile_async() {
                     if let Err(error) = super::super::menu_access::reapply_if_missing(&cooked) {
                         tracing::warn!("Menu access reapply: {error}");
                     }
+                    if let Err(error) = super::super::sync_block::reapply_if_missing(&cooked) {
+                        tracing::warn!("Inventory sync block reapply: {error}");
+                    }
                     if let Err(error) = super::super::goal_explosion::reapply_if_missing(&cooked, &cooked.join("Backups")) {
                         tracing::warn!("Goal explosion reapply: {error}");
                     }
