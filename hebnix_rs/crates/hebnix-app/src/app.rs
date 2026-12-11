@@ -536,7 +536,6 @@ enum ItemsMode {
     Patching,
     SpeedPatch,
     WheelAlignment,
-    GoalExplosionScale,
     BallAppearance,
     GameColours,
     ArenaBackgrounds,
@@ -563,7 +562,7 @@ impl ItemsMode {
             Self::Swapper | Self::Recolour | Self::ItemsActive | Self::Presets => return None,
             Self::SpeedPatch => StudioSection::Appearance,
             Self::Patching | Self::ItemNames => StudioSection::CustomAssets,
-            Self::WheelAlignment | Self::GoalExplosionScale | Self::BallAppearance | Self::GameColours | Self::ArenaBackgrounds | Self::GoalExplosion | Self::MenuTextures => StudioSection::Appearance,
+            Self::WheelAlignment | Self::BallAppearance | Self::GameColours | Self::ArenaBackgrounds | Self::GoalExplosion | Self::MenuTextures => StudioSection::Appearance,
             Self::Manage => StudioSection::Active,
             Self::History => StudioSection::History,
         })
@@ -2784,6 +2783,7 @@ impl HebnixApp {
                     self.select_modern_leaf(child, leaf);
                 }
                 Action::Maintenance if self.tab == Tab::About => self.maintenance.tab = true,
+                Action::Onboarding => self.replay_onboarding(ctx),
                 Action::AboutLink(link) if self.tab == Tab::About && !self.maintenance.tab => {
                     if let Err(error) = open::that(link.url()) {
                         tracing::warn!(%error, "could not open About link");
@@ -9486,9 +9486,8 @@ impl HebnixApp {
                                 (ItemsMode::GameColours, "nav-game-colours"),
                                 (ItemsMode::BallAppearance, "nav-ball-shape"),
                                 (ItemsMode::WheelAlignment, "app-wheel-alignment"),
-                                (ItemsMode::GoalExplosionScale, "nav-goal-explosion-scale"),
                                 (ItemsMode::SpeedPatch, "app-speed-patch"),
-                                (ItemsMode::GoalExplosion, "goal-explosion-volume-title"),
+                                (ItemsMode::GoalExplosion, "nav-goal-explosion"),
                                 (ItemsMode::MenuTextures, "nav-menu-textures-experimental"),
                             ];
                             pages.sort_by_key(|(_, key)| t(key).to_lowercase());
@@ -10000,6 +9999,9 @@ impl HebnixApp {
                 } else if mode == ItemsMode::MenuTextures {
                     self.render_menu_textures_page(ui);
                 } else if mode == ItemsMode::GoalExplosion {
+                    // scale (Live Cosmetics) and volume (a package patch) share one page
+                    crate::patcher::live_cosmetics::render_goal_explosion(ui, &cooked_pc);
+                    ui.add_space(8.0);
                     let locked = self.any_patch_busy();
                     crate::i18n::layout::bordered_panel(ui, |ui| {
                         ui.add_enabled_ui(!locked || self.goal_explosion_volume.busy(), |ui| {
@@ -10008,8 +10010,6 @@ impl HebnixApp {
                     });
                 } else if mode == ItemsMode::WheelAlignment {
                     crate::patcher::live_cosmetics::render(ui, &cooked_pc, true);
-                } else if mode == ItemsMode::GoalExplosionScale {
-                    crate::patcher::live_cosmetics::render_goal_explosion(ui, &cooked_pc);
                 } else if mode == ItemsMode::BallAppearance {
                     self.colours.poll();
                     if let Some(action) = self.colours.render_ball_appearance(ui, &backups_dir) {

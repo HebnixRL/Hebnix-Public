@@ -659,28 +659,60 @@ impl BackgroundChangerState {
             if arenas.is_empty() && !self.analyzing() {
                 ui.label(t("render-no-maps-match-the-filter"));
             }
-            egui::ScrollArea::vertical().id_salt("background_arena_list").max_height(320.0).show(ui, |ui| {
-                egui::Grid::new("background_arenas").striped(true).num_columns(3).show(ui, |ui| {
-                    for (id, name) in arenas {
-                        ui.label(&name);
-                        let summary = self.change_of(&id).map(change_summary).unwrap_or_default();
-                        ui.weak(summary);
+            let mut open = None;
+            egui::ScrollArea::vertical()
+                .id_salt("background_arena_list")
+                .max_height(360.0)
+                .auto_shrink([false, true])
+                .show(ui, |ui| {
+                    // one row per arena: its name, an "Edited" chip when it has a change, and the
+                    // button on the right. What changed is in the chip's tooltip and Active changes,
+                    // so a long mix never widens the list past the window.
+                    for (index, (id, name)) in arenas.iter().enumerate() {
+                        let change = self.change_of(id);
+                        let has_background = change.is_some_and(|c| !c.background.is_empty());
+                        let summary = change.map(change_summary).unwrap_or_default();
+                        let streams = self.catalog.as_ref().and_then(|c| c.maps.get(&self.level_of(id))).map(|m| m.streams);
                         let can_edit = !self.busy && !running && self.catalog.is_some();
-                        let streams = self.catalog.as_ref().and_then(|c| c.maps.get(&self.level_of(&id))).map(|m| m.streams);
-                        let label = if self.change_of(&id).is_some_and(|c| !c.background.is_empty()) { "Edit" } else { "Change background" };
-                        let response = ui.add_enabled(can_edit, egui::Button::new(label));
-                        let response = if streams == Some(0) {
-                            response.on_hover_text("This arena cannot stream scenery; only colour grading can change.")
-                        } else {
-                            response
-                        };
-                        if response.clicked() {
-                            self.open_editor(&id);
-                        }
-                        ui.end_row();
+                        let fill = if index % 2 == 1 { ui.visuals().faint_bg_color } else { egui::Color32::TRANSPARENT };
+                        egui::Frame::NONE.fill(fill).inner_margin(egui::Margin::symmetric(6, 4)).show(ui, |ui| {
+                            ui.set_width(ui.available_width());
+                            ui.horizontal(|ui| {
+                                let label = if has_background { "Edit background" } else { "Change background" };
+                                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                    let response = ui.add_enabled(can_edit, egui::Button::new(label));
+                                    let response = match streams {
+                                        Some(0) => response.on_hover_text("This arena cannot stream scenery; only colour grading can change."),
+                                        _ if self.catalog.is_none() => response.on_disabled_hover_text("Waiting for the maps to be read."),
+                                        _ => response,
+                                    };
+                                    if response.clicked() {
+                                        open = Some(id.clone());
+                                    }
+                                    ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                                        ui.add(egui::Label::new(name.as_str()).truncate());
+                                        if change.is_some() {
+                                            let chip = egui::Frame::NONE
+                                                .stroke(egui::Stroke::new(1.0, ui.visuals().selection.bg_fill))
+                                                .corner_radius(10.0)
+                                                .inner_margin(egui::Margin::symmetric(8, 1))
+                                                .show(ui, |ui| {
+                                                    ui.small(if change.is_some_and(|c| c.stale) { "Needs applying again" } else { "Edited" });
+                                                })
+                                                .response;
+                                            if !summary.is_empty() {
+                                                chip.on_hover_text(summary.replace(" · ", "\n"));
+                                            }
+                                        }
+                                    });
+                                });
+                            });
+                        });
                     }
                 });
-            });
+            if let Some(id) = open {
+                self.open_editor(&id);
+            }
         });
         let _ = (tx, ctx);
     }
@@ -796,6 +828,24 @@ impl BackgroundChangerState {
                             let usable = !sources.is_empty() && (!group.streamed() || room > 0);
                             ui.label(group.label()).on_hover_text(group.hint());
                             let current = editor.plan.get(&group).cloned();
+                            // packages a choice adds on top of the other groups' picks
+                            let mut others = editor.plan.clone();
+                            others.remove(&group);
+                            let others_used = catalog.streamed_packages(&others).len();
+                            let free = room.saturating_sub(others_used);
+                            let cost = |source: &str| {
+                                if !group.streamed() {
+                                    return String::new();
+                                }
+                                let mut with = others.clone();
+                                with.insert(group, source.to_string());
+                                let adds = catalog.streamed_packages(&with).len().saturating_sub(others_used);
+                                match adds {
+                                    0 => "   no extra packages".to_string(),
+                                    n if n > free => format!("   +{n} package{}, only {free} free", if n == 1 { "" } else { "s" }),
+                                    n => format!("   +{n} package{}", if n == 1 { "" } else { "s" }),
+                                }
+                            };
                             let text = current.as_deref().map(display_name).unwrap_or_else(|| "Original".into());
                             ui.add_enabled_ui(usable || current.is_some(), |ui| {
                                 egui::ComboBox::from_id_salt(("arena_group", group.id()))
@@ -808,7 +858,17 @@ impl BackgroundChangerState {
                                         }
                                         for source in &sources {
                                             let picked = current.as_deref() == Some(source.as_str());
-                                            if ui.selectable_label(picked, display_name(source)).clicked() {
+                                            let mut text = egui::text::LayoutJob::default();
+                                            text.append(&display_name(source), 0.0, egui::TextFormat {
+                                                color: ui.visuals().text_color(),
+                                                ..Default::default()
+                                            });
+                                            text.append(&cost(source), 0.0, egui::TextFormat {
+                                                color: ui.visuals().weak_text_color(),
+                                                font_id: egui::FontId::proportional(12.0),
+                                                ..Default::default()
+                                            });
+                                            if ui.selectable_label(picked, text).clicked() {
                                                 editor.plan.insert(group, source.clone());
                                             }
                                         }

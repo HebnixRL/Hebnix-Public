@@ -185,6 +185,7 @@ enum NavigationMessage {
         action: ReplayUploadAction,
     },
     Maintenance,
+    Onboarding,
     AboutLink {
         link: AboutLink,
     },
@@ -231,6 +232,7 @@ pub(crate) enum Action {
     PanelAdvanced { enabled: bool },
     Select { tab: usize, child: Option<usize> },
     Maintenance,
+    Onboarding,
     AboutLink(AboutLink),
     Header(HeaderAction),
     Dialog { id: String, key: String },
@@ -742,6 +744,13 @@ impl Navigation {
             } else {
                 r#"document.addEventListener("pointerdown", () => window.ipc.postMessage('{"type":"dismiss_header"}'));"#
             })
+            // the webviews take the keys egui would see, so forward the onboarding shortcut
+            .with_initialization_script(r#"document.addEventListener("keydown", event => {
+  if (event.ctrlKey && event.altKey && event.shiftKey && event.code === "KeyO" && !event.repeat) {
+    event.preventDefault();
+    window.ipc.postMessage('{"type":"onboarding"}');
+  }
+}, true);"#)
             .with_initialization_script(include_str!("controller.js"))
             .with_initialization_script(include_str!("colour-picker.js"))
             .with_initialization_script(include_str!("preview-requests.js"))
@@ -1013,6 +1022,7 @@ impl Navigation {
                 Ok(NavigationMessage::Maintenance) if self.content_visible(ContentPage::About) => {
                     actions.push(Action::Maintenance);
                 }
+                Ok(NavigationMessage::Onboarding) => actions.push(Action::Onboarding),
                 Ok(NavigationMessage::AboutLink { link })
                     if self.content_visible(ContentPage::About) =>
                 {

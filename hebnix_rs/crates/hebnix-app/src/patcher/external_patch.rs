@@ -18,8 +18,9 @@
 //!   data(path)                an export's bytes, as a string (offsets count from 0)
 //!   write(path, offset, bytes)          overwrite bytes inside an export; its size never changes
 //!   movie(package, export, file, sha256)  swap a GFx movie: `file` (a .swf beside the patch)
-//!                             replaces `export` in `package`, only over the vanilla movie whose
-//!                             sha256 is given; Remove puts the vanilla one back
+//!                             replaces `export` in `package`, only over the movie it holds (the
+//!                             sha256 given is the expected vanilla movie, not enforced); Remove
+//!                             puts back the movie that was there before
 //!
 //! Only `string`, `table` and `math` are loaded: a patch can't touch files or the OS.
 use super::script_patch::{Script, replace_script};
@@ -560,12 +561,13 @@ pub(crate) fn recorded(cooked: &Path, id: &str) -> bool {
 /// Install `id` again from `source`, which Hebnix carries itself, when its receipt exists
 /// but the package no longer matches it: a verify, a game update, or a newer `source`.
 pub(crate) fn reapply(cooked: &Path, id: &str, source: &str) -> Result<(), String> {
-    reapply_with(cooked, id, source, &[])
+    reapply_with(cooked, id, source, &[], false)
 }
 
 /// `reapply` for a patch whose movies Hebnix carries too: (file name, bytes), as
-/// `install_with` takes them. A newer movie installs again as well.
-pub(crate) fn reapply_with(cooked: &Path, id: &str, source: &str, files: &[(&str, &[u8])]) -> Result<(), String> {
+/// `install_with` takes them. A newer movie installs again as well. `any_build` skips the
+/// game-build check, as `install_any_build` does.
+pub(crate) fn reapply_with(cooked: &Path, id: &str, source: &str, files: &[(&str, &[u8])], any_build: bool) -> Result<(), String> {
     let Some(receipt) = load_receipt(cooked, id) else { return Ok(()) };
     let upk = UpkPackage::load(&game_path::resolve(cooked, PACKAGE))?;
     let movies_current = movies_status(cooked, &receipt, false) == Status::Installed
@@ -576,7 +578,7 @@ pub(crate) fn reapply_with(cooked: &Path, id: &str, source: &str, files: &[(&str
         Status::Damaged => { let _ = std::fs::remove_file(receipts(cooked).join(format!("{id}.json"))); }
         Status::Installed | Status::Outdated | Status::Absent => {}
     }
-    install_with(cooked, id, source, files).map(|_| ())
+    install_checked(cooked, id, source, files, !any_build).map(|_| ())
 }
 
 fn ensure_closed() -> Result<(), String> {
@@ -605,10 +607,22 @@ pub fn install(cooked: &Path, id: &str, source: &str) -> Result<String, String> 
 /// `install` where `files` holds the movies `movie()` names, (file name, bytes), for a
 /// patch Hebnix carries; a name not in it comes from the patches folder.
 pub(crate) fn install_with(cooked: &Path, id: &str, source: &str, files: &[(&str, &[u8])]) -> Result<String, String> {
+    install_checked(cooked, id, source, files, true)
+}
+
+/// `install_with` without the game-build check: applies over whatever build is installed,
+/// even when other features' backups still wait for a repatch.
+pub(crate) fn install_any_build(cooked: &Path, id: &str, source: &str, files: &[(&str, &[u8])]) -> Result<String, String> {
+    install_checked(cooked, id, source, files, false)
+}
+
+fn install_checked(cooked: &Path, id: &str, source: &str, files: &[(&str, &[u8])], check_build: bool) -> Result<String, String> {
     valid_id(id)?;
     let _lock = super::profile_pictures::PACKAGE_EDIT.lock().map_err(|e| e.to_string())?;
     ensure_closed()?;
-    backup_guard::check_install(cooked, &cooked.join("Backups"))?;
+    if check_build {
+        backup_guard::check_install(cooked, &cooked.join("Backups"))?;
+    }
     let live = game_path::resolve(cooked, PACKAGE);
     let before = std::fs::read(&live).map_err(|e| e.to_string())?;
     let mut upk = UpkPackage::from_bytes(before.clone())?;
@@ -703,18 +717,21 @@ fn stage_movies(cooked: &Path, id: &str, ops: &[Op], old: Option<&Receipt>, file
         let (now, after) = (workshop_menu_ui::digest(&current), workshop_menu_ui::digest(&swf));
         let backup = movie_backup(cooked, id, export);
         let earlier = old_movies.iter().find(|m| m.package == *package && m.export == *export);
-        if now == *vanilla {
-            std::fs::create_dir_all(receipts(cooked)).map_err(|e| e.to_string())?;
-            upk_history::replace(&backup, &current)?;
-        } else {
-            // ours from an earlier install (or one whose receipt a reapply dropped)
-            let ours = now == after || earlier.is_some_and(|m| m.after == now);
-            let kept = std::fs::read(&backup).is_ok_and(|bytes| workshop_menu_ui::digest(&bytes) == *vanilla);
-            if !(ours && kept) {
-                return Err(format!("{package} doesn't hold the movie this patch was built for (SHA-256 {now}). Verify the game files, then apply again."));
+        // The pinned sha256 is only a hint: a game update may change the movie, and the
+        // patch is applied over whatever is there. `original` is the movie Remove puts back.
+        // ours from an earlier install (or one whose receipt a reapply dropped)
+        let ours = now != *vanilla && (now == after || earlier.is_some_and(|m| m.after == now));
+        let kept = if ours { std::fs::read(&backup).ok().map(|bytes| workshop_menu_ui::digest(&bytes)) } else { None };
+        let original = match kept {
+            Some(original) => original,
+            None if ours => earlier.map_or_else(|| vanilla.clone(), |m| m.vanilla.clone()),
+            None => {
+                std::fs::create_dir_all(receipts(cooked)).map_err(|e| e.to_string())?;
+                upk_history::replace(&backup, &current)?;
+                now.clone()
             }
-        }
-        let new = Swapped { package: package.clone(), export: export.clone(), file: file.clone(), vanilla: vanilla.clone(), after: after.clone() };
+        };
+        let new = Swapped { package: package.clone(), export: export.clone(), file: file.clone(), vanilla: original, after: after.clone() };
         if now == after {
             movies.push(new);
             continue;

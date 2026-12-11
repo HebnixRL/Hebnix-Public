@@ -268,10 +268,15 @@ impl HebnixApp {
     }
 
     /// Ctrl+Alt+Shift+O replays the intro. Nothing is saved until it is finished.
+    /// The Wry webviews forward the same keys as a message to `replay_onboarding`.
     pub(super) fn onboarding_test_shortcut(&mut self, ctx: &egui::Context) {
-        if !ctx.input(|i| i.modifiers.ctrl && i.modifiers.alt && i.modifiers.shift && i.key_pressed(egui::Key::O)) {
-            return;
+        if ctx.input(|i| i.modifiers.ctrl && i.modifiers.alt && i.modifiers.shift && i.key_pressed(egui::Key::O)) {
+            self.replay_onboarding(ctx);
         }
+    }
+
+    /// Shows the intro again over the current layout.
+    pub(super) fn replay_onboarding(&mut self, ctx: &egui::Context) {
         // preselect the layout in use, so finishing the replay does not switch it
         #[cfg(windows)]
         let wry = self.config.settings.wry_ui;

@@ -25,9 +25,8 @@ pub(super) const STUDIO_APPEARANCE: &[(super::ItemsMode, &str)] = &[
     (super::ItemsMode::GameColours, "nav-game-colours"),
     (super::ItemsMode::BallAppearance, "nav-ball-shape"),
     (super::ItemsMode::WheelAlignment, "app-wheel-alignment"),
-    (super::ItemsMode::GoalExplosionScale, "nav-goal-explosion-scale"),
     (super::ItemsMode::SpeedPatch, "app-speed-patch"),
-    (super::ItemsMode::GoalExplosion, "goal-explosion-volume-title"),
+    (super::ItemsMode::GoalExplosion, "nav-goal-explosion"),
     (
         super::ItemsMode::MenuTextures,
         "nav-menu-textures-experimental",
@@ -95,7 +94,7 @@ impl HebnixApp {
             Tab::Replays => self.replays_subtab == super::ReplaysSubTab::ReplayTimeline,
             Tab::Patcher => matches!(
                 self.items_mode,
-                super::ItemsMode::SpeedPatch | super::ItemsMode::GoalExplosion | super::ItemsMode::Manage | super::ItemsMode::WheelAlignment | super::ItemsMode::GoalExplosionScale
+                super::ItemsMode::SpeedPatch | super::ItemsMode::GoalExplosion | super::ItemsMode::Manage | super::ItemsMode::WheelAlignment
                     | super::ItemsMode::GameColours | super::ItemsMode::BallAppearance | super::ItemsMode::MenuTextures | super::ItemsMode::History
             ) || self.on_studio_asset_page(),
             Tab::Workshop => matches!(self.workshop.view, crate::ui::workshop::WorkshopView::InGameMenu | crate::ui::workshop::WorkshopView::Import | crate::ui::workshop::WorkshopView::Multiplayer | crate::ui::workshop::WorkshopView::MenuMap),
@@ -156,11 +155,13 @@ impl HebnixApp {
                     self.colours.web_snapshot(self.items_mode == super::ItemsMode::BallAppearance, &backups)
                 } else if self.items_mode == super::ItemsMode::WheelAlignment {
                     self.web_live_editor(super::LiveEditorPage::Wheels)
-                } else if self.items_mode == super::ItemsMode::GoalExplosionScale {
-                    self.web_live_editor(super::LiveEditorPage::GoalExplosion)
                 } else if self.items_mode == super::ItemsMode::GoalExplosion {
+                    // scale is a Live Cosmetics setting, volume a package patch: one page,
+                    // and only the scale section needs Live Cosmetics installed
                     let backups = self.swapper_cooked_path().join("Backups");
-                    json!({ "page": "goal-explosion", "panels": [
+                    let mut scale = self.web_live_editor(super::LiveEditorPage::GoalExplosion);
+                    scale["liveDisabled"] = json!(!self.config.settings.live_cosmetics_enabled);
+                    json!({ "page": "goal-explosion", "scale": scale, "panels": [
                         self.goal_explosion_volume.web_snapshot(ui.ctx(), &backups),
                     ] })
                 } else {
@@ -224,7 +225,7 @@ impl HebnixApp {
             _ => self.modern_plugins_data(ui.ctx()),
         };
         data["liveDisabled"] = json!(!self.config.settings.live_cosmetics_enabled
-            && (self.tab == Tab::GameMods || self.on_live_colours_page() || self.items_mode == super::ItemsMode::WheelAlignment || self.items_mode == super::ItemsMode::GoalExplosionScale));
+            && (self.tab == Tab::GameMods || self.on_live_colours_page() || self.items_mode == super::ItemsMode::WheelAlignment));
         data["globalOwnedOnly"] = json!(self.config.settings.owned_items_only);
         data["preview_ids"] = if data["page"] == "browse" {
             json!(self.plugin_web_preview_ids)
@@ -402,7 +403,7 @@ impl HebnixApp {
     }
 
     fn on_live_colours_page(&self) -> bool {
-        self.tab == Tab::Patcher && matches!(self.items_mode, super::ItemsMode::WheelAlignment | super::ItemsMode::GoalExplosionScale | super::ItemsMode::GameColours)
+        self.tab == Tab::Patcher && matches!(self.items_mode, super::ItemsMode::WheelAlignment | super::ItemsMode::GameColours)
             || self.tab == Tab::Items && self.items_subtab == super::ItemsSubTab::Colours
     }
 
@@ -1606,7 +1607,9 @@ impl HebnixApp {
             ManageAction::BallAppearance { key, value } if self.tab == Tab::Patcher && self.items_mode == super::ItemsMode::BallAppearance => {
                 if let Some(action) = self.colours.web_ball_action(&key, &value) { self.web_colour_action(action, ctx); }
             }
-            ManageAction::LiveCosmetics { settings } if self.on_live_colours_page() && self.config.settings.live_cosmetics_enabled => {
+            ManageAction::LiveCosmetics { settings }
+                if (self.on_live_colours_page() || self.tab == Tab::Patcher && self.items_mode == super::ItemsMode::GoalExplosion)
+                    && self.config.settings.live_cosmetics_enabled => {
                 let cooked = self.swapper_cooked_path();
                 if let Err(error) = crate::patcher::live_cosmetics::update(&cooked, settings) {
                     self.console.write(format!("[Live Cosmetics] {error}"));
@@ -2371,7 +2374,7 @@ impl HebnixApp {
             Tab::Patcher => matches!(
                 self.items_mode,
                 super::ItemsMode::SpeedPatch | super::ItemsMode::GoalExplosion | super::ItemsMode::Manage | super::ItemsMode::WheelAlignment
-                    | super::ItemsMode::GoalExplosionScale | super::ItemsMode::GameColours | super::ItemsMode::BallAppearance
+                    | super::ItemsMode::GameColours | super::ItemsMode::BallAppearance
                     | super::ItemsMode::MenuTextures | super::ItemsMode::History
             ) || self.on_studio_asset_page(),
             Tab::Workshop => matches!(self.workshop.view, crate::ui::workshop::WorkshopView::Import | crate::ui::workshop::WorkshopView::MenuMap | crate::ui::workshop::WorkshopView::InGameMenu | crate::ui::workshop::WorkshopView::Multiplayer),
@@ -2425,7 +2428,18 @@ impl HebnixApp {
                 "system-settings" => Self::egui_system_settings(ui, data, &mut actions),
                 "discord-settings" => Self::egui_discord_settings(ui, data, &mut actions),
                 "ball-appearance" => Self::egui_ball_appearance(ui, data, &mut actions),
-                "goal-explosion" => Self::egui_goal_explosion(ui, data, &mut actions),
+                "goal-explosion" => {
+                    let scale = &data["scale"];
+                    if scale.is_object() {
+                        let disabled = scale["liveDisabled"].as_bool().unwrap_or(false);
+                        if disabled {
+                            web_muted(ui, "Install Live Cosmetics on Dashboard to change the scale.");
+                        }
+                        ui.add_enabled_ui(!disabled, |ui| Self::egui_live_editor(ui, scale, &mut actions));
+                        ui.add_space(8.0);
+                    }
+                    Self::egui_goal_explosion(ui, data, &mut actions);
+                }
                 "speed-patch" => Self::egui_speed_patch(ui, data, &mut actions),
                 "wheel-alignment" => Self::egui_wheel_alignment(ui, data, &mut actions),
                 "game-colours" => Self::egui_live_editor(ui, data, &mut actions),

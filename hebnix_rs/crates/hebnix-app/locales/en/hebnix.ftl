@@ -445,6 +445,7 @@ app-ball-appearance = Ball Appearance
 app-car-patcher = Car Patcher
 app-wheel-alignment = Wheel Alignment
 nav-goal-explosion-scale = Goal Explosion Scale
+nav-goal-explosion = Goal Explosion
 goal-explosion-description = Make goal explosions bigger or smaller, including your own. Rocket League must be closed.
 goal-explosion-apply = Apply
 goal-explosion-restore = Restore

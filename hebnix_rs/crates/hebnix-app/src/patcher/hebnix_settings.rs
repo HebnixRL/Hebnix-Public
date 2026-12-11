@@ -19,7 +19,7 @@ pub fn enabled(cooked: &Path) -> bool {
 }
 
 pub fn enable(cooked: &Path) -> Result<(), String> {
-    external_patch::install_with(cooked, ID, SOURCE, &MOVIES).map(|_| ()).map_err(|error| {
+    external_patch::install_any_build(cooked, ID, SOURCE, &MOVIES).map(|_| ()).map_err(|error| {
         match error.split_once("already hooked by external:") {
             Some((_, other)) => format!("The Dev patch '{other}' already changes these functions. Remove it in the Dev patches window first."),
             None => error,
@@ -34,7 +34,7 @@ pub fn restore(cooked: &Path) -> Result<(), String> {
 /// Put the patch back after a verify or another feature rewrote TAGame.upk, and move it
 /// to the patch and movies this build carries.
 pub(crate) fn reapply(cooked: &Path) -> Result<(), String> {
-    external_patch::reapply_with(cooked, ID, SOURCE, &MOVIES)
+    external_patch::reapply_with(cooked, ID, SOURCE, &MOVIES, true)
 }
 
 /// Page state: the job writing the packages.

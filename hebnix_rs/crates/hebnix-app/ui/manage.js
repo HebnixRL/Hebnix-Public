@@ -2927,8 +2927,8 @@ function ballAppearance() {
   content.append(editor, status);
 }
 
-function liveGoalExplosion() {
-  const settings = structuredClone(state.live.settings);
+function liveGoalExplosion(live = state.live) {
+  const settings = structuredClone(live.settings);
   const section = panel();
   section.append(element("h2", "h6", "Goal explosion scale"),
     element("p", "small text-body-secondary", "Changes apply to the next goal explosion. Default preserves the game's original size."));
@@ -3221,6 +3221,15 @@ function wheelAlignment() {
 
 function goalExplosion() {
   const content = studioPage();
+  // scale is a Live Cosmetics setting and only it needs Live Cosmetics installed
+  if (state.scale?.live) {
+    const scale = liveGoalExplosion(state.scale.live);
+    if (state.scale.liveDisabled) {
+      scale.prepend(element("p", "alert alert-secondary", "Install Live Cosmetics on Dashboard to change the scale."));
+      scale.querySelectorAll("input, select, textarea, button").forEach(control => { control.disabled = true; });
+    }
+    content.append(scale);
+  }
   state.panels.forEach((model, index) => {
     const card = panel();
     const row = element("div", "d-flex align-items-center gap-2 flex-wrap mb-2");
