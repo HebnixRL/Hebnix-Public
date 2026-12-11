@@ -255,8 +255,12 @@ impl SaveFileItemsPanel {
 
     fn apply(&mut self, items: Vec<(i32, u8)>) {
         let Some(path) = self.save.clone() else { return };
+        let finishes: BTreeSet<i32> = self.entries.iter()
+            .filter(|entry| entry.category == SwapCategory::Finishes)
+            .filter_map(|entry| i32::try_from(entry.product_id).ok())
+            .collect();
         self.run(move || {
-            Ok(match add_missing_items(&path, items)? {
+            Ok(match add_missing_items(&path, items, &finishes)? {
                 0 => t("save-items-nothing-new"),
                 count => t_args("save-items-done", &[("count", count.to_string().into())]),
             })

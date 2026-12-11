@@ -24,7 +24,7 @@ pub enum Edit {
 }
 
 /// Instances added by `AddMissing` count up from here, well above anything the server issues.
-const ADDED_INSTANCE_BASE: u64 = 0x7E57_0000_0000;
+pub const ADDED_INSTANCE_BASE: u64 = 0x7E57_0000_0000;
 /// The save format caps objects at 100 000; stay clear of it.
 pub const MAX_OBJECTS: usize = 99_000;
 

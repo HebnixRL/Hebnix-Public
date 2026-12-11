@@ -270,17 +270,54 @@ pub fn apply_loadout_edit(path: &Path, edit: &loadout_edit::Edit) -> Result<(), 
 const ADDED_ITEMS_TAG: &str = "additems";
 
 /// Adds the `(product, paint)` pairs the save does not hold yet. Returns how many were added.
-pub fn add_missing_items(path: &Path, items: Vec<(i32, u8)>) -> Result<usize, String> {
+/// `finishes` holds the catalog's paint finish product IDs, for their retention fallback.
+pub fn add_missing_items(path: &Path, items: Vec<(i32, u8)>, finishes: &BTreeSet<i32>) -> Result<usize, String> {
     if hebnix_sdk::process::detector::rocket_league_running_checked()? {
         return Err(crate::i18n::t("loadouts-close-game"));
     }
     let count = loadout_edit::new_item_count(&std::fs::read(path).map_err(|e| e.to_string())?, &items)?;
-    if count == 0 {
-        return Ok(0);
+    if count > 0 {
+        let edit = loadout_edit::Edit::AddMissing(items);
+        execute(&[path.to_owned()], ADDED_ITEMS_TAG, require_closed, |raw| loadout_edit::plan(raw, &edit))?;
     }
-    let edit = loadout_edit::Edit::AddMissing(items);
-    execute(&[path.to_owned()], ADDED_ITEMS_TAG, require_closed, |raw| loadout_edit::plan(raw, &edit))?;
+    // Also when nothing was new, so items added by an earlier build get their rules.
+    write_added_item_rules(path, finishes)?;
     Ok(count)
+}
+
+/// Where the owning-client display rules for one save's added items are kept.
+/// The native inventory session applies them in game, as it does for spawned items.
+fn added_item_rules_path(path: &Path) -> PathBuf {
+    let stem = path.file_stem().unwrap_or_default().to_string_lossy().into_owned();
+    super::delivery::folder(&crate::config::base_dir()).join(format!("savefile-rules-{stem}.txt"))
+}
+
+/// One `product fallback` line per product the save holds only as added instances.
+/// Products the account really owns are left out, so other players keep seeing those.
+fn write_added_item_rules(path: &Path, finishes: &BTreeSet<i32>) -> Result<(), String> {
+    let owned = loadout_edit::owned_instances(&std::fs::read(path).map_err(|e| e.to_string())?)?;
+    let real: BTreeSet<i32> = owned.iter()
+        .filter(|(_, upper, lower, _)| *upper != 0 || *lower <= loadout_edit::ADDED_INSTANCE_BASE)
+        .map(|(id, ..)| *id).collect();
+    let added: BTreeSet<i32> = owned.iter()
+        .filter(|(id, upper, lower, _)| *upper == 0 && *lower > loadout_edit::ADDED_INSTANCE_BASE && !real.contains(id))
+        .map(|(id, ..)| *id).collect();
+    let target = added_item_rules_path(path);
+    if added.is_empty() {
+        return match std::fs::remove_file(&target) {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e.to_string()),
+            _ => Ok(()),
+        };
+    }
+    let mut text = String::new();
+    for id in added {
+        let fallback = super::delivery::retention_fallback(i64::from(id), finishes.contains(&id));
+        text.push_str(&format!("{id} {fallback}\n"));
+    }
+    std::fs::create_dir_all(target.parent().ok_or("invalid rules path")?).map_err(|e| e.to_string())?;
+    let temp = target.with_extension("txt.tmp");
+    std::fs::write(&temp, text).map_err(|e| e.to_string())?;
+    std::fs::rename(&temp, &target).map_err(|e| e.to_string())
 }
 
 /// Puts back the save as it was before the first added item (the oldest `additems`
@@ -314,6 +351,10 @@ pub fn restore_before_added_items(path: &Path) -> Result<String, String> {
         let temp = target.with_extension("save.hebnix-restore.tmp");
         std::fs::write(&temp, &good).map_err(|e| e.to_string())?;
         std::fs::rename(&temp, target).map_err(|e| e.to_string())?;
+    }
+    match std::fs::remove_file(added_item_rules_path(path)) {
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e.to_string()),
+        _ => {}
     }
     Ok(backup.display().to_string())
 }

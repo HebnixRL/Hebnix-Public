@@ -45,10 +45,14 @@ impl Status {
         Self { ready: false, scope: String::new(), message: message.into() }
     }
 }
-struct Pending { instance: String, request: String, sent: Instant, attempts: u8, probe: bool }
+/// `rule` is a save-file item's `(product, fallback)`: only its owning-client display rule
+/// is sent, with an empty reward, as the probe sends one.
+struct Pending { instance: String, request: String, sent: Instant, attempts: u8, probe: bool, rule: Option<(i64, i64)> }
 struct Session {
     base: PathBuf, pid: u32, observed: SystemTime, token: String, scope: String,
     delivered: BTreeSet<String>, failed: BTreeSet<String>, late: BTreeMap<String, String>, pending: Option<Pending>, error: Option<String>, probed: bool,
+    /// Save-file products whose display rule this game session already has, and when the rule files last had nothing new.
+    ruled: BTreeSet<i64>, rules_idle: Option<Instant>,
     checked: Instant, connected: Instant, status: Status,
 }
 
@@ -99,7 +103,7 @@ pub(super) fn cancel_queued(base: &Path) -> Result<(), String> {
         if let Some(pending) = session.pending.take() {
             // A consumed reward can finish while removal waits for the native
             // task. Keep its ACK correlation, especially for an unselected item.
-            if !pending.probe { session.late.insert(pending.request, pending.instance); }
+            if !pending.probe && pending.rule.is_none() { session.late.insert(pending.request, pending.instance); }
         }
         session.error = None;
         session.status = Status::unavailable("Finish or cancel the pending item removal first");
@@ -145,10 +149,15 @@ fn notification_body(product: &Value) -> Result<String, String> {
 
 fn write_command(base: &Path, session: &Session, pending: &Pending, product: &Value) -> Result<(), String> {
     let payload = notification_body(product)?;
-    let product_id = product["ProductID"].as_i64().filter(|id| (0..=16_777_216).contains(id))
-        .ok_or("Product ID is outside the native retention range")?;
-    if (product_id == 0) != pending.probe { return Err("Invalid inventory probe or product".into()); }
-    let fallback = retention_fallback(product_id, product["HebnixPaintFinish"] == true);
+    let (product_id, fallback) = if let Some((product_id, fallback)) = pending.rule {
+        if product["ProductID"] != 0 || !(1..=16_777_216).contains(&product_id) { return Err("Invalid save-file item rule".into()); }
+        (product_id, fallback)
+    } else {
+        let product_id = product["ProductID"].as_i64().filter(|id| (0..=16_777_216).contains(id))
+            .ok_or("Product ID is outside the native retention range")?;
+        if (product_id == 0) != pending.probe { return Err("Invalid inventory probe or product".into()); }
+        (product_id, retention_fallback(product_id, product["HebnixPaintFinish"] == true))
+    };
     let frame = format!("{MAGIC}\n{}\n{}\n{}\n{product_id}\n{fallback}\n{payload}\n", session.token, session.scope, pending.request);
     if frame.len() > MAX_FRAME { return Err("Inventory delivery exceeds the native frame limit".into()); }
     let directory = folder(base);
@@ -164,6 +173,25 @@ fn write_command(base: &Path, session: &Session, pending: &Pending, product: &Va
     })();
     let _ = fs::remove_file(&staged);
     result.map_err(|error: String| format!("Cannot publish native inventory command {}: {error}", target.display()))
+}
+
+/// The first save-file item rule (`product fallback` lines in `savefile-rules-*.txt`,
+/// written by the Save file tab) that this game session does not have yet.
+fn next_rule(directory: &Path, ruled: &BTreeSet<i64>) -> Option<(i64, i64)> {
+    let entries = fs::read_dir(directory).ok()?;
+    for entry in entries.filter_map(Result::ok) {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if !name.starts_with("savefile-rules-") || !name.ends_with(".txt") { continue; }
+        let Ok(text) = fs::read_to_string(entry.path()) else { continue; };
+        for line in text.lines() {
+            let mut fields = line.split_whitespace().map(str::parse::<i64>);
+            if let (Some(Ok(product)), Some(Ok(fallback))) = (fields.next(), fields.next())
+                && (1..=16_777_216).contains(&product) && (0..=16_777_216).contains(&fallback) && !ruled.contains(&product) {
+                return Some((product, fallback));
+            }
+        }
+    }
+    None
 }
 
 pub(super) fn retention_fallback(product: i64, finish: bool) -> i64 {
@@ -245,7 +273,7 @@ impl Cleaner {
             let status = Status::unavailable("Launch Rocket League with the native inventory patch");
             if let Ok(mut state) = STATE.lock() {
                 *state = Some(Session { base: base.clone(), pid: 0, observed: SystemTime::now(), token: String::new(),
-                    scope: String::new(), delivered: BTreeSet::new(), failed: BTreeSet::new(), late: BTreeMap::new(), pending: None, error: None, probed: false,
+                    scope: String::new(), delivered: BTreeSet::new(), failed: BTreeSet::new(), late: BTreeMap::new(), pending: None, error: None, probed: false, ruled: BTreeSet::new(), rules_idle: None,
                     checked: Instant::now(), connected: Instant::now(), status: status.clone() });
             }
             return status;
@@ -254,7 +282,7 @@ impl Cleaner {
         if !state.as_ref().is_some_and(|s| s.pid == game.pid && s.base == *base) {
             *state = Some(Session { base: base.clone(), pid: game.pid, observed: SystemTime::now(),
                 token: String::new(), scope: String::new(), delivered: BTreeSet::new(), failed: BTreeSet::new(), late: BTreeMap::new(), pending: None,
-                error: None, probed: false, checked: Instant::now() - Duration::from_secs(1), connected: Instant::now(),
+                error: None, probed: false, ruled: BTreeSet::new(), rules_idle: None, checked: Instant::now() - Duration::from_secs(1), connected: Instant::now(),
                 status: Status::unavailable("Waiting for the game's inventory inbox") });
         }
         let session = state.as_mut().unwrap();
@@ -286,6 +314,7 @@ impl Cleaner {
             session.token = token.into(); session.scope = scope.into();
             session.connected = Instant::now();
             session.delivered.clear(); session.failed.clear(); session.late.clear(); session.pending = None; session.error = None; session.probed = false;
+            session.ruled.clear(); session.rules_idle = None;
         }
         if session.connected.elapsed() < Duration::from_secs(2) { return Err("Waiting for inventory synchronization to settle".into()); }
         if let Some(message) = self.poll_live_removal(base, session)? { return Err(message); }
@@ -300,6 +329,31 @@ impl Cleaner {
             "SeriesID": 0, "Attributes": [], "AddedTimestamp": 0, "UpdatedTimestamp": 0, "TradeHold": 0});
         if let Ok(frame) = read_frame(&directory.join("ack.ini")) {
             accept_late_ack(registry_path, registry, session, &frame)?;
+        }
+        if let Some((product_id, request, sent, attempts)) = session.pending.as_ref()
+            .and_then(|pending| pending.rule.map(|(id, _)| (id, pending.request.clone(), pending.sent, pending.attempts))) {
+            let ack = read_frame(&directory.join("ack.ini")).ok()
+                .and_then(|frame| acknowledged(&frame, &session.token, &session.scope, &request));
+            match ack {
+                Some(ok) => {
+                    if !ok { tracing::warn!(product_id, "The game refused a save-file item display rule"); }
+                    session.ruled.insert(product_id);
+                    session.pending = None;
+                }
+                None if sent.elapsed() >= Duration::from_secs(20) => {
+                    if attempts >= 3 {
+                        tracing::warn!(product_id, "Save-file item display rule timed out");
+                        session.ruled.insert(product_id);
+                        session.pending = None;
+                    } else {
+                        write_command(base, session, session.pending.as_ref().unwrap(), &probe_product)?;
+                        let pending = session.pending.as_mut().unwrap();
+                        pending.sent = Instant::now(); pending.attempts += 1;
+                    }
+                    return Ok(());
+                }
+                None => return Ok(()),
+            }
         }
         if let Some(pending) = session.pending.as_ref() {
             let active = registry.active.get(&pending.instance).filter(|item| item.scope == session.scope);
@@ -339,7 +393,7 @@ impl Cleaner {
         }
         if !session.probed {
             let pending = Pending { instance: String::new(), request: format!("{:032x}", rand::random::<u128>()),
-                sent: Instant::now(), attempts: 1, probe: true };
+                sent: Instant::now(), attempts: 1, probe: true, rule: None };
             write_command(base, session, &pending, &probe_product)?;
             session.pending = Some(pending);
             return Ok(());
@@ -355,9 +409,21 @@ impl Cleaner {
                 return Ok(());
             }
             let pending = Pending { instance: id.clone(), request: format!("{:032x}", rand::random::<u128>()),
-                sent: Instant::now(), attempts: 1, probe: false };
+                sent: Instant::now(), attempts: 1, probe: false, rule: None };
             write_command(base, session, &pending, &item.product)?;
             session.pending = Some(pending);
+        } else if session.rules_idle.is_none_or(|idle| idle.elapsed() >= Duration::from_secs(5)) {
+            // Spawned items first, then the display rules for items added to the save file.
+            match next_rule(&directory, &session.ruled) {
+                Some(rule) => {
+                    session.rules_idle = None;
+                    let pending = Pending { instance: String::new(), request: format!("{:032x}", rand::random::<u128>()),
+                        sent: Instant::now(), attempts: 1, probe: false, rule: Some(rule) };
+                    write_command(base, session, &pending, &probe_product)?;
+                    session.pending = Some(pending);
+                }
+                None => session.rules_idle = Some(Instant::now()),
+            }
         }
         Ok(())
     }
