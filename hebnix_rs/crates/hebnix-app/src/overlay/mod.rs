@@ -179,6 +179,11 @@ pub fn input_rect(kind: char, key: &str, arg: f32, game: (f32, f32, f32, f32), c
     native::input_rect(kind, key, arg, game, color, live);
 }
 
+/// true while the frame being drawn goes to the game (Fullscreen compatibility mode)
+pub fn game_frame() -> bool {
+    native::game_frame()
+}
+
 pub fn capture_image(
     handle: u64,
     frame: std::sync::Arc<crate::plugins::window_capture::CapturedFrame>,

@@ -215,6 +215,13 @@ impl Cmd {
 
 thread_local! {
     static RECORDING: RefCell<Option<Vec<Cmd>>> = const { RefCell::new(None) };
+    /// set while a frame is recorded for the game to draw (Fullscreen compatibility mode)
+    static GAME_FRAME: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// true while the frame being drawn goes to the game, not the overlay window
+pub fn game_frame() -> bool {
+    GAME_FRAME.with(std::cell::Cell::get)
 }
 
 fn record(cmd: Cmd) {
@@ -564,7 +571,9 @@ impl NativeOverlay {
     /// Exclusive fullscreen with Fullscreen compatibility mode: the window can't show over
     /// the game, so the frame is only recorded for the game to draw, never painted.
     pub fn frame_for_game(&mut self, rect: (i32, i32, i32, i32), draw_fn: impl FnOnce(f32, f32)) {
+        GAME_FRAME.with(|g| g.set(true));
         let cmds = recorded(rect, draw_fn);
+        GAME_FRAME.with(|g| g.set(false));
         if self.is_visible() {
             self.hide();
         }

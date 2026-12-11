@@ -508,8 +508,8 @@ impl HebnixApp {
     fn web_game_mods(&mut self, ctx: &egui::Context) -> Value {
         use crate::patcher::forfeit_command;
         let (capturing, captured) = forfeit_command::web_capture_poll();
-        if let Some((id, button)) = captured {
-            self.web_game_mod(&id, "pad", json!(button), ctx);
+        if let Some((id, kind, name)) = captured {
+            self.web_game_mod(&id, kind.setting(), json!(name), ctx);
         }
         let cooked = self.swapper_cooked_path();
         let backups = cooked.join("Backups");
@@ -532,11 +532,17 @@ impl HebnixApp {
             .filter(|row| row["id"].as_str().is_some_and(|id| self.game_mod_visible(id)))
             .collect();
         json!({
-            "page": "game-mods", "rows": rows, "capturing": capturing,
+            "page": "game-mods", "rows": rows,
+            "capturing": capturing.as_ref().map(|(id, _)| id.clone()),
+            "capturingKind": capturing.as_ref().map(|(_, kind)| kind.setting()),
+            "refusedKey": forfeit_command::refused_key(),
             "labels": {
                 "pad": t("game-mod-controller-button"), "press": t("game-mod-press-a-button"),
                 "none": t("game-mod-no-controller-button"), "bind": t("game-mod-bind-controller"),
                 "clear": t("game-mod-clear-controller"),
+                "pressKey": t("game-mod-press-a-key"), "noKey": t("game-mod-no-key"),
+                "bindKey": t("game-mod-bind-key"), "clearKey": t("game-mod-clear-key"),
+                "refused": t("game-mod-key-not-available"),
             },
         })
     }
@@ -586,7 +592,11 @@ impl HebnixApp {
         }
         if let Some(action) = id.strip_prefix("freeplay-checkpoint.") {
             use crate::patcher::freeplay_checkpoint::{set_binding, set_rewind_option};
-            if key == "bind" { forfeit_command::web_capture_start(id, ctx); return; }
+            match key {
+                "bind" => { forfeit_command::web_capture_start(id, forfeit_command::Capture::Pad, ctx); return; }
+                "bind_key" => { forfeit_command::web_capture_start(id, forfeit_command::Capture::Key, ctx); return; }
+                _ => {}
+            }
             let kind = if key == "keyboard" { "key" } else { key };
             let changed = if matches!(key, "mode" | "hold") {
                 set_rewind_option(&mut self.config.game_mods, key, &value)
@@ -610,7 +620,8 @@ impl HebnixApp {
         };
         if busy { return; }
         let enabled = match key {
-            "bind" => { forfeit_command::web_capture_start(id, ctx); return; }
+            "bind" => { forfeit_command::web_capture_start(id, forfeit_command::Capture::Pad, ctx); return; }
+            "bind_key" => { forfeit_command::web_capture_start(id, forfeit_command::Capture::Key, ctx); return; }
             "keyboard" => {
                 let Some(value) = value.as_str().filter(|value| forfeit_command::KEYS.contains(value)) else { return };
                 *keyboard = value.to_owned();
@@ -2829,11 +2840,9 @@ impl HebnixApp {
                 if images.contains_key(id) {
                     continue;
                 }
-                let Some(uri) = value.as_str() else { continue };
-                let Some((_, encoded)) = uri.split_once(",") else { continue };
-                if let Ok(bytes) = base64::Engine::decode(&base64::engine::general_purpose::STANDARD, encoded) {
-                    images.insert(id.clone(), bytes.into());
-                }
+                // a thumbnail URL from the image cache, or an older data URI
+                let Some(bytes) = value.as_str().and_then(crate::image_cache::uri_bytes) else { continue };
+                images.insert(id.clone(), bytes.into());
             }
         }
         let busy = data["busy"].as_bool().unwrap_or(false);
@@ -3260,6 +3269,8 @@ impl HebnixApp {
     fn egui_game_mods(ui: &mut egui::Ui, data: &Value, actions: &mut Vec<Value>) {
         let labels = &data["labels"];
         let capturing = data["capturing"].as_str().map(str::to_owned);
+        let capturing_kind = data["capturingKind"].as_str().unwrap_or_default().to_owned();
+        let refused_key = data["refusedKey"].as_str().map(str::to_owned);
         let muted = ui.visuals().weak_text_color();
         for module in data["rows"].as_array().into_iter().flatten() {
             let id = module["id"].as_str().unwrap_or_default().to_owned();
@@ -3293,15 +3304,34 @@ impl HebnixApp {
                         ui.add_space(4.0);
                     }
                     let keyboard_label = binding["keyboardLabel"].as_str().or(binding["label"].as_str()).unwrap_or_default();
-                    ui.horizontal(|ui| {
+                    ui.horizontal_wrapped(|ui| {
                         ui.label(keyboard_label);
-                        let keys = web_pairs(&module["keys"]);
-                        if let Some(key) = web_select(ui, ("game_mod_key", binding_id), binding["keyboard"].as_str().unwrap_or_default(), &keys, !busy) {
-                            actions.push(update("keyboard", json!(key)));
+                        let waiting = capturing.as_deref() == Some(binding_id) && capturing_kind == "keyboard";
+                        let key = binding["keyboard"].as_str().unwrap_or_default();
+                        let no_key = module["noKey"].as_str();
+                        let unset = key.is_empty() || no_key == Some(key);
+                        let text = if waiting {
+                            labels["pressKey"].as_str().unwrap_or_default()
+                        } else if unset {
+                            labels["noKey"].as_str().unwrap_or_default()
+                        } else {
+                            key
+                        };
+                        ui.label(egui::RichText::new(text).strong());
+                        if ui.add_enabled(!busy && capturing.is_none(), egui::Button::new(labels["bindKey"].as_str().unwrap_or_default())).clicked() {
+                            actions.push(update("bind_key", Value::Null));
+                        }
+                        if let Some(none) = no_key.filter(|_| !unset && !waiting) {
+                            if ui.add_enabled(!busy, egui::Button::new(labels["clearKey"].as_str().unwrap_or_default())).clicked() {
+                                actions.push(update("keyboard", json!(none)));
+                            }
+                        }
+                        if !waiting && refused_key.as_deref() == Some(binding_id) {
+                            ui.label(egui::RichText::new(labels["refused"].as_str().unwrap_or_default()).small().color(muted));
                         }
                     });
                     ui.horizontal_wrapped(|ui| {
-                        let waiting = capturing.as_deref() == Some(binding_id);
+                        let waiting = capturing.as_deref() == Some(binding_id) && capturing_kind == "pad";
                         ui.label(egui::RichText::new(labels["pad"].as_str().unwrap_or_default()).strong());
                         let pad = binding["pad"].as_str().unwrap_or_default();
                         let text = if waiting {

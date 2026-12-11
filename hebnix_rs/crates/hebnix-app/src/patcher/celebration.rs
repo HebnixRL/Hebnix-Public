@@ -9,7 +9,7 @@
 //! a second press ends the podium with the game's own freeplay reset. It is a
 //! block of the dispatcher (dispatcher.rs) with a key action of its own
 //! (actions.rs).
-use super::forfeit_command::{KEYS, pad_picker, pad_setting, set_binding};
+use super::forfeit_command::{KEYS, key_picker, pad_picker, pad_setting, set_binding};
 use super::script_patch::Script;
 use super::upk_package::UpkPackage;
 use super::{actions, backup_guard, dispatcher, game_path};
@@ -377,7 +377,6 @@ impl State {
 
     pub fn render(&mut self, ui: &mut eframe::egui::Ui, cooked: &Path, backups: &Path, key: &mut String, pad: &mut String) -> bool {
         use crate::i18n::t;
-        use eframe::egui;
         self.poll(ui.ctx());
         if key.is_empty() {
             *key = DEFAULT_KEY.into();
@@ -389,14 +388,7 @@ impl State {
             ui.checkbox(&mut want, t("game-mod-celebration")).on_hover_text(t("game-mod-celebration-description"));
             ui.separator();
             ui.label(t("game-mod-celebration-description"));
-            ui.horizontal(|ui| {
-                ui.label(t("game-mod-celebration-key"));
-                egui::ComboBox::from_id_salt("celebration_key").selected_text(key.as_str()).show_ui(ui, |ui| {
-                    for option in KEYS {
-                        key_changed |= ui.selectable_value(key, option.to_string(), option).changed();
-                    }
-                });
-            });
+            key_changed |= key_picker(ui, "celebration_key", &t("game-mod-celebration-key"), key, None);
             key_changed |= pad_picker(ui, "celebration_pad", pad);
         });
         if want != on || (key_changed && on) {
