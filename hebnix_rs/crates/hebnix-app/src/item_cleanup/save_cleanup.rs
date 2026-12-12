@@ -77,6 +77,8 @@ fn account_filename(path: &Path) -> bool {
             .is_none_or(|suffix| !suffix.is_empty() && suffix.bytes().all(|b| b.is_ascii_digit()))
         && parts.next().is_none()
 }
+/// Every account save, rotating copies included.
+pub(super) fn save_files() -> Result<Vec<PathBuf>, String> { discover() }
 fn discover() -> Result<Vec<PathBuf>, String> {
     let docs = hebnix_sdk::utils::paths::documents_dir()
         .ok_or("Cannot locate Rocket League's Documents directory")?;

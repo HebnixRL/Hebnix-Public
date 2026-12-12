@@ -37,7 +37,7 @@ fn slot(p: &UpkPackage, index: i32) -> R<Script> { Ok(element(index, references(
 mod retained;
 #[path = "inventory_removal.rs"]
 mod removal;
-pub(super) use retained::loadout_prefix;
+pub(super) use retained::{loadout_prefix, validate_prefix};
 fn save_data(p: &UpkPackage) -> R<Script> {
     // Match the stock LocalPlayer getter (SaveGameManager.SaveData). SaveData
     // itself is not one of the objects registered in SaveObjectProvider.

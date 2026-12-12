@@ -70,6 +70,21 @@ struct Session {
 
 pub fn folder(base: &Path) -> PathBuf { base.join("state/live-cosmetics/inventory") }
 
+/// Save edits are slow, so they run off the heartbeat thread, one pass at a time.
+fn reequip(base: &Path) {
+    static RUNNING: AtomicBool = AtomicBool::new(false);
+    if RUNNING.swap(true, Ordering::AcqRel) { return; }
+    let base = base.to_owned();
+    std::thread::spawn(move || {
+        match super::reequip::run(&base) {
+            Ok(0) => {},
+            Ok(count) => tracing::info!(count, "items: spawned items re-equipped after the game stripped them"),
+            Err(error) => tracing::warn!("items: re-equip check failed: {error}"),
+        }
+        RUNNING.store(false, Ordering::Release);
+    });
+}
+
 fn cancel_retention(base: &Path) -> Result<(), String> {
     match fs::remove_file(folder(base).join("retained.ini")) {
         Ok(()) => { tracing::info!("inventory: retained.ini deleted"); Ok(()) },
@@ -263,6 +278,9 @@ impl Cleaner {
         let Some(game) = hebnix_sdk::process::find_rocket_league() else {
             let status = Status::unavailable("Launch Rocket League with the native inventory patch");
             if let Ok(mut state) = STATE.lock() {
+                // First check, or the game just closed: re-equip spawned items the
+                // game stripped from presets, and remember what is equipped now.
+                if state.as_ref().is_none_or(|session| session.pid != 0 || session.base != *base) { reequip(base); }
                 *state = Some(Session { base: base.clone(), pid: 0, observed: SystemTime::now(), token: String::new(),
                     scope: String::new(), delivered: BTreeSet::new(), failed: BTreeSet::new(), late: BTreeMap::new(), pending: None, error: None, probed: false,
                     checked: Instant::now(), connected: Instant::now(), status: status.clone(),
@@ -323,7 +341,16 @@ impl Cleaner {
             session.probed = resync && session.probed;
             session.reassert_todo.clear();
         }
-        if session.connected.elapsed() < Duration::from_secs(2) { return Err("Waiting for inventory synchronization to settle".into()); }
+        if session.connected.elapsed() < Duration::from_secs(2) {
+            // The game guards equipped spawned items with retained.ini. A cloud-save
+            // or product sync can land within this settle window, so publish the
+            // session's list now instead of after it.
+            let locked = self.acquire()?;
+            if !locked.stores.iter().any(|(_, store)| store.pending_clear || store.clear_committed) {
+                if let Some((_, registry)) = locked.stores.first() { publish_retained(base, session, registry)?; }
+            }
+            return Err("Waiting for inventory synchronization to settle".into());
+        }
         if let Some(message) = self.poll_live_removal(base, session)? { return Err(message); }
         let mut locked = self.acquire()?;
         if locked.stores.iter().any(|(_, store)| store.pending_clear || store.clear_committed) {
