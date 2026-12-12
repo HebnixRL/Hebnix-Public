@@ -306,7 +306,8 @@ fn main() -> eframe::Result {
         viewport = viewport.with_icon(icon);
     }
 
-    let options = eframe::NativeOptions {
+    #[cfg_attr(not(target_os = "linux"), allow(unused_mut))]
+    let mut options = eframe::NativeOptions {
         viewport,
         glow_options: eframe::egui_glow::GlowConfiguration {
             vsync: false,
@@ -314,6 +315,16 @@ fn main() -> eframe::Result {
         },
         ..Default::default()
     };
+    // only the main window: the game overlay still picks Wayland for itself
+    let has = |name| std::env::var_os(name).is_some_and(|value| !value.is_empty());
+    let x11 = cfg.settings.hide_method.use_x11(has("NIRI_SOCKET"), has("DISPLAY"));
+    tracing::info!(method = ?cfg.settings.hide_method, x11, "main window backend");
+    if x11 {
+        options.event_loop_builder = Some(Box::new(|builder| {
+            use winit::platform::x11::EventLoopBuilderExtX11;
+            builder.with_x11();
+        }));
+    }
 
     let result = eframe::run_native(
         "Hebnix",

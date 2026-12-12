@@ -45,6 +45,32 @@ pub struct WindowCfg {
     pub x: Option<i32>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub y: Option<i32>,
+    /// Linux, niri: where the floating window was, [x, y, width, height]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub niri: Option<[i32; 4]>,
+}
+
+/// Linux: how the main window runs, which decides whether the hotkey can hide it.
+/// A Wayland window can't be hidden by its own app (winit doesn't support it).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum HideMethod {
+    /// XWayland where native Wayland is known not to hide (niri), else native
+    #[default]
+    Auto,
+    Wayland,
+    XWayland,
+}
+
+impl HideMethod {
+    /// whether to put the main window on X11; never without an X server
+    pub fn use_x11(self, niri: bool, has_display: bool) -> bool {
+        has_display
+            && match self {
+                Self::Auto => niri,
+                Self::Wayland => false,
+                Self::XWayland => true,
+            }
+    }
 }
 
 impl Default for WindowCfg {
@@ -54,6 +80,7 @@ impl Default for WindowCfg {
             height: 700,
             x: None,
             y: None,
+            niri: None,
         }
     }
 }
@@ -100,6 +127,9 @@ pub struct SettingsCfg {
     /// Linux: the hotkey minimizes the window instead of only hiding it
     /// (for desktops where a hidden window still shows or blocks input)
     pub minimize_to_tray: bool,
+    /// Linux: applied at startup
+    #[serde(default)]
+    pub hide_method: HideMethod,
     /// Linux: the per-desktop defaults (Minimize to Tray outside Hyprland) were applied once
     pub desktop_defaults_applied: bool,
     /// Linux: the one-time notice pointing at Settings > System when overlays
@@ -186,6 +216,7 @@ impl Default for SettingsCfg {
             window_opacity: 0.96,
             start_in_tray: false,
             minimize_to_tray: false,
+            hide_method: HideMethod::Auto,
             desktop_defaults_applied: false,
             desktop_notice_shown: false,
             rl_documents_path: String::new(),
@@ -772,3 +803,17 @@ pub fn base_dir() -> PathBuf {
 }
 
 
+
+#[cfg(test)]
+mod hide_method_tests {
+    use super::HideMethod;
+
+    #[test]
+    fn x11_only_on_niri_by_default_and_never_without_an_x_server() {
+        assert!(HideMethod::Auto.use_x11(true, true));
+        assert!(!HideMethod::Auto.use_x11(false, true));
+        assert!(HideMethod::XWayland.use_x11(false, true));
+        assert!(!HideMethod::Wayland.use_x11(true, true));
+        assert!(!HideMethod::XWayland.use_x11(true, false));
+    }
+}

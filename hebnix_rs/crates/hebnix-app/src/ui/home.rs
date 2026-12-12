@@ -524,6 +524,8 @@ impl HebnixApp {
                 start = ui.add(button).clicked();
                 if ui.checkbox(&mut self.config.rl_launch.without_eac, "Launch without EAC").changed() { self.save_config(); }
             });
+            #[cfg(target_os = "linux")]
+            no_eac_setup_hint(ui, &self.config.rl_launch);
         });
         if start {
             self.execute_action_button_action(if running {
@@ -727,6 +729,8 @@ impl HebnixApp {
                     start = ui.button(if running { "Stop Rocket League  ■" } else { "Start Rocket League  ▶" }).clicked();
                     if ui.checkbox(&mut self.config.rl_launch.without_eac, "Launch without EAC").changed() { self.save_config(); }
                 });
+                #[cfg(target_os = "linux")]
+                no_eac_setup_hint(ui, &self.config.rl_launch);
                 if start {
                     self.execute_action_button_action(if running {
                         crate::config::ActionButtonAction::CloseRocketLeague
@@ -740,5 +744,39 @@ impl HebnixApp {
             HomeTab::Tracker => self.home_tracker.show(ui),
         }
         if self.home.tab == HomeTab::Dashboard { self.installed_features(ui); }
+    }
+}
+
+/// A non-Steam shortcut only gets -noeac through Hebnix's wrapper, which the
+/// user adds to the shortcut's launch options once. Shown until they have.
+#[cfg(target_os = "linux")]
+fn no_eac_setup_hint(ui: &mut egui::Ui, cfg: &crate::config::RlLaunchCfg) {
+    if !cfg.without_eac || cfg.mode != crate::config::RlLaunchMode::SteamShortcut {
+        return;
+    }
+    // reading Steam's shortcut list every frame would be wasteful
+    let id = egui::Id::new("no-eac-setup-hint");
+    let now = ui.input(|input| input.time);
+    let cached = ui.data(|data| data.get_temp::<(f64, Option<String>)>(id));
+    let options = match cached {
+        Some((checked, options)) if now - checked < 2.0 => options,
+        _ => {
+            let options = crate::rl_launch::missing_wrapper_launch_options(&cfg.steam_id)
+                .unwrap_or_else(|error| {
+                    tracing::warn!(%error, "no-EAC setup check failed");
+                    None
+                });
+            ui.data_mut(|data| data.insert_temp(id, (now, options.clone())));
+            options
+        }
+    };
+    let Some(options) = options else {
+        return;
+    };
+    ui.add_space(6.0);
+    ui.label("One-time setup: in Steam, open the shortcut's Properties and replace its Launch Options with this. Your launcher must pass arguments on to the game (Slipstream does).");
+    ui.monospace(&options);
+    if ui.button("Copy").clicked() {
+        ui.ctx().copy_text(options);
     }
 }

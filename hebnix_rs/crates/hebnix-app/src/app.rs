@@ -2857,12 +2857,52 @@ impl HebnixApp {
         true
     }
 
+    /// Linux, niri: note where the floating window is, so it can go back there
+    #[cfg(target_os = "linux")]
+    fn remember_window_geometry(&mut self) {
+        if let Some(geometry) = hebnix_sdk::process::own_window_geometry(std::process::id())
+            && geometry != self.config.window.niri
+        {
+            self.config.window.niri = geometry;
+            self.save_config();
+        }
+    }
+
+    /// put a newly shown window back where it was
+    #[cfg(target_os = "linux")]
+    fn restore_window_geometry(&mut self, pop_over: bool) {
+        // not noted again until it has had time to get there
+        *NEXT_GEOMETRY_CHECK.lock().unwrap() =
+            Some(std::time::Instant::now() + Duration::from_secs(3));
+        hebnix_sdk::process::restore_own_window(std::process::id(), self.config.window.niri, pop_over);
+    }
+
+    /// called every frame: restores once at startup, then notes moves and resizes
+    #[cfg(target_os = "linux")]
+    fn track_window_geometry(&mut self) {
+        if self.hidden {
+            return;
+        }
+        let next = *NEXT_GEOMETRY_CHECK.lock().unwrap();
+        match next {
+            None => self.restore_window_geometry(false),
+            Some(at) if std::time::Instant::now() >= at => {
+                *NEXT_GEOMETRY_CHECK.lock().unwrap() =
+                    Some(std::time::Instant::now() + Duration::from_secs(2));
+                self.remember_window_geometry();
+            }
+            Some(_) => {}
+        }
+    }
+
     #[cfg(target_os = "linux")]
     fn set_hidden(&mut self, ctx: &egui::Context, hidden: bool) {
         if !crate::visibility::begin_change(ctx, hidden) { return; }
         tracing::info!(hidden, "toggling main window visibility");
         if hidden {
             self.panel.leave(ctx);
+            // while the window still exists
+            self.remember_window_geometry();
         } else {
             winutil::note_foreground();
         }
@@ -2903,6 +2943,7 @@ impl HebnixApp {
             if self.topmost {
                 winutil::focus_main_window();
             }
+            self.restore_window_geometry(self.topmost);
         }
 
         ctx.request_repaint();
@@ -6659,6 +6700,37 @@ impl HebnixApp {
                                             self.save_config();
                                         }
                                     });
+                                    #[cfg(target_os = "linux")]
+                                    ui.horizontal(|ui| {
+                                        use crate::config::HideMethod;
+                                        crate::i18n::layout::settings_label(ui, label_w, "Hide method:");
+                                        let name = |method| match method {
+                                            HideMethod::Auto => "Auto",
+                                            HideMethod::Wayland => "Native Wayland",
+                                            HideMethod::XWayland => "XWayland",
+                                        };
+                                        let before = self.config.settings.hide_method;
+                                        egui::ComboBox::from_id_salt("hide_method")
+                                            .selected_text(name(before))
+                                            .show_ui(ui, |ui| {
+                                                for method in [HideMethod::Auto, HideMethod::Wayland, HideMethod::XWayland] {
+                                                    ui.selectable_value(
+                                                        &mut self.config.settings.hide_method,
+                                                        method,
+                                                        name(method),
+                                                    );
+                                                }
+                                            })
+                                            .response
+                                            .on_hover_text(
+                                                "Restart Hebnix to apply. Try XWayland if the toggle hotkey leaves \
+                                                 a blank window behind. Native Wayland is sharper on scaled monitors. \
+                                                 Auto uses XWayland on niri.",
+                                            );
+                                        if self.config.settings.hide_method != before {
+                                            self.save_config();
+                                        }
+                                    });
                                     ui.horizontal(|ui| {
                                         crate::i18n::layout::settings_label(ui, label_w, t("system-close-to-tray"));
                                         if ui
@@ -8968,6 +9040,8 @@ impl eframe::App for HebnixApp {
         if winutil::take_minimize_request() && !self.hidden {
             self.set_hidden(ctx, true);
         }
+        #[cfg(target_os = "linux")]
+        self.track_window_geometry();
         self.run_plugins_and_overlay(ctx);
     }
 
@@ -10276,6 +10350,11 @@ impl HebnixApp {
 }
 
 pub(crate) mod network;
+
+/// when the window's place is next noted; None before the startup restore
+#[cfg(target_os = "linux")]
+static NEXT_GEOMETRY_CHECK: std::sync::Mutex<Option<std::time::Instant>> =
+    std::sync::Mutex::new(None);
 
 /// Is Hebnix's own window focused? On Linux `foreground_window_is_ours` is a
 /// constant false on Hyprland/KDE/niri, which made the "only from Hebnix or

@@ -7,6 +7,24 @@ Rocket League gateway app (Rust, `hebnix_rs/`; MSVC toolchain + VS Build Tools).
 - Recent work: Wry modern UI option, tab animations, live car decal editor, multi-account tracker, Unicode support, camber investigation, RL EOS connection.
 - Public API/auth lives in the RLAPI project; website in Hebnix Website.
 
+## Changelogs
+
+Write every Hebnix changelog in this format, and only this format:
+
+```
+[Added] Online support for complete-map swaps in the Map Swapper.
+[Changed] Delete backups now also deletes patch records, not only the backed-up game files.
+[Fixed] Live Cosmetics failing with "name slots changed outside Hebnix" when none of its hooks were installed.
+[Removed] Visual-only arena swaps from the Map Swapper.
+```
+
+- One change per line, starting with a tag: `[Added]`, `[Changed]`, `[Fixed]` or `[Removed]`.
+- Group lines by tag in that order, and sort them alphabetically within each tag.
+- Each line is one plain sentence ending in a full stop, written for players, not developers: say what changed for them, not which file or function.
+- `[Fixed]` lines name the broken behaviour ("X failing with ...", "X not detecting Y"), quoting the exact error text where there was one.
+- Put a platform first when it only applies there: `[Fixed] Linux: ...`.
+- No headings, bullets, commit hashes, authors or emoji. Leave out version bumps, merges and debug-only changes.
+
 ## graphify
 
 This project has a knowledge graph at graphify-out/ with god nodes, community structure, and cross-file relationships.
