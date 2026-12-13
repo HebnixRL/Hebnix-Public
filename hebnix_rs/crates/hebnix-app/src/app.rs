@@ -1157,6 +1157,7 @@ impl HebnixApp {
             }
             winutil::set_minimize_to_tray(config.settings.minimize_to_tray);
         }
+        crate::ui::save_file_items::set_unlocked(config.settings.save_file_items_unlocked);
         let hidden = config.settings.start_in_tray && !crate::window_state::safe_rendering();
         tracing::info!(
             hidden,
@@ -3030,18 +3031,19 @@ impl HebnixApp {
                 );
                 self.maybe_fetch_plugin_catalog(before);
             }
-            Tab::Items => walk(
-                &[
+            Tab::Items => {
+                let mut pages = vec![
                     ItemsSubTab::Swapper,
                     ItemsSubTab::Colours,
                     ItemsSubTab::Loadouts,
                     ItemsSubTab::PresetCreator,
                     ItemsSubTab::Presets,
-                    ItemsSubTab::SaveFile,
-                ],
-                &mut self.items_subtab,
-                step,
-            ),
+                ];
+                if crate::ui::save_file_items::unlocked() {
+                    pages.push(ItemsSubTab::SaveFile);
+                }
+                walk(&pages[..], &mut self.items_subtab, step)
+            }
             Tab::Spoofer => walk(
                 &[
                     SpooferSubTab::Username,
@@ -4590,6 +4592,18 @@ impl HebnixApp {
                     self.plugin_mgr.plugins.len()
                 ));
                 self.console.write(format!("[Console] StatsAPI: 127.0.0.1:{} | game running: {} | port open: {} | listener connected: {}", self.current_api_port, self.last_rl_open, self.last_api_open, self.currently_connected));
+            }
+            // hidden on purpose: not listed in `help`
+            "unlock" | "lock" if parts.get(1).map(|s| s.to_lowercase()).as_deref() == Some("save-file-items") => {
+                let on = cmd == "unlock";
+                crate::ui::save_file_items::set_unlocked(on);
+                self.config.settings.save_file_items_unlocked = on;
+                let _ = self.config.save(&self.base_dir);
+                self.console.write(if on {
+                    "[Console] Save file (experimental) unlocked."
+                } else {
+                    "[Console] Save file (experimental) locked."
+                });
             }
             "clear" => self.console.clear(),
             "cvar" => self
@@ -9355,6 +9369,9 @@ impl eframe::App for HebnixApp {
 
 impl HebnixApp {
     fn render_items_tab(&mut self, ui: &mut egui::Ui, modern_navigation: bool) {
+        if self.items_subtab == ItemsSubTab::SaveFile && !crate::ui::save_file_items::unlocked() {
+            self.items_subtab = ItemsSubTab::Swapper;
+        }
         if modern_navigation && self.render_modern_manager(ui) {
             return;
         }
@@ -9369,9 +9386,11 @@ impl HebnixApp {
                     (ItemsSubTab::Loadouts, "loadouts-title"),
                     (ItemsSubTab::PresetCreator, "nav-preset-creator"),
                     (ItemsSubTab::Presets, "nav-swapper-presets"),
-                    (ItemsSubTab::SaveFile, "nav-save-file-items"),
                 ] {
                     ui.selectable_value(&mut self.items_subtab, value, t(key));
+                }
+                if crate::ui::save_file_items::unlocked() {
+                    ui.selectable_value(&mut self.items_subtab, ItemsSubTab::SaveFile, t("nav-save-file-items"));
                 }
             });
             ui.separator();

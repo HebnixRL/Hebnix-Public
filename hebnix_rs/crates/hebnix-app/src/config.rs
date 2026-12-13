@@ -97,6 +97,8 @@ pub struct SettingsCfg {
     /// main window bg opacity (0.5-1.0)
     pub window_opacity: f32,
     pub start_in_tray: bool,
+    /// set by the hidden console command `unlock save-file-items`; not listed in help
+    pub save_file_items_unlocked: bool,
     /// Linux: the hotkey minimizes the window instead of only hiding it
     /// (for desktops where a hidden window still shows or blocks input)
     pub minimize_to_tray: bool,
@@ -189,6 +191,7 @@ impl Default for SettingsCfg {
             home_default_migrated: true,
             window_opacity: 0.96,
             start_in_tray: false,
+            save_file_items_unlocked: false,
             minimize_to_tray: false,
             desktop_defaults_applied: false,
             desktop_notice_shown: false,

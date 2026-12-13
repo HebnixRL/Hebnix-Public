@@ -3,6 +3,7 @@
 use eframe::egui;
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, TryRecvError};
 
 use crate::i18n::{t, t_args};
@@ -11,6 +12,17 @@ use crate::patcher::sync_block;
 use crate::swapper::{CatalogEntry, SwapCategory, SwapperState};
 use crate::ui::loadouts::discover_accounts;
 use hebnix_sdk::save_file::SaveAccount;
+
+/// Set from `Settings::save_file_items_unlocked` and the hidden console command.
+static UNLOCKED: AtomicBool = AtomicBool::new(false);
+
+pub fn unlocked() -> bool {
+    UNLOCKED.load(Ordering::Relaxed)
+}
+
+pub fn set_unlocked(on: bool) {
+    UNLOCKED.store(on, Ordering::Relaxed);
+}
 
 /// In-game paint ids 1..=13, in order.
 const PAINTS: [&str; 13] = [
@@ -97,6 +109,9 @@ impl SaveFileItemsPanel {
     }
 
     pub fn show(&mut self, ui: &mut egui::Ui, swapper: &SwapperState, cooked: &Path, catalog_loading: bool) {
+        if !unlocked() {
+            return;
+        }
         self.poll(ui.ctx());
         let backups = cooked.join("Backups");
         if !self.loaded {
