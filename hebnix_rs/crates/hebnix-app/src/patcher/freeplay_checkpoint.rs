@@ -1,9 +1,10 @@
 //! Freeplay checkpoint: save and load a checkpoint of car and ball, and rewind, in
 //! offline freeplay. The functions come from the external patch Hebnix carries,
 //! ext-patches/checkpoint.lua, installed through external_patch under its own id so a
-//! Dev patches file never replaces it. The game reads each action's key and controller
-//! button from the live settings (HbxLive.bind.freeplay-checkpoint.<action>.<key|pad>),
-//! so they change while it runs; without live features the patch uses DEFAULTS.
+//! Dev patches file never replaces it. Each action's key and controller button is written
+//! into the patch from the live settings file when it installs, so the game never looks
+//! them up while it runs. A changed binding applies the next time the patch is installed,
+//! with the game closed.
 use super::external_patch;
 use super::forfeit_command::{KEYS, PAD_BUTTONS, key_picker, pad_picker};
 use crate::config::GameModsCfg;
@@ -101,8 +102,24 @@ pub fn enabled(cooked: &Path) -> bool {
     external_patch::recorded(cooked, ID)
 }
 
+/// The patch with the bindings from the live settings file written in front of it.
+fn source(cooked: &Path) -> String {
+    let settings = cooked.parent().map(|dir| dir.join(super::live_cosmetics::FILE));
+    with_bindings(&settings.and_then(|path| std::fs::read_to_string(path).ok()).unwrap_or_default())
+}
+
+fn with_bindings(settings: &str) -> String {
+    let safe = |text: &str| !text.is_empty() && text.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'.');
+    let entries: String = settings.lines()
+        .filter_map(|line| line.trim().strip_prefix("HbxLive.bind.freeplay-checkpoint.")?.split_once('='))
+        .filter(|(key, value)| safe(key) && safe(value))
+        .map(|(key, value)| format!("[\"{key}\"]=\"{value}\","))
+        .collect();
+    format!("local BAKED = {{{entries}}}\n{SOURCE}")
+}
+
 pub fn enable(cooked: &Path) -> Result<(), String> {
-    external_patch::install(cooked, ID, SOURCE).map(|_| ()).map_err(|error| {
+    external_patch::install(cooked, ID, &source(cooked)).map(|_| ()).map_err(|error| {
         match error.split_once("already hooked by external:") {
             Some((_, other)) => format!("The Dev patch '{other}' already changes these functions. Remove it in the Dev patches window first."),
             None => error,
@@ -117,7 +134,7 @@ pub fn restore(cooked: &Path) -> Result<(), String> {
 /// Put the patch back after a verify or another feature rewrote TAGame.upk, and move it
 /// to the patch this build carries.
 pub(crate) fn reapply(cooked: &Path) -> Result<(), String> {
-    external_patch::reapply(cooked, ID, SOURCE)
+    external_patch::reapply(cooked, ID, &source(cooked))
 }
 
 /// Page state: the job writing the package.
@@ -251,5 +268,18 @@ impl State {
             ui.label(&self.status);
         }
         changed
+    }
+}
+
+#[cfg(test)]
+mod baked_tests {
+    use super::*;
+
+    #[test]
+    fn bindings_go_in_front_of_the_patch() {
+        let source = with_bindings("HbxLive.version=1\nHbxLive.bind.freeplay-checkpoint.rewind.key=F3\nHbxLive.bind.freeplay-checkpoint.rewind.hold=0.50\nHbxLive.bind.freeplay-checkpoint.save.key=\"]=os\nHbxLive.bind.other.key=G\n");
+        let first = source.lines().next().unwrap();
+        assert_eq!(first, r#"local BAKED = {["rewind.key"]="F3",["rewind.hold"]="0.50",}"#);
+        assert!(source.ends_with(SOURCE));
     }
 }

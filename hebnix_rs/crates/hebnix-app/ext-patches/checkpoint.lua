@@ -1,9 +1,11 @@
 -- Freeplay checkpoint: rewind plus one quick checkpoint of car + ball.
 -- Ported from E:\rl-checkpoint\checkpoint.py; read its docstring for the design.
 -- Differs from it since the post-goal crash fix: rewind mode lives in InputIndex, not bRecording.
--- Each action's key and controller button. The game reads the ones picked in Hebnix from the
--- live settings (HbxLive.bind.freeplay-checkpoint.<action>.<key|pad>) while it runs; these apply
--- without live features. Keep them in step with DEFAULTS in patcher/freeplay_checkpoint.rs.
+-- Each action's key and controller button. The ones picked in Hebnix arrive in BAKED; these
+-- apply without them. Keep them in step with DEFAULTS in patcher/freeplay_checkpoint.rs.
+-- Hebnix puts BAKED in front of this file: the bindings the live settings held when the
+-- patch was installed. Run as a Dev patch there is none, and BINDINGS applies.
+local BAKED = BAKED or {}
 local BINDINGS = {
   save = { key = "None", pad = "None" }, -- None: never in PressedKeys, so unbound
   load = { key = "None", pad = "None" },
@@ -124,13 +126,12 @@ local function start_record()
       var(ref("Engine.PlayerController.PlayerInput")), ref("Engine.PlayerController.PlayerInput")),
     var(ref("Engine.Input.PressedKeys")), ref("Engine.Input.PressedKeys"))
 
-  -- The key name the live setting holds, or the default while it is unset: "" without live
-  -- features, "0" before Hebnix first writes it. A cleared controller button holds None.
+  -- The bound key name, fixed at install. Never read it with live() here: each read
+  -- goes through UISavedValues_TA.Get, and dozens a frame cost about 3 ms of game thread.
   local function bound(action, kind)
-    local value = live("bind.freeplay-checkpoint." .. action .. "." .. kind)
-    local unset = logical(OR, native(STR_EQ, value, E("\x1f\x00")), native(STR_EQ, value, E("\x1f0\x00")))
-    local default, picked = E("\x21", name(BINDINGS[action][kind])), E("\x38\x60", value) -- StringToName
-    return E("\x45", unset, u16(mem(default)), default, u16(mem(picked)), picked)
+    local value = BAKED[action .. "." .. kind]
+    if value == nil then return E("\x21", name(BINDINGS[action][kind])) end
+    return E("\x38\x60", E("\x1f" .. value .. "\x00")) -- StringToName
   end
   local function held(action, kind)
     local arg = bound(action, kind)
@@ -303,14 +304,8 @@ local function start_record()
   -- ended a rewind has not been let go.
   local function hold(target) return input_field("DodgeRight", ZERO, target) end
   local rewind_held = any_held("rewind")
-  -- Seconds Rewind must be held, from HbxLive.bind.freeplay-checkpoint.rewind.hold ("0.00" rewinds
-  -- on press), or HOLD_SECONDS while that is unset ("" or "0").
-  local hold_seconds = (function()
-    local value = live("bind.freeplay-checkpoint.rewind.hold")
-    local unset = logical(OR, native(STR_EQ, value, E("\x1f\x00")), native(STR_EQ, value, E("\x1f0\x00")))
-    local default, picked = float_const(HOLD_SECONDS), E("\x38\x4c", value) -- StringToFloat
-    return E("\x45", unset, u16(mem(default)), default, u16(mem(picked)), picked)
-  end)()
+  -- Seconds Rewind must be held (0 rewinds on press), fixed at install like the bindings.
+  local hold_seconds = float_const(tonumber(BAKED["rewind.hold"]) or HOLD_SECONDS)
   -- Save the frame at `index` as the checkpoint.
   local function save_from(index)
     return {
