@@ -45,6 +45,14 @@ pub(super) fn subtabs(tab: Tab) -> &'static [(Subtab, &'static str)] {
             (Workshop(WorkshopView::MenuMap), "menu-map-title"),
             (Workshop(WorkshopView::Multiplayer), "render-multiplayer"),
         ],
+        Tab::Items if crate::ui::save_file_items::unlocked() => &[
+            (Items(ItemsSubTab::Swapper), "nav-swapper"),
+            (Items(ItemsSubTab::Colours), "nav-colours"),
+            (Items(ItemsSubTab::Loadouts), "loadouts-title"),
+            (Items(ItemsSubTab::PresetCreator), "nav-preset-creator"),
+            (Items(ItemsSubTab::Presets), "nav-swapper-presets"),
+            (Items(ItemsSubTab::SaveFile), "nav-save-file-items"),
+        ],
         Tab::Items => &[
             (Items(ItemsSubTab::Swapper), "nav-swapper"),
             (Items(ItemsSubTab::Colours), "nav-colours"),

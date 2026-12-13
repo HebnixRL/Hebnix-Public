@@ -98,3 +98,4 @@ nav-active-swapped = Swapped
 
 swapper-save-account = Owned Items
 rl-launch-setup-non-steam-shortcuts-can-t-pass = Non-Steam shortcuts cannot pass Rocket League launch arguments directly. Configure them in your launcher.
+nav-save-file-items = Save file (experimental)

@@ -176,6 +176,7 @@ impl Recovery {
                     ("Freeplay", super::workshop_host::recover_freeplay),
                     ("UPK Studio colours", super::colours::recover_after_update),
                     ("LAN chat commands", super::lan_commands::recover_after_update),
+                    ("Inventory sync block", super::sync_block::recover_after_update),
                     ("Chat Paste", super::chat_paste::recover_after_update),
                     ("Game Mods", recover_game_mods),
                 ] {
