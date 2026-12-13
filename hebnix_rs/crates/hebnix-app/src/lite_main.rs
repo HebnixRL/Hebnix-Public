@@ -1,6 +1,7 @@
 #![cfg_attr(target_os = "windows", windows_subsystem = "windows")]
 
 mod config;
+mod image_cache;
 mod deep_link;
 mod discord_link;
 mod discord_presence;

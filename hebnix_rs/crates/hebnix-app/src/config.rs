@@ -45,6 +45,32 @@ pub struct WindowCfg {
     pub x: Option<i32>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub y: Option<i32>,
+    /// Linux, niri: where the floating window was, [x, y, width, height]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub niri: Option<[i32; 4]>,
+}
+
+/// Linux: how the main window runs, which decides whether the hotkey can hide it.
+/// A Wayland window can't be hidden by its own app (winit doesn't support it).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum HideMethod {
+    /// XWayland where native Wayland is known not to hide (niri), else native
+    #[default]
+    Auto,
+    Wayland,
+    XWayland,
+}
+
+impl HideMethod {
+    /// whether to put the main window on X11; never without an X server
+    pub fn use_x11(self, niri: bool, has_display: bool) -> bool {
+        has_display
+            && match self {
+                Self::Auto => niri,
+                Self::Wayland => false,
+                Self::XWayland => true,
+            }
+    }
 }
 
 impl Default for WindowCfg {
@@ -54,6 +80,7 @@ impl Default for WindowCfg {
             height: 700,
             x: None,
             y: None,
+            niri: None,
         }
     }
 }
@@ -102,6 +129,9 @@ pub struct SettingsCfg {
     /// Linux: the hotkey minimizes the window instead of only hiding it
     /// (for desktops where a hidden window still shows or blocks input)
     pub minimize_to_tray: bool,
+    /// Linux: applied at startup
+    #[serde(default)]
+    pub hide_method: HideMethod,
     /// Linux: the per-desktop defaults (Minimize to Tray outside Hyprland) were applied once
     pub desktop_defaults_applied: bool,
     /// Linux: the one-time notice pointing at Settings > System when overlays
@@ -115,13 +145,9 @@ pub struct SettingsCfg {
     pub rl_path_confirmed: bool,
     pub statsapi_path: String,
     pub suppress_left_alerts: bool,
-    pub suppress_fullscreen_warning: bool,
-    /// in exclusive fullscreen the game draws plugin overlays itself (Plugins > Installed)
-    pub fullscreen_compat: bool,
-    /// One-time switch of Fullscreen compatibility mode to on for configs from before it
-    /// was on by default; turning it off afterwards sticks.
-    #[serde(default)]
-    pub fullscreen_compat_default_applied: bool,
+    /// Settings > System: use the normal overlay window in every window mode, instead of
+    /// the game drawing plugin overlays whenever it isn't Borderless
+    pub fullscreen_override: bool,
     /// the game draws plugin overlays in every window mode and the overlay window stays off
     pub game_drawn_always: bool,
     pub suppress_statsapi_rate_warning: bool,
@@ -193,6 +219,7 @@ impl Default for SettingsCfg {
             start_in_tray: false,
             save_file_items_unlocked: false,
             minimize_to_tray: false,
+            hide_method: HideMethod::Auto,
             desktop_defaults_applied: false,
             desktop_notice_shown: false,
             rl_documents_path: String::new(),
@@ -201,9 +228,7 @@ impl Default for SettingsCfg {
             rl_path_confirmed: false,
             statsapi_path: default_statsapi_path(),
             suppress_left_alerts: false,
-            suppress_fullscreen_warning: false,
-            fullscreen_compat: true,
-            fullscreen_compat_default_applied: true,
+            fullscreen_override: false,
             game_drawn_always: false,
             suppress_statsapi_rate_warning: false,
             allow_draw_on_hebnix_focus: true,
@@ -588,6 +613,8 @@ pub struct Config {
     pub overlay_order: Vec<String>,
 }
 
+static SAVE_GENERATION: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
 impl Config {
     /// load config.toml, else import an old config.ini, else defaults
     pub fn load(base_dir: &Path) -> Self {
@@ -693,6 +720,12 @@ impl Config {
         }
     }
 
+    /// bumped on every save, so code that caches a value read from config.toml
+    /// can tell when it is stale
+    pub fn save_generation() -> u64 {
+        SAVE_GENERATION.load(std::sync::atomic::Ordering::Acquire)
+    }
+
     pub fn save(&self, base_dir: &Path) -> std::io::Result<()> {
         let text = toml::to_string_pretty(self)
             .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
@@ -700,6 +733,7 @@ impl Config {
         let tmp = base_dir.join("config.toml.tmp");
         std::fs::write(&tmp, text)?;
         std::fs::rename(&tmp, &path)?;
+        SAVE_GENERATION.fetch_add(1, std::sync::atomic::Ordering::Release);
 
         #[cfg(not(feature = "lite"))]
         // keep active patch state with the game installation
@@ -772,3 +806,17 @@ pub fn base_dir() -> PathBuf {
 }
 
 
+
+#[cfg(test)]
+mod hide_method_tests {
+    use super::HideMethod;
+
+    #[test]
+    fn x11_only_on_niri_by_default_and_never_without_an_x_server() {
+        assert!(HideMethod::Auto.use_x11(true, true));
+        assert!(!HideMethod::Auto.use_x11(false, true));
+        assert!(HideMethod::XWayland.use_x11(false, true));
+        assert!(!HideMethod::Wayland.use_x11(true, true));
+        assert!(!HideMethod::XWayland.use_x11(true, false));
+    }
+}

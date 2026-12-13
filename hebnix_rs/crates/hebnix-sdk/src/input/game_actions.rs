@@ -167,7 +167,8 @@ fn keyboard_key_to_bind(key: &str) -> Option<String> {
         "thumbmousebutton2" => "mouse_x2",
         "return" => "enter",
         "escape" => "escape",
-        _ => key.trim(),
+        // the rest by Rocket League's names: NumPadOne, PageUp, Tilde, ...
+        _ => return Some(super::rl_keys::from_rl(key).unwrap_or_else(|| key.trim().to_owned())),
     };
     Some(bind.into())
 }

@@ -22,7 +22,7 @@ use crate::plugins::PluginManager;
 use crate::tray::Tray;
 use crate::{dpi_fix, statsapi_ini, theme, winutil};
 
-pub const APP_VERSION: &str = "2.4.6";
+pub const APP_VERSION: &str = "2.4.8";
 pub const DEFAULT_WIDTH: f32 = 760.0;
 pub const DEFAULT_HEIGHT: f32 = 520.0;
 pub const MIN_WIDTH: f32 = 520.0;
@@ -140,8 +140,6 @@ pub struct LiteApp {
     overlay_rect_checked: Option<std::time::Instant>,
     plugin_monitor_size: (f32, f32),
     plugin_monitor_checked: Option<std::time::Instant>,    startup_enabled: bool,
-    fullscreen_notice: bool,
-    fullscreen_notice_dismissed: bool,
     statsapi_notice: Option<String>,
     statsapi_blocking: bool,
     in_match: bool,
@@ -166,6 +164,7 @@ impl LiteApp {
         crate::window_state::init(cc);
         hebnix_sdk::input::init_controllers();
         egui_extras::install_image_loaders(&cc.egui_ctx);
+        crate::image_cache::install(&cc.egui_ctx);
         let base_dir = crate::config::base_dir();
         let themes_dir = base_dir.join("themes");
         let fonts_dir = base_dir.join("fonts");
@@ -355,8 +354,6 @@ impl LiteApp {
             overlay_rect_checked: None,
             plugin_monitor_size: (1920.0, 1080.0),
             plugin_monitor_checked: None,            startup_enabled: winutil::is_startup_enabled(),
-            fullscreen_notice: false,
-            fullscreen_notice_dismissed: false,
             statsapi_notice: None,
             statsapi_blocking: false,
             in_match: false,
@@ -585,9 +582,6 @@ impl LiteApp {
                 }
                 AppMsg::WindowMode(mode) => {
                     self.window_mode = Some(mode);
-                    self.fullscreen_notice = mode == hebnix_sdk::save_file::WindowMode::Fullscreen
-                        && !self.config.settings.suppress_fullscreen_warning
-                        && !self.fullscreen_notice_dismissed;
                 }
                 AppMsg::ToggleVisibility => {
                     self.handle_toggle_visibility(ctx);
@@ -1865,27 +1859,8 @@ impl LiteApp {
         std::thread::spawn(move || {
             let normalized = key.replace('\\', "/");
             let url = format!("https://hebnix.com{normalized}");
-            let local_path = cache_dir.join(normalized.trim_start_matches('/'));
-            let bytes = if local_path.exists() {
-                std::fs::read(&local_path).ok()
-            } else {
-                ureq::AgentBuilder::new()
-                    .try_proxy_from_env(false)
-                    .build()
-                    .get(&url)
-                    .timeout(Duration::from_secs(10))
-                    .call()
-                    .ok()
-                    .and_then(|response| {
-                        let mut bytes = Vec::new();
-                        response.into_reader().read_to_end(&mut bytes).ok()?;
-                        if let Some(parent) = local_path.parent() {
-                            let _ = std::fs::create_dir_all(parent);
-                        }
-                        let _ = std::fs::write(&local_path, &bytes);
-                        Some(bytes)
-                    })
-            };
+            let _ = cache_dir;
+            let bytes = crate::image_cache::download(&url).ok();
             let _ = tx.send(AppMsg::PluginImage {
                 key,
                 bytes: bytes.unwrap_or_default(),
@@ -2656,7 +2631,6 @@ impl LiteApp {
                 t("lite-system-start-hidden"),
                 t("system-suppress-left"),
                 t("system-console-timestamps"),
-                t("system-fullscreen-warning"),
                 t("system-allow-draw-focus"),
                 t("system-limit-hotkey"),
                 t("system-statsapi-rate"),
@@ -2703,18 +2677,6 @@ impl LiteApp {
                 self.save_config();
             }
         });
-        ui.horizontal(|ui| {
-            ui.add_sized([label_w, 20.0], egui::Label::new(t("system-fullscreen-warning")));
-            let mut show = !self.config.settings.suppress_fullscreen_warning;
-            if ui.checkbox(&mut show, "").changed() {
-                self.config.settings.suppress_fullscreen_warning = !show;
-                self.fullscreen_notice_dismissed = false;
-                self.fullscreen_notice =
-                    show && self.window_mode == Some(hebnix_sdk::save_file::WindowMode::Fullscreen);
-                self.save_config();
-            }
-        });
-        ui.weak(t("lite-system-fullscreen-note"));
         ui.horizontal(|ui| {
             ui.add_sized(
                 [label_w, 20.0],
@@ -2869,37 +2831,6 @@ impl LiteApp {
     }
 
     fn render_notices(&mut self, ctx: &egui::Context) {
-        // statsapi is the more urgent notice
-        if self.fullscreen_notice && self.statsapi_notice.is_none() {
-            let mut dismiss = false;
-            let mut suppress = false;
-            egui::Window::new(t("notices-fullscreen-warning")).id(egui::Id::new("notices-fullscreen-warning"))
-                .collapsible(false)
-                .resizable(false)
-                .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
-                .show(ctx, |ui| {
-                    ui.label(
-                        t("fullscreen-notice-rocket-league-is-set-to-fullscreen"),
-                    );
-                    ui.horizontal(|ui| {
-                        if ui.button(t("btn-ok")).clicked() {
-                            dismiss = true;
-                        }
-                        if ui.button(t("notices-don-t-show-again")).clicked() {
-                            suppress = true;
-                        }
-                    });
-                });
-            if dismiss {
-                self.fullscreen_notice = false;
-                self.fullscreen_notice_dismissed = true;
-            }
-            if suppress {
-                self.config.settings.suppress_fullscreen_warning = true;
-                self.fullscreen_notice = false;
-                self.save_config();
-            }
-        }
         let show_statsapi =
             self.statsapi_blocking || !self.config.settings.suppress_statsapi_rate_warning;
         if show_statsapi {

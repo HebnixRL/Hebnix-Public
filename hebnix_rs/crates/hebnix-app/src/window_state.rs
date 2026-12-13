@@ -5,15 +5,16 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use crossbeam_channel::{Receiver, Sender};
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
-use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, WPARAM};
+use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, RECT, WPARAM};
 use windows::Win32::System::Com::{
     CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx, CoUninitialize,
 };
 use windows::Win32::UI::Shell::{ITaskbarList, TaskbarList};
 use windows::Win32::UI::WindowsAndMessaging::{
-    GWL_EXSTYLE, GetWindowLongW, GetWindowRect, IsWindow, LWA_ALPHA, PostMessageW,
-    SWP_NOACTIVATE, SWP_NOSIZE, SWP_NOZORDER, SetLayeredWindowAttributes, SetWindowLongW,
-    SetWindowPos, WM_PAINT,
+    GWL_EXSTYLE, GetWindowLongW, GetWindowPlacement, GetWindowRect, IsIconic, IsWindow,
+    LWA_ALPHA, PostMessageW, SWP_NOACTIVATE, SWP_NOSIZE, SWP_NOZORDER,
+    SetLayeredWindowAttributes, SetWindowLongW, SetWindowPlacement, SetWindowPos,
+    ShowWindowAsync, SW_RESTORE, WINDOWPLACEMENT, WM_PAINT,
     WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
 };
 
@@ -74,6 +75,26 @@ pub fn apply_window_visibility(hwnd: HWND, hidden: bool) {
             }
         } else {
             if let Some((x, y)) = PARKED_FROM.lock().unwrap_or_else(|e| e.into_inner()).take() {
+                // The window is parked and then minimized, so Windows remembers the
+                // off-screen spot as its restore position. SetWindowPos on a minimized
+                // window only moves the icon, so fix the restore rect itself or it
+                // un-minimizes off-screen.
+                if IsIconic(hwnd).as_bool() {
+                    let mut placement = WINDOWPLACEMENT {
+                        length: size_of::<WINDOWPLACEMENT>() as u32,
+                        ..Default::default()
+                    };
+                    if GetWindowPlacement(hwnd, &mut placement).is_ok() {
+                        let r = placement.rcNormalPosition;
+                        placement.rcNormalPosition = RECT {
+                            left: x,
+                            top: y,
+                            right: x + (r.right - r.left),
+                            bottom: y + (r.bottom - r.top),
+                        };
+                        let _ = SetWindowPlacement(hwnd, &placement);
+                    }
+                }
                 let _=SetWindowPos(hwnd,None,x,y,0,0,SWP_NOSIZE|SWP_NOACTIVATE|SWP_NOZORDER);
             }
             SetWindowLongW(hwnd,GWL_EXSTYLE,style & !away);
@@ -95,6 +116,20 @@ pub fn wake_ui(ctx: &eframe::egui::Context) {
             }
         }
     }
+}
+
+/// Restore before asking eframe to consume a visibility command. A minimized
+/// viewport can suppress redraws, so its UI callback cannot restore itself.
+/// The hidden window stays transparent/parked until that callback shows it.
+pub fn wake_for_visibility(ctx: &eframe::egui::Context) {
+    if let Some(hwnd) = main_window() {
+        unsafe {
+            if IsIconic(hwnd).as_bool() {
+                let _ = ShowWindowAsync(hwnd, SW_RESTORE);
+            }
+        }
+    }
+    wake_ui(ctx);
 }
 
 unsafe fn post_control_wake(hwnd: HWND) -> windows::core::Result<()> {

@@ -203,41 +203,53 @@ fn live_restored_baseline(package: &UpkPackage, receipt: &Receipt) -> bool {
 // Accept only an otherwise completely restored avatar patch, and prove the
 // entire differing payload equals the saved original after that known edit.
 fn restored_workshop_variant(package: &UpkPackage, receipt: &Receipt) -> bool {
-    if !receipt
+    receipt
         .names
         .iter()
         .all(|n| package.names.get(n.index) == Some(&n.original))
-    {
+        && receipt.exports.iter().all(|export| export_restored(package, export))
+}
+/// The export holds its saved original, apart from the Workshop author-name fix.
+fn export_restored(package: &UpkPackage, export: &ExportSnapshot) -> bool {
+    let Ok((index, actual)) = bytes(package, &export.path) else {
+        return false;
+    };
+    if actual == export.original {
+        return true;
+    }
+    if export.path != "GFxData_Workshop_TA.OnAvatarPersonaHandler" {
         return false;
     }
-    receipt.exports.iter().all(|export| {
-        let Ok((index, actual)) = bytes(package, &export.path) else {
+    let start = package.exports[index].serial_offset;
+    [false, true].into_iter().any(|on| {
+        let Ok(changes) = super::workshop_menu::avatar_name(package, on) else {
             return false;
         };
-        if actual == export.original {
-            return true;
-        }
-        if export.path != "GFxData_Workshop_TA.OnAvatarPersonaHandler" {
-            return false;
-        }
-        let start = package.exports[index].serial_offset;
-        [false, true].into_iter().any(|on| {
-            let Ok(changes) = super::workshop_menu::avatar_name(package, on) else {
+        let mut normalized = actual.to_vec();
+        for (offset, value) in changes {
+            let Some(relative) = offset.checked_sub(start) else {
                 return false;
             };
-            let mut normalized = actual.to_vec();
-            for (offset, value) in changes {
-                let Some(relative) = offset.checked_sub(start) else {
-                    return false;
-                };
-                let Some(destination) = normalized.get_mut(relative..relative + value.len()) else {
-                    return false;
-                };
-                destination.copy_from_slice(&value);
-            }
-            normalized == export.original
-        })
+            let Some(destination) = normalized.get_mut(relative..relative + value.len()) else {
+                return false;
+            };
+            destination.copy_from_slice(&value);
+        }
+        normalized == export.original
     })
+}
+/// Our hooks are off (allowing the Workshop author-name fix), and each saved name
+/// slot is either back to its original or now held by another patch in the slot
+/// ledger. Both happen while this patch is off: the Workshop menu shares our
+/// callback host, and Live Cosmetics may reuse the slots we released.
+fn restored_with_slots_reused(package: &UpkPackage, ledger: &Ledger, receipt: &Receipt) -> bool {
+    receipt.exports.iter().all(|export| export_restored(package, export))
+        && receipt.names.iter().all(|n| {
+            let Some(current) = package.names.get(n.index) else { return false };
+            current == &n.original
+                || (current != &n.patched
+                    && ledger.names.iter().any(|c| c.index == n.index && c.owners.iter().any(|o| o != PROFILE_PICTURES)))
+        })
 }
 /// Renamed names and hooks (path, patched bytes) in this game's receipt. Only reads;
 /// the slot ledger seeds from it.
@@ -634,7 +646,8 @@ fn set_enabled_checked(
             // call names by slot index, so plan new slots and rebuild the hooks.
             upgrading = true;
         } else if !matches(&package, saved, !on) && !(upgrading && matches(&package, saved, true)) {
-            if restored_workshop_variant(&package, saved) || live_restored_baseline(&package, saved) {
+            if restored_workshop_variant(&package, saved) || live_restored_baseline(&package, saved)
+                || restored_with_slots_reused(&package, &ledger, saved) {
                 if !on {
                     return Ok("Native profile pictures are disabled.".into());
                 }

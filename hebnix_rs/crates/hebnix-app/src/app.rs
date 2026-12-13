@@ -56,7 +56,7 @@ use crate::ui::console::ConsoleState;
 use crate::ui::workshop::{ImageState, WorkshopState};
 use crate::winutil;
 
-pub const APP_VERSION: &str = "2.4.6";
+pub const APP_VERSION: &str = "2.4.8";
 
 pub const DEFAULT_WIDTH: f32 = 1250.0;
 pub const DEFAULT_HEIGHT: f32 = 700.0;
@@ -536,7 +536,6 @@ enum ItemsMode {
     Patching,
     SpeedPatch,
     WheelAlignment,
-    GoalExplosionScale,
     BallAppearance,
     GameColours,
     ArenaBackgrounds,
@@ -563,7 +562,7 @@ impl ItemsMode {
             Self::Swapper | Self::Recolour | Self::ItemsActive | Self::Presets => return None,
             Self::SpeedPatch => StudioSection::Appearance,
             Self::Patching | Self::ItemNames => StudioSection::CustomAssets,
-            Self::WheelAlignment | Self::GoalExplosionScale | Self::BallAppearance | Self::GameColours | Self::ArenaBackgrounds | Self::GoalExplosion | Self::MenuTextures => StudioSection::Appearance,
+            Self::WheelAlignment | Self::BallAppearance | Self::GameColours | Self::ArenaBackgrounds | Self::GoalExplosion | Self::MenuTextures => StudioSection::Appearance,
             Self::Manage => StudioSection::Active,
             Self::History => StudioSection::History,
         })
@@ -808,8 +807,6 @@ pub struct HebnixApp {
     statsapi_apply_error: Option<String>,
     statsapi_checked: bool,
     web_port_notice: Option<WebPortNotice>,
-    fullscreen_notice: bool,
-    fullscreen_notice_dismissed: bool,
     startup_enabled: bool,
     quitting: bool,
     last_size: (u32, u32),
@@ -970,6 +967,7 @@ impl HebnixApp {
         crate::window_state::init(cc);
         hebnix_sdk::input::init_controllers();
         egui_extras::install_image_loaders(&cc.egui_ctx);
+        crate::image_cache::install(&cc.egui_ctx);
 
         crate::patcher::chat_export::watch();
         let base_dir = crate::config::base_dir();
@@ -985,10 +983,6 @@ impl HebnixApp {
         if !config.settings.home_default_migrated {
             config.settings.default_tab = "Home".to_string();
             config.settings.home_default_migrated = true;
-        }
-        if !config.settings.fullscreen_compat_default_applied {
-            config.settings.fullscreen_compat = true;
-            config.settings.fullscreen_compat_default_applied = true;
         }
 
         let error_file = base_dir.join("theme_errors.txt");
@@ -1181,8 +1175,7 @@ impl HebnixApp {
                 // below would never be handled until it is back
                 #[cfg(target_os = "linux")]
                 winutil::wake_minimized_main_window();
-                let _ = tx.send(AppMsg::ToggleVisibility);
-                ctx.request_repaint();
+                let _ = crate::ui_work::send_toggle_control(&tx, &ctx, AppMsg::ToggleVisibility);
             });
         }
 
@@ -1476,8 +1469,6 @@ impl HebnixApp {
             statsapi_apply_error: None,
             statsapi_checked: false,
             web_port_notice: None,
-            fullscreen_notice: false,
-            fullscreen_notice_dismissed: false,
             startup_enabled,
             quitting: false,
             last_size,
@@ -2796,6 +2787,7 @@ impl HebnixApp {
                     self.select_modern_leaf(child, leaf);
                 }
                 Action::Maintenance if self.tab == Tab::About => self.maintenance.tab = true,
+                Action::Onboarding => self.replay_onboarding(ctx),
                 Action::AboutLink(link) if self.tab == Tab::About && !self.maintenance.tab => {
                     if let Err(error) = open::that(link.url()) {
                         tracing::warn!(%error, "could not open About link");
@@ -2869,12 +2861,52 @@ impl HebnixApp {
         true
     }
 
+    /// Linux, niri: note where the floating window is, so it can go back there
+    #[cfg(target_os = "linux")]
+    fn remember_window_geometry(&mut self) {
+        if let Some(geometry) = hebnix_sdk::process::own_window_geometry(std::process::id())
+            && geometry != self.config.window.niri
+        {
+            self.config.window.niri = geometry;
+            self.save_config();
+        }
+    }
+
+    /// put a newly shown window back where it was
+    #[cfg(target_os = "linux")]
+    fn restore_window_geometry(&mut self, pop_over: bool) {
+        // not noted again until it has had time to get there
+        *NEXT_GEOMETRY_CHECK.lock().unwrap() =
+            Some(std::time::Instant::now() + Duration::from_secs(3));
+        hebnix_sdk::process::restore_own_window(std::process::id(), self.config.window.niri, pop_over);
+    }
+
+    /// called every frame: restores once at startup, then notes moves and resizes
+    #[cfg(target_os = "linux")]
+    fn track_window_geometry(&mut self) {
+        if self.hidden {
+            return;
+        }
+        let next = *NEXT_GEOMETRY_CHECK.lock().unwrap();
+        match next {
+            None => self.restore_window_geometry(false),
+            Some(at) if std::time::Instant::now() >= at => {
+                *NEXT_GEOMETRY_CHECK.lock().unwrap() =
+                    Some(std::time::Instant::now() + Duration::from_secs(2));
+                self.remember_window_geometry();
+            }
+            Some(_) => {}
+        }
+    }
+
     #[cfg(target_os = "linux")]
     fn set_hidden(&mut self, ctx: &egui::Context, hidden: bool) {
         if !crate::visibility::begin_change(ctx, hidden) { return; }
         tracing::info!(hidden, "toggling main window visibility");
         if hidden {
             self.panel.leave(ctx);
+            // while the window still exists
+            self.remember_window_geometry();
         } else {
             winutil::note_foreground();
         }
@@ -2915,6 +2947,7 @@ impl HebnixApp {
             if self.topmost {
                 winutil::focus_main_window();
             }
+            self.restore_window_geometry(self.topmost);
         }
 
         ctx.request_repaint();
@@ -2945,18 +2978,42 @@ impl HebnixApp {
         ctx.send_viewport_cmd(egui::ViewportCommand::MousePassthrough(hidden));
 
         if hidden {
+            // A maximized native frame can remain on screen when only the
+            // client surface is made transparent and parked. Minimize the
+            // viewport as well so Windows removes its non-client title bar.
+            // Only then: eframe repaints a minimized window at most every
+            // 100ms, which drops the plugin overlay to 10 fps.
+            if ctx.input(|i| i.viewport().maximized) == Some(true) {
+                ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(true));
+            }
             self.topmost = false;
             winutil::set_main_window_topmost(false);
             winutil::restore_foreground();
         } else {
-            if self.topmost || hebnix_sdk::process::is_rocket_league_focused() {
+            // Topmost alone doesn't activate the window, so it can stay behind
+            // until alt-tabbed to. Take focus, except from an exclusive
+            // fullscreen game, which would minimize.
+            let take_focus = !(rocket_league_had_focus
+                && self.window_mode == Some(WindowMode::Fullscreen));
+            if take_focus {
+                winutil::focus_main_window();
+            }
+            if self.topmost || rocket_league_had_focus {
                 self.topmost = true;
                 winutil::set_main_window_topmost(true);
-            }
-            let game_fullscreen =
-                self.last_rl_open && self.window_mode == Some(WindowMode::Fullscreen);
-            if !game_fullscreen && !rocket_league_had_focus {
-                winutil::focus_main_window();
+                // Hiding minimizes the viewport, and its restore completes after
+                // this call, which can drop the window behind the game. Focus and
+                // pin it again once the restore has landed.
+                std::thread::spawn(move || {
+                    for ms in [40u64, 120, 250, 500] {
+                        std::thread::sleep(std::time::Duration::from_millis(ms));
+                        if winutil::main_window_hidden() { return; }
+                        if take_focus && ms == 120 && !winutil::foreground_window_is_ours() {
+                            winutil::focus_main_window();
+                        }
+                        winutil::set_main_window_topmost(true);
+                    }
+                });
             }
         }
 
@@ -3652,16 +3709,6 @@ impl HebnixApp {
                 }
                 AppMsg::WindowMode(mode) => {
                     self.window_mode = Some(mode);
-                    if mode == WindowMode::Fullscreen {
-                        if !self.config.settings.suppress_fullscreen_warning
-                            && !self.fullscreen_notice_dismissed
-                        {
-                            self.fullscreen_notice = true;
-                        }
-                    } else {
-                        self.fullscreen_notice = false;
-                        self.fullscreen_notice_dismissed = false;
-                    }
                 }
                 AppMsg::StatsApiInitialised => {
                     self.restart_notice = true;
@@ -5306,13 +5353,6 @@ impl HebnixApp {
                 }
             }
             if ui
-                .checkbox(&mut self.config.settings.fullscreen_compat, t("plugins-fullscreen-compat"))
-                .on_hover_text(t("plugins-fullscreen-compat-hover"))
-                .changed()
-            {
-                self.save_config();
-            }
-            if ui
                 .checkbox(&mut self.config.settings.game_drawn_always, t("plugins-game-drawn-always"))
                 .on_hover_text(t("plugins-game-drawn-always-hover"))
                 .changed()
@@ -6628,7 +6668,7 @@ impl HebnixApp {
                                             t("system-p2p"),
                                             t("system-suppress-left"),
                                             t("system-console-timestamps"),
-                                            t("system-fullscreen-warning"),
+                                            t("system-fullscreen-override"),
                                             t("system-allow-draw-focus"),
                                             t("system-limit-hotkey"),
                                             t("system-statsapi-rate"),
@@ -6675,6 +6715,37 @@ impl HebnixApp {
                                             );
                                         if response.changed() {
                                             winutil::set_minimize_to_tray(self.config.settings.minimize_to_tray);
+                                            self.save_config();
+                                        }
+                                    });
+                                    #[cfg(target_os = "linux")]
+                                    ui.horizontal(|ui| {
+                                        use crate::config::HideMethod;
+                                        crate::i18n::layout::settings_label(ui, label_w, "Hide method:");
+                                        let name = |method| match method {
+                                            HideMethod::Auto => "Auto",
+                                            HideMethod::Wayland => "Native Wayland",
+                                            HideMethod::XWayland => "XWayland",
+                                        };
+                                        let before = self.config.settings.hide_method;
+                                        egui::ComboBox::from_id_salt("hide_method")
+                                            .selected_text(name(before))
+                                            .show_ui(ui, |ui| {
+                                                for method in [HideMethod::Auto, HideMethod::Wayland, HideMethod::XWayland] {
+                                                    ui.selectable_value(
+                                                        &mut self.config.settings.hide_method,
+                                                        method,
+                                                        name(method),
+                                                    );
+                                                }
+                                            })
+                                            .response
+                                            .on_hover_text(
+                                                "Restart Hebnix to apply. Try XWayland if the toggle hotkey leaves \
+                                                 a blank window behind. Native Wayland is sharper on scaled monitors. \
+                                                 Auto uses XWayland on niri.",
+                                            );
+                                        if self.config.settings.hide_method != before {
                                             self.save_config();
                                         }
                                     });
@@ -6728,19 +6799,16 @@ impl HebnixApp {
                                         }
                                     });
                                     ui.horizontal(|ui| {
-                                        crate::i18n::layout::settings_label(ui, label_w, t("system-fullscreen-warning"));
-                                        let mut show =
-                                            !self.config.settings.suppress_fullscreen_warning;
-                                        if ui.checkbox(&mut show, "").changed() {
-                                            self.config.settings.suppress_fullscreen_warning = !show;
-                                            self.fullscreen_notice_dismissed = false;
-                                            self.fullscreen_notice = show
-                                                && self.window_mode == Some(WindowMode::Fullscreen);
+                                        crate::i18n::layout::settings_label(ui, label_w, t("system-fullscreen-override"));
+                                        if ui
+                                            .checkbox(&mut self.config.settings.fullscreen_override, "")
+                                            .changed()
+                                        {
                                             self.save_config();
                                         }
                                     });
                                     ui.label(
-                                        egui::RichText::new(t("system-fullscreen-note"))
+                                        egui::RichText::new(t("system-fullscreen-override-note"))
                                             .size(11.0)
                                             .color(egui::Color32::GRAY),
                                     );
@@ -7597,45 +7665,6 @@ impl HebnixApp {
             self.install_spoofer_certificate();
         } else if close {
             self.spoofer_certificate_prompt_open = false;
-        }
-    }
-
-    fn render_fullscreen_notice(&mut self, ctx: &egui::Context) {
-        if !self.fullscreen_notice || self.statsapi_notice.is_some() {
-            return;
-        }
-        let mut close = false;
-        let mut never = self.config.settings.suppress_fullscreen_warning;
-
-        egui::Window::new(t("fullscreen-notice-overlay-unavailable"))
-            .id(egui::Id::new("fullscreen-notice-overlay-unavailable"))
-            .collapsible(false)
-            .resizable(false)
-            .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
-            .show(ctx, |ui| {
-                ui.label(t("fullscreen-notice-rocket-league-is-set-to-fullscreen"));
-                ui.add_space(4.0);
-                ui.label(t("fullscreen-notice-compat-mode"));
-                ui.add_space(8.0);
-                ui.horizontal(|ui| {
-                    if ui
-                        .checkbox(&mut never, t("fullscreen-notice-never-show-again"))
-                        .changed()
-                    {
-                        self.config.settings.suppress_fullscreen_warning = never;
-                        self.save_config();
-                    }
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if ui.button(t("tray-close")).clicked() {
-                            close = true;
-                        }
-                    });
-                });
-            });
-
-        if close {
-            self.fullscreen_notice = false;
-            self.fullscreen_notice_dismissed = true;
         }
     }
 
@@ -8532,10 +8561,11 @@ impl HebnixApp {
     }
 
     /// Whether the game draws the plugin overlay instead of the overlay window: exclusive
-    /// fullscreen with Fullscreen compatibility mode, or always when that's prioritized.
+    /// by default, off once the game is detected as Borderless or with Fullscreen Override,
+    /// or always when that's prioritized.
     fn game_drawn(&self) -> bool {
         self.config.settings.game_drawn_always
-            || self.config.settings.fullscreen_compat && self.window_mode == Some(WindowMode::Fullscreen)
+            || !self.config.settings.fullscreen_override && self.window_mode != Some(WindowMode::Borderless)
     }
 
     fn render_game_overlay(&mut self) {
@@ -8553,8 +8583,8 @@ impl HebnixApp {
             return;
         }
 
-        // the window can't show over exclusive fullscreen, so with Fullscreen compatibility
-        // mode the frame is only recorded for the game and HTML pages aren't run
+        // outside Borderless the game draws the overlay, so the frame is only
+        // recorded for the game and HTML pages aren't run
         let game_drawn = self.game_drawn();
         let layers = self.plugin_mgr.overlay_layers(&self.config.overlay_order);
         let html_layers = layers
@@ -8927,6 +8957,12 @@ impl eframe::App for HebnixApp {
         // from delivering an already-queued visibility request.
         self.handle_messages(ctx);
         self.replay_file_picks(ctx);
+        // Stock ball synchronization must run with Wry/EGUI pages hidden too.
+        // Page-specific polling can miss the entire interval while RL is closed.
+        self.patcher_ball.poll_ops(&self.tx, ctx, &mut self.config);
+        // Collect worker completions regardless of the selected Wry/EGUI page.
+        self.patcher_boost.poll_ops(&self.tx, &mut self.config);
+        self.patcher_decal.handle_op_result(&self.tx, &mut self.config);
         if self.live_setup_pending && !self.admin_prompt_open && !self.colour_admin_prompt_open
             && !self.spoofer_certificate_prompt_open && crate::watchdog::is_ready() {
             // App construction/evaluate_proxies may open the startup admin
@@ -8939,6 +8975,7 @@ impl eframe::App for HebnixApp {
         self.run_onboarding_queue(ctx);
         self.onboarding_test_shortcut(ctx);
         crate::item_cleanup::delivery::set_enabled(self.config.settings.live_cosmetics_enabled);
+        crate::item_cleanup::delivery::set_in_match(self.in_match && self.last_api_open);
         let _ = self.spoofer_mgr.native_inventory_status();
         if self.owned_inventory.in_header && let Some(id) = self.owned_inventory.selected_account_id() {
             self.profile_pictures.select_save_account(id);
@@ -9021,6 +9058,9 @@ impl eframe::App for HebnixApp {
         if winutil::take_minimize_request() && !self.hidden {
             self.set_hidden(ctx, true);
         }
+        #[cfg(target_os = "linux")]
+        self.track_window_geometry();
+        self.run_plugins_and_overlay(ctx);
     }
 
     fn clear_color(&self, _visuals: &egui::Visuals) -> [f32; 4] {
@@ -9268,7 +9308,6 @@ impl eframe::App for HebnixApp {
                 self.render_spoofer_certificate_prompt(ctx);
                 self.render_statsapi_notice(ctx);
                 self.render_web_port_notice(ctx);
-                self.render_fullscreen_notice(ctx);
                 self.render_launch_path_notice(ctx);
                 self.render_changelog_popup(ctx);
                 self.render_update_modal(ctx);
@@ -9312,12 +9351,6 @@ impl eframe::App for HebnixApp {
                 ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(true));
             }
         }
-        let fast_ms = 1000 / u64::from(self.config.settings.overlay_refresh_fps.clamp(20, 60));
-        let plugin_tick_interval = if self.last_rl_open {
-            Duration::from_millis(fast_ms)
-        } else {
-            Duration::from_millis(500)
-        };
         // peers' map names and the game's sync button need this on every tab, hidden or not
         let join_rl_path = self.config.settings.rl_path.clone();
         self.workshop.sync_lan_connection(&join_rl_path);
@@ -9327,13 +9360,6 @@ impl eframe::App for HebnixApp {
             self.workshop.poll_join_prompt(ctx, &join_rl_path);
         } else {
             self.workshop.render_join_prompt(ctx, &join_rl_path);
-        }
-        self.plugin_mgr.dispatch_tick_if_due(plugin_tick_interval);
-        if wry_ui {
-            #[cfg(windows)]
-            self.render_wry_plugin_windows(ctx);
-        } else {
-            self.render_plugin_windows(ctx);
         }
         if !self.hidden && !wry_ui
             && !crate::notifications::render_clock_warning(ctx, &mut self.req_clock_warning_open)
@@ -9347,6 +9373,38 @@ impl eframe::App for HebnixApp {
             if self.install_modal.themes {
                 self.render_install_modal(ctx);
             }
+        }
+    }
+}
+
+impl HebnixApp {
+    /// Plugin ticks, plugin windows and the game overlay. Called from `logic()`
+    /// because eframe skips `ui()` while the main window is minimized.
+    fn run_plugins_and_overlay(&mut self, ctx: &egui::Context) {
+        // the same screens that take over `ui()` also pause plugins
+        if self.recovery_running()
+            || self.maintenance_running
+            || self.update_info.is_some()
+            || (!self.hidden && !self.config.settings.onboarded)
+        {
+            return;
+        }
+        let fast_ms = 1000 / u64::from(self.config.settings.overlay_refresh_fps.clamp(20, 60));
+        let plugin_tick_interval = if self.last_rl_open {
+            Duration::from_millis(fast_ms)
+        } else {
+            Duration::from_millis(500)
+        };
+        self.plugin_mgr.dispatch_tick_if_due(plugin_tick_interval);
+        #[cfg(windows)]
+        let wry_ui = self.modern_navigation.is_some() && !self.config.settings.legacy_ui;
+        #[cfg(not(windows))]
+        let wry_ui = false;
+        if wry_ui {
+            #[cfg(windows)]
+            self.render_wry_plugin_windows(ctx);
+        } else {
+            self.render_plugin_windows(ctx);
         }
         self.plugin_mgr.flush_window_positions();
         self.render_game_overlay();
@@ -9365,9 +9423,7 @@ impl eframe::App for HebnixApp {
         };
         ctx.request_repaint_after(heartbeat);
     }
-}
 
-impl HebnixApp {
     fn render_items_tab(&mut self, ui: &mut egui::Ui, modern_navigation: bool) {
         if self.items_subtab == ItemsSubTab::SaveFile && !crate::ui::save_file_items::unlocked() {
             self.items_subtab = ItemsSubTab::Swapper;
@@ -9537,9 +9593,8 @@ impl HebnixApp {
                                 (ItemsMode::GameColours, "nav-game-colours"),
                                 (ItemsMode::BallAppearance, "nav-ball-shape"),
                                 (ItemsMode::WheelAlignment, "app-wheel-alignment"),
-                                (ItemsMode::GoalExplosionScale, "nav-goal-explosion-scale"),
                                 (ItemsMode::SpeedPatch, "app-speed-patch"),
-                                (ItemsMode::GoalExplosion, "goal-explosion-volume-title"),
+                                (ItemsMode::GoalExplosion, "nav-goal-explosion"),
                                 (ItemsMode::MenuTextures, "nav-menu-textures-experimental"),
                             ];
                             pages.sort_by_key(|(_, key)| t(key).to_lowercase());
@@ -10051,6 +10106,9 @@ impl HebnixApp {
                 } else if mode == ItemsMode::MenuTextures {
                     self.render_menu_textures_page(ui);
                 } else if mode == ItemsMode::GoalExplosion {
+                    // scale (Live Cosmetics) and volume (a package patch) share one page
+                    crate::patcher::live_cosmetics::render_goal_explosion(ui, &cooked_pc);
+                    ui.add_space(8.0);
                     let locked = self.any_patch_busy();
                     crate::i18n::layout::bordered_panel(ui, |ui| {
                         ui.add_enabled_ui(!locked || self.goal_explosion_volume.busy(), |ui| {
@@ -10059,8 +10117,6 @@ impl HebnixApp {
                     });
                 } else if mode == ItemsMode::WheelAlignment {
                     crate::patcher::live_cosmetics::render(ui, &cooked_pc, true);
-                } else if mode == ItemsMode::GoalExplosionScale {
-                    crate::patcher::live_cosmetics::render_goal_explosion(ui, &cooked_pc);
                 } else if mode == ItemsMode::BallAppearance {
                     self.colours.poll();
                     if let Some(action) = self.colours.render_ball_appearance(ui, &backups_dir) {
@@ -10327,6 +10383,11 @@ impl HebnixApp {
 }
 
 pub(crate) mod network;
+
+/// when the window's place is next noted; None before the startup restore
+#[cfg(target_os = "linux")]
+static NEXT_GEOMETRY_CHECK: std::sync::Mutex<Option<std::time::Instant>> =
+    std::sync::Mutex::new(None);
 
 /// Is Hebnix's own window focused? On Linux `foreground_window_is_ours` is a
 /// constant false on Hyprland/KDE/niri, which made the "only from Hebnix or

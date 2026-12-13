@@ -8,7 +8,8 @@
 //!   directly.
 //! - SteamShortcut: a Steam non-Steam-shortcut to any launcher (Slipstream,
 //!   Heroic, a script). `steam://rungameid` starts it, but Steam won't add
-//!   arguments to a non-Steam shortcut.
+//!   arguments to a non-Steam shortcut. For -noeac a small wrapper sits in
+//!   the shortcut's launch options and adds it to one launch when Hebnix asks.
 
 use std::path::PathBuf;
 
@@ -21,6 +22,7 @@ pub struct ShortcutCandidate {
     pub app_name: String,
     pub exe: String,
     pub rungameid: u64,
+    pub launch_options: String,
 }
 
 /// Steam's shortcut ID algorithm (reverse-engineered, used by every
@@ -37,16 +39,19 @@ pub fn compute_shortcut_id(exe: &str, app_name: &str) -> u64 {
     (top << 32) | 0x0200_0000
 }
 
-fn shortcuts_vdf_path() -> Option<PathBuf> {
-    let steam_userdata = dirs::home_dir()?.join(".local/share/Steam/userdata");
-    let entries = std::fs::read_dir(&steam_userdata).ok()?;
-    for entry in entries.flatten() {
-        let candidate = entry.path().join("config/shortcuts.vdf");
-        if candidate.is_file() {
-            return Some(candidate);
-        }
-    }
-    None
+/// shortcuts.vdf of every Steam account on this machine.
+fn shortcuts_vdf_paths() -> Vec<PathBuf> {
+    let Some(home) = dirs::home_dir() else {
+        return Vec::new();
+    };
+    let Ok(entries) = std::fs::read_dir(home.join(".local/share/Steam/userdata")) else {
+        return Vec::new();
+    };
+    entries
+        .flatten()
+        .map(|entry| entry.path().join("config/shortcuts.vdf"))
+        .filter(|path| path.is_file())
+        .collect()
 }
 
 // shortcuts.vdf is a simple untyped binary keyed map: each entry is a type
@@ -96,7 +101,7 @@ enum VdfValue {
 
 /// every non-Steam shortcut, for the setup wizard to offer.
 pub fn find_steam_shortcuts() -> Vec<ShortcutCandidate> {
-    let Some(path) = shortcuts_vdf_path() else {
+    let Some(path) = shortcuts_vdf_paths().into_iter().next() else {
         return Vec::new();
     };
     let Ok(data) = std::fs::read(&path) else {
@@ -122,11 +127,13 @@ fn parse_shortcuts(data: &[u8]) -> Vec<ShortcutCandidate> {
         let mut app_name = None;
         let mut exe = None;
         let mut appid = None;
+        let mut launch_options = String::new();
         for (key, value) in &fields {
             match (key.to_ascii_lowercase().as_str(), value) {
                 ("appname", VdfValue::Str(s)) => app_name = Some(s.clone()),
                 ("exe", VdfValue::Str(s)) => exe = Some(s.clone()),
                 ("appid", VdfValue::Int(id)) => appid = Some(*id),
+                ("launchoptions", VdfValue::Str(s)) => launch_options = s.clone(),
                 _ => {}
             }
         }
@@ -143,6 +150,7 @@ fn parse_shortcuts(data: &[u8]) -> Vec<ShortcutCandidate> {
             app_name,
             exe,
             rungameid,
+            launch_options,
         });
     }
     candidates
@@ -213,10 +221,12 @@ pub fn restart(cfg: &RlLaunchCfg) -> Result<(), String> {
         ),
         RlLaunchMode::SteamNative | RlLaunchMode::SteamShortcut => {
             let id = std::env::var("HEBNIX_RL_APPID").unwrap_or_else(|_| cfg.steam_id.clone());
-            if cfg.without_eac {
-                if cfg.mode == RlLaunchMode::SteamShortcut { return Err("Steam shortcuts cannot forward launch arguments. Add -noeac to the shortcut's launch options or select the native Steam setup.".into()); }
-                launch_uri(&format!("steam://run/{id}//-noeac/"))
-            } else { launch_uri(&format!("steam://rungameid/{id}")) }
+            if cfg.mode == RlLaunchMode::SteamShortcut {
+                set_no_eac_for_next_launch(&id, cfg.without_eac)?;
+            } else if cfg.without_eac {
+                return launch_uri(&format!("steam://run/{id}//-noeac/"));
+            }
+            launch_uri(&format!("steam://rungameid/{id}"))
         }
     }
 }
@@ -322,3 +332,144 @@ fn game_root_from_exe(exe: &str) -> Option<PathBuf> {
         .flatten()
 }
 
+
+/// Goes in the shortcut's launch options before %command%. The flag is
+/// removed on the first launch that sees it, and one older than two minutes
+/// is ignored, so a launch that never happened can't turn EAC off later.
+const WRAPPER_SCRIPT: &str = r#"#!/bin/sh
+# Written by Hebnix. Adds -noeac to one launch when Hebnix asks for it.
+# Remove it from the game's Steam launch options before deleting this file.
+flag="$(dirname "$0")/noeac-once"
+if [ -f "$flag" ]; then
+    age=$(( $(date +%s) - $(stat -c %Y "$flag") ))
+    rm -f "$flag"
+    [ "$age" -lt 120 ] && set -- "$@" -noeac
+fi
+exec "$@"
+"#;
+
+const NO_EAC_FLAG: &str = "noeac-once";
+
+fn write_wrapper(dir: &std::path::Path) -> std::io::Result<PathBuf> {
+    use std::os::unix::fs::PermissionsExt;
+    let path = dir.join("rl-launch-wrapper.sh");
+    if std::fs::read_to_string(&path).ok().as_deref() != Some(WRAPPER_SCRIPT) {
+        std::fs::write(&path, WRAPPER_SCRIPT)?;
+    }
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755))?;
+    Ok(path)
+}
+
+/// the shortcut's launch options with the wrapper added in front of %command%.
+fn launch_options_with_wrapper(current: &str, wrapper: &str) -> String {
+    let current = current.trim();
+    let quoted = format!("\"{wrapper}\"");
+    if current.contains("%command%") {
+        current.replacen("%command%", &format!("{quoted} %command%"), 1)
+    } else {
+        format!("{quoted} %command% {current}").trim_end().to_string()
+    }
+}
+
+/// None once the shortcut's launch options run the wrapper, otherwise the
+/// launch options the user should paste into Steam.
+pub fn missing_wrapper_launch_options(id: &str) -> Result<Option<String>, String> {
+    let wrapper = write_wrapper(&hebnix_sdk::utils::paths::base_dir())
+        .map_err(|error| format!("could not write the launch wrapper: {error}"))?;
+    let wrapper = wrapper.to_string_lossy();
+    let mut current = String::new();
+    for path in shortcuts_vdf_paths() {
+        let Ok(data) = std::fs::read(path) else {
+            continue;
+        };
+        for shortcut in parse_shortcuts(&data) {
+            if shortcut.rungameid.to_string() != id {
+                continue;
+            }
+            if shortcut.launch_options.contains(wrapper.as_ref()) {
+                return Ok(None);
+            }
+            current = shortcut.launch_options;
+        }
+    }
+    Ok(Some(launch_options_with_wrapper(&current, &wrapper)))
+}
+
+/// leaves (or clears) the one-time note the wrapper reads.
+fn set_no_eac_for_next_launch(id: &str, without_eac: bool) -> Result<(), String> {
+    let flag = hebnix_sdk::utils::paths::base_dir().join(NO_EAC_FLAG);
+    if !without_eac {
+        let _ = std::fs::remove_file(flag);
+        return Ok(());
+    }
+    if let Some(options) = missing_wrapper_launch_options(id)? {
+        return Err(format!(
+            "To launch without EAC, set the shortcut's Steam launch options once to: {options}"
+        ));
+    }
+    // rewritten each time: the wrapper goes by the file's age
+    std::fs::write(flag, "").map_err(|error| format!("could not ask for -noeac: {error}"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::{Duration, SystemTime};
+
+    const WRAPPER: &str = "/home/a b/.config/hebnix/rl-launch-wrapper.sh";
+
+    #[test]
+    fn shortcut_launch_options_are_read() {
+        let data = b"\x00shortcuts\x00\x000\x00\x02appid\x00\x01\x00\x00\x80\x01AppName\x00RL\x00\x01Exe\x00x\x00\x01LaunchOptions\x00%command% --config=alt.json\x00\x08\x08\x08";
+        let found = parse_shortcuts(data);
+        assert_eq!(found[0].launch_options, "%command% --config=alt.json");
+    }
+
+    #[test]
+    fn wrapper_goes_right_before_command() {
+        assert_eq!(
+            launch_options_with_wrapper("A=1 gamemoderun %command% --config=alt.json ", WRAPPER),
+            format!("A=1 gamemoderun \"{WRAPPER}\" %command% --config=alt.json")
+        );
+    }
+
+    #[test]
+    fn wrapper_and_command_are_added_when_options_have_only_arguments() {
+        assert_eq!(
+            launch_options_with_wrapper("--config=alt.json", WRAPPER),
+            format!("\"{WRAPPER}\" %command% --config=alt.json")
+        );
+        assert_eq!(launch_options_with_wrapper("", WRAPPER), format!("\"{WRAPPER}\" %command%"));
+    }
+
+    /// runs the real script the way Steam would and returns what the launcher got
+    fn run_wrapper(flag_age: Option<u64>) -> (String, bool) {
+        let dir = std::env::temp_dir().join(format!("hebnix-wrapper-{}-{flag_age:?}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let wrapper = write_wrapper(&dir).unwrap();
+        let flag = dir.join(NO_EAC_FLAG);
+        if let Some(age) = flag_age {
+            let file = std::fs::File::create(&flag).unwrap();
+            file.set_modified(SystemTime::now() - Duration::from_secs(age)).unwrap();
+        }
+        let out = std::process::Command::new(&wrapper)
+            .args(["printf", "%s|", "a b", "--config=alt.json"])
+            .output()
+            .unwrap();
+        let left = flag.exists();
+        std::fs::remove_dir_all(&dir).unwrap();
+        (String::from_utf8(out.stdout).unwrap(), left)
+    }
+
+    #[test]
+    fn fresh_flag_adds_noeac_once() {
+        assert_eq!(run_wrapper(Some(0)), ("a b|--config=alt.json|-noeac|".to_string(), false));
+    }
+
+    #[test]
+    fn no_flag_or_old_flag_leaves_the_launch_alone() {
+        let untouched = ("a b|--config=alt.json|".to_string(), false);
+        assert_eq!(run_wrapper(None), untouched);
+        assert_eq!(run_wrapper(Some(600)), untouched);
+    }
+}

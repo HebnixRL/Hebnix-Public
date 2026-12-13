@@ -18,6 +18,7 @@ pub mod keyboard;
 #[cfg(target_os = "linux")]
 #[path = "keyboard_linux.rs"]
 pub mod keyboard;
+pub mod rl_keys;
 #[cfg(target_os = "windows")]
 pub mod xinput;
 #[cfg(target_os = "linux")]
@@ -36,7 +37,9 @@ pub use dinput::{
 pub use game_actions::{
     action_binds, chat_channel_bind, clear_action_bind_cache, is_action_pressed, ui_scale,
 };
-pub use keyboard::{detect_hotkey, is_key_pressed, tap_key, type_text, type_text_while};
+pub use keyboard::{
+    detect_hotkey, is_bindable_key, is_key_pressed, tap_key, type_text, type_text_while,
+};
 #[cfg(target_os = "windows")]
 pub use keyboard::name_to_vk;
 pub use xinput::{XINPUT_BUTTON_DISPLAY, XInputState, get_xinput_state};

@@ -289,7 +289,7 @@ pub(crate) fn uploaded_avatar_url(account: &str) -> Result<Option<String>, Strin
 }
 
 pub(crate) fn download_profile_avatar(avatar: &str) -> Result<Vec<u8>, String> {
-    download_avatar(&avatar_client()?, avatar, 128)
+    crate::image_cache::cached(&format!("avatar-v1|128|{avatar}"), || download_avatar(&avatar_client()?, avatar, 128))
 }
 
 fn decode_path(path: &str) -> Result<String, String> {

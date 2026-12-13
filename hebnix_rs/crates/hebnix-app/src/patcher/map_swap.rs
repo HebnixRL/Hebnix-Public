@@ -1,71 +1,21 @@
-//! Arena look swap: a host arena shows another arena's scenery and keeps its own gameplay.
-//! `stage` writes the patched files to a scratch folder and never touches the game folder.
+//! Complete map swaps: the donor arena's package stands in for the host's, answering to the
+//! host's key, GUID and network identity. Also strips the gameplay out of a map so a copy of
+//! it can stream in beside another arena as scenery only.
 
-use super::background_merger::{
-    Patch, apply_patches, disable_old_atmosphere, donor_copy_label, is_gameplay_actor_class,
-    make_copy_name, visible_sublevel, world_visual_patches,
-};
-use super::upk_package::{Prop, UpkPackage, strip};
+use super::background_merger::{Patch, is_gameplay_actor_class};
+use super::upk_package::{UpkPackage, strip};
 use std::collections::{HashMap, HashSet};
-use std::path::{Path, PathBuf};
 
-#[derive(Debug, Default)]
-pub struct Staged {
-    /// Name of the donor copy the host's streaming slot points at
-    pub copy_name: String,
-    pub files: Vec<PathBuf>,
-    /// Host scenery references emptied
-    pub hidden: usize,
-    /// Donor gameplay and collision edits
-    pub stripped: usize,
-}
-
-fn collidable(props: &[Prop]) -> bool {
-    props.iter().any(|p| {
-        matches!(p.name.as_str(), "BlockRigidBody" | "CollideActors") && p.bool_value == Some(true)
-    })
-}
-
-/// Empties a host's scenery: meshes, particles, lights and fog. The invisible collision
-/// meshes and the components of gameplay actors (boost pads, goals) stay as they are.
-fn hide_scenery(package: &UpkPackage) -> Result<Vec<Patch>, String> {
+/// Keeps a map's scenery and removes what would play: gameplay actors, collision and physics.
+/// The host supplies those, so the match stays the host map's. Only the level's own objects
+/// are edited: packages outside it (pickups, ball explosions, the standard prefab) load once
+/// and the host shares them, so editing them would break the host's boost pads and goals.
+pub(super) fn strip_gameplay(package: &UpkPackage) -> Result<Vec<Patch>, String> {
     let mut patches = Vec::new();
     for e in &package.exports {
-        let class = strip(&package.class_of(e)).to_string();
-        let property = match class.as_str() {
-            "StaticMeshComponent" | "InstancedStaticMeshComponent" => "StaticMesh",
-            "SkeletalMeshComponent" => "SkeletalMesh",
-            "ParticleSystemComponent" => "Template",
-            _ => continue,
-        };
-        if package.owner_classes(e).iter().any(|owner| is_gameplay_actor_class(owner)) {
+        if !package.asset_path(e.table_index as i32 + 1).starts_with("TheWorld.") {
             continue;
         }
-        // Packages outside the level (pickups, ball explosions, the standard prefab) load once and the
-        // donor copy shares them, so emptying them would hide both arenas' boost pads and goal effects.
-        if !package.asset_path(e.outer_index).starts_with("TheWorld.") {
-            continue;
-        }
-        let props = package.parse_props(e);
-        if collidable(&props) {
-            continue;
-        }
-        if let Some(p) = props.iter().find(|p| p.name == property && p.tag_type == "ObjectProperty") {
-            let offset = e.serial_offset + p.value_offset;
-            if package.read_int(offset)? != 0 {
-                patches.push((offset, vec![0; 4]));
-            }
-        }
-    }
-    patches.extend(disable_old_atmosphere(package)?);
-    Ok(patches)
-}
-
-/// Keeps a donor arena's scenery and removes what would play: gameplay actors, collision
-/// and physics. The host supplies those, so the match stays the host map's.
-fn strip_gameplay(package: &UpkPackage) -> Result<Vec<Patch>, String> {
-    let mut patches = Vec::new();
-    for e in &package.exports {
         let class = strip(&package.class_of(e)).to_string();
         let props = package.parse_props(e);
         let gameplay = is_gameplay_actor_class(&class);
@@ -96,6 +46,10 @@ fn strip_gameplay(package: &UpkPackage) -> Result<Vec<Patch>, String> {
 /// The copy streams in beside the host, so those actors would run too: pads that never empty,
 /// and offline a second pair of goals that scores crossbar hits and explodes at the centre.
 fn drop_gameplay_actors(package: &UpkPackage) -> Result<Vec<Patch>, String> {
+    // scenery sublevels have nothing to drop, whatever shape their actor list has
+    if !package.exports.iter().any(|e| is_gameplay_actor_class(strip(&package.class_of(e)))) {
+        return Ok(Vec::new());
+    }
     let (index, level) = package
         .exports
         .iter()
@@ -167,16 +121,18 @@ fn drop_gameplay_actors(package: &UpkPackage) -> Result<Vec<Patch>, String> {
 /// identity. The server runs the host map: it names objects by net index, and forced-export
 /// packages by name and GUID. So the donor takes the host's net index for every object it can
 /// match, gives its own copies of those packages the host's names and GUIDs, and reports the
-/// host's net object counts. Returns false when the donor's generation table is shorter than
-/// the host's: client and server then settle on an older, smaller count that leaves the host's
-/// last objects (WorldInfo among them) out of reach, so the swap only holds offline.
+/// host's net object counts. Returns false when a generation table (the file's or a sound
+/// package's) is shorter than the host's: client and server then settle on an older, smaller
+/// count that leaves the host's last objects (WorldInfo among them) out of reach, so the swap
+/// only holds offline. An error means the donor could not take the host's identity at all;
+/// callers then install it as an offline-only swap.
 pub(super) fn adopt_host_network(
     donor: &mut UpkPackage,
     host: &UpkPackage,
     donor_name: &str,
     host_name: &str,
 ) -> Result<bool, String> {
-    adopt_net_packages(donor, host, donor_name, host_name)?;
+    let packages_complete = adopt_net_packages(donor, host, donor_name, host_name)?;
     for (at, net) in net_index_patches(donor, host)? {
         donor.patch_i32(at, net)?;
     }
@@ -185,7 +141,7 @@ pub(super) fn adopt_host_network(
     let generations = donor.generation_net_counts()?.len();
     let counts: Vec<i32> = (0..generations).map(|i| host_counts.get(i).copied().unwrap_or(last)).collect();
     donor.set_generation_net_counts(&counts)?;
-    Ok(counts.last().is_some_and(|&count| count >= last))
+    Ok(packages_complete && counts.last().is_some_and(|&count| count >= last))
 }
 
 /// A top-level package export the server lists by GUID.
@@ -224,12 +180,15 @@ fn net_packages(package: &UpkPackage) -> Result<Vec<NetPackage>, String> {
     Ok(packages)
 }
 
+/// Returns false when a package's history in the donor is shorter than the host's, which
+/// leaves the host's newest objects in it out of the server's reach.
 fn adopt_net_packages(
     donor: &mut UpkPackage,
     host: &UpkPackage,
     donor_name: &str,
     host_name: &str,
-) -> Result<(), String> {
+) -> Result<bool, String> {
+    let mut complete = true;
     // The map's own package is the file itself, which answers with the header's GUID and generations.
     let mut wanted = net_packages(host)?;
     wanted.retain(|p| !p.name.eq_ignore_ascii_case(host_name));
@@ -255,9 +214,13 @@ fn adopt_net_packages(
             continue;
         };
         let d = own.remove(i);
-        if d.counts.len() != h.counts.len() {
-            return Err(format!("{} has a different history in the two arenas", h.name));
+        // Arenas are patched at different times, so a shared package can have a longer or
+        // shorter history in each. The donor's entry keeps its own length: it takes the host's
+        // counts where both have a generation and the host's latest count for the rest.
+        if d.counts.len() < h.counts.len() {
+            complete = false;
         }
+        let host_last = h.counts.last().copied().unwrap_or_default();
         if !d.name.eq_ignore_ascii_case(&h.name) {
             let outer = d.index as i32 + 1;
             let mut cues = sole_cues(donor, |e| e.outer_index == outer);
@@ -291,13 +254,13 @@ fn adopt_net_packages(
                 donor.patch_i32(at, -1)?;
             }
         }
-        for (k, count) in h.counts.iter().enumerate() {
-            donor.patch_i32(d.counts_at + k * 4, *count)?;
+        for k in 0..d.counts.len() {
+            donor.patch_i32(d.counts_at + k * 4, h.counts.get(k).copied().unwrap_or(host_last))?;
         }
         donor.patch(d.counts_at + d.counts.len() * 4, &h.guid)?;
     }
     if renames.is_empty() {
-        return Ok(());
+        return Ok(complete);
     }
     // The name table keeps its size, so other cue names give or take the difference: first the
     // renamed packages' cues, then any other package's.
@@ -322,7 +285,8 @@ fn adopt_net_packages(
     if excess != 0 {
         return Err(format!("The donor arena has no spare names to take the host's package names ({excess} bytes over)"));
     }
-    donor.rename_names_same_size(&renames)
+    donor.rename_names_same_size(&renames)?;
+    Ok(complete)
 }
 
 /// Sound cues whose name entry nothing else uses. Cues play by event strings, so their names
@@ -442,137 +406,5 @@ fn net_index_patches(donor: &UpkPackage, host: &UpkPackage) -> Result<Vec<(usize
         .collect())
 }
 
+/// Older builds' visual-only arena look (`arena:Park_P`). It is no longer offered; such swaps still restore.
 pub const ARENA_DONOR_PREFIX: &str = "arena:";
-const BACKUP_SUFFIX: &str = ".hbnx_mapbak";
-
-/// Where `build` writes. Staging never touches the game folder. Installing backs each
-/// file up beside itself first, which is how the Background Changer restores them.
-enum Target<'a> {
-    Stage(&'a Path),
-    Install,
-}
-
-fn build(
-    cooked: &Path,
-    host: &str,
-    donor_source: &Path,
-    donor: &str,
-    target: Target,
-) -> Result<(Staged, Vec<String>), String> {
-    let package = |name: &str| cooked.join(format!("{name}.upk"));
-    let destination = |name: &str| match &target {
-        Target::Stage(out) => out.join(format!("{name}.upk")),
-        Target::Install => package(name),
-    };
-    // Installed edits go through the package history, which is what lets the Background Changer restore them.
-    let write = |upk: &UpkPackage, path: &Path| match &target {
-        Target::Stage(_) => upk.save(path),
-        Target::Install => super::upk_history::install_linked(cooked, path, &upk.repacked()?, "Arena look"),
-    };
-    if let Target::Stage(out) = &target {
-        std::fs::create_dir_all(out).map_err(|e| format!("Could not create {}: {e}", out.display()))?;
-    }
-    let mut host_package = UpkPackage::load(&package(host))?;
-    let donor_package = UpkPackage::load(donor_source)?;
-    // The caller's backup is the original; a live host an older build re-keyed is written back with the original's key.
-    let original = PathBuf::from(format!("{}{BACKUP_SUFFIX}", package(host).display()));
-    if matches!(target, Target::Install) && original.is_file() {
-        if let Some(id) = UpkPackage::load(&original)?.key_id() {
-            host_package.set_key_id(id)?;
-        }
-    }
-    // The donor copy takes over a scenery layer, so the arena keeps its own audio layer.
-    // Maps with no scenery layer fall back to the slot the Background Changer uses.
-    let layers = host_package.find_all_stream_name_indices();
-    let scenery = |index: &usize| visible_sublevel(&host_package.names[*index]);
-    let slot = layers
-        .iter()
-        .copied()
-        .find(|i| scenery(i) && host_package.names[*i].to_ascii_lowercase().contains("oob"))
-        .or_else(|| layers.iter().copied().find(scenery))
-        .or_else(|| host_package.find_stream_name_index())
-        .ok_or("This map has no streaming slot and cannot host another arena's look")?;
-    let copy_name = make_copy_name(&donor_copy_label(donor), host_package.names[slot].len())?;
-    let mut staged = Staged { copy_name: copy_name.clone(), ..Staged::default() };
-    let mut patched_layers = Vec::new();
-
-    let copy_path = destination(&copy_name);
-    std::fs::copy(donor_source, &copy_path).map_err(|e| format!("Could not copy {donor}: {e}"))?;
-    let mut copy = UpkPackage::load(&copy_path)?;
-    // The game opens a file it has no key for with the default key, so a donor under another key must be re-keyed.
-    if copy.key_id().is_some_and(|id| id != 0) {
-        copy.set_key_id(0)?;
-    }
-    let patches = strip_gameplay(&copy)?;
-    staged.stripped = patches.len();
-    apply_patches(&mut copy, patches)?;
-    copy.save(&copy_path)?;
-    staged.files.push(copy_path);
-    let mut keys = vec![copy.key_id()];
-
-    for index in layers.into_iter().filter(|i| *i != slot) {
-        let name = host_package.names[index].clone();
-        let live = package(&name);
-        if !visible_sublevel(&name) || !live.is_file() {
-            continue;
-        }
-        // A layer shared with another arena may already be backed up, keep that backup.
-        let source = if matches!(target, Target::Install) {
-            let backup = PathBuf::from(format!("{}{BACKUP_SUFFIX}", live.display()));
-            if !backup.exists() {
-                std::fs::copy(&live, &backup)
-                    .map_err(|e| format!("Could not back up sub-level {name}: {e}"))?;
-            }
-            backup
-        } else {
-            live
-        };
-        let mut layer = UpkPackage::load(&source)?;
-        let patches = hide_scenery(&layer)?;
-        staged.hidden += patches.len();
-        apply_patches(&mut layer, patches)?;
-        let path = destination(&name);
-        write(&layer, &path)?;
-        staged.files.push(path);
-        keys.push(layer.key_id());
-        patched_layers.push(name);
-    }
-
-    host_package.rename_name(slot, &copy_name)?;
-    let mut patches = hide_scenery(&host_package)?;
-    patches.extend(world_visual_patches(&host_package, &donor_package)?);
-    staged.hidden += patches.len();
-    apply_patches(&mut host_package, patches)?;
-    let path = destination(host);
-    write(&host_package, &path)?;
-    staged.files.push(path);
-    keys.push(host_package.key_id());
-
-    // The game opens each file with the key the original used; the loader's any-key retry would hide a mismatch.
-    for (file, key) in staged.files.iter().zip(keys) {
-        std::fs::read(file)
-            .map_err(|e| format!("{} could not be read back: {e}", file.display()))
-            .and_then(|raw| UpkPackage::require_key_id(raw, key))
-            .map_err(|e| format!("{}: {e}", file.display()))?;
-    }
-    Ok((staged, patched_layers))
-}
-
-/// Installs the swap into the game folder. The caller has already backed up the host
-/// arena and records the result so the Background Changer can restore it.
-/// Returns the donor copy's name and the host layers that were emptied.
-pub fn apply_arena(
-    cooked: &Path,
-    host: &str,
-    donor_source: &Path,
-    donor: &str,
-) -> Result<(String, Vec<String>), String> {
-    crate::toast::console(format!("[Map Swap] Building {host} with the arena from {donor}…"));
-    let result = build(cooked, host, donor_source, donor, Target::Install)
-        .map(|(staged, layers)| (staged.copy_name, layers));
-    match &result {
-        Ok((name, layers)) => crate::toast::console(format!("[Map Swap] Installed {name} ({} layer(s))", layers.len())),
-        Err(error) => crate::toast::console(format!("[Map Swap] Failed: {error}")),
-    }
-    result
-}

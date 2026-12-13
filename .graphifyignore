@@ -1,0 +1,15 @@
+# Secrets: never index or send to an LLM
+directory_key.txt
+hs_key.txt
+req_key.txt
+config.json
+
+# Build output and noise
+hebnix_rs/target/
+hebnix_rs/dist/
+build/
+install/
+.codex-*
+*.png
+*.pdb
+*.log

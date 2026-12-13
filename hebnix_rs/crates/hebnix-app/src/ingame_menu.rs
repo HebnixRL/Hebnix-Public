@@ -14,7 +14,7 @@
 //! The game saves `<id>` for a button and `<id>|<value>` for the rest. A new page scrolls the
 //! tab back to the top; a page with the same rows only gets its values updated.
 use crate::config::Config;
-use crate::patcher::{freeplay_checkpoint, instant_suite};
+use crate::patcher::{forfeit_command, freeplay_checkpoint, instant_suite};
 use crate::plugins::manager::PluginManager;
 use eframe::egui;
 use serde_json::{Value, json};
@@ -209,6 +209,7 @@ fn widget_value(widget: &Value, value: Option<&str>) -> Option<Value> {
     match widget["type"].as_str()? {
         "checkbox" => ticked(value).map(Value::from),
         "button" => Some(json!(true)),
+        "keybind" => Some(json!("bind")),
         "select" => widget["options"].as_array()?.get(index(value)?).cloned(),
         "slider" => {
             let (min, max) = (widget["min"].as_f64()?, widget["max"].as_f64()?);
@@ -249,6 +250,12 @@ fn widget_rows(widget: &Value, rows: &mut Vec<Row>, widgets: &mut HashMap<String
             Some(dropdown(key, label, "", labels, at))
         }
         "button" => Some(button(key, label, "")),
+        "keybind" => {
+            let shown = if widget["waiting"].as_bool() == Some(true) { "PRESS A KEY...".to_owned() } else {
+                Some(value.as_str().unwrap_or_default()).filter(|bind| !bind.is_empty()).map_or("NONE".into(), str::to_uppercase)
+            };
+            Some(button(key, format!("{label}: {shown}"), "Press, then press the key or button to use. Esc cancels."))
+        }
         "collapsing" => {
             let open = widget["open"].as_bool() == Some(true);
             Some(button(key, format!("{} {label}", if open { "-" } else { "+" }), "Press to show or hide."))
@@ -303,6 +310,15 @@ impl Menu {
         let Context { ctx, plugins, config, instant_suite } = app;
         if let Some((id, value)) = action {
             changed = self.press(&id, value.as_deref(), ctx, plugins, config, instant_suite, cooked);
+        }
+        // a checkpoint key pressed after its row started the wait
+        if let Some((id, kind, key)) = forfeit_command::capture_take(|id| id.starts_with("freeplay-checkpoint.")) {
+            let action = id.trim_start_matches("freeplay-checkpoint.");
+            let kind = match kind { forfeit_command::Capture::Key => "key", forfeit_command::Capture::Pad => "pad" };
+            if freeplay_checkpoint::set_binding(&mut config.game_mods, action, kind, &key) {
+                sync_live(config, cooked);
+                changed = true;
+            }
         }
         let rows = self.rows(ctx, plugins, config, instant_suite, cooked);
         self.built = Some(Instant::now());
@@ -365,8 +381,10 @@ impl Menu {
                         .is_some_and(|mode| freeplay_checkpoint::set_rewind_option(cfg, "mode", &json!(mode))),
                     ("hold", _) => value.and_then(|v| v.parse::<f64>().ok())
                         .is_some_and(|seconds| freeplay_checkpoint::set_rewind_option(cfg, "hold", &json!((seconds * 100.0).round() / 100.0))),
-                    ("key", action) => index(value).and_then(|at| freeplay_checkpoint::key_choices().nth(at))
-                        .is_some_and(|key| freeplay_checkpoint::set_binding(cfg, action, "key", key)),
+                    ("key", action) => {
+                        forfeit_command::web_capture_start(&format!("freeplay-checkpoint.{action}"), forfeit_command::Capture::Key, ctx);
+                        false
+                    }
                     ("pad", action) => index(value).and_then(|at| pad_choices().nth(at))
                         .is_some_and(|pad| freeplay_checkpoint::set_binding(cfg, action, "pad", if pad == NO_BUTTON { "" } else { pad })),
                     _ => false,
@@ -438,11 +456,23 @@ impl Menu {
                         rows.push(slider("cp:hold", t("game-mod-freeplay-checkpoint-hold"), "Seconds Rewind must be held.",
                             f64::from(hold), f64::from(*range.start()), f64::from(*range.end())));
                     }
+                    let waiting = forfeit_command::capture_waiting();
+                    let refused = forfeit_command::refused_key();
                     for (action, key, pad) in freeplay_checkpoint::bindings(cfg) {
                         let name = t(&format!("game-mod-freeplay-checkpoint-{action}"));
-                        rows.push(dropdown(format!("cp:key:{action}"), format!("{name} KEY"), "",
-                            freeplay_checkpoint::key_choices().map(str::to_owned).collect(),
-                            freeplay_checkpoint::key_choices().position(|choice| choice == key)));
+                        // a key is set by pressing it: this row starts the wait
+                        let picker = format!("freeplay-checkpoint.{action}");
+                        let label = if waiting.as_ref().is_some_and(|(id, kind)| *id == picker && *kind == forfeit_command::Capture::Key) {
+                            format!("{name} KEY: PRESS A KEY...")
+                        } else {
+                            format!("{name} KEY: {}", key.to_uppercase())
+                        };
+                        let desc = if refused.as_deref() == Some(picker.as_str()) {
+                            "That key can't be used here, or none was pressed. Press to try again."
+                        } else {
+                            "Press, then press the key to use. Esc cancels."
+                        };
+                        rows.push(button(format!("cp:key:{action}"), label, desc));
                         let pad = if pad.is_empty() { NO_BUTTON } else { pad };
                         rows.push(dropdown(format!("cp:pad:{action}"), format!("{name} BUTTON"), "",
                             pad_choices().map(str::to_owned).collect(), pad_choices().position(|choice| choice == pad)));

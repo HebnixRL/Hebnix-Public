@@ -775,7 +775,7 @@ fn str_of<'a>(map_data: &'a Value, key: &str, default: &'a str) -> &'a str {
 
 /// remote url + the path to cache it under
 pub fn banner_url_and_cache_rel(banner_path: &str) -> (String, String) {
-    if banner_path.starts_with("https://") {
+    if banner_path.starts_with("https://") || banner_path.starts_with("http://") {
         // a steam workshop preview, cached under a hash of its url
         let tag = hex::encode(&Sha256::digest(banner_path.as_bytes())[..12]);
         return (
@@ -797,26 +797,9 @@ pub fn spawn_image_fetch(
     done: impl FnOnce(String, Vec<u8>) -> AppMsg + Send + 'static,
 ) {
     std::thread::spawn(move || {
-        let (url, rel) = banner_url_and_cache_rel(&key);
-        let local_path = cache_dir.join(rel);
-        let bytes: Option<Vec<u8>> = if local_path.exists() {
-            std::fs::read(&local_path).ok()
-        } else {
-            let result = get_retry(&url, Duration::from_secs(10))
-                .ok()
-                .and_then(|resp| {
-                    let mut buf = Vec::new();
-                    resp.into_reader().read_to_end(&mut buf).ok()?;
-                    Some(buf)
-                });
-            if let Some(buf) = &result {
-                if let Some(parent) = local_path.parent() {
-                    let _ = std::fs::create_dir_all(parent);
-                }
-                let _ = std::fs::write(&local_path, buf);
-            }
-            result
-        };
+        let (url, _) = banner_url_and_cache_rel(&key);
+        let _ = cache_dir; // Keep the caller API; image bytes now share one cache.
+        let bytes = crate::image_cache::download(&url).ok();
         let bytes = bytes.and_then(|bytes| match banner_image::prepare(bytes) {
             Ok(bytes) => Some(bytes),
             Err(error) => {
@@ -988,6 +971,7 @@ pub struct WorkshopState {
     pub view_downloaded: bool,
     pub target: String,
     pub images: HashMap<String, ImageState>,
+    image_generation: u64,
     web_banners: HashMap<String, Option<String>>,
     pub busy: HashSet<String>,
     /// the catalogue changed, so the in-game downloader's list needs rewriting
@@ -1091,6 +1075,7 @@ impl WorkshopState {
             view_downloaded: false,
             target: WORKSHOP_TARGET.to_string(),
             images: HashMap::new(),
+            image_generation: crate::image_cache::generation(),
             web_banners: HashMap::new(),
             busy: HashSet::new(),
             downloads_stale: false,
@@ -1514,6 +1499,11 @@ impl WorkshopState {
         tx: &Sender<AppMsg>,
         ctx: &eframe::egui::Context,
     ) {
+        if crate::image_cache::changed(&mut self.image_generation) { self.images.clear(); self.web_banners.clear(); }
+        if matches!(self.images.get(banner_path), Some(ImageState::Failed)) && crate::image_cache::retry_due(banner_path) {
+            self.images.remove(banner_path);
+            self.web_banners.remove(banner_path);
+        }
         if banner_path.is_empty() || self.images.contains_key(banner_path) {
             return;
         }

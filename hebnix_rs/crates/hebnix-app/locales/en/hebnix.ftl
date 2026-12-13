@@ -37,6 +37,11 @@ game-mod-press-a-button = Press a button on your controller...
 game-mod-no-controller-button = None
 game-mod-bind-controller = Bind controller
 game-mod-clear-controller = Clear
+game-mod-press-a-key = Press a key... (Esc cancels)
+game-mod-no-key = None
+game-mod-bind-key = Bind key
+game-mod-clear-key = Clear
+game-mod-key-not-available = No key was set: that key can't be used here, or none was pressed.
 game-mod-chat-test = Chat functions and Extended plugins
 game-mod-chat-test-description = Show a message in your match chat, or as an in-game popup or notice, that only you see. Send as Me sends a real chat message everyone in the match sees.
 game-mod-chat-test-title = Title (Hebnix)
@@ -237,8 +242,8 @@ system-p2p = P2P File Sharing:
 system-p2p-note = Turning this off stops other players in Workshop multiplayer from downloading maps from your PC. Custom maps that aren't on the Hebnix Workshop can then no longer be downloaded by other players.
 system-suppress-left = Suppress Left Alerts:
 system-console-timestamps = Show Console Timestamps:
-system-fullscreen-warning = Fullscreen Warning:
-system-fullscreen-note = Warns when the game is fullscreen and the overlay can't draw.
+system-fullscreen-override = Fullscreen Override:
+system-fullscreen-override-note = Always use the normal overlay window. By default, the game draws plugin overlays itself unless it's Borderless.
 system-allow-draw-focus = Allow Draw on Hebnix Focus:
 system-limit-hotkey = Limit Hotkey to Hebnix/Rocket League:
 system-statsapi-rate = StatsAPI Rate Warning:
@@ -285,7 +290,6 @@ lite-update-required-heading = Hebnix Lite v{ $version } is required
 lite-update-locked-note = Hebnix Lite is locked until the required update is installed.
 lite-system-start-hidden = Start Hidden:
 lite-system-start-hidden-hover = Starts minimised. Use the toggle hotkey to show it.
-lite-system-fullscreen-note = Warns when the game is fullscreen and overlays cannot draw.
 lite-system-statsapi-note = Warns when PacketSendRate is not 20.
 lite-refresh-statsapi = Refresh StatsAPI values
 
@@ -382,10 +386,6 @@ owned-proxy-prompt-hebnix-needs-its-local-proxy-to = Hebnix needs its local prox
     The response is observed locally and is not modified or uploaded.
 owned-proxy-prompt-the-hebnix-proxy-certificate-will-also = The Hebnix proxy certificate will also be installed.
 owned-proxy-prompt-enable-proxy = Enable Proxy
-fullscreen-notice-rocket-league-is-set-to-fullscreen = Rocket League is set to Fullscreen, so the overlay won't draw over it.
-    Switch the game's video settings to Borderless or Windowed.
-fullscreen-notice-compat-mode = To keep Fullscreen, turn on Fullscreen compatibility mode in Plugins > Installed. The game then draws plugin overlays itself, more simply.
-fullscreen-notice-never-show-again = Never show again
 rl-launch-setup-how-do-you-actually-launch-rocket = How do you actually launch Rocket League? This decides how the Restart Rocket League button and Workshop LAN's Host/Join work. Auto-detect (the default) works for real Steam and Epic Games Launcher installs already - only pick something else here if you launch it through a non-Steam shortcut.
 rl-launch-setup-auto-detect-steam-or-epic-games = Auto-detect (Steam or Epic Games Launcher)
 rl-launch-setup-steam-app-id-252950-is-rocket = Steam App ID (252950 is Rocket League's own real listing):
@@ -450,6 +450,7 @@ app-ball-appearance = Ball Appearance
 app-car-patcher = Car Patcher
 app-wheel-alignment = Wheel Alignment
 nav-goal-explosion-scale = Goal Explosion Scale
+nav-goal-explosion = Goal Explosion
 goal-explosion-description = Make goal explosions bigger or smaller, including your own. Rocket League must be closed.
 goal-explosion-apply = Apply
 goal-explosion-restore = Restore
@@ -483,15 +484,12 @@ admin-prompt-administrator-required = Administrator required
 plugin-delete-prompt-delete-plugin = Delete plugin?
 item-action-prompt-rocket-league-is-open = Rocket League is open
 owned-proxy-prompt-enable-owned-item-catalog = Enable owned-item catalog
-fullscreen-notice-overlay-unavailable = Overlay unavailable
 launch-path-notice-rocket-league = Rocket League
 rl-launch-setup-rocket-league-launch-setup = Rocket League Launch Setup
 install-modal-install-from-hebnix = ☁
     
     Install from Hebnix
 install-modal-install-from-zip = Install from .ZIP
-plugins-fullscreen-compat = Fullscreen compatibility mode
-plugins-fullscreen-compat-hover = When Rocket League is in exclusive Fullscreen, the game draws plugin overlays itself (shapes, text and images). It looks simpler than the normal overlay. Needs Chat functions and Extended plugins.
 plugins-game-drawn-always = Prioritize game-drawn overlays
 plugins-game-drawn-always-hover = The game draws plugin overlays itself in every window mode, Borderless and Windowed too, and the normal overlay window stays off. Faster, but it looks simpler and HTML overlays don't show. Needs Chat functions and Extended plugins.
 hebnix-install-no-plugins-found = No plugins found.
@@ -514,7 +512,6 @@ notices-don-t-show-again = Don't show again
 notices-no-game-data-reaches-plugins-until = No game data reaches plugins until this is fixed.
 notices-set-packetsendrate-to-20 = Set PacketSendRate to 20
 notices-later = Later
-notices-fullscreen-warning = Fullscreen warning
 
 ## patcher.rs
 patch-source-selector-catalog = Catalog

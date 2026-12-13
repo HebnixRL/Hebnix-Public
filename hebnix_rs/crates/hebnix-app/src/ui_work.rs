@@ -15,7 +15,11 @@ pub fn send_control<T>(tx: &Sender<T>, ctx: &egui::Context, message: T) -> bool 
 
 /// Deliver toggles directly, as in the original hotkey path.
 pub fn send_toggle_control<T>(tx: &Sender<T>, ctx: &egui::Context, message: T) -> bool {
-    send_control(tx, ctx, message)
+    if tx.send(message).is_err() {
+        return false;
+    }
+    crate::window_state::wake_for_visibility(ctx);
+    true
 }
 
 pub fn priority_messages<T>(

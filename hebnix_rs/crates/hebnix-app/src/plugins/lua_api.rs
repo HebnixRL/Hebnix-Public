@@ -953,6 +953,38 @@ fn capture_state() -> &'static std::sync::Mutex<CaptureState> {
     STATE.get_or_init(|| std::sync::Mutex::new(CaptureState::Idle))
 }
 
+// ui.keybind capture: the widget waiting (plugin slug and setting) and, once done, the bind
+// (None for a timeout or Esc).
+static KEYBIND_CAPTURE: std::sync::Mutex<Option<(String, Option<Option<String>>)>> = std::sync::Mutex::new(None);
+
+/// Start waiting for widget `id`'s key or controller button, unless one is already waiting.
+fn keybind_start(id: &str, ctx: Option<egui::Context>) {
+    let mut capture = KEYBIND_CAPTURE.lock().unwrap_or_else(|e| e.into_inner());
+    // a finished capture nobody took (its settings were closed) does not block a new one
+    if capture.as_ref().is_some_and(|(_, done)| done.is_none()) { return; }
+    *capture = Some((id.to_owned(), None));
+    let id = id.to_owned();
+    std::thread::spawn(move || {
+        let bind = hebnix_sdk::input::detect_any_hotkey(Some(Duration::from_secs(10)))
+            .map(|bind| hebnix_sdk::input::bind_to_string(&bind))
+            .filter(|bind| !matches!(bind.as_str(), "esc" | "escape"));
+        if let Ok(mut capture) = KEYBIND_CAPTURE.lock() { *capture = Some((id, Some(bind))); }
+        if let Some(ctx) = ctx { ctx.request_repaint(); }
+    });
+}
+
+/// Widget `id`'s finished capture, taken: Some(Some(bind)) for a press, Some(None) for none.
+/// Then whether it is still waiting and whether any widget is waiting.
+fn keybind_poll(id: &str) -> (Option<Option<String>>, bool, bool) {
+    let mut capture = KEYBIND_CAPTURE.lock().unwrap_or_else(|e| e.into_inner());
+    let result = match capture.as_ref() {
+        Some((owner, Some(_))) if owner == id => capture.take().and_then(|(_, result)| result),
+        _ => None,
+    };
+    let waiting = capture.as_ref().is_some_and(|(owner, done)| owner == id && done.is_none());
+    (result, waiting, capture.as_ref().is_some_and(|(_, done)| done.is_none()))
+}
+
 fn parse_hex_color(s: &str) -> Option<egui::Color32> {
     let s = s.trim().trim_start_matches('#');
     match s.len() {
@@ -2045,6 +2077,13 @@ pub fn install_api(lua: &Lua, host: Rc<HostCtx>) -> mlua::Result<()> {
                 .unwrap_or("");
             Ok(label)
         })?,
+    )?;
+    // Rocket League's name for a Hebnix key name, for draw.input_key: "left ctrl" ->
+    // "LeftControl", "num 1" -> "NumPadOne", "mouse_left" -> "LeftMouseButton". nil when the
+    // game has no name for it (F13 and up, controller binds).
+    hebnix.set(
+        "key_game_name",
+        lua.create_function(|_, name: String| Ok(hebnix_sdk::input::rl_keys::to_rl(&name)))?,
     )?;
     hebnix.set(
         "get_action_binds",
@@ -4133,6 +4172,12 @@ fn build_draw_table(lua: &Lua, host: Rc<HostCtx>) -> mlua::Result<Table> {
     // The overlay window draws them from the plugin's own reading, the `pressed` / `x`,
     // `y` / `value` options.
 
+    // draw.game_drawn() -- true when the game draws this frame itself (Fullscreen compatibility
+    // mode), where draw.input_* follow the game's own input every frame. Then each frame
+    // reaches the game at most every 66 ms, so anything else drawn from Hebnix's own
+    // reading lags by up to that much.
+    draw.set("game_drawn", lua.create_function(|_, ()| Ok(overlay::game_frame()))?)?;
+
     // draw.input_key(x, y, w, h, "XboxTypeS_A", {color=, pressed=false}) -- filled while the
     // key is held. Any of the game's key names: XboxTypeS_DPad_Up, SpaceBar, LeftMouseButton, ...
     draw.set(
@@ -4530,6 +4575,65 @@ fn build_ui_table(lua: &Lua, host: Rc<HostCtx>) -> mlua::Result<Table> {
                 }
                 Ok(current_val)
             })?,
+        )?;
+    }
+
+    // Persisted key bind, set by pressing it: ui.keybind("key", "Label", default) -> the bind
+    // ("tab", "left ctrl", "num 1", "mouse_x1", "controller_a"; "" for none). Bind waits for the
+    // next key or controller button (Esc cancels), Clear empties it. Check it with
+    // hebnix.is_bind_pressed(bind); hebnix.bind_type_label and ui.bind_icon describe it.
+    {
+        let host = Rc::clone(&host);
+        ui.set(
+            "keybind",
+            lua.create_function(
+                move |_, (key, label, default): (String, String, Option<String>)| {
+                    let id = format!("{}/{key}", host.slug);
+                    let mut value = host.store.borrow().get_string(&key, default.as_deref().unwrap_or(""));
+                    let (result, waiting, busy) = keybind_poll(&id);
+                    if let Some(Some(bind)) = result {
+                        value = bind;
+                        host.store.borrow_mut().set_string(&key, &value);
+                    }
+                    if let Some(action) = web_settings::widget("keybind", &key, serde_json::json!({
+                        "label": label, "value": value, "waiting": waiting, "busy": busy,
+                    }), true) {
+                        match action.as_ref().and_then(serde_json::Value::as_str) {
+                            Some("bind") => keybind_start(&id, web_settings::ctx()),
+                            Some("clear") if !value.is_empty() => {
+                                value.clear();
+                                host.store.borrow_mut().set_string(&key, &value);
+                            }
+                            _ => {}
+                        }
+                        return Ok(value);
+                    }
+                    let mut cleared = false;
+                    let _ = with_current_ui(|ui| {
+                        ui.horizontal(|ui| {
+                            ui.label(&label);
+                            if waiting {
+                                ui.spinner();
+                                ui.label("Press a key or button... (Esc cancels)");
+                                ui.ctx().request_repaint_after(Duration::from_millis(100));
+                                return;
+                            }
+                            if value.is_empty() { ui.weak("None"); } else { ui.strong(&value); }
+                            if ui.add_enabled(!busy, egui::Button::new("Bind")).clicked() {
+                                keybind_start(&id, Some(ui.ctx().clone()));
+                            }
+                            if !value.is_empty() && ui.button("Clear").clicked() {
+                                cleared = true;
+                            }
+                        });
+                    });
+                    if cleared {
+                        value.clear();
+                        host.store.borrow_mut().set_string(&key, &value);
+                    }
+                    Ok(value)
+                },
+            )?,
         )?;
     }
 

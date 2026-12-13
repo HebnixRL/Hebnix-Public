@@ -18,8 +18,6 @@ pub(super) struct Movie {
     pub(super) vanilla: &'static str,
 }
 
-/// The Workshop menu movie's build (assets/workshop-menu), shown on the Dashboard.
-pub const REVISION: u32 = 32;
 
 const MOVIES: [Movie; 2] = [
     Movie {

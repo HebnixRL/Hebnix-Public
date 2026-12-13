@@ -1,4 +1,5 @@
 //! Account-scoped local inventory records and recoverable save edits.
+mod reequip;
 mod save_cleanup;
 mod spawn;
 pub(crate) mod delivery;

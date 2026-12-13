@@ -10,7 +10,7 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 };
 
 // (name, vk code) for named keys
-const NAMED_KEYS: [(&str, i32); 65] = [
+const NAMED_KEYS: [(&str, i32); 94] = [
     ("mouse_left", 0x01),
     ("mouse_right", 0x02),
     ("mouse_middle", 0x04),
@@ -76,6 +76,36 @@ const NAMED_KEYS: [(&str, i32); 65] = [
     ("]", 0xDD),
     ("'", 0xDE),
     ("+", 0xBB),
+    ("menu", 0x5D),
+    ("num 0", 0x60),
+    ("num 1", 0x61),
+    ("num 2", 0x62),
+    ("num 3", 0x63),
+    ("num 4", 0x64),
+    ("num 5", 0x65),
+    ("num 6", 0x66),
+    ("num 7", 0x67),
+    ("num 8", 0x68),
+    ("num 9", 0x69),
+    ("num *", 0x6A),
+    ("num +", 0x6B),
+    ("num -", 0x6D),
+    ("num .", 0x6E),
+    ("num /", 0x6F),
+    // windows has no separate code for the numpad Enter
+    ("num enter", 0x0D),
+    ("f13", 0x7C),
+    ("f14", 0x7D),
+    ("f15", 0x7E),
+    ("f16", 0x7F),
+    ("f17", 0x80),
+    ("f18", 0x81),
+    ("f19", 0x82),
+    ("f20", 0x83),
+    ("f21", 0x84),
+    ("f22", 0x85),
+    ("f23", 0x86),
+    ("f24", 0x87),
 ];
 
 /// key name to windows vk code
@@ -119,9 +149,18 @@ fn capture_vks() -> Vec<i32> {
     vks.extend(0x30..=0x39); // digits
     vks.extend(0x41..=0x5A); // letters
     vks.extend(NAMED_KEYS.iter().map(|(_, vk)| *vk));
+    // never the left or right mouse button (the click on Bind would count), and
+    // not the either-side Shift/Ctrl/Alt codes, so the left or right one is named
+    vks.retain(|vk| !matches!(vk, 0x01 | 0x02 | 0x10 | 0x11 | 0x12));
     vks.sort_unstable();
     vks.dedup();
     vks
+}
+
+/// true for a key a hotkey may use: it resolves, and it is not the left or
+/// right mouse button, which would fire on every click.
+pub fn is_bindable_key(key: &str) -> bool {
+    name_to_vk(key).is_some_and(|vk| vk != 0x01 && vk != 0x02)
 }
 
 /// single non-blocking scan, name of whatever key is held or None.

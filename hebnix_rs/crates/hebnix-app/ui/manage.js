@@ -128,7 +128,8 @@ function installedRow(plugin) {
 }
 
 function pluginWidget(widget) {
-  const update = value => send({ type: "plugin_settings_input", plugin: state.selected, id: widget.id, value });
+  const plugin = state.selected;
+  const update = value => send({ type: "plugin_settings_input", plugin, id: widget.id, value });
   const row = element("div", "plugin-widget");
   switch (widget.type) {
     case "heading": return element("h3", "h6 mb-1", widget.label);
@@ -144,6 +145,12 @@ function pluginWidget(widget) {
       return row;
     case "button": return button(widget.label, () => update(true));
     case "checkbox": return toggle(widget.label, widget.value, update);
+    case "keybind":
+      row.append(element("span", "", widget.label),
+        element("strong", "", widget.waiting ? "Press a key or button… (Esc cancels)" : widget.value || "None"),
+        button("Bind", () => update("bind"), widget.busy));
+      if (widget.value && !widget.waiting) row.append(button("Clear", () => update("clear")));
+      return row;
     case "select":
       row.append(element("span", "", widget.label),
         loadoutSelect(widget.label, widget.options.map(choice => [choice, choice]), widget.value, update));
@@ -165,7 +172,18 @@ function pluginWidget(widget) {
       row.append(element("span", "", widget.label), range, number);
       return row;
     }
-    case "color":
+    case "color": {
+      const picker = element("input", "form-control form-control-color plugin-colour-swatch");
+      picker.type = "color";
+      picker.value = widget.value;
+      picker.setAttribute("aria-label", widget.label);
+      picker.dataset.widget = widget.id;
+      const hex = element("span", "small font-monospace", picker.value.toUpperCase());
+      picker.addEventListener("input", () => { hex.textContent = picker.value.toUpperCase(); });
+      picker.addEventListener("change", () => update(picker.value));
+      row.append(element("span", "", widget.label), picker, hex);
+      return row;
+    }
     case "text":
     case "password": {
       const field = element("input", "form-control form-control-sm w-auto");
@@ -173,12 +191,7 @@ function pluginWidget(widget) {
       field.value = widget.value;
       field.setAttribute("aria-label", widget.label);
       field.dataset.widget = widget.id;
-      if (widget.type === "color") {
-        field.classList.add("form-control-color");
-        row.append(element("span", "", widget.label));
-      } else {
-        field.placeholder = widget.label;
-      }
+      field.placeholder = widget.label;
       field.addEventListener("change", () => update(field.value));
       row.append(field);
       return row;
@@ -743,14 +756,20 @@ function replayLibrary() {
 }
 
 // A key picker and a controller button binder for the binding `id` (a mod, or one of its actions).
-function bindingRows(card, id, label, keys, keyboard, padName, busy) {
+// A key and a controller button for one binding, each set by pressing it. `noKey` is the name
+// for no key where the binding may have none.
+function bindingRows(card, id, label, noKey, keyboard, padName, busy) {
   const update = (key, value = null) => send({ type: "game_mod", id, key, value });
-  const line = element("label", "d-flex align-items-center gap-2 mb-2");
-  const select = loadoutSelect(label, keys.map(key => [key, key]), keyboard, key => update("keyboard", key));
-  select.disabled = busy;
-  line.append(element("span", "", label), select);
+  const line = element("div", "d-flex flex-wrap align-items-center gap-2 mb-2");
+  const waitingKey = state.capturing === id && state.capturingKind === "keyboard";
+  const unset = !keyboard || keyboard === noKey;
+  line.append(element("span", "", label),
+    element("strong", "", waitingKey ? state.labels.pressKey : unset ? state.labels.noKey : keyboard),
+    button(state.labels.bindKey, () => update("bind_key"), busy || !!state.capturing));
+  if (noKey && !unset && !waitingKey) line.append(button(state.labels.clearKey, () => update("keyboard", noKey), busy));
+  if (!waitingKey && state.refusedKey === id) line.append(element("span", "small text-body-secondary", state.labels.refused));
   const pad = element("div", "d-flex flex-wrap align-items-center gap-2");
-  const waiting = state.capturing === id;
+  const waiting = state.capturing === id && state.capturingKind === "pad";
   pad.append(element("strong", "", state.labels.pad),
     element("span", "small text-body-secondary", waiting ? state.labels.press : padName || state.labels.none),
     button(state.labels.bind, () => update("bind"), busy || !!state.capturing));
@@ -791,11 +810,11 @@ function gameMods() {
           card.append(element("hr", "my-3"), element("h3", "h6 mb-1", binding.heading));
           if (binding.hint) card.append(element("p", "small text-body-secondary mb-2", binding.hint));
         }
-        bindingRows(card, binding.id, binding.label, mod.keys, binding.keyboard, binding.pad, mod.busy);
+        bindingRows(card, binding.id, binding.label, mod.noKey, binding.keyboard, binding.pad, mod.busy);
         if (binding.rewind) rewindOptions(card, binding.id, binding.rewind, mod.busy);
       }
     } else if (mod.keys) {
-      bindingRows(card, mod.id, mod.keyboardLabel, mod.keys, mod.keyboard, mod.pad, mod.busy);
+      bindingRows(card, mod.id, mod.keyboardLabel, mod.noKey, mod.keyboard, mod.pad, mod.busy);
     }
     if (mod.id === "instant-suite") {
       const options = element("div", "d-flex gap-3 flex-wrap");
@@ -2125,14 +2144,25 @@ function studioPage() {
 
 const studioAssetView = { key: "", search: "", page: 0, requested: "", applied: false, downloaded: false, previews: new Map() };
 function finishStudioEdit() {
-  if (!studioAssetView.pendingRender) return;
+  if (!studioAssetView.pendingRender || studioAssetView.pointerDown) return;
   setTimeout(() => {
-    if (studioAssetView.pendingRender && state?.page === "studio-asset") {
+    if (studioAssetView.pendingRender && !studioAssetView.pointerDown && state?.page === "studio-asset" &&
+        !document.activeElement?.matches("[data-decal-target],[data-decal-filter]")) {
       studioAssetView.pendingRender = false;
       render();
     }
   }, 0);
 }
+// Blurring a selector happens on pointerdown, before the button's click. Keep
+// that button mounted until pointerup/click have completed, including while
+// periodic snapshots arrive from the host.
+document.addEventListener("pointerdown", event => {
+  if (event.target.closest(".studio-decal-page")) studioAssetView.pointerDown = true;
+}, true);
+const finishStudioPointer = () => { studioAssetView.pointerDown = false; finishStudioEdit(); };
+document.addEventListener("pointerup", finishStudioPointer, true);
+document.addEventListener("pointercancel", finishStudioPointer, true);
+window.addEventListener("blur", finishStudioPointer);
 const historyView = { query: "", expanded: new Set() };
 const artworkView = { key: "", query: "", page: 0, owned: false, patched: false, names: false, requested: "", draft: null };
 function itemArtwork() {
@@ -2251,11 +2281,8 @@ function itemArtwork() {
     view.page = Math.min(view.page, pages - 1);
     const visible = items.slice(view.page * size, (view.page + 1) * size);
     const ids = visible.map(item => item.id);
-    const signature = JSON.stringify(ids);
-    if (signature !== view.requested) {
-      view.requested = signature;
-      send({ type: "studio_asset_previews", ids });
-    }
+    window.hebnixPreviews.request("studio_asset_previews", ids, state.preview_ids,
+      () => send({ type: "studio_asset_previews", ids }));
     list.replaceChildren();
     for (const item of visible) {
       const card = element("article", "tracker-detail " + (activeThumbnails ? "plugin-installed-row p-2" : "plugin-card"));
@@ -2415,11 +2442,8 @@ function anthems() {
     anthemView.page = Math.min(anthemView.page, pages - 1);
     const visible = items.slice(anthemView.page * count, (anthemView.page + 1) * count);
     const ids = visible.map(item => item.id);
-    const signature = JSON.stringify(ids);
-    if (signature !== anthemView.requested) {
-      anthemView.requested = signature;
-      send({ type: "studio_asset_previews", ids });
-    }
+    window.hebnixPreviews.request("studio_asset_previews", ids, state.preview_ids,
+      () => send({ type: "studio_asset_previews", ids }));
     grid.replaceChildren();
     for (const item of visible) {
       const card = element("article", "tracker-detail plugin-card");
@@ -2754,11 +2778,8 @@ function studioAsset() {
     view.page = Math.min(view.page, pages - 1);
     const visible = items.slice(view.page * pageSize, (view.page + 1) * pageSize);
     const ids = visible.map(item => item.id);
-    const signature = JSON.stringify(ids);
-    if (signature !== view.requested) {
-      view.requested = signature;
-      send({ type: "studio_asset_previews", ids });
-    }
+    window.hebnixPreviews.request("studio_asset_previews", ids, state.preview_ids,
+      () => send({ type: "studio_asset_previews", ids }));
     grid.replaceChildren();
     for (const item of visible) {
       const card = element("article", "tracker-detail plugin-card");
@@ -2918,8 +2939,8 @@ function ballAppearance() {
   content.append(editor, status);
 }
 
-function liveGoalExplosion() {
-  const settings = structuredClone(state.live.settings);
+function liveGoalExplosion(live = state.live) {
+  const settings = structuredClone(live.settings);
   const section = panel();
   section.append(element("h2", "h6", "Goal explosion scale"),
     element("p", "small text-body-secondary", "Changes apply to the next goal explosion. Default preserves the game's original size."));
@@ -3212,6 +3233,15 @@ function wheelAlignment() {
 
 function goalExplosion() {
   const content = studioPage();
+  // scale is a Live Cosmetics setting and only it needs Live Cosmetics installed
+  if (state.scale?.live) {
+    const scale = liveGoalExplosion(state.scale.live);
+    if (state.scale.liveDisabled) {
+      scale.prepend(element("p", "alert alert-secondary", "Install Live Cosmetics on Dashboard to change the scale."));
+      scale.querySelectorAll("input, select, textarea, button").forEach(control => { control.disabled = true; });
+    }
+    content.append(scale);
+  }
   state.panels.forEach((model, index) => {
     const card = panel();
     const row = element("div", "d-flex align-items-center gap-2 flex-wrap mb-2");
@@ -3512,6 +3542,7 @@ function systemSettings() {
   }
   const maintenanceActions = element("div", "d-flex gap-2 flex-wrap align-items-center mt-3");
   maintenanceActions.append(button(state.repair, () => command("repair"), state.repairBusy),
+    button("Clear Thumbnail Cache", () => command("clear_thumbnail_cache")),
     button("Uninstall", () => command("uninstall"), false, "outline-danger"),
     button(backups.label, () => backupAction("open"), false, "outline-danger"));
   const fps = element("input", "form-range w-auto");
@@ -3709,11 +3740,9 @@ function activeSpawned() {
   const pages = Math.max(1, Math.ceil(items.length / pageSize));
   page = Math.max(0, Math.min(page, pages - 1));
   const visible = items.slice(page * pageSize, (page + 1) * pageSize);
-  const signature = JSON.stringify([state.scope, visible.map(item => item.id)]);
-  if (requested !== signature) {
-    requested = signature;
-    send({ type: "spawned_previews", ids: visible.filter(item => !item.title).map(item => item.id) });
-  }
+  const ids = visible.filter(item => !item.title).map(item => item.id);
+  window.hebnixPreviews.request("spawned_previews", ids, state.preview_ids,
+    () => send({ type: "spawned_previews", ids }));
   const grid = element("div", "swapper-grid spawned-items-grid");
   for (const item of visible) {
     const tile = element("button", "btn swapper-tile swapper-restore-tile");
@@ -3903,7 +3932,6 @@ function renderContent() {
     };
     controls.append(pluginAction("folder", "Plugins Folder", () => command("folder")),
       pluginAction("zip", "Install from ZIP", () => command("zip")),
-      tick("fullscreen_compat"),
       tick("game_drawn_always"),
       pluginAction("reload", "Reload", () => command("reload")));
     const tools = [...controls.children];
@@ -3919,11 +3947,8 @@ function renderContent() {
   page = Math.min(page, pages - 1);
   const visible = list.slice(page * pageSize, (page + 1) * pageSize);
   const ids = visible.map(plugin => plugin.id);
-  const signature = JSON.stringify(ids);
-  if (requested !== signature) {
-    requested = signature;
-    send({ type: "plugin_previews", ids });
-  }
+  window.hebnixPreviews.request("plugin_previews", ids, state.preview_ids,
+    () => send({ type: "plugin_previews", ids }));
   const grid = element("div", "plugin-catalog-grid");
   grid.append(...visible.map(catalogCard));
   rows.append(grid);
@@ -3938,13 +3963,15 @@ function renderContent() {
 
 query.addEventListener("input", () => { page = 0; render(); });
 window.showManager = data => {
+  const activated = window.hebnixPreviews.scope(JSON.stringify([data.page, data.kind, data.custom, data.scope]));
   const studio = data.page === "studio-asset" && data.kind === "decal";
   const studioSignature = studio ? JSON.stringify(data) : "";
-  if (studio && state?.page === data.page && state?.kind === data.kind && studioAssetView.modelSignature === studioSignature) return;
+  if (!activated && studio && state?.page === data.page && state?.kind === data.kind && studioAssetView.modelSignature === studioSignature) return;
   studioAssetView.modelSignature = studioSignature;
   const editingStudio = studio && state?.page === data.page && state?.kind === data.kind &&
     data.busy === state.busy && !data.confirm && !data.confirmRestore &&
-    rows.contains(document.activeElement) && document.activeElement.matches("[data-decal-target],[data-decal-filter]");
+    (studioAssetView.pointerDown || rows.contains(document.activeElement) &&
+      document.activeElement.matches("[data-decal-target],[data-decal-filter]"));
   if (data.page === "active-spawned" && state?.scope !== data.scope) {
     page = 0;
     pendingRemoval = null;
@@ -3979,6 +4006,9 @@ window.showManager = data => {
     document.activeElement.matches("input");
   const editingTheme = state?.page === data.page && state?.themePage === data.themePage && state?.theme === data.theme &&
     document.activeElement?.closest(".theme-editor") && document.activeElement.matches("input,select");
+  const editingPluginColour = state?.page === data.page && state?.selected === data.selected &&
+    ["plugin-settings", "plugin-window"].includes(data.page) &&
+    rows.contains(window.hebnixColourPicker?.input());
   if (state?.page !== data.page && data.page === "anthems") anthemView.requested = "";
   if (state?.page !== data.page && data.page === "item-artwork") artworkView.key = "";
   if (state?.page !== data.page && data.page === "studio-asset") studioAssetView.requested = "";
@@ -4006,6 +4036,11 @@ window.showManager = data => {
     banner.textContent = "Live cosmetics: " + (data.live.status || "Starting…");
   }
   if (editingStudio) studioAssetView.pendingRender = true;
-  if (!editingName && !editingLive && !editingRank && !editingTheme && !editingStudio) render();
+  if (!editingName && !editingLive && !editingRank && !editingTheme && !editingStudio && !editingPluginColour) render();
 };
+document.addEventListener("hebnix-colour-picker-closed", () => {
+  setTimeout(() => {
+    if (!window.hebnixColourPicker?.input() && ["plugin-settings", "plugin-window"].includes(state?.page)) render();
+  }, 0);
+});
 window.ipc.postMessage(JSON.stringify({ type: "manage_ready" }));

@@ -286,16 +286,6 @@ impl HebnixApp {
                 &[("primary", t("action-restart-rocket-league"), true), ok()],
             ));
         }
-        if self.fullscreen_notice {
-            let mut model = prompt(
-                "fullscreen",
-                t("fullscreen-notice-overlay-unavailable"),
-                vec![t("fullscreen-notice-rocket-league-is-set-to-fullscreen"), t("fullscreen-notice-compat-mode")],
-                &[close()],
-            );
-            model["toggle"] = json!({"label": t("fullscreen-notice-never-show-again"), "checked": self.config.settings.suppress_fullscreen_warning});
-            return Some(model);
-        }
         if self.launch_path_notice {
             return Some(prompt(
                 "launch-path",
@@ -508,14 +498,6 @@ impl HebnixApp {
                 self.restart_notice = false;
             }
             ("restart-game", "dismiss") => self.restart_notice = false,
-            ("fullscreen", "on" | "off") => {
-                self.config.settings.suppress_fullscreen_warning = key == "on";
-                self.save_config();
-            }
-            ("fullscreen", "dismiss") => {
-                self.fullscreen_notice = false;
-                self.fullscreen_notice_dismissed = true;
-            }
             ("launch-path", "dismiss") => self.launch_path_notice = false,
             ("epic-repair", "primary") => {
                 self.epic_repair.run(ctx);

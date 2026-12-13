@@ -341,7 +341,7 @@ pub(super) fn prepare_presentation(
             if !full.starts_with(&root) {
                 return Err("Background escapes theme directory".into());
             }
-            let bytes = std::fs::read(full).map_err(|e| e.to_string())?;
+            let bytes = crate::image_cache::file(&full)?;
             if bytes.len() > 8 * 1024 * 1024 {
                 return Err("Background exceeds 8 MB".into());
             }

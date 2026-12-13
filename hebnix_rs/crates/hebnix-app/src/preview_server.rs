@@ -14,7 +14,6 @@ pub const PORT: u16 = 47853;
 // the grid shows 16:9 previews about this size, and the engine keeps every row's texture in memory
 const WIDTH: u32 = 224;
 const HEIGHT: u32 = 126;
-const MAX_BANNER_BYTES: u64 = 12 * 1024 * 1024;
 
 /// the address the game downloads a map's preview from
 pub fn url(id: &str) -> String {
@@ -110,28 +109,12 @@ fn serve(mut stream: TcpStream, dir: &Path) -> std::io::Result<()> {
     }
 }
 
-fn thumbnail(dir: &Path, id: &str) -> Option<Vec<u8>> {
-    let path: PathBuf = dir.join(format!("{id}.{WIDTH}x{HEIGHT}.png"));
-    if let Ok(bytes) = std::fs::read(&path) {
-        return Some(bytes);
-    }
+fn thumbnail(_dir: &Path, id: &str) -> Option<Vec<u8>> {
     let _making = MAKING.lock().unwrap_or_else(|e| e.into_inner());
-    if let Ok(bytes) = std::fs::read(&path) {
-        return Some(bytes);
-    }
     let banner = crate::patcher::workshop_menu::downloadable_preview(id)?;
-    let response = ureq::AgentBuilder::new()
-        .timeout_connect(Duration::from_secs(8))
-        .timeout_read(Duration::from_secs(15))
-        .build()
-        .get(&banner)
-        .call()
-        .ok()?;
-    let mut raw = Vec::new();
-    response.into_reader().take(MAX_BANNER_BYTES).read_to_end(&mut raw).ok()?;
-    let bytes = letterboxed(&raw)?;
-    let _ = std::fs::write(&path, &bytes);
-    Some(bytes)
+    let raw = crate::image_cache::download(&banner).ok()?;
+    crate::image_cache::cached(&format!("game-map-v1|{banner}|{WIDTH}x{HEIGHT}"), ||
+        letterboxed(&raw).ok_or_else(|| "Cannot make map thumbnail".into())).ok()
 }
 
 /// the image fitted into a 16:9 frame whose spare edges are transparent, so the card's own

@@ -42,6 +42,11 @@ pub(super) fn active() -> bool {
     SCOPE.with_borrow(Option::is_some)
 }
 
+/// The context the settings are rendered for, to repaint once a capture ends.
+pub(super) fn ctx() -> Option<egui::Context> {
+    SCOPE.with_borrow(|scope| scope.as_ref().map(|scope| scope.ctx.clone()))
+}
+
 fn id(scope: &mut Scope, kind: &str, key: &str) -> String {
     let prefix = format!("{kind}:{key}");
     let count = scope.counters.entry(prefix.clone()).or_default();

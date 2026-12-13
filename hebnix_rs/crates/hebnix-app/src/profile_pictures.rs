@@ -74,6 +74,8 @@ pub(crate) struct State {
     prune_pending: bool,
     last_account_check: Option<Instant>,
     last_periodic_upload: Option<(String, String, Instant)>,
+    /// select_save_account runs every frame; enumerating processes that often stutters the game
+    game_running_checked: Option<(Instant, bool)>,
     textures: HashMap<String, egui::TextureHandle>,
     web_images: HashMap<String, String>,
 }
@@ -146,6 +148,7 @@ impl State {
             prune_pending: false,
             last_account_check: None,
             last_periodic_upload: None,
+            game_running_checked: None,
             textures: HashMap::new(),
             web_images: HashMap::new(),
         };
@@ -482,7 +485,6 @@ impl State {
     pub(crate) fn feature_enabled(&self) -> bool { self.enabled }
 
     pub(crate) fn web_snapshot(&mut self, game: &Path) -> serde_json::Value {
-        use base64::Engine;
         use serde_json::json;
         let active = self.active_picture();
         let busy = self.busy();
@@ -490,7 +492,7 @@ impl State {
         self.web_images.retain(|id, _| self.settings.history.contains(id) || Some(id) == active.as_ref());
         for id in self.settings.history.iter().chain(active.iter()) {
             if !self.web_images.contains_key(id) && let Ok(bytes) = gallery::read(&self.root, id) {
-                self.web_images.insert(id.clone(), format!("data:image/jpeg;base64,{}", base64::engine::general_purpose::STANDARD.encode(bytes)));
+                if let Some(url) = crate::image_cache::web_url(&bytes) { self.web_images.insert(id.clone(), url); }
             }
         }
         let rows: Vec<_> = self.settings.history.iter().filter_map(|id| {
@@ -553,7 +555,7 @@ impl State {
         };
         if self.settings.account.as_deref() == Some(key.as_str())
             || self.busy()
-            || hebnix_sdk::process::is_rocket_league_running()
+            || self.game_running_cached()
         {
             return;
         }
@@ -562,6 +564,17 @@ impl State {
         self.status.clear();
         self.error = false;
         self.save();
+    }
+
+    fn game_running_cached(&mut self) -> bool {
+        if let Some((at, running)) = self.game_running_checked {
+            if at.elapsed() < Duration::from_secs(1) {
+                return running;
+            }
+        }
+        let running = hebnix_sdk::process::is_rocket_league_running();
+        self.game_running_checked = Some((Instant::now(), running));
+        running
     }
 
     fn import_picture(&mut self, ctx: &egui::Context) {

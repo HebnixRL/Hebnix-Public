@@ -524,6 +524,8 @@ impl HebnixApp {
                 start = ui.add(button).clicked();
                 if ui.checkbox(&mut self.config.rl_launch.without_eac, "Launch without EAC").changed() { self.save_config(); }
             });
+            #[cfg(target_os = "linux")]
+            no_eac_setup_hint(ui, &self.config.rl_launch);
         });
         if start {
             self.execute_action_button_action(if running {
@@ -548,11 +550,11 @@ impl HebnixApp {
         use serde_json::json;
         let live = crate::patcher::live_cosmetics::status_snapshot(self.config.settings.live_cosmetics_enabled);
         [
-            ("live_cosmetics", "Live Cosmetics", "Item spawning, live colours and cosmetic controls.", live["label"] == "Installed", crate::patcher::live_cosmetics::REVISION),
-            ("feature_profile", "Profile Pictures", "Custom player avatars in Rocket League.", self.profile_pictures.feature_enabled(), crate::patcher::profile_pictures::PATCH_VERSION),
-            ("feature_workshop", "Workshop Maps", "Access installed maps from the in-game Workshop menu.", self.workshop.feature_enabled(), crate::patcher::workshop_menu_ui::REVISION),
-            ("feature_replays", "Replay Saving", "Save match replays for your replay library.", self.replay_history_patch.enabled(), crate::replay_history_patch::REVISION),
-        ].into_iter().map(|(key, name, description, enabled, revision)| {
+            ("live_cosmetics", "Live Cosmetics", "Item spawning, live colours and cosmetic controls.", live["label"] == "Installed"),
+            ("feature_profile", "Profile Pictures", "Custom player avatars in Rocket League.", self.profile_pictures.feature_enabled()),
+            ("feature_workshop", "Workshop Maps", "Access installed maps from the in-game Workshop menu.", self.workshop.feature_enabled()),
+            ("feature_replays", "Replay Saving", "Save match replays for your replay library.", self.replay_history_patch.enabled()),
+        ].into_iter().map(|(key, name, description, enabled)| {
             let operation = self.dashboard_feature_operation.as_ref().filter(|(target, _)| target == key && self.dashboard_feature_busy(key));
             let phase = if key == "live_cosmetics" { live["label"].as_str().unwrap_or("Not installed") }
                 else if let Some((_, installing)) = operation { if *installing { "Installing" } else { "Uninstalling" } }
@@ -563,10 +565,10 @@ impl HebnixApp {
                 Some(crate::patcher::job_progress::current().unwrap_or((0.05, phase.to_owned())))
             } else { None };
             // the game can still hold an older Workshop menu build than this Hebnix ships
-            let revision = if key == "feature_workshop" && enabled && self.workshop.feature_outdated() {
-                format!("v{revision} (update needed: Update Workshop patch)")
-            } else { format!("v{revision}") };
-            json!({"key": key, "name": name, "revision": revision, "description": description, "enabled": enabled,
+            let note = if key == "feature_workshop" && enabled && self.workshop.feature_outdated() {
+                "Update needed: Update Workshop patch"
+            } else { "" };
+            json!({"key": key, "name": name, "note": note, "description": description, "enabled": enabled,
                 "phase": phase, "progress": progress.as_ref().map(|(fraction, _)| fraction.clamp(0.0, 1.0)),
                 "progress_detail": progress.map(|(_, text)| text)})
         }).collect()
@@ -580,7 +582,14 @@ impl HebnixApp {
         let data = self.live_match_web_data();
         egui::Frame::group(ui.style()).inner_margin(16).show(ui, |ui| {
             ui.set_width(ui.available_width());
-            ui.heading("Installed Features");
+            ui.horizontal(|ui| {
+                ui.heading("Installed Features");
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    let checkbox = ui.checkbox(&mut self.config.settings.remove_patches_on_close, "Remove on close")
+                        .on_hover_text("Remove session patches when Hebnix closes. Turn off to keep them installed.");
+                    if checkbox.changed() { self.save_config(); }
+                });
+            });
             ui.label(egui::RichText::new("Manage the features installed in Rocket League.").weak());
             ui.add_space(12.0);
             if self.last_rl_open { ui.colored_label(egui::Color32::from_rgb(255, 190, 0), "Close Rocket League to install or uninstall features."); }
@@ -591,7 +600,7 @@ impl HebnixApp {
                     let enabled = feature["enabled"].as_bool().unwrap_or(false);
                     columns[0].horizontal(|ui| {
                         ui.strong(feature["name"].as_str().unwrap_or_default());
-                        ui.label(egui::RichText::new(feature["revision"].as_str().unwrap_or_default()).weak());
+                        ui.label(egui::RichText::new(feature["note"].as_str().unwrap_or_default()).weak());
                     });
                     columns[0].label(egui::RichText::new(feature["description"].as_str().unwrap_or_default()).weak());
                     if let Some(fraction) = feature["progress"].as_f64() {
@@ -619,10 +628,6 @@ impl HebnixApp {
                 }
                 ui.add_space(6.0);
             }
-            ui.separator();
-            ui.add_space(8.0);
-            if ui.checkbox(&mut self.config.settings.remove_patches_on_close, "Remove on close").changed() { self.save_config(); }
-            ui.label(egui::RichText::new("Remove session patches when Hebnix closes. Turn off to keep them installed.").weak());
         });
     }
 
@@ -724,6 +729,8 @@ impl HebnixApp {
                     start = ui.button(if running { "Stop Rocket League  ■" } else { "Start Rocket League  ▶" }).clicked();
                     if ui.checkbox(&mut self.config.rl_launch.without_eac, "Launch without EAC").changed() { self.save_config(); }
                 });
+                #[cfg(target_os = "linux")]
+                no_eac_setup_hint(ui, &self.config.rl_launch);
                 if start {
                     self.execute_action_button_action(if running {
                         crate::config::ActionButtonAction::CloseRocketLeague
@@ -737,5 +744,39 @@ impl HebnixApp {
             HomeTab::Tracker => self.home_tracker.show(ui),
         }
         if self.home.tab == HomeTab::Dashboard { self.installed_features(ui); }
+    }
+}
+
+/// A non-Steam shortcut only gets -noeac through Hebnix's wrapper, which the
+/// user adds to the shortcut's launch options once. Shown until they have.
+#[cfg(target_os = "linux")]
+fn no_eac_setup_hint(ui: &mut egui::Ui, cfg: &crate::config::RlLaunchCfg) {
+    if !cfg.without_eac || cfg.mode != crate::config::RlLaunchMode::SteamShortcut {
+        return;
+    }
+    // reading Steam's shortcut list every frame would be wasteful
+    let id = egui::Id::new("no-eac-setup-hint");
+    let now = ui.input(|input| input.time);
+    let cached = ui.data(|data| data.get_temp::<(f64, Option<String>)>(id));
+    let options = match cached {
+        Some((checked, options)) if now - checked < 2.0 => options,
+        _ => {
+            let options = crate::rl_launch::missing_wrapper_launch_options(&cfg.steam_id)
+                .unwrap_or_else(|error| {
+                    tracing::warn!(%error, "no-EAC setup check failed");
+                    None
+                });
+            ui.data_mut(|data| data.insert_temp(id, (now, options.clone())));
+            options
+        }
+    };
+    let Some(options) = options else {
+        return;
+    };
+    ui.add_space(6.0);
+    ui.label("One-time setup: in Steam, open the shortcut's Properties and replace its Launch Options with this. Your launcher must pass arguments on to the game (Slipstream does).");
+    ui.monospace(&options);
+    if ui.button("Copy").clicked() {
+        ui.ctx().copy_text(options);
     }
 }

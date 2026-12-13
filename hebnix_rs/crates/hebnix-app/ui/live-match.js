@@ -59,7 +59,7 @@ window.showLiveMatch = (state) => {
       const row = node("div", "feature-row");
       const info = node("div", "feature-info");
       const name = node("strong", "feature-name", feature.name);
-      if (feature.revision) name.append(" ", node("span", "feature-revision", feature.revision));
+      if (feature.note) name.append(" ", node("span", "feature-revision", feature.note));
       info.append(name, node("p", "feature-description", feature.description));
       const actions = node("div", "feature-actions");
       const live = feature.key === "live_cosmetics";

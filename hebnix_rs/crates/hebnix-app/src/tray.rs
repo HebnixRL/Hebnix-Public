@@ -22,6 +22,10 @@ pub struct Tray {
 // logo baked into the exe, hebnix.ico next to the exe overrides it
 pub const EMBEDDED_ICON: &[u8] = include_bytes!("../assets/hebnix.ico");
 
+// Linux panels get a white outline HN on transparent; Windows keeps the ico
+#[cfg(target_os = "linux")]
+const LINUX_OUTLINE_ICON: &[u8] = include_bytes!("../assets/hebnix-tray-outline.png");
+
 fn decode_icon(bytes: &[u8]) -> Option<Icon> {
     let img = image::load_from_memory(bytes).ok()?;
     let rgba = img.to_rgba8();
@@ -34,6 +38,10 @@ fn load_icon(base_dir: &Path) -> Icon {
         if let Some(icon) = decode_icon(&bytes) {
             return icon;
         }
+    }
+    #[cfg(target_os = "linux")]
+    if let Some(icon) = decode_icon(LINUX_OUTLINE_ICON) {
+        return icon;
     }
     if let Some(icon) = decode_icon(EMBEDDED_ICON) {
         return icon;
