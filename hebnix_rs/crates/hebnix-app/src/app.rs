@@ -577,6 +577,7 @@ enum ItemsSubTab {
     Presets,
     Loadouts,
     PresetCreator,
+    SaveFile,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -911,6 +912,7 @@ pub struct HebnixApp {
     plugin_delete_prompt: Option<String>,
     presets: crate::presets::PresetStore,
     loadouts: crate::ui::loadouts::LoadoutsPanel,
+    save_file_items: crate::ui::save_file_items::SaveFileItemsPanel,
 }
 
 /// load the overlay font picked in settings (bundled default when unset or
@@ -1149,6 +1151,7 @@ impl HebnixApp {
             }
             winutil::set_minimize_to_tray(config.settings.minimize_to_tray);
         }
+        crate::ui::save_file_items::set_unlocked(config.settings.save_file_items_unlocked);
         let hidden = config.settings.start_in_tray && !crate::window_state::safe_rendering();
         tracing::info!(
             hidden,
@@ -1569,6 +1572,7 @@ impl HebnixApp {
             plugin_delete_prompt: None,
             presets: crate::presets::PresetStore::new(&base_dir.clone()),
             loadouts: Default::default(),
+            save_file_items: Default::default(),
         };
 
         if hidden {
@@ -2857,12 +2861,52 @@ impl HebnixApp {
         true
     }
 
+    /// Linux, niri: note where the floating window is, so it can go back there
+    #[cfg(target_os = "linux")]
+    fn remember_window_geometry(&mut self) {
+        if let Some(geometry) = hebnix_sdk::process::own_window_geometry(std::process::id())
+            && geometry != self.config.window.niri
+        {
+            self.config.window.niri = geometry;
+            self.save_config();
+        }
+    }
+
+    /// put a newly shown window back where it was
+    #[cfg(target_os = "linux")]
+    fn restore_window_geometry(&mut self, pop_over: bool) {
+        // not noted again until it has had time to get there
+        *NEXT_GEOMETRY_CHECK.lock().unwrap() =
+            Some(std::time::Instant::now() + Duration::from_secs(3));
+        hebnix_sdk::process::restore_own_window(std::process::id(), self.config.window.niri, pop_over);
+    }
+
+    /// called every frame: restores once at startup, then notes moves and resizes
+    #[cfg(target_os = "linux")]
+    fn track_window_geometry(&mut self) {
+        if self.hidden {
+            return;
+        }
+        let next = *NEXT_GEOMETRY_CHECK.lock().unwrap();
+        match next {
+            None => self.restore_window_geometry(false),
+            Some(at) if std::time::Instant::now() >= at => {
+                *NEXT_GEOMETRY_CHECK.lock().unwrap() =
+                    Some(std::time::Instant::now() + Duration::from_secs(2));
+                self.remember_window_geometry();
+            }
+            Some(_) => {}
+        }
+    }
+
     #[cfg(target_os = "linux")]
     fn set_hidden(&mut self, ctx: &egui::Context, hidden: bool) {
         if !crate::visibility::begin_change(ctx, hidden) { return; }
         tracing::info!(hidden, "toggling main window visibility");
         if hidden {
             self.panel.leave(ctx);
+            // while the window still exists
+            self.remember_window_geometry();
         } else {
             winutil::note_foreground();
         }
@@ -2903,6 +2947,7 @@ impl HebnixApp {
             if self.topmost {
                 winutil::focus_main_window();
             }
+            self.restore_window_geometry(self.topmost);
         }
 
         ctx.request_repaint();
@@ -3043,17 +3088,19 @@ impl HebnixApp {
                 );
                 self.maybe_fetch_plugin_catalog(before);
             }
-            Tab::Items => walk(
-                &[
+            Tab::Items => {
+                let mut pages = vec![
                     ItemsSubTab::Swapper,
                     ItemsSubTab::Colours,
                     ItemsSubTab::Loadouts,
                     ItemsSubTab::PresetCreator,
                     ItemsSubTab::Presets,
-                ],
-                &mut self.items_subtab,
-                step,
-            ),
+                ];
+                if crate::ui::save_file_items::unlocked() {
+                    pages.push(ItemsSubTab::SaveFile);
+                }
+                walk(&pages[..], &mut self.items_subtab, step)
+            }
             Tab::Spoofer => walk(
                 &[
                     SpooferSubTab::Username,
@@ -4592,6 +4639,18 @@ impl HebnixApp {
                     self.plugin_mgr.plugins.len()
                 ));
                 self.console.write(format!("[Console] StatsAPI: 127.0.0.1:{} | game running: {} | port open: {} | listener connected: {}", self.current_api_port, self.last_rl_open, self.last_api_open, self.currently_connected));
+            }
+            // hidden on purpose: not listed in `help`
+            "unlock" | "lock" if parts.get(1).map(|s| s.to_lowercase()).as_deref() == Some("save-file-items") => {
+                let on = cmd == "unlock";
+                crate::ui::save_file_items::set_unlocked(on);
+                self.config.settings.save_file_items_unlocked = on;
+                let _ = self.config.save(&self.base_dir);
+                self.console.write(if on {
+                    "[Console] Save file (experimental) unlocked."
+                } else {
+                    "[Console] Save file (experimental) locked."
+                });
             }
             "clear" => self.console.clear(),
             "cvar" => self
@@ -6656,6 +6715,37 @@ impl HebnixApp {
                                             );
                                         if response.changed() {
                                             winutil::set_minimize_to_tray(self.config.settings.minimize_to_tray);
+                                            self.save_config();
+                                        }
+                                    });
+                                    #[cfg(target_os = "linux")]
+                                    ui.horizontal(|ui| {
+                                        use crate::config::HideMethod;
+                                        crate::i18n::layout::settings_label(ui, label_w, "Hide method:");
+                                        let name = |method| match method {
+                                            HideMethod::Auto => "Auto",
+                                            HideMethod::Wayland => "Native Wayland",
+                                            HideMethod::XWayland => "XWayland",
+                                        };
+                                        let before = self.config.settings.hide_method;
+                                        egui::ComboBox::from_id_salt("hide_method")
+                                            .selected_text(name(before))
+                                            .show_ui(ui, |ui| {
+                                                for method in [HideMethod::Auto, HideMethod::Wayland, HideMethod::XWayland] {
+                                                    ui.selectable_value(
+                                                        &mut self.config.settings.hide_method,
+                                                        method,
+                                                        name(method),
+                                                    );
+                                                }
+                                            })
+                                            .response
+                                            .on_hover_text(
+                                                "Restart Hebnix to apply. Try XWayland if the toggle hotkey leaves \
+                                                 a blank window behind. Native Wayland is sharper on scaled monitors. \
+                                                 Auto uses XWayland on niri.",
+                                            );
+                                        if self.config.settings.hide_method != before {
                                             self.save_config();
                                         }
                                     });
@@ -8968,6 +9058,8 @@ impl eframe::App for HebnixApp {
         if winutil::take_minimize_request() && !self.hidden {
             self.set_hidden(ctx, true);
         }
+        #[cfg(target_os = "linux")]
+        self.track_window_geometry();
         self.run_plugins_and_overlay(ctx);
     }
 
@@ -9333,6 +9425,9 @@ impl HebnixApp {
     }
 
     fn render_items_tab(&mut self, ui: &mut egui::Ui, modern_navigation: bool) {
+        if self.items_subtab == ItemsSubTab::SaveFile && !crate::ui::save_file_items::unlocked() {
+            self.items_subtab = ItemsSubTab::Swapper;
+        }
         if modern_navigation && self.render_modern_manager(ui) {
             return;
         }
@@ -9349,6 +9444,9 @@ impl HebnixApp {
                     (ItemsSubTab::Presets, "nav-swapper-presets"),
                 ] {
                     ui.selectable_value(&mut self.items_subtab, value, t(key));
+                }
+                if crate::ui::save_file_items::unlocked() {
+                    ui.selectable_value(&mut self.items_subtab, ItemsSubTab::SaveFile, t("nav-save-file-items"));
                 }
             });
             ui.separator();
@@ -9375,6 +9473,15 @@ impl HebnixApp {
                         });
                     });
             });
+        }
+        if self.items_subtab == ItemsSubTab::SaveFile {
+            let cooked_pc = PathBuf::from(&self.config.settings.rl_path).join("TAGame").join("CookedPCConsole");
+            egui::ScrollArea::vertical().id_salt("save_file_items_scroll").auto_shrink([false; 2]).show(ui, |ui| {
+                crate::panel::followed(ui, |ui| {
+                    self.save_file_items.show(ui, &self.swapper, &cooked_pc, self.catalogs_loading);
+                });
+            });
+            return;
         }
         if matches!(self.items_subtab, ItemsSubTab::Loadouts | ItemsSubTab::PresetCreator) {
             if self.catalogs_loading {
@@ -9413,7 +9520,7 @@ impl HebnixApp {
             ItemsSubTab::Colours => ItemsMode::Recolour,
             ItemsSubTab::Active => ItemsMode::ItemsActive,
             ItemsSubTab::Presets => ItemsMode::Presets,
-            ItemsSubTab::Loadouts | ItemsSubTab::PresetCreator => unreachable!("Loadouts has its own editor"),
+            ItemsSubTab::Loadouts | ItemsSubTab::PresetCreator | ItemsSubTab::SaveFile => unreachable!("this page has its own editor"),
         };
         self.render_editor_content(ui, mode);
     }
@@ -10276,6 +10383,11 @@ impl HebnixApp {
 }
 
 pub(crate) mod network;
+
+/// when the window's place is next noted; None before the startup restore
+#[cfg(target_os = "linux")]
+static NEXT_GEOMETRY_CHECK: std::sync::Mutex<Option<std::time::Instant>> =
+    std::sync::Mutex::new(None);
 
 /// Is Hebnix's own window focused? On Linux `foreground_window_is_ours` is a
 /// constant false on Hyprland/KDE/niri, which made the "only from Hebnix or

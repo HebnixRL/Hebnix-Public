@@ -87,6 +87,8 @@ libc = "0.2"
 caps = "0.5"
 shell-words = "1"
 evdev = "0.13"
+# only for choosing the main window's backend; same version eframe uses
+winit = { version = "0.30", default-features = false, features = ["x11", "rwh_06"] }
 gilrs = "0.11"
 smithay-client-toolkit = { version = "0.19", default-features = false, features = ["calloop"] }
 wayland-client = "0.31"

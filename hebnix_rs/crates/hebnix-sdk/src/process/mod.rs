@@ -46,5 +46,5 @@ pub use window::{
     is_rocket_league_focused,
     place_own_window, raise_other_instance, reassert_own_window_decorations, rocket_league_hwnd,
     rocket_league_monitor_rect, rocket_league_monitor_size, set_own_always_on_top,
-    unminimize_own_window,
+    unminimize_own_window, own_window_geometry, restore_own_window,
 };

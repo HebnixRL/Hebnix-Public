@@ -1,10 +1,12 @@
 //! Account-scoped local inventory records and recoverable save edits.
+mod reequip;
 mod save_cleanup;
 mod spawn;
 pub(crate) mod delivery;
 pub(crate) mod retention;
 
 pub use save_cleanup::{
+    add_missing_items, restore_before_added_items,
     apply_loadout_edit, loadout_export, loadout_export_bakkes, loadout_order, loadout_owned_instances, loadout_preset, loadout_summaries,
 };
 mod store;

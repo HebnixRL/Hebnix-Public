@@ -137,28 +137,7 @@ impl LoadoutsPanel {
     }
 
     fn refresh_accounts(&mut self) {
-        let preferred = save_file::detect_save_data_path();
-        let mut directories: Vec<_> = preferred.into_iter().collect();
-        if let Some(documents) = hebnix_sdk::utils::paths::documents_dir() {
-            for relative in [SAVE_PATH_STEAM, SAVE_PATH_EPIC] {
-                let directory = documents.join(relative);
-                if !directories.contains(&directory) {
-                    directories.push(directory);
-                }
-            }
-        }
-        self.accounts = directories
-            .iter()
-            .flat_map(|directory| save_file::find_save_accounts(Some(directory)))
-            .map(|mut account| {
-                // Positions can differ in rotating copies. Prefer the account's main save.
-                let main = main_save_path(&account.path);
-                if main.is_file() {
-                    account.path = main;
-                }
-                account
-            })
-            .collect();
+        self.accounts = discover_accounts();
         self.save = match self.save.as_deref() {
             Some(previous) => {
                 let main = main_save_path(previous);
@@ -1151,4 +1130,30 @@ fn save_plan(save: &Path, cooked_pc: &Path, plan: &Plan, presets: &mut PresetSto
         "loadouts-bakkes-saved",
         &[("name", plan.name.as_str().into()), ("count", count.to_string().into())],
     ))
+}
+
+/// Every account save found in the usual folders, main save preferred.
+pub(crate) fn discover_accounts() -> Vec<SaveAccount> {
+    let preferred = save_file::detect_save_data_path();
+    let mut directories: Vec<_> = preferred.into_iter().collect();
+    if let Some(documents) = hebnix_sdk::utils::paths::documents_dir() {
+        for relative in [SAVE_PATH_STEAM, SAVE_PATH_EPIC] {
+            let directory = documents.join(relative);
+            if !directories.contains(&directory) {
+                directories.push(directory);
+            }
+        }
+    }
+    directories
+        .iter()
+        .flat_map(|directory| save_file::find_save_accounts(Some(directory)))
+        .map(|mut account| {
+            // Positions can differ in rotating copies. Prefer the account's main save.
+            let main = main_save_path(&account.path);
+            if main.is_file() {
+                account.path = main;
+            }
+            account
+        })
+        .collect()
 }

@@ -3050,6 +3050,7 @@ dependencies = [
  "webview2-com",
  "windows 0.62.2",
  "windows-numerics",
+ "winit",
  "winreg 0.56.0",
  "wry",
  "x11rb",

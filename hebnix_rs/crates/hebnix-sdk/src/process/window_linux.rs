@@ -366,6 +366,10 @@ struct NiriWindow {
     #[serde(default)]
     title: Option<String>,
     #[serde(default)]
+    app_id: Option<String>,
+    #[serde(default)]
+    is_floating: bool,
+    #[serde(default)]
     pid: Option<i64>,
     #[serde(default)]
     workspace_id: Option<u64>,
@@ -431,6 +435,89 @@ fn niri_windows() -> Vec<NiriWindow> {
     niri_query("Windows")
         .and_then(|windows| serde_json::from_value(windows).ok())
         .unwrap_or_default()
+}
+
+/// Under XWayland niri reports xwayland-satellite's pid for our window, so the
+/// fixed title and app id stand in for it
+fn niri_is_own(window: &NiriWindow, own_pid: u32) -> bool {
+    window.pid == Some(own_pid as i64)
+        || (window.title.as_deref() == Some(OWN_TITLE) && window.app_id.as_deref() == Some(OWN_TITLE))
+}
+
+fn niri_own_window(own_pid: u32) -> Option<NiriWindow> {
+    niri_windows().into_iter().find(|window| niri_is_own(window, own_pid))
+}
+
+fn niri_pid_focused(pid: u32) -> bool {
+    let Some(value) = niri_query("FocusedWindow") else {
+        return false;
+    };
+    let Ok(window) = serde_json::from_value::<NiriWindow>(value) else {
+        return false;
+    };
+    if pid == std::process::id() {
+        niri_is_own(&window, pid)
+    } else {
+        window.pid == Some(pid as i64)
+    }
+}
+
+/// [x, y, width, height], None while the window is off screen
+fn niri_geometry(window: &NiriWindow) -> Option<[i32; 4]> {
+    let layout = window.layout.as_ref()?;
+    let [x, y] = layout.tile_pos_in_workspace_view?;
+    let [w, h] = layout.window_size?;
+    Some([x.round() as i32, y.round() as i32, w, h])
+}
+
+/// Where our window is, for remembering it: None when that can't be told (not
+/// niri, no window, off screen), Some(None) when it's tiled.
+pub fn own_window_geometry(own_pid: u32) -> Option<Option<[i32; 4]>> {
+    if !matches!(compositor(), Compositor::Niri) {
+        return None;
+    }
+    let window = niri_own_window(own_pid)?;
+    if !window.is_floating {
+        return Some(None);
+    }
+    niri_geometry(&window).map(Some)
+}
+
+/// A shown-again window is new to niri, so once it maps: pop it over the game if
+/// asked, then put it back where it was. Does nothing off niri.
+pub fn restore_own_window(own_pid: u32, saved: Option<[i32; 4]>, pop_over: bool) {
+    if !matches!(compositor(), Compositor::Niri) || (saved.is_none() && !pop_over) {
+        return;
+    }
+    std::thread::spawn(move || {
+        let pause = || std::thread::sleep(Duration::from_millis(50));
+        if !(0..40).any(|_| {
+            pause();
+            niri_own_window(own_pid).is_some()
+        }) {
+            return;
+        }
+        if pop_over {
+            focus_own_window_over_game(own_pid);
+        }
+        let Some([x, y, w, h]) = saved else { return };
+        let Some(id) = niri_own_window(own_pid).map(|window| window.id) else {
+            return;
+        };
+        niri_action(serde_json::json!({ "MoveWindowToFloating": { "id": id } }));
+        niri_action(serde_json::json!({ "SetWindowWidth": { "id": id, "change": { "SetFixed": w } } }));
+        niri_action(serde_json::json!({ "SetWindowHeight": { "id": id, "change": { "SetFixed": h } } }));
+        // the move is relative: niri reports and takes positions from different origins
+        pause();
+        pause();
+        if let Some([now_x, now_y, ..]) = niri_own_window(own_pid).as_ref().and_then(niri_geometry) {
+            niri_action(serde_json::json!({ "MoveFloatingWindow": {
+                "id": id,
+                "x": { "AdjustFixed": (x - now_x) as f64 },
+                "y": { "AdjustFixed": (y - now_y) as f64 },
+            }}));
+        }
+    });
 }
 
 fn niri_rl_window() -> Option<NiriWindow> {
@@ -743,7 +830,7 @@ pub fn is_pid_focused(pid: u32) -> bool {
         Compositor::Kwin => kdotool_line(&["getactivewindow", "getwindowpid"])
             .and_then(|active| active.parse::<u32>().ok())
             == Some(pid),
-        Compositor::Niri => niri_focused_pid() == Some(pid as i64),
+        Compositor::Niri => niri_pid_focused(pid),
         c @ (Compositor::Sway | Compositor::I3 | Compositor::X11) => generic_windows(c)
             .is_some_and(|windows| windows.iter().any(|w| w.focused && w.pid == Some(pid))),
         Compositor::Other => false,
@@ -981,7 +1068,7 @@ pub fn focus_own_window_over_game(own_pid: u32) -> bool {
         }
         Compositor::Niri => {
             let windows = niri_windows();
-            let Some(own) = windows.iter().find(|w| w.pid == Some(own_pid as i64)) else {
+            let Some(own) = windows.iter().find(|w| niri_is_own(w, own_pid)) else {
                 return false;
             };
             let rl_workspace = cached_rl_pid().and_then(|pid| {

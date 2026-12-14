@@ -2,7 +2,7 @@
 use super::super::{script_patch::{Script, function_payload}, upk_package::UpkPackage};
 use super::super::slot_ledger::{LIVE_COSMETICS, Ledger, is_hebnix_name, referenced_names};
 // Bump whenever generated hooks or their Game Mods/scoreboard dependencies change.
-pub const REVISION: u32 = 99;
+pub const REVISION: u32 = 100;
 #[path = "inventory.rs"]
 mod inventory;
 #[path = "animation.rs"]
@@ -57,6 +57,7 @@ pub const TARGETS: &[&str] = &[
     "Ball_TA.EnableOwnerTranslucency",
     "FXActor_Ball_TA.StartBallFadeIn",
     "GFxHUD_TA.Tick",
+    "Loadout_TA.Validate",
 ];
 type R<T> = Result<T, String>;
 /// Import records are just names: assembling a valid reference does not prove
@@ -1158,6 +1159,7 @@ pub fn generate_with_paths(p: &UpkPackage, settings: &std::path::Path, report: &
     out.push((TARGETS[6].into(), shell_bridge(p, &report.parent().ok_or("Missing inventory runtime directory")?.join("inventory"))?));
     let inventory_directory = report.parent().ok_or("Missing inventory runtime directory")?.join("inventory");
     out.push(("SaveData_TA.ValidateLoadouts".into(), prefix_original(p, "SaveData_TA.ValidateLoadouts", inventory::loadout_prefix(p, &inventory_directory)?)?));
+    out.push(("Loadout_TA.Validate".into(), prefix_original(p, "Loadout_TA.Validate", inventory::validate_prefix(p, &inventory_directory)?)?));
     out.push((TARGETS[7].into(), heatseeker_getter(p, TARGETS[7], false)?));
     out.push((TARGETS[8].into(), heatseeker_getter(p, TARGETS[8], true)?));
     let retired = &p.exports[obj(p, TARGETS[9])? as usize - 1];

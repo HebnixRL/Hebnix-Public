@@ -124,14 +124,29 @@ local function start_record()
       var(ref("Engine.PlayerController.PlayerInput")), ref("Engine.PlayerController.PlayerInput")),
     var(ref("Engine.Input.PressedKeys")), ref("Engine.Input.PressedKeys"))
 
-  -- The key name the live setting holds, or the default while it is unset: "" without live
-  -- features, "0" before Hebnix first writes it. A cleared controller button holds None.
-  local function bound(action, kind)
-    local value = live("bind.freeplay-checkpoint." .. action .. "." .. kind)
+  -- Bindings are kept between frames and looked up about once a second each. A live() read goes
+  -- through UISavedValues_TA.Get, which Live Cosmetics hooks, and 30 a frame cost about 3 ms.
+  -- The recorder has no spare field, so they sit in the class default of an input sequence's
+  -- progress list, which the game only uses on its instances.
+  local store
+  do
+    local prop = ref("PlayerInputSequence_TA.CurrentSequence")
+    local member = E("\x02", prop)
+    store = E("\x12\x00", E("\x20", ref("PlayerInputSequence_TA")), u16(mem(member)), prop, "\x00", member)
+  end
+  local SLOTS = { save = { key = 0, pad = 1 }, load = { key = 2, pad = 3 }, rewind = { key = 4, pad = 5 },
+    freeze_ball = { key = 6, pad = 7 }, mirror = { key = 8, pad = 9 } }
+  local HOLD_SLOT, SLOT_COUNT = 10, 11
+
+  -- The name the live setting holds, or `default` while it is unset: "" without live features,
+  -- "0" before Hebnix first writes it. A cleared controller button holds None.
+  local function looked_up(key, default)
+    local value = live(key)
     local unset = logical(OR, native(STR_EQ, value, E("\x1f\x00")), native(STR_EQ, value, E("\x1f0\x00")))
-    local default, picked = E("\x21", name(BINDINGS[action][kind])), E("\x38\x60", value) -- StringToName
+    local picked = E("\x38\x60", value) -- StringToName
     return E("\x45", unset, u16(mem(default)), default, u16(mem(picked)), picked)
   end
+  local function bound(action, kind) return element(store, int_const(SLOTS[action][kind])) end
   local function held(action, kind)
     local arg = bound(action, kind)
     local find = E("\x5e\x57\x04", pressed_keys, "\x00", u16(mem(arg) + 1), arg, "\x16")
@@ -295,6 +310,31 @@ local function start_record()
   local function clock(index, target) return input_field("Roll", index, target) end
   local delta = chain(ctx(var(ref("Engine.Actor.WorldInfo")), var(ref("Engine.WorldInfo.DeltaSeconds")),
     ref("Engine.WorldInfo.DeltaSeconds")))
+  -- Refresh: a slot is read when the game clock, offset by its share of a second, passes a whole
+  -- second. No timer to store, and the reads land on different frames.
+  local now = chain(ctx(var(ref("Engine.Actor.WorldInfo")), var(ref("Engine.WorldInfo.TimeSeconds")),
+    ref("Engine.WorldInfo.TimeSeconds")))
+  local refresh = {
+    { "jn", "sized", native(INT_LT, length(store), int_const(SLOT_COUNT)) },
+    { "stmt", let(length(store), int_const(SLOT_COUNT)) },
+    { "lbl", "sized" },
+  }
+  local function read(slot, key, default)
+    local at = native(FLOAT_ADD, now, float_const(slot / SLOT_COUNT))
+    local due = native(0x9b, E("\x38\x44", at), E("\x38\x44", native(FLOAT_SUB, at, delta))) -- FloatToInt
+    refresh[#refresh + 1] = { "jn", "read" .. slot, due }
+    refresh[#refresh + 1] = { "stmt", let(element(store, int_const(slot)), looked_up(key, default)) }
+    refresh[#refresh + 1] = { "lbl", "read" .. slot }
+  end
+  for _, action in ipairs({ "save", "load", "rewind", "freeze_ball", "mirror" }) do
+    for _, kind in ipairs({ "key", "pad" }) do
+      read(SLOTS[action][kind], "bind.freeplay-checkpoint." .. action .. "." .. kind,
+        E("\x21", name(BINDINGS[action][kind])))
+    end
+  end
+  read(HOLD_SLOT, "bind.freeplay-checkpoint.rewind.hold",
+    E("\x38\x60", E("\x1f" .. string.format("%.2f", HOLD_SECONDS) .. "\x00")))
+
   local too_long = logical(OR, native(INT_GT, length(car_states), int_const(MAX_FRAMES + 2)),
     logical(AND, native(INT_GT, length(car_states), int_const(3)),
       native(FLOAT_GT, native(FLOAT_SUB, clock(last), clock(TWO)), float_const(HISTORY_SECONDS))))
@@ -304,13 +344,8 @@ local function start_record()
   local function hold(target) return input_field("DodgeRight", ZERO, target) end
   local rewind_held = any_held("rewind")
   -- Seconds Rewind must be held, from HbxLive.bind.freeplay-checkpoint.rewind.hold ("0.00" rewinds
-  -- on press), or HOLD_SECONDS while that is unset ("" or "0").
-  local hold_seconds = (function()
-    local value = live("bind.freeplay-checkpoint.rewind.hold")
-    local unset = logical(OR, native(STR_EQ, value, E("\x1f\x00")), native(STR_EQ, value, E("\x1f0\x00")))
-    local default, picked = float_const(HOLD_SECONDS), E("\x38\x4c", value) -- StringToFloat
-    return E("\x45", unset, u16(mem(default)), default, u16(mem(picked)), picked)
-  end)()
+  -- on press), or HOLD_SECONDS while that is unset. Kept as a name: NameToString, StringToFloat.
+  local hold_seconds = E("\x38\x4c", E("\x38\x57", element(store, int_const(HOLD_SLOT))))
   -- Save the frame at `index` as the checkpoint.
   local function save_from(index)
     return {
@@ -340,6 +375,7 @@ local function start_record()
   local boost_now = chain(ctx(boost, var(amount), amount))
   local full_lock = logical(OR, native(FLOAT_LT, steer, float_const(-0.95)), native(FLOAT_GT, steer, float_const(0.95)))
   return assemble({
+    refresh,
     { "jn", "end", native(0xce, get_car, NONE) },
     { "jn", "end", native(0xce, get_ball, NONE) },
     { "jn", "end", native(0xce, chain(boost), NONE) }, -- not there yet on the first frame

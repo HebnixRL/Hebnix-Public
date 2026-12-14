@@ -7,8 +7,9 @@ fn cache(p: &UpkPackage) -> R<Script> { field(p, dynamic(p, "Engine.ObjectRefere
 fn frame(p: &UpkPackage) -> R<Script> { field(p, dynamic(p, "ProductPaint_TA", slot(p, 6)?)?, "ProductPaint_TA.Label") }
 fn products(p: &UpkPackage) -> R<Script> { field(p, save_data(p)?, "SaveData_TA.OnlineProducts") }
 fn instance(p: &UpkPackage, product: Script) -> R<Script> { field(p, product, "OnlineProduct_TA.InstanceID") }
-fn listed(p: &UpkPackage, product: Script) -> R<Script> {
-    let id = static_call(p, "InstanceIDUtils_TA", call(p, "InstanceIDUtils_TA.ToHexString", &[instance(p, product)?])?, Some("InstanceIDUtils_TA.ToHexString.ReturnValue"))?;
+fn listed(p: &UpkPackage, product: Script) -> R<Script> { listed_id(p, instance(p, product)?) }
+fn listed_id(p: &UpkPackage, id: Script) -> R<Script> {
+    let id = static_call(p, "InstanceIDUtils_TA", call(p, "InstanceIDUtils_TA.ToHexString", &[id])?, Some("InstanceIDUtils_TA.ToHexString.ReturnValue"))?;
     let id = virtual_call(p, "Caps", &[id])?;
     let line = native(0xf8, &[native(0xf8, &[text("\n"), id]), text("\n")]);
     Ok(native(0x97, &[virtual_call(p, "InStr", &[frame(p)?, line])?, int(-1)]))
@@ -79,6 +80,34 @@ pub(in super::super) fn loadout_prefix(p: &UpkPackage, directory: &std::path::Pa
                 let transactions = field(p, save_data(p)?, "SaveData_TA.ProductTransactions")?;
                 body.append(&context(p, transactions, call(p, "ProductTransactions_TA.SetOnlineProducts", &[products(p)?])?, None)?);
                 Ok(body)
+            })?);
+            Ok(s)
+        })
+    })
+}
+
+/// Prefix for Loadout_TA.Validate. After a restart, spawned items reach the
+/// inventory only once Hebnix redelivers them, and a cloud-save or product
+/// sync can drop them again before that. Stock validation then replaces every
+/// equipped instance it cannot find with the slot default and saves it. While
+/// this loadout equips a retained instance the inventory does not hold yet,
+/// leave the loadout as it is; the next validation after delivery runs normally.
+pub(in super::super) fn validate_prefix(p: &UpkPackage, directory: &std::path::Path) -> R<Script> {
+    guarded(0, vec![settings_ready(p)?, nonnull(root(p)?), native(0x97, &[count(references(p)?), int(6)]), nonnull(slot(p, 6)?)], |base| {
+        let online = field(p, primary(p)?, "ProjectX.LocalPlayer_X.OnlinePlayer")?;
+        let profile = var(p, 0x01, "Loadout_TA.Profile")?;
+        let saved = field(p, profile.clone(), "Profile_TA.SaveData")?;
+        let set = field(p, saved.clone(), "SaveData_TA.OnlineProductSet")?;
+        guarded(base, vec![nonnull(online), nonnull(profile), nonnull(saved), nonnull(set.clone())], |base| {
+            let prefix = header(p)?;
+            let mut s = read(p, &directory.join("retained.ini"))?;
+            s.append(&guarded(base + s.mem_size(), vec![valid(p, prefix)?], |base| {
+                let equipped = var(p, 0x01, "Loadout_TA.OnlineProducts128")?;
+                boost::repeat(p, base, "inventory.validate", count(equipped.clone()), |base, index| {
+                    let id = at(index, equipped.clone());
+                    let found = context(p, set.clone(), call(p, "IdenticalProductCache_TA.FindProduct", &[id.clone()])?, Some("IdenticalProductCache_TA.FindProduct.ReturnValue"))?;
+                    guarded(base, vec![listed_id(p, id)?, native(0xcf, &[found, raw(&[0x2a])])], |_| Ok(ret(raw(&[0x0b]))))
+                })
             })?);
             Ok(s)
         })
