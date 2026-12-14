@@ -14,6 +14,9 @@ pub enum Edit {
     Delete { position: usize },
     Move { from: usize, to: usize, expected: Vec<u32> },
     Equip { position: usize, changes: Vec<(usize, usize, u64, u64)> },
+    /// `(team, accent, product)`: a paint finish is equipped by product ID in
+    /// `TeamPaint`, `TeamFinishID` for the primary and `CustomFinishID` for the accent.
+    Finishes { position: usize, changes: Vec<(usize, bool, i32)> },
     Update { position: usize, name: String, changes: Vec<(usize, usize, u64, u64)>, colours: [[u8; 2]; 2], stock_engines: [Option<i32>;2], expected: Preset },
     Import(Vec<Preset>),
     /// Add inventory membership without creating or changing equipped presets.
@@ -53,6 +56,7 @@ pub fn plan(raw: &[u8], edit: &Edit) -> Result<Option<Vec<u8>>, String> {
             move_preset(&mut doc, *from, *to)?
         },
         Edit::Equip { position, changes } => equip(&mut doc, *position, changes)?,
+        Edit::Finishes { position, changes } => equip_finishes(&mut doc, *position, changes)?,
         Edit::Update { position, name, changes, colours, stock_engines, expected } => {
             if export_preset(raw, *position)? != *expected { return Err("The preset changed; reopen the editor.".into()); }
             let renamed = rename(&mut doc, *position, name)?;
@@ -168,6 +172,25 @@ fn equip(doc: &mut Document, position: usize, changes: &[(usize, usize, u64, u64
         let (props, _) = fields(&obj.bytes)?;
         let f = field(&props, "OnlineProducts128", "ArrayProperty")?;
         replace_field(&mut obj.bytes, f, &payload);
+    }
+    Ok(true)
+}
+
+fn equip_finishes(doc: &mut Document, position: usize, changes: &[(usize, bool, i32)]) -> Result<bool, String> {
+    if changes.is_empty() { return Ok(false); }
+    let set = *set_refs(doc)?.get(position).ok_or("no such preset")? as usize;
+    let set_obj = doc.objects.get(set).ok_or("invalid preset reference")?;
+    if set_obj.kind != "TAGame.LoadoutSet_TA" { return Err("invalid preset type".into()); }
+    let loadouts = array_u32(&set_obj.bytes, "Loadouts")?;
+    if loadouts.len() != 2 { return Err("unsupported loadout set shape".into()); }
+    let owned: HashSet<i64> = inventory_index(doc)?.into_values()
+        .map(|index| scalar_or_zero(&doc.objects[index].bytes, "ProductID")).collect::<Result<_, _>>()?;
+    for &(team, accent, product) in changes {
+        if team >= 2 || product <= 0 { return Err("invalid team or paint finish".into()); }
+        if !owned.contains(&i64::from(product)) { return Err("paint finish is no longer owned by this account".into()); }
+        let obj = doc.objects.get_mut(loadouts[team] as usize).ok_or("invalid loadout reference")?;
+        if obj.kind != "TAGame.Loadout_TA" { return Err("invalid loadout type".into()); }
+        write_team_paint(&mut obj.bytes, &[(if accent { "CustomFinishID" } else { "TeamFinishID" }, i64::from(product))])?;
     }
     Ok(true)
 }
@@ -327,7 +350,7 @@ fn import(doc: &mut Document, presets: &[Preset]) -> Result<bool, String> {
     if presets.is_empty() {
         return Ok(false);
     }
-    let product_template = template(doc, "TAGame.OnlineProduct_TA")?;
+    let product_template = product_template(doc)?;
     let loadout_template = template(doc, "TAGame.Loadout_TA")?;
     let set_template = template(doc, "TAGame.LoadoutSet_TA")?;
     let mut inventory = inventory_index(doc)?;
@@ -389,7 +412,7 @@ fn import(doc: &mut Document, presets: &[Preset]) -> Result<bool, String> {
 
 fn add_inventory_items(doc: &mut Document, items: &[Item]) -> Result<bool, String> {
     if items.is_empty() { return Ok(false); }
-    let product_template = template(doc, "TAGame.OnlineProduct_TA")?;
+    let product_template = product_template(doc)?;
     let mut inventory = inventory_index(doc)?;
     let mut references = array_u32(&doc.root, "OnlineProducts")?;
     let mut changed = false;
@@ -476,6 +499,16 @@ fn template(doc: &Document, kind: &str) -> Result<Vec<u8>, String> {
         .find(|o| o.kind == kind)
         .map(|o| o.bytes.clone())
         .ok_or_else(|| format!("save has no {kind} to copy from"))
+}
+
+/// The inventory item to copy a new one from. `push_product` rewrites the ID in
+/// place, so skip items whose ID the save omitted.
+fn product_template(doc: &Document) -> Result<Vec<u8>, String> {
+    doc.objects
+        .iter()
+        .find(|o| o.kind == "TAGame.OnlineProduct_TA" && span(&o.bytes, "InstanceID").is_ok())
+        .map(|o| o.bytes.clone())
+        .ok_or_else(|| "save has no TAGame.OnlineProduct_TA to copy from".into())
 }
 
 fn push_object(doc: &mut Document, kind: &str, bytes: Vec<u8>) -> u32 {
@@ -881,14 +914,25 @@ fn instance_array(data: &[u8]) -> Result<Vec<(u64, u64)>, String> {
 /// Root `OnlineProducts` membership, keyed by instance ID (lowercase hex).
 fn inventory_index(doc: &Document) -> Result<HashMap<String, usize>, String> {
     let (props, _) = fields(&doc.root)?;
-    let f = field(&props, "OnlineProducts", "ArrayProperty")?;
     let mut map = HashMap::new();
+    // Saves omit empty properties: no list means no inventory.
+    if !props.iter().any(|p| p.name == "OnlineProducts") {
+        return Ok(map);
+    }
+    let f = field(&props, "OnlineProducts", "ArrayProperty")?;
     for idx in int_array(&doc.root[f.payload.clone()])? {
         let obj = doc
             .objects
             .get(idx as usize)
             .ok_or("invalid inventory reference")?;
-        let (_, r) = span(&obj.bytes, "InstanceID")?;
+        // Saves omit default values; an item with no ID can't be equipped.
+        if !fields(&obj.bytes)?.0.iter().any(|p| p.name == "InstanceID") {
+            continue;
+        }
+        let (tag, r) = span(&obj.bytes, "InstanceID")?;
+        if tag == "QWordProperty" {
+            return Err("this save is from an older Rocket League version; its items can't be read or edited".into());
+        }
         let (key, _, _) = instance(&obj.bytes[r])?;
         map.insert(key, idx as usize);
     }

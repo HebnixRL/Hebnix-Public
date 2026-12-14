@@ -103,11 +103,23 @@ pub(in super::super) fn validate_prefix(p: &UpkPackage, directory: &std::path::P
             let mut s = read(p, &directory.join("retained.ini"))?;
             s.append(&guarded(base + s.mem_size(), vec![valid(p, prefix)?], |base| {
                 let equipped = var(p, 0x01, "Loadout_TA.OnlineProducts128")?;
-                boost::repeat(p, base, "inventory.validate", count(equipped.clone()), |base, index| {
+                let mut code = boost::repeat(p, base, "inventory.validate", count(equipped.clone()), |base, index| {
                     let id = at(index, equipped.clone());
                     let found = context(p, set.clone(), call(p, "IdenticalProductCache_TA.FindProduct", &[id.clone()])?, Some("IdenticalProductCache_TA.FindProduct.ReturnValue"))?;
                     guarded(base, vec![listed_id(p, id)?, native(0xcf, &[found, raw(&[0x2a])])], |_| Ok(ret(raw(&[0x0b]))))
-                })
+                })?;
+                // Paint finishes are equipped by product ID in TeamPaint, which
+                // StaticValidate resets when the product is not owned yet.
+                for name in ["TeamFinishID", "CustomFinishID"] {
+                    let product = member(p, "_Types_TA.LoadoutTeamPaint", name, var(p, 0x01, "Loadout_TA.TeamPaint")?, false)?;
+                    let owned = context(p, set.clone(), call(p, "IdenticalProductCache_TA.HasProductWithID", &[product.clone()])?,
+                        Some("IdenticalProductCache_TA.HasProductWithID.ReturnValue"))?;
+                    let line = native(0xf8, &[native(0xf8, &[text("\nP:"), cast(INT_TO_STRING, product.clone())]), text("\n")]);
+                    let conditions = vec![native(0x97, &[product, int(0)]),
+                        native(0x97, &[virtual_call(p, "InStr", &[frame(p)?, line])?, int(-1)]), native(0x81, &[owned])];
+                    code.append(&guarded(base + code.mem_size(), conditions, |_| Ok(ret(raw(&[0x0b]))))?);
+                }
+                Ok(code)
             })?);
             Ok(s)
         })

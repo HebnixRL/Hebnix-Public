@@ -105,13 +105,22 @@ fn publish_retained(base: &Path, session: &Session, registry: &store::ItemStore)
     let mut frame = format!("HBXR1\n{game_session}\n{}\n", session.scope);
     // Register expected IDs before delivery so the native product can be
     // rooted in the same tick it completes. Capture only sees real products.
+    // Paint finishes are equipped by product ID in the loadout's team paint,
+    // so their product IDs are listed too, as `P:<id>` lines, which can never
+    // match a 32-digit instance line.
+    let mut finishes = BTreeSet::new();
     for (id, item) in &registry.active {
         if item.scope == session.scope && !registry.tombstones.contains(id)
             && !(registry.pending_clear && registry.pending_instances.as_ref().is_none_or(|selected| selected.contains(id)))
             && item.product.get("DeliveryError").is_none() {
             frame.push_str(&id.to_ascii_uppercase()); frame.push('\n');
+            if item.product["HebnixPaintFinish"] == true
+                && let Some(product) = item.product["ProductID"].as_i64().filter(|product| *product > 0) {
+                finishes.insert(product);
+            }
         }
     }
+    for product in finishes { frame.push_str(&format!("P:{product}\n")); }
     let path = folder(base).join("retained.ini");
     if fs::read(&path).ok().as_deref() == Some(frame.as_bytes()) { return Ok(()); }
     let staged = folder(base).join(format!("retained-{:032x}.pending", rand::random::<u128>()));

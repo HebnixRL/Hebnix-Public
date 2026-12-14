@@ -674,12 +674,12 @@ impl SaveData {
     /// Title IDs belonging to root inventory members, resolving serialized
     /// attribute references. Orphan title attributes are deliberately excluded.
     pub fn owned_title_ids(&self) -> Result<std::collections::HashSet<String>, String> {
-        let references = self
-            .raw_properties
-            .get("OnlineProducts")
-            .and_then(Value::as_array)
-            .ok_or("This save has no supported inventory.")?;
         let mut titles = std::collections::HashSet::new();
+        // Saves omit empty properties: no list means no inventory.
+        let Some(list) = self.raw_properties.get("OnlineProducts") else {
+            return Ok(titles);
+        };
+        let references = list.as_array().ok_or("This save has no supported inventory.")?;
         for reference in references {
             let product = reference
                 .as_u64()

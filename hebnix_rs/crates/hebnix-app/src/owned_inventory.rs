@@ -34,14 +34,11 @@ fn load_account_inventory(path: &Path) -> Result<AccountInventory, String> {
 }
 
 fn owned_products(save: &SaveData) -> Result<OwnedProducts, String> {
-    if !save
-        .raw_properties
-        .get("OnlineProducts")
-        .is_some_and(serde_json::Value::is_array)
-    {
-        return Err("This save does not contain a supported inventory.".into());
-    }
-    for reference in save.raw_properties["OnlineProducts"].as_array().unwrap() {
+    // Saves omit empty properties: no list means no inventory.
+    let Some(list) = save.raw_properties.get("OnlineProducts") else {
+        return Ok(OwnedProducts::default());
+    };
+    for reference in list.as_array().ok_or("This save does not contain a supported inventory.")? {
         let object = reference
             .as_u64()
             .and_then(|index| usize::try_from(index).ok())

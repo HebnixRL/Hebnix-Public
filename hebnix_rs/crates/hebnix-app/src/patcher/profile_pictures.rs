@@ -187,27 +187,12 @@ fn foreign_edit(package: &UpkPackage, receipt: &Receipt) -> String {
     let detail = if drift.is_empty() { "the functions are a mix of patched and original code".to_string() } else { drift.join(", ") };
     format!("The profile picture UI functions were changed by another patch ({detail}). Refusing to overwrite them.")
 }
-fn live_restored_baseline(package: &UpkPackage, receipt: &Receipt) -> bool {
-    if !receipt.exports.iter().all(|e| bytes(package, &e.path).is_ok_and(|(_, b)| b == e.original)) { return false; }
-    let path = crate::config::base_dir().join("state/live-cosmetics/transaction.json");
-    let Some(journal) = fs::read(path).ok().and_then(|b| serde_json::from_slice::<serde_json::Value>(&b).ok()) else { return false; };
-    receipt.names.iter().all(|name| {
-        let Some(current) = package.names.get(name.index) else { return false; };
-        current == &name.original || journal["names"].as_array().is_some_and(|names| names.iter().any(|edit|
-            edit[0].as_u64() == Some(name.index as u64) && edit[1].as_str() == Some(name.original.as_str()) && edit[2].as_str() == Some(current.as_str())))
-    })
-}
-
-// Workshop's author-name fix shares our callback host. A package restored by
-// another Hebnix feature can have that fix toggled since this receipt was made.
-// Accept only an otherwise completely restored avatar patch, and prove the
-// entire differing payload equals the saved original after that known edit.
-fn restored_workshop_variant(package: &UpkPackage, receipt: &Receipt) -> bool {
-    receipt
-        .names
-        .iter()
-        .all(|n| package.names.get(n.index) == Some(&n.original))
-        && receipt.exports.iter().all(|export| export_restored(package, export))
+/// The avatar patch is off: every hooked function holds its saved original
+/// (allowing the Workshop author-name fix). The name slots may hold anything,
+/// since other patches reuse or share them, and nothing writes the saved names
+/// back from here: enabling again takes a fresh receipt from the current package.
+fn hooks_restored(package: &UpkPackage, receipt: &Receipt) -> bool {
+    receipt.exports.iter().all(|export| export_restored(package, export))
 }
 /// The export holds its saved original, apart from the Workshop author-name fix.
 fn export_restored(package: &UpkPackage, export: &ExportSnapshot) -> bool {
@@ -237,19 +222,6 @@ fn export_restored(package: &UpkPackage, export: &ExportSnapshot) -> bool {
         }
         normalized == export.original
     })
-}
-/// Our hooks are off (allowing the Workshop author-name fix), and each saved name
-/// slot is either back to its original or now held by another patch in the slot
-/// ledger. Both happen while this patch is off: the Workshop menu shares our
-/// callback host, and Live Cosmetics may reuse the slots we released.
-fn restored_with_slots_reused(package: &UpkPackage, ledger: &Ledger, receipt: &Receipt) -> bool {
-    receipt.exports.iter().all(|export| export_restored(package, export))
-        && receipt.names.iter().all(|n| {
-            let Some(current) = package.names.get(n.index) else { return false };
-            current == &n.original
-                || (current != &n.patched
-                    && ledger.names.iter().any(|c| c.index == n.index && c.owners.iter().any(|o| o != PROFILE_PICTURES)))
-        })
 }
 /// Renamed names and hooks (path, patched bytes) in this game's receipt. Only reads;
 /// the slot ledger seeds from it.
@@ -290,7 +262,7 @@ pub(super) fn recover_after_update(cooked: &Path, archive: &Path) -> Result<(), 
     let package = UpkPackage::load(&live)?;
     let live_enabled = matches(&package, &saved, true);
     if live_enabled || matches(&package, &saved, false)
-        || restored_workshop_variant(&package, &saved)
+        || (saved.names.iter().all(|n| package.names.get(n.index) == Some(&n.original)) && hooks_restored(&package, &saved))
     {
         let mut saved = saved;
         saved.build = super::backup_guard::build_id(cooked)?;
@@ -409,7 +381,7 @@ fn workshop_baseline(directory: &Path) -> Result<(UpkPackage, Option<(Receipt, b
     let enabled = matches(&package, &saved, true);
     if enabled {
         restore_snapshot(&mut package, &saved)?;
-    } else if !matches(&package, &saved, false) && !restored_workshop_variant(&package, &saved) && !live_restored_baseline(&package, &saved) {
+    } else if !hooks_restored(&package, &saved) {
         return Err(foreign_edit(&package, &saved));
     }
     Ok((package, Some((saved, enabled))))
@@ -646,8 +618,7 @@ fn set_enabled_checked(
             // call names by slot index, so plan new slots and rebuild the hooks.
             upgrading = true;
         } else if !matches(&package, saved, !on) && !(upgrading && matches(&package, saved, true)) {
-            if restored_workshop_variant(&package, saved) || live_restored_baseline(&package, saved)
-                || restored_with_slots_reused(&package, &ledger, saved) {
+            if hooks_restored(&package, saved) {
                 if !on {
                     return Ok("Native profile pictures are disabled.".into());
                 }

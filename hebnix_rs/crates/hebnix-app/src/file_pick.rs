@@ -1,10 +1,14 @@
-#![cfg_attr(not(target_os = "linux"), allow(dead_code))]
+#![cfg_attr(not(any(target_os = "linux", target_os = "windows")), allow(dead_code))]
 //! Native file and folder pickers that keep the window responsive.
 //!
 //! `rfd::FileDialog`'s blocking calls wait on the thread that draws the window.
 //! On Linux the picker is a separate portal window, so while it is open Hebnix
-//! stops answering the compositor and gets flagged as "not responding". Here the
-//! picker runs on its own thread instead, and the caller asks again later:
+//! stops answering the compositor and gets flagged as "not responding". On
+//! Windows the dialog's modal loop runs inside winit's event handler, where
+//! winit keeps re-posting `WM_PAINT` for the main window; that starves the
+//! dialog's `WM_TIMER`s, so shell folders that fill their view on a timer
+//! (Downloads, for one) sit on "Loading..." forever. Here the picker runs on
+//! its own thread instead, and the caller asks again later:
 //!
 //! - A modern page action (`send_manage`) runs inside [`replaying`]. The first
 //!   call opens the picker and returns `None`; once a path is chosen the same
@@ -12,9 +16,8 @@
 //! - An egui button checks [`ready`] every frame next to its click, so the code
 //!   under the button runs again once the picker has an answer.
 //!
-//! Only Linux needs this: Windows dialogs keep the window responsive on their
-//! own, so there (and on other platforms) the picker still runs in place and the
-//! path comes back from the first call.
+//! On other platforms (macOS panels must stay on the main thread) the picker
+//! still runs in place and the path comes back from the first call.
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::Mutex;
@@ -22,7 +25,7 @@ use std::time::{Duration, Instant};
 
 /// An answer nobody collected within this long is dropped, so a later click
 /// opens a new picker rather than reusing an old path.
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "windows"))]
 const STALE: Duration = Duration::from_secs(10);
 
 enum Slot {
@@ -86,13 +89,13 @@ fn show(dialog: rfd::FileDialog, kind: Kind) -> Option<Vec<PathBuf>> {
     }
 }
 
-#[cfg(not(target_os = "linux"))]
+#[cfg(not(any(target_os = "linux", target_os = "windows")))]
 fn pick(key: &str, dialog: rfd::FileDialog, kind: Kind) -> Option<Vec<PathBuf>> {
     let _ = key;
     show(dialog, kind)
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "windows"))]
 fn pick(key: &str, dialog: rfd::FileDialog, kind: Kind) -> Option<Vec<PathBuf>> {
     let mut guard = SLOTS.lock().unwrap_or_else(|e| e.into_inner());
     let slots = guard.get_or_insert_with(HashMap::new);

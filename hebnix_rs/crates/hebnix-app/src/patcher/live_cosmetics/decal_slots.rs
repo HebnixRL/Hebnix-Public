@@ -1,7 +1,7 @@
 //! Names indexed at launch, consumed once until the next closed-game reconcile.
 use super::*;
 use std::collections::BTreeSet;
-use std::io::Write;
+use std::io::{Read, Write};
 const COUNT: usize = 128;
 static LOCK: Mutex<()> = Mutex::new(());
 #[derive(Default, Serialize, Deserialize)]
@@ -24,7 +24,14 @@ pub(super) fn prepare(cooked: &Path) -> Result<(), String> {
     for index in 1..=COUNT {
         let slot = name(index);
         let path = cooked.join(format!("{slot}.upk"));
-        if path.exists() && !pool.owned.contains(&slot) { return Err(format!("Live decal slot {slot} belongs to another file")); }
+        if path.exists() && !pool.owned.contains(&slot) {
+            // The record in HebnixState can be lost while the slot files stay in the
+            // game folder. Only Hebnix uses these names, so take a package back.
+            let mut magic = [0u8; 4];
+            let package = fs::File::open(&path).and_then(|mut file| file.read_exact(&mut magic)).is_ok() && magic == [0xc1, 0x83, 0x2a, 0x9e];
+            if !package { return Err(format!("Live decal slot {slot} belongs to another file")); }
+            pool.owned.insert(slot.clone());
+        }
         if !path.exists() {
             // Record ownership before creation, so an interrupted install can resume.
             pool.owned.insert(slot.clone()); save(cooked, &pool)?;

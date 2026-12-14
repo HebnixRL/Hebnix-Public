@@ -762,6 +762,10 @@ pub struct HebnixApp {
     replay_history_patch: crate::replay_history_patch::State,
 
     hidden: bool,
+    /// The window was maximized when hidden, so Show maximizes it again.
+    /// (Windows keeps this in window_state.)
+    #[cfg(target_os = "linux")]
+    restore_maximized: bool,
     topmost: bool,
     currently_connected: bool,
     last_rl_open: bool,
@@ -1433,6 +1437,8 @@ impl HebnixApp {
             auto_upload_replays: crate::auto_upload_replays::AutoUploadReplays::new(&base_dir).with_refresh_client(Arc::clone(&ws_stats)),
             replay_history_patch: Default::default(),
             hidden,
+            #[cfg(target_os = "linux")]
+            restore_maximized: false,
             topmost: false,
             currently_connected: false,
             last_rl_open: false,
@@ -2907,6 +2913,9 @@ impl HebnixApp {
             self.panel.leave(ctx);
             // while the window still exists
             self.remember_window_geometry();
+            if !self.hidden {
+                self.restore_maximized = ctx.input(|i| i.viewport().maximized) == Some(true);
+            }
         } else {
             winutil::note_foreground();
         }
@@ -2929,6 +2938,9 @@ impl HebnixApp {
             if !hidden {
                 ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
             }
+        }
+        if !hidden && std::mem::take(&mut self.restore_maximized) {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Maximized(true));
         }
 
         if hidden {
@@ -2964,6 +2976,9 @@ impl HebnixApp {
         }
         let rocket_league_had_focus =
             !hidden && hebnix_sdk::process::is_rocket_league_focused();
+        // window_state::apply_window_visibility re-maximizes a window that was
+        // maximized when hidden.
+        let maximized = ctx.input(|i| i.viewport().maximized) == Some(true);
         if !hidden {
             winutil::note_foreground();
             ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
@@ -2983,7 +2998,7 @@ impl HebnixApp {
             // viewport as well so Windows removes its non-client title bar.
             // Only then: eframe repaints a minimized window at most every
             // 100ms, which drops the plugin overlay to 10 fps.
-            if ctx.input(|i| i.viewport().maximized) == Some(true) {
+            if maximized {
                 ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(true));
             }
             self.topmost = false;

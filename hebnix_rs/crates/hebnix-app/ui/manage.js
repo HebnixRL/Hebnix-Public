@@ -62,6 +62,8 @@ function pluginAction(kind, label, action, disabled = false) {
     zip: "M12 3v12m-5-5 5 5 5-5M4 17v4h16v-4",
     reload: "M20 7v5h-5M20 12a8 8 0 1 0-2 6",
     refresh: "M20 3v6h-6M4 21v-6h6M20 9a8 8 0 0 0-14-3M4 15a8 8 0 0 0 14 3",
+    import: "M12 15V3m-5 7 5 5 5-5M4 15v4a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-4",
+    restore: "M3 12a9 9 0 1 0 3-6.7L3 8M3 3v5h5",
   };
   const control = button("", action, disabled);
   control.classList.add("plugin-labelled-action");
@@ -2701,11 +2703,27 @@ function studioAsset() {
   const action = (command, id = null, value = null) => send(decal ?
     { type: "studio_decal", key: command, id, value } : { type: "studio_asset", key: command, id });
   const controls = panel();
-  const actions = element("div", "d-flex flex-wrap gap-2 mb-2");
-  actions.append(button("Catalog", () => action("source", "catalog"), false, state.custom ? "outline-secondary" : "primary"),
-    button("Custom", () => action("source", "custom"), false, state.custom ? "primary" : "outline-secondary"),
-    button(labels.refresh, () => action("refresh")), button(labels.import, () => action("import"), state.busy),
-    button(labels.restore, () => action("restore"), !state.active || state.busy || (decal && Boolean(state.error))));
+  const sources = element("div", "studio-source-tabs");
+  sources.setAttribute("role", "tablist");
+  sources.setAttribute("aria-label", "Asset source");
+  for (const [source, label, selected] of [["catalog", "Browse Catalog", !state.custom], ["custom", "Installed", state.custom]]) {
+    const tab = element("button", "studio-source-tab", label);
+    tab.type = "button";
+    tab.setAttribute("role", "tab");
+    tab.setAttribute("aria-selected", String(selected));
+    tab.tabIndex = selected ? 0 : -1;
+    if (!selected) tab.addEventListener("click", () => action("source", source));
+    sources.append(tab);
+  }
+  sources.addEventListener("keydown", event => {
+    if (event.key !== "ArrowLeft" && event.key !== "ArrowRight") return;
+    event.preventDefault();
+    action("source", state.custom ? "catalog" : "custom");
+  });
+  const actions = element("div", "studio-source-actions d-flex flex-wrap gap-2");
+  actions.append(pluginAction("refresh", labels.refresh, () => action("refresh")),
+    pluginAction("import", labels.import, () => action("import"), state.busy),
+    pluginAction("restore", labels.restore, () => action("restore"), !state.active || state.busy || (decal && Boolean(state.error))));
   if (state.kind === "boost") {
     const ring = button(labels.ring, () => action("ring"), state.busy);
     ring.title = labels.ringHint;
@@ -2717,7 +2735,9 @@ function studioAsset() {
   search.placeholder = labels.search;
   search.setAttribute("aria-label", labels.search);
   const filter = state.custom ? "applied" : "downloaded";
-  controls.append(actions, toggle(labels[filter], view[filter], enabled => {
+  const sourceBar = element("div", "studio-source-bar mb-2");
+  sourceBar.append(sources, actions);
+  controls.append(sourceBar, toggle(labels[filter], view[filter], enabled => {
     view[filter] = enabled;
     view.page = 0;
     draw();
@@ -3825,7 +3845,21 @@ function render() {
   const focusIndex = inputs.indexOf(focused);
   const selection = focused && ["text", "password", "search"].includes(focused.type)
     ? [focused.selectionStart, focused.selectionEnd] : null;
+  // Host snapshots (e.g. preview replies triggered by typing) rebuild the page;
+  // keep the caret in whichever search box the user was typing in.
+  const searchFocus = rows.contains(document.activeElement) && document.activeElement.matches("input[type=search]")
+    ? document.activeElement : null;
+  const searchIndex = searchFocus ? [...rows.querySelectorAll("input[type=search]")].indexOf(searchFocus) : -1;
+  const searchLabel = searchFocus?.getAttribute("aria-label");
+  const searchSelection = searchFocus ? [searchFocus.selectionStart, searchFocus.selectionEnd] : null;
   renderContent();
+  if (searchIndex >= 0) {
+    const search = rows.querySelectorAll("input[type=search]")[searchIndex];
+    if (search && search.getAttribute("aria-label") === searchLabel && document.activeElement !== search) {
+      search.focus({ preventScroll: true });
+      search.setSelectionRange(...searchSelection);
+    }
+  }
   for (const [node, top, left] of scrollPositions) { node.scrollTop = top; node.scrollLeft = left; }
   for (const [classes, top] of paneScroll) {
     const node = [...rows.querySelectorAll(".studio-decal-library,.studio-decal-active")].find(node => (node.dataset?.decalScroll || node.className) === classes);

@@ -12,9 +12,10 @@ use windows::Win32::System::Com::{
 use windows::Win32::UI::Shell::{ITaskbarList, TaskbarList};
 use windows::Win32::UI::WindowsAndMessaging::{
     GWL_EXSTYLE, GetWindowLongW, GetWindowPlacement, GetWindowRect, IsIconic, IsWindow,
-    LWA_ALPHA, PostMessageW, SWP_NOACTIVATE, SWP_NOSIZE, SWP_NOZORDER,
+    IsZoomed, LWA_ALPHA, PostMessageW, SWP_NOACTIVATE, SWP_NOSIZE, SWP_NOZORDER,
     SetLayeredWindowAttributes, SetWindowLongW, SetWindowPlacement, SetWindowPos,
-    ShowWindowAsync, SW_RESTORE, WINDOWPLACEMENT, WM_PAINT,
+    ShowWindowAsync, SW_RESTORE, SW_SHOWMAXIMIZED, WINDOWPLACEMENT, WINDOWPLACEMENT_FLAGS,
+    WM_PAINT, WPF_RESTORETOMAXIMIZED,
     WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
 };
 
@@ -26,6 +27,9 @@ static TASKBAR_REQUESTED: AtomicU64 = AtomicU64::new(0);
 static TASKBAR_COMPLETED: AtomicU64 = AtomicU64::new(0);
 // Where the window was before it was parked off-screen to hide it.
 static PARKED_FROM: std::sync::Mutex<Option<(i32, i32)>> = std::sync::Mutex::new(None);
+// Recorded on hide, None while shown: Some(Some(normal rect)) when the window was
+// maximized, Some(None) when it was not.
+static HIDDEN_MAXIMIZED: std::sync::Mutex<Option<Option<RECT>>> = std::sync::Mutex::new(None);
 const OFFSCREEN: i32 = -32000;
 
 /// An opaque HWND swapchain bypasses DirectComposition for machines where the
@@ -63,6 +67,21 @@ pub fn apply_window_visibility(hwnd: HWND, hidden: bool) {
         let away=(WS_EX_NOACTIVATE.0 | WS_EX_TOOLWINDOW.0) as i32;
         let style=GetWindowLongW(hwnd,GWL_EXSTYLE);
         if hidden {
+            // Read it from Windows before anything below moves or minimizes the
+            // window; this runs again every frame while hidden, so keep the first.
+            let maximized_normal = *HIDDEN_MAXIMIZED
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .get_or_insert_with(|| {
+                    IsZoomed(hwnd).as_bool().then(|| placement(hwnd).map(|p| p.rcNormalPosition)).flatten()
+                });
+            // Hiding a maximized window also minimizes it (a later frame). Once it
+            // is, aim its un-minimize off-screen and at the normal size: the tray
+            // and hotkey threads un-minimize it before Show runs, and restoring it
+            // on-screen there shows a windowed frame before it is maximized.
+            if let Some(normal) = maximized_normal && IsIconic(hwnd).as_bool() {
+                park_restore(hwnd, normal);
+            }
             SetWindowLongW(hwnd,GWL_EXSTYLE,style | WS_EX_LAYERED.0 as i32 | away);
             let _=SetLayeredWindowAttributes(hwnd,COLORREF(0),0,LWA_ALPHA);
             // Layered alpha does not hide a DirectComposition surface, which leaves a
@@ -74,7 +93,17 @@ pub fn apply_window_visibility(hwnd: HWND, hidden: bool) {
                 let _=SetWindowPos(hwnd,None,OFFSCREEN,OFFSCREEN,0,0,SWP_NOSIZE|SWP_NOACTIVATE|SWP_NOZORDER);
             }
         } else {
-            if let Some((x, y)) = PARKED_FROM.lock().unwrap_or_else(|e| e.into_inner()).take() {
+            let maximized_normal = HIDDEN_MAXIMIZED
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .take()
+                .flatten();
+            let parked_from = PARKED_FROM.lock().unwrap_or_else(|e| e.into_inner()).take();
+            if let Some(normal) = maximized_normal {
+                // Straight to maximized, from minimized or from the off-screen
+                // restore alike, while still transparent: no windowed frame.
+                show_maximized(hwnd, normal);
+            } else if let Some((x, y)) = parked_from {
                 // The window is parked and then minimized, so Windows remembers the
                 // off-screen spot as its restore position. SetWindowPos on a minimized
                 // window only moves the icon, so fix the restore rect itself or it
@@ -101,6 +130,47 @@ pub fn apply_window_visibility(hwnd: HWND, hidden: bool) {
             let _=SetLayeredWindowAttributes(hwnd,COLORREF(0),255,LWA_ALPHA);
         }
         set_taskbar_button(hwnd,!hidden);
+    }
+}
+
+fn placement(hwnd: HWND) -> Option<WINDOWPLACEMENT> {
+    let mut placement = WINDOWPLACEMENT {
+        length: size_of::<WINDOWPLACEMENT>() as u32,
+        ..Default::default()
+    };
+    unsafe { GetWindowPlacement(hwnd, &mut placement).is_ok().then_some(placement) }
+}
+
+/// Make a minimized window un-minimize as a normal window off-screen, so a
+/// restore from another thread stays out of sight until Show maximizes it.
+unsafe fn park_restore(hwnd: HWND, normal: RECT) {
+    let Some(mut placement) = placement(hwnd) else { return };
+    let restores_maximized = placement.flags.0 & WPF_RESTORETOMAXIMIZED.0 != 0;
+    if placement.rcNormalPosition.left == OFFSCREEN && !restores_maximized {
+        return;
+    }
+    placement.flags = WINDOWPLACEMENT_FLAGS(placement.flags.0 & !WPF_RESTORETOMAXIMIZED.0);
+    placement.rcNormalPosition = RECT {
+        left: OFFSCREEN,
+        top: OFFSCREEN,
+        right: OFFSCREEN + (normal.right - normal.left),
+        bottom: OFFSCREEN + (normal.bottom - normal.top),
+    };
+    unsafe {
+        let _ = SetWindowPlacement(hwnd, &placement);
+    }
+}
+
+/// Show a window that was maximized when hidden directly as maximized, with its
+/// normal-size position put back for a later un-maximize. Hiding minimizes it, and
+/// winit's un-minimize alone brings it back as a normal window.
+unsafe fn show_maximized(hwnd: HWND, normal: RECT) {
+    let Some(mut placement) = placement(hwnd) else { return };
+    placement.flags = WINDOWPLACEMENT_FLAGS(placement.flags.0 & !WPF_RESTORETOMAXIMIZED.0);
+    placement.rcNormalPosition = normal;
+    placement.showCmd = SW_SHOWMAXIMIZED.0 as u32;
+    unsafe {
+        let _ = SetWindowPlacement(hwnd, &placement);
     }
 }
 

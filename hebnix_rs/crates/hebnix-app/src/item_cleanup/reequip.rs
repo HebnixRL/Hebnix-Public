@@ -24,11 +24,26 @@ struct Slot {
     instance: String,
 }
 
+/// A paint finish is equipped by product ID in the team paint, not as an item
+/// instance, so it is remembered apart from the item slots.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+struct Finish {
+    preset: String,
+    position: usize,
+    team: usize,
+    /// `CustomFinishID` (accent) rather than `TeamFinishID` (primary).
+    accent: bool,
+    product: i32,
+}
+
 #[derive(Default, Serialize, Deserialize)]
 struct Memory {
     schema_version: u32,
     /// Account ID from the save filename, to the spawned items its presets equip.
     accounts: BTreeMap<String, Vec<Slot>>,
+    /// Account ID to the spawned paint finishes its presets equip.
+    #[serde(default)]
+    finishes: BTreeMap<String, Vec<Finish>>,
 }
 
 fn memory_path(base: &Path) -> PathBuf { base.join("state/live-cosmetics/equipped-spawned.json") }
@@ -71,14 +86,44 @@ fn split(instance: &str) -> Option<(u64, u64)> {
     Some((u64::from_str_radix(&instance[..16], 16).ok()?, u64::from_str_radix(&instance[16..], 16).ok()?))
 }
 
-struct Save { presets: Vec<Preset>, owned: BTreeSet<String> }
+struct Save { presets: Vec<Preset>, owned: BTreeSet<String>, products: BTreeSet<i32> }
 
 fn read_save(path: &Path) -> Result<Save, String> {
     let raw = std::fs::read(path).map_err(|e| format!("Cannot read {}: {e}", path.display()))?;
     let count = loadout_edit::preset_order(&raw)?.len();
     let presets = (0..count).map(|position| loadout_edit::export_preset(&raw, position)).collect::<Result<_, _>>()?;
-    let owned = loadout_edit::owned_instances(&raw)?.into_iter().map(|(_, upper, lower, _)| hex(upper, lower)).collect();
-    Ok(Save { presets, owned })
+    let instances = loadout_edit::owned_instances(&raw)?;
+    let products = instances.iter().map(|(product, ..)| *product).collect();
+    let owned = instances.into_iter().map(|(_, upper, lower, _)| hex(upper, lower)).collect();
+    Ok(Save { presets, owned, products })
+}
+
+/// The paint finish a team equips, primary or accent.
+fn finish(preset: &Preset, team: usize, accent: bool) -> Option<i32> {
+    let team = preset.teams.get(team)?;
+    Some(if accent { team.custom_finish } else { team.team_finish })
+}
+
+fn spawned_finishes(save: &Save, spawned: &BTreeSet<i32>) -> Vec<Finish> {
+    let mut finishes = Vec::new();
+    for (position, preset) in save.presets.iter().enumerate() {
+        for team in 0..preset.teams.len() {
+            for accent in [false, true] {
+                if let Some(product) = finish(preset, team, accent).filter(|product| spawned.contains(product)) {
+                    finishes.push(Finish { preset: preset.name.clone(), position, team, accent, product });
+                }
+            }
+        }
+    }
+    finishes
+}
+
+/// A finish the game reset: it now holds a stock finish (one with no online
+/// instance), while the spawned one is still owned.
+fn finish_stripped(save: &Save, preset: &Preset, remembered: &Finish) -> bool {
+    finish(preset, remembered.team, remembered.accent)
+        .is_some_and(|current| current != remembered.product && !save.products.contains(&current))
+        && save.products.contains(&remembered.product)
 }
 
 /// The instance equipped in one slot, as a lowercase hex ID, if it is an online instance.
@@ -103,27 +148,38 @@ fn spawned_slots(save: &Save, spawned: &BTreeSet<String>) -> Vec<Slot> {
 
 /// The preset a remembered slot belongs to: same position and name, else the
 /// only preset with that name. Presets can be moved or renamed in the meantime.
-fn locate(presets: &[Preset], slot: &Slot) -> Option<usize> {
-    if presets.get(slot.position).is_some_and(|preset| preset.name == slot.preset) { return Some(slot.position); }
-    let mut named = presets.iter().enumerate().filter(|(_, preset)| preset.name == slot.preset);
+fn locate(presets: &[Preset], name: &str, position: usize) -> Option<usize> {
+    if presets.get(position).is_some_and(|preset| preset.name == name) { return Some(position); }
+    let mut named = presets.iter().enumerate().filter(|(_, preset)| preset.name == name);
     let found = named.next()?.0;
     named.next().is_none().then_some(found)
 }
 
+/// Item slot and paint finish changes for one preset.
+#[derive(Default)]
+struct Repair { slots: Vec<(usize, usize, u64, u64)>, finishes: Vec<(usize, bool, i32)> }
+
 /// Remembered groups, per preset position and team, that the game stripped.
-fn stripped(save: &Save, remembered: &[Slot]) -> BTreeMap<usize, Vec<(usize, usize, u64, u64)>> {
-    let mut groups: BTreeMap<(usize, usize), Vec<&Slot>> = BTreeMap::new();
+fn stripped(save: &Save, remembered: &[Slot], finishes: &[Finish]) -> BTreeMap<usize, Repair> {
+    let mut groups: BTreeMap<(usize, usize), (Vec<&Slot>, Vec<&Finish>)> = BTreeMap::new();
     for slot in remembered {
-        if let Some(position) = locate(&save.presets, slot) { groups.entry((position, slot.team)).or_default().push(slot); }
+        if let Some(position) = locate(&save.presets, &slot.preset, slot.position) { groups.entry((position, slot.team)).or_default().0.push(slot); }
     }
-    let mut changes: BTreeMap<usize, Vec<(usize, usize, u64, u64)>> = BTreeMap::new();
-    for ((position, team), slots) in groups {
+    for finish in finishes {
+        if let Some(position) = locate(&save.presets, &finish.preset, finish.position) { groups.entry((position, finish.team)).or_default().1.push(finish); }
+    }
+    let mut changes: BTreeMap<usize, Repair> = BTreeMap::new();
+    for ((position, team), (slots, finishes)) in groups {
         let preset = &save.presets[position];
-        // Every spawned slot went stock at once, and each item is still owned.
+        // Every spawned slot and finish went stock at once, and each item is still owned.
         if !slots.iter().all(|slot| equipped(preset, team, slot.slot).is_none() && save.owned.contains(&slot.instance)) { continue; }
+        if !finishes.iter().all(|finish| finish_stripped(save, preset, finish)) { continue; }
         for slot in slots {
             let Some((upper, lower)) = split(&slot.instance) else { continue };
-            changes.entry(position).or_default().push((team, slot.slot, upper, lower));
+            changes.entry(position).or_default().slots.push((team, slot.slot, upper, lower));
+        }
+        for finish in finishes {
+            changes.entry(position).or_default().finishes.push((team, finish.accent, finish.product));
         }
     }
     changes
@@ -142,20 +198,31 @@ pub(super) fn run(base: &Path) -> Result<usize, String> {
     let mut repaired = 0;
     for (account, mut paths) in by_account {
         let Some(scope) = scope(&account) else { continue };
-        let spawned: BTreeSet<String> = registry.active.iter()
+        let live = registry.active.iter()
             .filter(|(id, item)| item.scope.eq_ignore_ascii_case(&scope) && !registry.tombstones.contains(*id)
-                && item.product.get("DeliveryError").is_none())
-            .map(|(id, _)| id.to_ascii_lowercase()).collect();
-        if spawned.is_empty() { memory.accounts.remove(&account); continue; }
+                && item.product.get("DeliveryError").is_none());
+        let spawned: BTreeSet<String> = live.clone().map(|(id, _)| id.to_ascii_lowercase()).collect();
+        let spawned_finish_products: BTreeSet<i32> = live
+            .filter(|(_, item)| item.product["HebnixPaintFinish"] == true)
+            .filter_map(|(_, item)| item.product["ProductID"].as_i64().and_then(|id| i32::try_from(id).ok()))
+            .filter(|id| *id > 0).collect();
+        if spawned.is_empty() { memory.accounts.remove(&account); memory.finishes.remove(&account); continue; }
         // Newest save last: it is the state the game wrote most recently.
         paths.sort_by_key(|path| std::fs::metadata(path).and_then(|meta| meta.modified()).ok());
         let remembered: Vec<Slot> = memory.accounts.get(&account).cloned().unwrap_or_default()
             .into_iter().filter(|slot| spawned.contains(&slot.instance)).collect();
+        let remembered_finishes: Vec<Finish> = memory.finishes.get(&account).cloned().unwrap_or_default()
+            .into_iter().filter(|finish| spawned_finish_products.contains(&finish.product)).collect();
         for path in &paths {
             let save = read_save(path)?;
-            for (position, changes) in stripped(&save, &remembered) {
-                let count = changes.len();
-                save_cleanup::apply_loadout_edit(path, &Edit::Equip { position, changes })?;
+            for (position, repair) in stripped(&save, &remembered, &remembered_finishes) {
+                let count = repair.slots.len() + repair.finishes.len();
+                if !repair.slots.is_empty() {
+                    save_cleanup::apply_loadout_edit(path, &Edit::Equip { position, changes: repair.slots })?;
+                }
+                if !repair.finishes.is_empty() {
+                    save_cleanup::apply_loadout_edit(path, &Edit::Finishes { position, changes: repair.finishes })?;
+                }
                 tracing::info!(save = %path.display(), position, count, "items: re-equipped spawned items stripped by the game");
                 repaired += count;
             }
@@ -166,13 +233,25 @@ pub(super) fn run(base: &Path) -> Result<usize, String> {
         // A stripped group whose items are not in the save yet stays remembered
         // for a later check; anything the player changed by hand is forgotten.
         for slot in &remembered {
-            let Some(position) = locate(&save.presets, slot) else { continue };
+            let Some(position) = locate(&save.presets, &slot.preset, slot.position) else { continue };
             if equipped(&save.presets[position], slot.team, slot.slot).is_none() && !save.owned.contains(&slot.instance)
                 && !current.iter().any(|known| known.instance == slot.instance && known.team == slot.team && known.slot == slot.slot) {
                 current.push(Slot { position, ..slot.clone() });
             }
         }
-        memory.accounts.insert(account, current);
+        let mut current_finishes = spawned_finishes(&save, &spawned_finish_products);
+        for remembered in &remembered_finishes {
+            let Some(position) = locate(&save.presets, &remembered.preset, remembered.position) else { continue };
+            let preset = &save.presets[position];
+            let reset = finish(preset, remembered.team, remembered.accent)
+                .is_some_and(|current| current != remembered.product && !save.products.contains(&current));
+            if reset && !save.products.contains(&remembered.product)
+                && !current_finishes.iter().any(|known| known.team == remembered.team && known.accent == remembered.accent && known.position == position) {
+                current_finishes.push(Finish { position, ..remembered.clone() });
+            }
+        }
+        memory.accounts.insert(account.clone(), current);
+        memory.finishes.insert(account, current_finishes);
     }
     memory.schema_version = SCHEMA;
     write_memory(base, &memory)?;

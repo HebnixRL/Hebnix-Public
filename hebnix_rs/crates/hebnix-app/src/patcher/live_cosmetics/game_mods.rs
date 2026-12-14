@@ -116,6 +116,13 @@ pub fn prepare(p: &mut UpkPackage, backups: &Path) -> R<Vec<(String, Vec<u8>, Ve
     chat_export::normalize_for_live(p)?;
     lan_commands::normalize_for_live(p)?;
     for slot in 1..=3 { if actions::has(p, slot) { actions::remove(p, slot)?; } }
+    // The hooks below are appended to these functions. One already there has no
+    // record of the original, and another on top repeats it until jumps overflow.
+    for &path in &TARGETS[2..] {
+        if bytes(p, path)?.1.windows(8).any(|w| w == b"HbxLive.") {
+            return Err(format!("{path} still has an older Hebnix hook. Verify Rocket League's files in Epic or Steam, then reinstall Live Cosmetics"));
+        }
+    }
     let mut compiled = Vec::new();
     let (_, before) = bytes(p, TARGETS[1])?;
     for slot in 1..=3 { actions::add(p, slot, &format!("NetClientInputRate {slot}"))?; }

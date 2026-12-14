@@ -5758,10 +5758,10 @@ impl HebnixApp {
         web_card(ui, |ui| {
             ui.horizontal_wrapped(|ui| {
                 let accent = ui.visuals().selection.stroke.color.gamma_multiply(0.6);
-                if ui.add(egui::Button::new("Catalog").fill(if custom { egui::Color32::TRANSPARENT } else { accent })).clicked() {
+                if ui.add(egui::Button::new("Browse Catalog").fill(if custom { egui::Color32::TRANSPARENT } else { accent })).clicked() {
                     actions.push(action("source", json!("catalog"), Value::Null));
                 }
-                if ui.add(egui::Button::new("Custom").fill(if custom { accent } else { egui::Color32::TRANSPARENT })).clicked() {
+                if ui.add(egui::Button::new("Installed").fill(if custom { accent } else { egui::Color32::TRANSPARENT })).clicked() {
                     actions.push(action("source", json!("custom"), Value::Null));
                 }
                 if ui.button(label("refresh")).clicked() {

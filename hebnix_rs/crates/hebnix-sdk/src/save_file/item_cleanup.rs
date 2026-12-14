@@ -349,6 +349,11 @@ impl Document {
             if end != o.bytes.len() {
                 return Err("unsupported product object trailer".into());
             }
+            // Saves omit default values, and older ones hold a 64-bit ID. An item
+            // with no 128-bit ID can't be a target.
+            if !props.iter().any(|p| p.name == "InstanceID" && p.tag != "QWordProperty") {
+                continue;
+            }
             let f = field(&props, "InstanceID", "StructProperty")?;
             if f.struct_type.as_deref() != Some("ProductInstanceID") {
                 return Err("unsupported product instance type".into());
@@ -472,6 +477,40 @@ impl Document {
     }
 }
 
+/// Leftover saves from before the versioned header (magic, one version word,
+/// length, root marker) can't be edited, and needn't be unless they hold a
+/// target. True for such a save with no target in it.
+fn old_format_without(raw: &[u8], targets: &BTreeSet<String>) -> Result<bool> {
+    if raw.len() > MAX_SAVE {
+        return Ok(false);
+    }
+    let len = u32_at(raw, 0)? as usize;
+    let Some(encrypted) = len.checked_add(8).and_then(|end| raw.get(8..end)) else {
+        return Ok(false);
+    };
+    if len == 0 || len % 16 != 0 || crc32(encrypted) != u32_at(raw, 4)? {
+        return Ok(false);
+    }
+    let dec = aes_decrypt(encrypted);
+    if u32_at(&dec, 0)? != 0xF005_BA11
+        || u32_at(&dec, 4)? == 0x7FFF_FFFF
+        || u32_at(&dec, 12)? != u32::MAX
+    {
+        return Ok(false);
+    }
+    let holds = |half: &str| {
+        u64::from_str_radix(half, 16)
+            .map(|value| dec.windows(8).any(|w| w == value.to_le_bytes()))
+            .map_err(|_| "invalid synthetic InstanceID")
+    };
+    for id in targets {
+        if holds(&id[..16])? && holds(&id[16..])? {
+            return Err("an old-format save still holds a spawned item; original left unchanged".into());
+        }
+    }
+    Ok(true)
+}
+
 /// Plan only: the caller owns process exclusion, backups and atomic installation.
 pub fn plan_cleanup(raw: &[u8], targets: &BTreeSet<String>) -> Result<CleanupPlan> {
     if targets
@@ -481,6 +520,9 @@ pub fn plan_cleanup(raw: &[u8], targets: &BTreeSet<String>) -> Result<CleanupPla
         return Err("invalid synthetic InstanceID".into());
     }
     let targets: BTreeSet<_> = targets.iter().map(|id| id.to_ascii_lowercase()).collect();
+    if old_format_without(raw, &targets)? {
+        return Ok(CleanupPlan { bytes: raw.to_vec(), report: CleanupReport::default() });
+    }
     let mut doc = Document::read(raw)?;
     // A no-op codec round-trip must reproduce every byte before editing anything.
     if doc.encode()? != raw {
