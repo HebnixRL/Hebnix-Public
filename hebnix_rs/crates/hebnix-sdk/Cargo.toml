@@ -1,6 +1,6 @@
 [package]
 name = "hebnix-sdk"
-version = "2.4.7"
+version = "2.4.9"
 edition = "2024"
 
 [dependencies]
