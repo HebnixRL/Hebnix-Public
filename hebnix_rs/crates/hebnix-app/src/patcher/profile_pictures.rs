@@ -366,6 +366,29 @@ type WorkshopValues = fn(&RawPackage, bool) -> Result<Vec<(usize, Vec<u8>)>, Str
 
 // Both features use OnAvatarPersonaHandler. Workshop must inspect/edit its
 // original payload, not the avatar request dispatcher that replaces it.
+/// A game update restores the stock hooks and moves the name slots, but leaves
+/// the receipt behind. Checked against the new package it reads as another
+/// patch's edit, so set it aside. Returns whether avatars were on.
+fn retire_stale_receipt(directory: &Path) -> Result<bool, String> {
+    let path = directory.join("Backups/ProfilePictures/receipt.json");
+    if !path.is_file() {
+        return Ok(false);
+    }
+    let saved: Receipt = serde_json::from_slice(&fs::read(&path).map_err(|e| e.to_string())?)
+        .map_err(|e| e.to_string())?;
+    if saved.build == super::backup_guard::build_id(directory)? {
+        return Ok(false);
+    }
+    let package = UpkPackage::load(&super::game_path::resolve(directory, "TAGame.upk"))?;
+    // Hooks still in the game need this receipt to be taken out.
+    if native::installed(&package)? || matches(&package, &saved, true) {
+        return Ok(false);
+    }
+    fs::rename(&path, path.with_file_name("receipt.old-build.json")).map_err(|e| e.to_string())?;
+    tracing::info!("profile pictures: set aside the receipt from an older Rocket League build");
+    Ok(saved.active.unwrap_or(saved.enabled_sha256.is_some() && saved.disabled_sha256.is_none()))
+}
+
 fn workshop_baseline(directory: &Path) -> Result<(UpkPackage, Option<(Receipt, bool)>), String> {
     let source = super::game_path::resolve(directory, "TAGame.upk");
     let mut package = UpkPackage::load(&source)?;
@@ -417,6 +440,15 @@ fn edit_workshop_checked(
     ensure_closed: impl Fn() -> Result<(), String>,
 ) -> Result<Option<String>, String> {
     ensure_closed()?;
+    // Not while removing the Workshop patch: that may be an uninstall.
+    if retire_stale_receipt(directory)? && on {
+        // Avatars were on before the update: put them back before the Workshop
+        // edit. A failure here must not block the Workshop.
+        let game = directory.parent().and_then(Path::parent).ok_or("Invalid Rocket League path")?;
+        if let Err(error) = set_enabled_checked(game, true, &ensure_closed) {
+            tracing::warn!("profile pictures: could not re-enable after the game update: {error}");
+        }
+    }
     let source = super::game_path::resolve(directory, "TAGame.upk");
     let source_digest = file_digest(&source)?;
     let (mut package, previous) = workshop_baseline(directory)?;
@@ -553,7 +585,12 @@ fn set_enabled_checked(
     let started = Instant::now();
     ensure_closed()?;
     let directory = cooked(game);
+    // With the old receipt gone, turning them off has nothing left to undo.
+    retire_stale_receipt(&directory)?;
     let source = super::game_path::resolve(&directory, "TAGame.upk");
+    if !on && !receipt_path(game).exists() && !native::installed(&UpkPackage::load(&source)?)? {
+        return Ok("Native profile pictures are disabled.".into());
+    }
     let build = super::backup_guard::build_id(&directory)?;
     let source_digest = file_digest(&source)?;
     let receipt = if receipt_path(game).exists() {
