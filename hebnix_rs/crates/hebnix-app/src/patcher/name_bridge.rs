@@ -12,19 +12,19 @@ const DELETE: &str = "DELETEFILE";
 const SPECS: [(&str, &str); 4] = [
     (
         "GFxData_LocalPlayer_TA.OnShellSet",
-        "0a3800a098c41fdcb3d9e2bfbffcbf05aea9cb2023499dcdf7310988e57184f6",
+        "67adfde70d0dc6cfe67cdc9a22d596d21dfce290235cd8be58c7450bbf0a8e15",
     ),
     (
         "GFxData_LocalPlayer_TA.OnRemoved",
-        "294c84ab5802d12a513d9fd1a2789b12ffdededa73a1de057e9ae97ba6c3a552",
+        "55e32ffa662fbbf1a2f36a39d30c480bc927cf0df16f2391751bdd384ba6ad0d",
     ),
     (
         "GFxData_LocalPlayer_TA.UpdateName",
-        "a414d05fbb8c47c7cc9b2c8a1769962a33136d5ecd7fec77be0106815401b2c6",
+        "1a88dfbbb6becb9a6720bbf763eed56efaaa64a6d4086c981740092016d5d6f0",
     ),
     (
         POLL,
-        "efa6ea950da68ae70e49e2ac702951dceeafd88049bee38f4e479406308a4c47",
+        "bde64a43e53012b29e2dd6ff0735b4ec9ab859727a4701f768825470af13fbd8",
     ),
 ];
 
@@ -541,4 +541,16 @@ pub(crate) fn send(game: &Path, value: &str) -> Result<(), String> {
         let _ = fs::remove_file(temporary);
     }
     result
+}
+
+#[cfg(test)]
+mod build_61_tests {
+    use super::*;
+    /// Needs a stock install in HEBNIX_TEST_COOKED. Works in memory only.
+    #[test]
+    fn builds_for_an_installed_package() {
+        let Ok(cooked) = std::env::var("HEBNIX_TEST_COOKED") else { return };
+        let mut package = UpkPackage::load(&std::path::Path::new(&cooked).join("TAGame.upk")).unwrap();
+        create(&mut package, &mut Ledger::default(), "test".into(), "test".into()).unwrap();
+    }
 }

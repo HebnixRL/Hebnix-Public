@@ -14,7 +14,7 @@ pub fn prepare(cooked: &Path, file: &str, baseline: Option<&[u8]>) -> R<(String,
     let entry = &package.exports[index];
     let before = package.image[entry.serial_offset..entry.serial_offset + entry.serial_size].to_vec();
     let descriptor = if file == FILES[0].0 {
-        Movie { package: FILES[0].0, export: FILES[0].1, patched: include_bytes!("../../../assets/chat-paste/chat_paste_ui.swf"), vanilla: "a3011bd5268df871dc8fca3c7d7145269aa841cb91cc8ef4ff3ca7a6de3d33ac" }
+        Movie { package: FILES[0].0, export: FILES[0].1, patched: include_bytes!("../../../assets/chat-paste/chat_paste_ui.swf"), vanilla: "2ff1feb78cd58b0732b0906e4f7a4bbb14bdf7441223d8972a8ec14741d561f8" }
     } else {
         Movie { package: FILES[1].0, export: FILES[1].1, patched: include_bytes!("../../../assets/instant-suite/winner_menu_ui.swf"), vanilla: "28f28cd0d1f94f3d4926a381a903514b4b14d69b90ad73a1676cd1b19cf60069" }
     };

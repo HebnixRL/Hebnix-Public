@@ -9,7 +9,7 @@ method reads the clipboard through the game's own `Shell.PasteFromClipboard`, tu
 line breaks into spaces, cuts it to the box's `maxChars` and puts it in at the
 caret of the text field that has focus. Hebnix swaps it into `GFX_Hud_SF.upk` when chat paste is switched on
 (`patcher/chat_paste.rs`), but only over the vanilla movie (sha256
-`a3011bd5...33ac`). The boost meter textures live in the same package, so only
+`2ff1feb7...61f8`). The boost meter textures live in the same package, so only
 the movie is swapped and the vanilla movie is kept in `Backups/ChatPaste`.
 
 Rebuild: export the vanilla movie from the package, set its signature to `FWS`

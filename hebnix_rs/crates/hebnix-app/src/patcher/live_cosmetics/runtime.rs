@@ -165,8 +165,12 @@ fn obj(p: &UpkPackage, path: &str) -> R<i32> {
 pub(super) fn var(p: &UpkPackage, opcode: u8, path: &str) -> R<Script> { let mut s = raw(&[opcode]); s.object(obj(p, path)?); Ok(s) }
 pub(super) fn text(value: &str) -> Script { let mut s = raw(&[0x1f]); s.raw(value.as_bytes()).raw(&[0]); s }
 fn path_text(value: &std::path::Path) -> Script {
+    // Paths are repeated through hooks with a 64 KiB limit, so an ASCII one takes
+    // the one-byte constant.
+    let value = value.to_string_lossy();
+    if value.is_ascii() { return text(&value); }
     let mut script = raw(&[0x34]);
-    for character in value.to_string_lossy().encode_utf16().chain(std::iter::once(0)) { script.raw(&character.to_le_bytes()); }
+    for character in value.encode_utf16().chain(std::iter::once(0)) { script.raw(&character.to_le_bytes()); }
     script
 }
 pub(super) fn int(value: i32) -> Script { let mut s = raw(&[0x1d]); s.raw(&value.to_le_bytes()); s }
@@ -712,19 +716,22 @@ fn update_team_colours(p: &UpkPackage) -> R<Vec<u8>> {
     let e = &p.exports[obj(p, path)? as usize - 1];
     let before = &p.image[e.serial_offset..e.serial_offset + e.serial_size];
     let original = Script::of_function(before)?;
-    // Vanilla begins GetColors(NewColors, NewFontColor). Override those local
+    // Vanilla begins GetColorSourceTeam().GetColors(NewFontColor, NewColors). Override those local
     // results before the existing setters, delegates and Kismet notification.
     let bytes = original.bytes();
     // Exact vanilla bytecode captured from the supported game package. Checking
     // the complete body avoids ambiguity in name-table and object lookup aliases.
     const STOCK: &[u8] = &[0x1b, 0x29, 0x53, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x2b, 0xb3, 0x62, 0x00, 0x00, 0x2b, 0xb2, 0x62, 0x00, 0x00, 0x16, 0x0f, 0x01, 0x24, 0x62, 0x00, 0x00, 0x2b, 0xb3, 0x62, 0x00, 0x00, 0x1c, 0x9e, 0x62, 0x00, 0x00, 0x2b, 0xb2, 0x62, 0x00, 0x00, 0x48, 0x16, 0xe7, 0xf8, 0xf8, 0xa8, 0xf8, 0xf8, 0xa8, 0xa8, 0x38, 0x56, 0x17, 0x38, 0x57, 0x1c, 0xe3, 0xf8, 0xff, 0xff, 0x16, 0x16, 0x1f, 0x53, 0x74, 0x72, 0x69, 0x6e, 0x67, 0x28, 0x4e, 0x65, 0x77, 0x43, 0x6f, 0x6c, 0x6f, 0x72, 0x73, 0x29, 0x3d, 0x28, 0x00, 0x16, 0x38, 0x65, 0x2b, 0xb2, 0x62, 0x00, 0x00, 0x16, 0x1f, 0x29, 0x00, 0x16, 0x1f, 0x46, 0x6f, 0x6e, 0x74, 0x43, 0x6f, 0x6c, 0x6f, 0x72, 0x3d, 0x28, 0x00, 0x16, 0x38, 0x65, 0x01, 0x24, 0x62, 0x00, 0x00, 0x16, 0x1f, 0x29, 0x00, 0x16, 0x21, 0x9f, 0x2b, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x48, 0x16, 0x42, 0x00, 0x0a, 0x62, 0x00, 0x00, 0xae, 0x46, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x17, 0x16, 0x1c, 0xb6, 0x62, 0x00, 0x00, 0x16, 0x1c, 0xd8, 0x62, 0x00, 0x00, 0x01, 0x70, 0xf2, 0xff, 0xff, 0x2b, 0xb2, 0x62, 0x00, 0x00, 0x16, 0x1c, 0x96, 0x7e, 0x01, 0x00, 0x16, 0x04, 0x0b, 0x4c];
-    if original.mem_size() != 241 || bytes != STOCK {
+    // Build 61 calls it on GetColorSourceTeam(); this is that object expression.
+    const SOURCE_TEAM: &[u8] = &[0x5e, 0x19, 0x00, 0x1c, 0xf4, 0x1c, 0x02, 0x00, 0x16, 0x1c, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00];
+    if original.mem_size() != 265 || bytes.strip_prefix(SOURCE_TEAM) != Some(STOCK) {
         return Err(format!("Team colour update differs from the supported stock function ({} bytes, {} memory). Recovery retained the journal", original.len(), original.mem_size()));
     }
-    // Virtual call: opcode + FName (8), two local object references (5 each),
-    // and end-parameters. Keep the original call and its original name index.
-    let offset = 20;
-    let refs = 2;
+    // The source team expression (two references), then the virtual call:
+    // opcode + FName (8), two local object references (5 each) and
+    // end-parameters. Keep the original call and its original name index.
+    let offset = SOURCE_TEAM.len() + 20;
+    let refs = 4;
     let mut lookup = Script::from_parts(bytes[..offset].to_vec(), refs);
     let overrides = team_colours(p, lookup.mem_size(), path)?;
     validate(&overrides, lookup.mem_size())?;
@@ -742,14 +749,17 @@ fn default_team_colours(p: &UpkPackage) -> R<Vec<u8>> {
     // The menu updates team archetypes through SetDefaultColors rather than
     // UpdateColors. Preserve its stock lookup, texture and shader updates.
     const STOCK: &[u8] = &[0x1b,0x29,0x53,0,0,0,0,0,0,0x5b,0x0b,0x2b,0xa1,0x62,0,0,0x5b,0x0b,0x2b,0xa0,0x62,0,0,0x16,0x1c,0x9e,0x62,0,0,0x2b,0xa0,0x62,0,0,0x48,0x16,0x1c,0xd8,0x62,0,0,0x01,0x70,0xf2,0xff,0xff,0x2b,0xa0,0x62,0,0,0x16,0x04,0x0b,0x4c];
-    if original.bytes() != STOCK || original.mem_size() != 83 {
+    // Build 61 calls it on GetColorSourceTeam(). The skip size is this call's.
+    const SOURCE_TEAM: &[u8] = &[0x5e,0x19,0,0x1c,0xf4,0x1c,0x02,0,0x16,0x20,0,0,0,0,0,0];
+    if original.bytes().strip_prefix(SOURCE_TEAM) != Some(STOCK) || original.mem_size() != 107 {
         return Err("Menu team colour function changed. Refusing to overwrite it".into());
     }
-    let mut script = Script::from_parts(original.bytes()[..24].to_vec(), 2);
+    let offset = SOURCE_TEAM.len() + 24;
+    let mut script = Script::from_parts(original.bytes()[..offset].to_vec(), 4);
     let overrides = team_colours(p, script.mem_size(), path)?;
     validate(&overrides, script.mem_size())?;
     script.append(&overrides);
-    script.append(&Script::from_parts(original.bytes()[24..].to_vec(), original.refs() - 2));
+    script.append(&Script::from_parts(original.bytes()[offset..].to_vec(), original.refs() - 4));
     function_payload(before, &script)
 }
 fn shell_bridge(p: &UpkPackage, inventory_path: &std::path::Path) -> R<Vec<u8>> {

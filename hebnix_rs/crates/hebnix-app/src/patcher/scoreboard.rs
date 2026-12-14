@@ -26,19 +26,19 @@ const SPECS: [(&str, usize, usize, &str); 3] = [
         TITLE,
         569,
         357,
-        "f756f33fe1f72140b0f6b6cba6c3a886e08d67eed6c1173212d4f966569770de",
+        "7bea3b7652b36ed9252c8ee8655dc5ad1fd8ee552ab4b86ef362d8d34ebf7b04",
     ),
     (
         NAME,
         436,
         296,
-        "d9691095e549ba0d8a1f0e69837eef72d8d1419852cacd7620d0fdce5dce5c42",
+        "cc62b41da7dbfc0ec1ffdf98e9a2e6b90589923763771122632ea77786b66391",
     ),
     (
         DATA,
         947,
         611,
-        "245114f9a086a5bafcb9d9ad3e9c39c2a8db2894f0ab2821e7398c046c2e0ae5",
+        "320a1106c05f4679fbd9bae15ed77066857f2aa102eba779f177c289b2f3dd04",
     ),
 ];
 
@@ -143,6 +143,20 @@ fn branch(condition: Code, body: Code, start: usize) -> Result<Code, String> {
         .then(body))
 }
 
+/// Whether an export payload holds an FName with this name index. A Function
+/// starts with 48 bytes of object references and sizes, which can equal a name
+/// index by chance.
+fn payload_uses_name(payload: &[u8], index: usize, function: bool) -> bool {
+    let skip = if function { 48 } else { 0 };
+    payload.get(skip..).unwrap_or_default().windows(8).any(|w| {
+        w[..4] == (index as u32).to_le_bytes()
+            && matches!(
+                u32::from_le_bytes(w[4..].try_into().unwrap()),
+                0..=1000 | u32::MAX
+            )
+    })
+}
+
 fn checked_slot(p: &UpkPackage) -> Result<(usize, bool), String> {
     if let Some(i) = p
         .names
@@ -162,15 +176,11 @@ fn checked_slot(p: &UpkPackage) -> Result<(usize, bool), String> {
         .any(|(a, b, c)| [a, b, c].iter().any(|s| s.contains(SLOT)))
         || p.exports.iter().any(|e| {
             e.object_name.name_index == i
-                || p.image[e.serial_offset..e.serial_offset + e.serial_size]
-                    .windows(8)
-                    .any(|w| {
-                        w[..4] == (i as u32).to_le_bytes()
-                            && matches!(
-                                u32::from_le_bytes(w[4..].try_into().unwrap()),
-                                0..=1000 | u32::MAX
-                            )
-                    })
+                || payload_uses_name(
+                    &p.image[e.serial_offset..e.serial_offset + e.serial_size],
+                    i,
+                    super::super::upk_package::strip(&p.class_of(e)) == "Function",
+                )
         })
     {
         return Err("The scoreboard name slot is in use".into());
@@ -510,4 +520,38 @@ pub(crate) fn prepare_live(raw: RawPackage) -> Result<(RawPackage, Vec<(String, 
     let edits = old_names.iter().zip(&p.names).enumerate().filter(|(_, (a, b))| a != b)
         .map(|(i, (a, b))| (i, a.clone(), b.clone())).collect();
     Ok((p.inner, result, edits))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn function_header_references_are_not_name_uses() {
+        let index = 44767u32;
+        let mut data = vec![0u8; 64];
+        data[12..16].copy_from_slice(&index.to_le_bytes()); // Children object ref
+        assert!(!payload_uses_name(&data, index as usize, true));
+        assert!(payload_uses_name(&data, index as usize, false));
+        data[52..56].copy_from_slice(&index.to_le_bytes()); // FName in bytecode
+        assert!(payload_uses_name(&data, index as usize, true));
+    }
+
+    /// Needs a real install: set HEBNIX_TEST_COOKED to the CookedPCConsole folder.
+    /// Works in memory only.
+    #[test]
+    fn hooks_an_installed_package_and_restores_it() {
+        let Ok(cooked) = std::env::var("HEBNIX_TEST_COOKED") else { return };
+        let path = super::super::super::game_path::resolve(Path::new(&cooked), "TAGame.upk");
+        let mut p = UpkPackage::load(&path).unwrap();
+        let names = p.names.clone();
+        let hooks = |p: &UpkPackage| SPECS.map(|(path, ..)| bytes(p, path).unwrap().1.to_vec());
+        let stock = hooks(&p);
+        assert!(prepare(&mut p, true).unwrap());
+        assert_ne!(hooks(&p), stock);
+        assert!(prepare(&mut p, false).unwrap());
+        assert_eq!(p.names, names);
+        assert_eq!(hooks(&p), stock);
+        prepare_live(UpkPackage::load(&path).unwrap().inner).unwrap();
+    }
 }

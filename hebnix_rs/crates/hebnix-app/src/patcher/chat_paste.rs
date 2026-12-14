@@ -17,7 +17,7 @@ const MOVIE: Movie = Movie {
     package: PACKAGE,
     export: "GFX_Hud.HUD",
     patched: include_bytes!("../../assets/chat-paste/chat_paste_ui.swf"),
-    vanilla: "a3011bd5268df871dc8fca3c7d7145269aa841cb91cc8ef4ff3ca7a6de3d33ac",
+    vanilla: "2ff1feb78cd58b0732b0906e4f7a4bbb14bdf7441223d8972a8ec14741d561f8",
 };
 
 /// earlier builds of our movie, replaced or restored like the current one

@@ -896,3 +896,39 @@ fn reconcile_movies(r: &mut Receipt, install: bool, owner: u32) -> Result<(), St
     }
     Ok(())
 }
+
+#[cfg(test)]
+mod build_tests {
+    use super::*;
+
+    /// Needs a stock install: set HEBNIX_TEST_COOKED to the CookedPCConsole folder.
+    /// Runs the fresh-install build in memory and writes nothing to the game.
+    #[test]
+    fn builds_every_hook_for_an_installed_package() {
+        let Ok(cooked) = std::env::var("HEBNIX_TEST_COOKED") else { return };
+        let cooked = PathBuf::from(cooked);
+        let scratch = std::env::temp_dir().join("hbx-live-build-test");
+        let mut package = UpkPackage::load(&cooked.join("TAGame.upk")).unwrap();
+        let mut ledger = slot_ledger::Ledger::default();
+        runtime::prepare_names(&mut package, &mut ledger).unwrap();
+        runtime::prepare_imports(&mut package).unwrap();
+        let (package_inner, ..) = super::super::super::profile_pictures::scoreboard::prepare_live(package).unwrap();
+        let mut package = package_inner;
+        super::super::game_mods::prepare(&mut package, &scratch).unwrap();
+        runtime::generate_with_paths(&package, &scratch.join("live.ini"), &scratch.join("runtime.ini")).unwrap();
+        // Folder paths are written into the hooks, so a long one must still fit.
+        // This is about the length of a data folder under a long Windows user name, and then some.
+        let long = PathBuf::from(format!("/{}", "d".repeat(119)));
+        runtime::generate_with_paths(&package, &long.join("live.ini"), &long.join("runtime.ini")).unwrap();
+    }
+    #[test]
+    fn builds_both_movies_for_an_installed_package() {
+        let Ok(cooked) = std::env::var("HEBNIX_TEST_COOKED") else { return };
+        let cooked = PathBuf::from(cooked);
+        for file in ["GFX_WinnerMenu_SF.upk", "GFX_Hud_SF.upk"] {
+            if let Err(error) = super::super::movies::prepare(&cooked, file, None) {
+                panic!("{file}: {error}");
+            }
+        }
+    }
+}

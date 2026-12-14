@@ -15,8 +15,8 @@ use std::{
 const INIT: &str = "GFxData_MatchHistory_TA.Init";
 const COMMAND: &str = "MatchStatsExporter_TA.ProcessSocketCommand";
 const MANAGER: &str = "GFxData_MatchHistoryManager_TA";
-const INIT_HASH: &str = "c65e92e170e7e602fc6ea7e0d5b4df348ec62679e631cc266f67cc1ff5b2900e";
-const COMMAND_HASH: &str = "e3d45769fefb8656d806aacdd55d6923d9d1b76d86b8575c9df947c46fd7cd7d";
+const INIT_HASH: &str = "f5f8cf5d0a77eee4adb1b8066cda8f2d8e54954307bc3c5ec164df1fdea9fcbe";
+const COMMAND_HASH: &str = "e57491b7743381e08cec1ee535fb7150a8b57ea5be77ce6b537e61e6e5f86429";
 
 #[derive(Default)]
 pub(crate) struct State {
@@ -473,4 +473,17 @@ fn insert(before: &[u8], code: &Code, at_end: bool) -> Result<Vec<u8>, String> {
     after[40..44].copy_from_slice(&(word(before, 40) + code.memory as u32).to_le_bytes());
     after[44..48].copy_from_slice(&(word(before, 44) + code.bytes.len() as u32).to_le_bytes());
     Ok(after)
+}
+
+#[cfg(test)]
+mod build_61_tests {
+    use super::*;
+    /// Needs a stock install in HEBNIX_TEST_COOKED. Works in memory only.
+    #[test]
+    fn hooks_an_installed_package() {
+        let Ok(cooked) = std::env::var("HEBNIX_TEST_COOKED") else { return };
+        let mut package = UpkPackage::load(&std::path::Path::new(&cooked).join("TAGame.upk")).unwrap();
+        let (_, changed, _) = inspect_recorded(&mut package, Some(true), &[]).unwrap();
+        assert!(changed);
+    }
 }
