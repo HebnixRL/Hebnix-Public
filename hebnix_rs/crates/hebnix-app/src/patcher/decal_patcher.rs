@@ -12,35 +12,12 @@ use std::sync::Arc;
 use crate::config::{Config, PatchSource};
 use crate::messages::AppMsg;
 use crate::patch_core::upk;
-use crate::patcher::{catalog::PatchCatalog, patch_source_selector};
+use crate::patcher::catalog::PatchCatalog;
 use crate::patcher::upk_package::UpkPackage;
 
 // UPK magic constant
 const UPK_MAGIC: u32 = 0x9E2A83C1;
 const BLACK_DXT5_BLOCK: [u8; 16] = [255, 255, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 85, 85, 85, 85];
-/// Keep both scroll areas bounded by the viewport, even on narrow windows.
-fn decal_pane_rects(rect: egui::Rect) -> (egui::Rect, egui::Rect) {
-    let gap = 12.0;
-    if rect.width() >= 760.0 {
-        let sidebar_width = (rect.width() * 0.25).clamp(240.0, 340.0);
-        let split = rect.right() - sidebar_width;
-        (
-            egui::Rect::from_min_max(rect.min, egui::pos2(split - gap, rect.bottom())),
-            egui::Rect::from_min_max(egui::pos2(split, rect.top()), rect.max),
-        )
-    } else {
-        let sidebar_height = (rect.height() * 0.3).min(220.0);
-        let split = rect.bottom() - sidebar_height;
-        (
-            egui::Rect::from_min_max(
-                rect.min,
-                egui::pos2(rect.right(), (split - gap).max(rect.top())),
-            ),
-            egui::Rect::from_min_max(egui::pos2(rect.left(), split), rect.max),
-        )
-    }
-}
-
 // ============================================================================
 // UPK STRUCTS - Matches boost_patcher.rs
 // ============================================================================
@@ -1267,6 +1244,10 @@ pub struct DecalPatcherState {
     pub search_input: String,
     pub search_filter: String,
     pub show_applied: bool,
+    /// The Active tab is shown in place of the catalog or installed grid.
+    show_active_tab: bool,
+    /// The patched target ("car|skin") waiting for a second click to restore.
+    pending_active_restore: Option<String>,
     pub page: usize,
     pub(crate) source: PatchSource,
     pub confirm_delete: Option<DecalItem>,
@@ -2027,6 +2008,8 @@ impl DecalPatcherState {
             search_input: String::new(),
             search_filter: String::new(),
             show_applied: false,
+            show_active_tab: false,
+            pending_active_restore: None,
             page: 0,
             source: config.patcher.decal_source,
             confirm_delete: None,
@@ -3322,6 +3305,7 @@ impl DecalPatcherState {
                 "target": t("tab-decal-to-patch"), "restoreTitle": t("tab-confirm-restore-all-decals"),
                 "active": t("tab-active-decal-patches"), "empty": t("tab-no-active-decal-patches"),
                 "retry": t("tab-retry-loading-catalog"),
+                "activeTab": "Active", "remove": "Remove", "confirmRemove": "Confirm removal",
             },
         })
     }
@@ -3423,97 +3407,93 @@ impl DecalPatcherState {
         if let Err(error) = result { let _ = tx.send(AppMsg::Log(format!("[Decals] {error}"))); }
     }
 
-    fn render_active_decals(&self, ui: &mut egui::Ui, busy: bool) -> Option<(String, String)> {
+    /// The Active tab: a tile per patched target. The first click asks, the
+    /// second restores it, as on Items > Active Spawned.
+    fn render_active_decals(&mut self, ui: &mut egui::Ui, busy: bool) -> Option<(String, String)> {
         let mut restore = None;
-        egui::Frame::group(ui.style()).show(ui, |ui| {
-            ui.set_width(ui.available_width());
-            ui.horizontal(|ui| {
-                ui.add(
-                    egui::Label::new(egui::RichText::new(t("tab-active-decal-patches")).strong())
-                        .truncate(),
-                );
-                ui.weak(self.active_decals.len().to_string());
-            });
-            ui.separator();
-            egui::ScrollArea::vertical()
-                .id_salt("patcher_active_decals_scroll")
-                .min_scrolled_height(0.0)
-                .auto_shrink([false, false])
-                .show(ui, |ui| crate::panel::followed(ui, |ui| {
-                    if self.active_decals.is_empty() {
-                        ui.weak(t("tab-no-active-decal-patches"));
-                        return;
-                    }
-                    let mut active: Vec<_> = self
-                        .active_decals
-                        .iter()
-                        .map(|(target, replacement)| {
-                            (target, replacement, self.target_display_name(target))
-                        })
-                        .collect();
-                    active.sort_by_cached_key(|(target, _, display)| {
-                        (display.to_lowercase(), (*target).clone())
-                    });
-                    let restore_label = t("app-restore");
-                    for (target, replacement, display) in active {
-                        ui.push_id(target, |ui| {
-                            ui.horizontal(|ui| {
-                                let size = egui::vec2(36.0, 40.0);
-                                if let Some(bytes) = self
-                                    .decals
-                                    .iter()
-                                    .find(|decal| &decal.name == replacement)
-                                    .and_then(|decal| decal.preview_image.as_ref())
-                                {
-                                    ui.add(
-                                        egui::Image::from_bytes(
-                                            format!("bytes://decal/{replacement}"),
-                                            bytes.clone(),
-                                        )
-                                        .fit_to_exact_size(size),
-                                    );
-                                } else {
-                                    ui.allocate_space(size);
-                                }
-                                ui.with_layout(
-                                    egui::Layout::right_to_left(egui::Align::Center),
-                                    |ui| {
-                                        if ui
-                                            .add_enabled(!busy, egui::Button::new(&restore_label))
-                                            .clicked()
-                                        {
-                                            restore = target.split_once('|').map(|(car, skin)| {
-                                                (car.to_string(), skin.to_string())
-                                            });
-                                        }
-                                        ui.allocate_ui_with_layout(
-                                            egui::vec2(ui.available_width(), 40.0),
-                                            egui::Layout::top_down(egui::Align::Min),
-                                            |ui| {
-                                                ui.add(
-                                                    egui::Label::new(
-                                                        egui::RichText::new(replacement).strong(),
-                                                    )
-                                                    .truncate(),
-                                                )
-                                                .on_hover_text(replacement);
-                                                ui.add(
-                                                    egui::Label::new(
-                                                        egui::RichText::new(&display).weak(),
-                                                    )
-                                                    .truncate(),
-                                                )
-                                                .on_hover_text(display);
-                                            },
+        let mut pending = self.pending_active_restore.take()
+            .filter(|key| self.active_decals.contains_key(key));
+        egui::ScrollArea::vertical()
+            .id_salt("patcher_active_decals_scroll")
+            .min_scrolled_height(0.0)
+            .auto_shrink([false, false])
+            .show(ui, |ui| crate::panel::followed(ui, |ui| {
+                if self.active_decals.is_empty() {
+                    ui.weak(t("tab-no-active-decal-patches"));
+                    return;
+                }
+                let query = self.search_filter.trim().to_lowercase();
+                let mut active: Vec<_> = self
+                    .active_decals
+                    .iter()
+                    .map(|(target, replacement)| {
+                        (target, replacement, self.target_display_name(target))
+                    })
+                    .filter(|(_, replacement, display)| {
+                        format!("{replacement} {display}").to_lowercase().contains(&query)
+                    })
+                    .collect();
+                if active.is_empty() {
+                    ui.weak(t("tab-legacy-no-decals-match-the-filter"));
+                    return;
+                }
+                active.sort_by_cached_key(|(target, _, display)| {
+                    (display.to_lowercase(), (*target).clone())
+                });
+                let columns = crate::ui::browser::columns(ui, 180.0);
+                for row in active.chunks(columns) {
+                    ui.columns(columns, |uis| {
+                        for (ui, (target, replacement, display)) in uis.iter_mut().zip(row) {
+                            let confirming = pending.as_deref() == Some(target.as_str());
+                            let frame = crate::ui::browser::frame(ui, confirming).show(ui, |ui| {
+                                ui.vertical_centered(|ui| {
+                                    let width = ui.available_width();
+                                    let size = egui::vec2(width, width * 2.0 / 3.0);
+                                    let (rect, _) = ui.allocate_exact_size(size, egui::Sense::hover());
+                                    if let Some(bytes) = self
+                                        .decals
+                                        .iter()
+                                        .find(|decal| &decal.name == *replacement)
+                                        .and_then(|decal| decal.preview_image.clone())
+                                    {
+                                        let image = egui::Image::from_bytes(format!("bytes://decal/{replacement}"), bytes);
+                                        ui.place(rect, crate::ui::browser::cover_image(ui, image, size));
+                                    } else {
+                                        ui.painter().text(
+                                            rect.center(),
+                                            egui::Align2::CENTER_CENTER,
+                                            t("items-browser-preview-missing"),
+                                            egui::TextStyle::Body.resolve(ui.style()),
+                                            ui.visuals().weak_text_color(),
                                         );
-                                    },
-                                );
+                                    }
+                                    ui.add(egui::Label::new(egui::RichText::new(*replacement).strong()).truncate());
+                                    ui.add(egui::Label::new(egui::RichText::new(display).weak()).truncate());
+                                    let (text, colour) = if confirming {
+                                        ("Confirm removal", ui.visuals().error_fg_color)
+                                    } else {
+                                        ("Remove", ui.visuals().weak_text_color())
+                                    };
+                                    ui.label(egui::RichText::new(text).color(colour));
+                                });
                             });
-                            ui.separator();
-                        });
-                    }
-                }));
-        });
+                            let sense = if busy { egui::Sense::hover() } else { egui::Sense::click() };
+                            let tile = ui.interact(frame.response.rect, ui.id().with(("active_decal", *target)), sense)
+                                .on_hover_text(format!("{replacement}\n{display}"));
+                            if tile.clicked() {
+                                if confirming {
+                                    pending = None;
+                                    restore = target.split_once('|').map(|(car, skin)| (car.to_string(), skin.to_string()));
+                                } else {
+                                    pending = Some((*target).clone());
+                                }
+                            }
+                        }
+                    });
+                    ui.add_space(8.0);
+                }
+            }));
+        self.pending_active_restore = pending;
         restore
     }
 
@@ -3624,7 +3604,31 @@ impl DecalPatcherState {
         ui.separator();
         ui.add_space(8.0);
 
-        if patch_source_selector(ui, &mut self.source) {
+        // Catalog | Local | Active. Active is a view only; the source is kept.
+        let source_changed = ui.horizontal(|ui| {
+            let mut changed = false;
+            for (source, text) in [
+                (PatchSource::Catalog, t("patch-source-selector-catalog")),
+                (PatchSource::Custom, t("patch-source-selector-local")),
+            ] {
+                if ui.selectable_label(!self.show_active_tab && self.source == source, text).clicked() {
+                    self.show_active_tab = false;
+                    changed |= self.source != source;
+                    self.source = source;
+                }
+                ui.label("|");
+            }
+            let active = match self.active_decals.len() {
+                0 => "Active".to_owned(),
+                count => format!("Active · {count}"),
+            };
+            if ui.selectable_label(self.show_active_tab, active).clicked() && !self.show_active_tab {
+                self.show_active_tab = true;
+                self.pending_active_restore = None;
+            }
+            changed
+        }).inner;
+        if source_changed {
             config.patcher.decal_source = self.source;
             let _ = config.save(&self.base_dir);
         }
@@ -3662,22 +3666,26 @@ impl DecalPatcherState {
             }
         }
 
-        let content_rect = ui.available_rect_before_wrap();
-        let (grid_rect, patched_rect) = decal_pane_rects(content_rect);
-        let restore = ui
-            .scope_builder(
+        // The Active tab and the grid each take the whole content area.
+        let grid_rect = ui.available_rect_before_wrap();
+        let active_tab = self.show_active_tab;
+        let restore = if active_tab {
+            ui.scope_builder(
                 egui::UiBuilder::new()
                     .id_salt("decal_patched_pane")
-                    .max_rect(patched_rect),
+                    .max_rect(grid_rect),
                 |ui| {
-                    ui.shrink_clip_rect(patched_rect);
+                    ui.shrink_clip_rect(grid_rect);
                     self.render_active_decals(ui, busy)
                 },
             )
-            .inner;
+            .inner
+        } else {
+            None
+        };
         let mut apply = None;
         let mut delete = None;
-        ui.scope_builder(
+        if !active_tab { ui.scope_builder(
             egui::UiBuilder::new()
                 .id_salt("decal_grid_pane")
                 .max_rect(grid_rect),
@@ -4011,7 +4019,7 @@ impl DecalPatcherState {
                         }
                     }));
             },
-        );
+        ); }
 
         if let Some((car, skin)) = restore {
             if let Err(error) =

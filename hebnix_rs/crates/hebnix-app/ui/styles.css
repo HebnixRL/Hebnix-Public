@@ -912,6 +912,31 @@ input[type="color"]::-moz-color-swatch { border: 0; border-radius: inherit; }
   background: color-mix(in srgb, var(--theme-accent, #72c8ff) 12%, transparent); cursor: default;
 }
 .studio-source-tab:focus-visible { outline: 2px solid var(--theme-accent, #72c8ff); outline-offset: -2px; }
+.studio-source-count {
+  display: inline-block; margin-inline-start: .4rem; padding: 0 .4rem; border-radius: 1rem; font-size: .75rem; line-height: 1.35;
+  background: color-mix(in srgb, var(--theme-accent, #72c8ff) 25%, transparent); color: var(--bs-body-color);
+}
+.studio-search-row { display: flex; flex-wrap: wrap; align-items: center; gap: .5rem 1rem; }
+.studio-search-row > input { flex: 1 1 14rem; width: auto; }
+.studio-search-row > label { margin-left: auto; white-space: nowrap; }
+.studio-decal-panes.is-single { grid-template-columns: minmax(0, 1fr); grid-template-rows: minmax(0, 1fr); }
+.filter-select-trigger { text-align: start; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.filter-select-popup {
+  position: fixed; z-index: 1060; display: flex; flex-direction: column; max-width: min(28rem, calc(100vw - 8px));
+  background: var(--bs-body-bg, #121a27); border: 1px solid var(--bs-border-color, #ffffff26); border-radius: .375rem;
+  box-shadow: 0 .5rem 1.25rem #0009; animation: popup-open 120ms ease-out both;
+}
+.filter-select-popup[hidden] { display: none; }
+.filter-select-search { padding: .4rem; border-bottom: 1px solid var(--bs-border-color, #ffffff26); }
+.filter-select-list { display: grid; align-content: start; padding: .25rem; overflow-y: auto; overscroll-behavior: contain; min-height: 0; }
+.filter-select-option {
+  padding: .3rem .55rem; border: 0; border-radius: .25rem; background: transparent; color: inherit; text-align: start;
+  white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+}
+.filter-select-option:hover, .filter-select-option:focus-visible {
+  outline: none; background: color-mix(in srgb, var(--theme-accent, #72c8ff) 14%, transparent);
+}
+.filter-select-option[aria-selected="true"] { background: color-mix(in srgb, var(--theme-accent, #72c8ff) 28%, transparent); font-weight: 500; }
 body.plugin-settings-page { height: 100vh; overflow: hidden; }
 .plugin-settings-page main.tracker-page { height: 100%; min-height: 0; padding: 0; overflow: hidden; animation: none; display: flex; flex-direction: column; }
 .plugin-settings-page #status, .plugin-settings-page #controls, .plugin-settings-page #plugin-search-row { display: none !important; }

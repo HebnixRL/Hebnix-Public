@@ -1598,6 +1598,99 @@ function loadoutSelect(label, options, current, change) {
   return select;
 }
 
+// A dropdown with its filter box inside the popup, like egui's filtered combo
+// boxes. The popup is fixed to the viewport so card and pane overflow can't clip it.
+function filterSelect(label, options, current, change, { filter = "", setFilter = () => {}, open = false, setOpen = () => {},
+  disabled = false, placeholder = "Filter", data = {} } = {}) {
+  const root = element("div", "filter-select");
+  const mark = node => { for (const [key, value] of Object.entries(data)) node.dataset[key] = value; return node; };
+  const selected = options.find(([id]) => id === current);
+  const trigger = mark(element("button", "form-select form-select-sm filter-select-trigger", selected ? selected[1] : label));
+  trigger.type = "button";
+  trigger.disabled = disabled;
+  trigger.title = selected ? selected[1] : label;
+  trigger.classList.toggle("text-body-secondary", !selected);
+  trigger.setAttribute("aria-label", label);
+  trigger.setAttribute("aria-haspopup", "listbox");
+  const popup = element("div", "filter-select-popup");
+  const search = element("div", "filter-select-search");
+  const input = mark(element("input", "form-control form-control-sm"));
+  input.type = "search";
+  input.placeholder = placeholder;
+  input.value = filter;
+  input.setAttribute("aria-label", placeholder);
+  search.append(input);
+  const list = element("div", "filter-select-list");
+  list.setAttribute("role", "listbox");
+  list.setAttribute("aria-label", label);
+  popup.append(search, list);
+  root.append(trigger, popup);
+  const place = () => {
+    const box = trigger.getBoundingClientRect();
+    const below = innerHeight - box.bottom - 8;
+    const up = below < 180 && box.top > below;
+    popup.style.left = Math.max(4, Math.min(box.left, innerWidth - Math.max(box.width, 220) - 4)) + "px";
+    popup.style.minWidth = box.width + "px";
+    popup.style.top = up ? "" : box.bottom + 2 + "px";
+    popup.style.bottom = up ? innerHeight - box.top + 2 + "px" : "";
+    popup.style.maxHeight = Math.min(340, Math.max(120, (up ? box.top : below) - 4)) + "px";
+  };
+  const draw = () => {
+    const query = input.value.trim().toLowerCase();
+    const shown = options.filter(([id, text]) => id === current || (text + " " + id).toLowerCase().includes(query));
+    list.replaceChildren(...shown.map(([id, text]) => {
+      const option = mark(element("button", "filter-select-option", text));
+      option.type = "button";
+      option.title = text;
+      option.setAttribute("role", "option");
+      option.setAttribute("aria-selected", String(id === current));
+      option.addEventListener("click", () => { close(); trigger.focus(); if (id !== current) change(id); });
+      return option;
+    }));
+    if (!shown.length) list.append(element("p", "small text-body-secondary px-2 py-1 mb-0", "No matches."));
+  };
+  const show = visible => {
+    popup.hidden = !visible;
+    trigger.setAttribute("aria-expanded", String(visible));
+    // A re-rendered dropdown opens before it is in the page: place it again once it is.
+    if (visible) { draw(); place(); requestAnimationFrame(() => { if (!popup.hidden) place(); }); }
+  };
+  const close = () => { show(false); setOpen(false); };
+  trigger.addEventListener("click", () => {
+    if (!popup.hidden) return close();
+    setOpen(true);
+    show(true);
+    input.focus();
+    list.querySelector("[aria-selected=true]")?.scrollIntoView({ block: "nearest" });
+  });
+  input.addEventListener("input", () => { setFilter(input.value); draw(); });
+  root.addEventListener("filter-select-place", place);
+  root.addEventListener("filter-select-close", close);
+  root.addEventListener("keydown", event => {
+    if (popup.hidden) return;
+    const options = [...list.querySelectorAll("button")];
+    const index = options.indexOf(document.activeElement);
+    if (event.key === "Escape") { event.preventDefault(); event.stopPropagation(); close(); trigger.focus(); }
+    else if (event.key === "ArrowDown") { event.preventDefault(); options[Math.min(index + 1, options.length - 1)]?.focus(); }
+    else if (event.key === "ArrowUp") { event.preventDefault(); (index > 0 ? options[index - 1] : input).focus(); }
+    else if (event.key === "Enter" && document.activeElement === input && options.length) { event.preventDefault(); options[0].click(); }
+  });
+  show(open && !disabled);
+  return root;
+}
+// Close an open filter dropdown on a press outside it; keep it beside its
+// trigger while the page or a pane scrolls.
+document.addEventListener("pointerdown", event => {
+  for (const popup of document.querySelectorAll(".filter-select-popup:not([hidden])")) {
+    if (!popup.parentElement.contains(event.target)) popup.parentElement.dispatchEvent(new Event("filter-select-close"));
+  }
+}, true);
+for (const type of ["scroll", "resize"]) window.addEventListener(type, event => {
+  for (const popup of document.querySelectorAll(".filter-select-popup:not([hidden])")) {
+    if (!(event.target instanceof Node && popup.contains(event.target))) popup.parentElement.dispatchEvent(new Event("filter-select-place"));
+  }
+}, true);
+
 function loadoutPreview(url, product) {
   if (product === 0) {
     const empty = element("span", "loadout-preview loadout-empty-preview", "×");
@@ -2693,7 +2786,7 @@ function studioAsset() {
   const view = studioAssetView;
   const key = state.kind + ":" + state.custom;
   if (view.key !== key) {
-    Object.assign(view, { key, page: 0, requested: "" });
+    Object.assign(view, { key, page: 0, requested: "", activeTab: false, pendingRestore: null, openTarget: null });
     view.scrolls = {};
     view.previews.clear();
   }
@@ -2706,19 +2799,32 @@ function studioAsset() {
   const sources = element("div", "studio-source-tabs");
   sources.setAttribute("role", "tablist");
   sources.setAttribute("aria-label", "Asset source");
-  for (const [source, label, selected] of [["catalog", "Browse Catalog", !state.custom], ["custom", "Installed", state.custom]]) {
+  // Decals add an Active tab. It is drawn here; the host source stays as it was.
+  const showActive = decal && view.activeTab;
+  const tabs = [["catalog", "Browse Catalog"], ["custom", "Installed"], ...(decal ? [["active", labels.activeTab]] : [])];
+  const current = showActive ? "active" : state.custom ? "custom" : "catalog";
+  const choose = source => {
+    view.activeTab = source === "active";
+    view.pendingRestore = null;
+    if (source === "active" || source === (state.custom ? "custom" : "catalog")) render();
+    else action("source", source);
+  };
+  for (const [source, label] of tabs) {
+    const selected = source === current;
     const tab = element("button", "studio-source-tab", label);
     tab.type = "button";
     tab.setAttribute("role", "tab");
     tab.setAttribute("aria-selected", String(selected));
     tab.tabIndex = selected ? 0 : -1;
-    if (!selected) tab.addEventListener("click", () => action("source", source));
+    if (source === "active" && state.activeDecals.length) tab.append(element("span", "studio-source-count", String(state.activeDecals.length)));
+    if (!selected) tab.addEventListener("click", () => choose(source));
     sources.append(tab);
   }
   sources.addEventListener("keydown", event => {
     if (event.key !== "ArrowLeft" && event.key !== "ArrowRight") return;
     event.preventDefault();
-    action("source", state.custom ? "catalog" : "custom");
+    const index = tabs.findIndex(([source]) => source === current);
+    choose(tabs[(index + (event.key === "ArrowRight" ? 1 : tabs.length - 1)) % tabs.length][0]);
   });
   const actions = element("div", "studio-source-actions d-flex flex-wrap gap-2");
   actions.append(pluginAction("refresh", labels.refresh, () => action("refresh")),
@@ -2737,45 +2843,34 @@ function studioAsset() {
   const filter = state.custom ? "applied" : "downloaded";
   const sourceBar = element("div", "studio-source-bar mb-2");
   sourceBar.append(sources, actions);
-  controls.append(sourceBar, toggle(labels[filter], view[filter], enabled => {
-    view[filter] = enabled;
-    view.page = 0;
-    draw();
-  }), search);
+  const searchRow = element("div", "studio-search-row");
+  searchRow.append(search);
+  if (!showActive) {
+    const shown = toggle(labels[filter], view[filter], enabled => {
+      view[filter] = enabled;
+      view.page = 0;
+      draw();
+    });
+    shown.classList.replace("mb-2", "mb-0");
+    searchRow.append(shown);
+  }
+  controls.append(sourceBar, searchRow);
   const grid = element("div", "plugin-catalog-grid studio-asset-grid");
   const paging = element("div", "d-flex justify-content-center align-items-center gap-2");
   content.append(controls);
   if (decal) {
-    const split = element("div", "studio-decal-panes");
+    // One full-width pane: the asset grid, or the Active tab's patched targets.
+    const split = element("div", "studio-decal-panes is-single");
+    const pane = showActive ? "applied" : "library";
     const browse = element("div", "d-grid gap-2 studio-decal-library");
-    browse.dataset.decalScroll = "library";
+    browse.dataset.decalScroll = pane;
     browse.addEventListener("scroll", () => {
-      if (browse.isConnected) (view.scrolls ||= {}).library = browse.scrollTop;
+      if (browse.isConnected) (view.scrolls ||= {})[pane] = browse.scrollTop;
     }, { passive: true });
     browse.append(grid, paging);
-    const active = panel();
-    active.classList.add("studio-decal-active");
-    active.dataset.decalScroll = "applied";
-    active.addEventListener("scroll", () => {
-      if (active.isConnected) (view.scrolls ||= {}).applied = active.scrollTop;
-    }, { passive: true });
-    active.append(element("h2", "h6", labels.active + " · " + state.activeDecals.length));
-    if (!state.activeDecals.length) active.append(element("p", "small text-body-secondary", labels.empty));
-    for (const row of state.activeDecals) {
-      const item = element("div", "d-flex gap-2 align-items-center border-top py-2");
-      if (row.image) {
-        const img = element("img", "object-fit-contain");
-        img.width = 42; img.height = 42; img.src = row.image; img.alt = "";
-        item.append(img);
-      }
-      const text = element("div", "flex-grow-1");
-      text.append(element("strong", "d-block small", row.name), element("span", "small text-body-secondary", row.target));
-      item.append(text, button("Restore", () => action("restore", row.id), state.busy));
-      active.append(item);
-    }
-    split.append(browse, active);
+    split.append(browse);
     content.append(split);
-    if (state.catalogError && state.custom) {
+    if (state.catalogError && state.custom && !showActive) {
       const retry = panel();
       retry.append(element("p", "text-danger small mb-2", state.catalogError), button(labels.retry, () => action("reload")));
       content.append(retry);
@@ -2788,7 +2883,43 @@ function studioAsset() {
   } else content.append(grid, paging);
   if (state.catalog?.status) content.append(element("p", "text-body-secondary small", state.catalog.status));
   if (state.error) content.append(element("p", "text-danger small", state.error));
+  // Active tab: each patched target is a tile. The first click asks, the
+  // second restores it, as on Items > Active Spawned.
+  function drawActive() {
+    const term = view.search.trim().toLowerCase();
+    const rows = state.activeDecals.filter(row => (row.name + " " + row.target).toLowerCase().includes(term));
+    if (!state.activeDecals.some(row => row.id === view.pendingRestore)) view.pendingRestore = null;
+    grid.className = "swapper-grid spawned-items-grid";
+    paging.hidden = true;
+    grid.replaceChildren(...rows.map(row => {
+      const confirming = view.pendingRestore === row.id;
+      const tile = element("button", "btn swapper-tile swapper-restore-tile");
+      tile.type = "button";
+      tile.disabled = state.busy || Boolean(state.error);
+      tile.title = row.name + "\n" + row.target;
+      tile.classList.toggle("active", confirming);
+      tile.setAttribute("aria-label", (confirming ? labels.confirmRemove : labels.remove) + " · " + row.name + " · " + row.target);
+      const art = element("span", "swapper-tile-art");
+      if (row.image) {
+        const image = element("img", "");
+        image.src = row.image;
+        image.alt = "";
+        art.append(image);
+      } else art.textContent = "No preview";
+      const caption = element("span", "swapper-tile-caption");
+      caption.append(element("span", "", row.name), element("small", "", row.target),
+        element("small", confirming ? "text-danger" : "", confirming ? labels.confirmRemove : labels.remove));
+      tile.append(art, caption);
+      tile.addEventListener("click", () => {
+        if (confirming) { view.pendingRestore = null; action("restore", row.id); }
+        else { view.pendingRestore = row.id; drawActive(); }
+      });
+      return tile;
+    }));
+    if (!rows.length) grid.append(element("p", "text-body-secondary", state.activeDecals.length ? "No matching items." : labels.empty));
+  }
   function draw() {
+    if (showActive) return drawActive();
     const term = view.search.trim().toLowerCase();
     const items = (state.custom ? state.rows : state.catalog?.rows || []).filter(item =>
       (item.name + " " + (item.author || "")).toLowerCase().includes(term) &&
@@ -2840,36 +2971,22 @@ function studioAsset() {
             body.options[0].disabled = true;
             info.append(body);
           } else {
-            const filter = element("input", "form-control form-control-sm mb-1");
-            filter.type = "search"; filter.placeholder = "Filter decals";
-            filter.dataset.decalFilter = item.id;
-            filter.addEventListener("blur", finishStudioEdit);
-            filter.setAttribute("aria-label", filter.placeholder);
             if (!view.targetFilters) view.targetFilters = new Map();
-            filter.value = view.targetFilters.get(item.id) || "";
-            const target = element("select", "form-select form-select-sm");
-            target.dataset.decalTarget = item.id;
-            target.addEventListener("blur", finishStudioEdit);
-            target.setAttribute("aria-label", labels.target);
-            target.disabled = state.busy;
-            const update = () => {
-              const query = filter.value.trim().toLowerCase();
-              target.replaceChildren(new Option(labels.target, ""));
-              target.options[0].disabled = true;
-              for (const [id, label, patched] of item.targets) {
-                if (id !== item.target && !(label + " " + id).toLowerCase().includes(query)) continue;
-                const option = new Option(label + (patched ? " (patched)" : ""), id);
-                target.append(option);
-              }
-              target.value = item.target || "";
-            };
-            filter.addEventListener("input", () => { view.targetFilters.set(item.id, filter.value); update(); });
-            target.addEventListener("change", () => {
-              apply.disabled = state.busy || Boolean(state.error) || !target.value;
-              action("target", item.id, target.value);
-            });
-            update();
-            info.append(filter, target);
+            const target = filterSelect(labels.target,
+              item.targets.map(([id, label, patched]) => [id, label + (patched ? " (patched)" : "")]), item.target || "",
+              value => {
+                apply.disabled = state.busy || Boolean(state.error) || !value;
+                action("target", item.id, value);
+              }, {
+                filter: view.targetFilters.get(item.id) || "",
+                setFilter: value => view.targetFilters.set(item.id, value),
+                open: view.openTarget === item.id,
+                setOpen: open => { view.openTarget = open ? item.id : view.openTarget === item.id ? null : view.openTarget; },
+                disabled: state.busy, placeholder: "Filter decals",
+                data: { decalTarget: item.id },
+              });
+            target.addEventListener("focusout", finishStudioEdit);
+            info.append(target);
           }
           if (state.speed) {
             const label = element("label", "small mt-2", "Speed multiplier");

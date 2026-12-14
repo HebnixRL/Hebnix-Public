@@ -5732,6 +5732,10 @@ struct AssetView {
     requested: String,
     applied: bool,
     downloaded: bool,
+    /// Decals' Active tab is shown; the host's catalog/custom source is unchanged.
+    active_tab: bool,
+    /// The patched decal target waiting for a second click to restore.
+    pending_restore: String,
 }
 
 impl HebnixApp {
@@ -5755,14 +5759,28 @@ impl HebnixApp {
         if view.key != key {
             view = AssetView { key, ..Default::default() };
         }
+        let show_active = decal && view.active_tab;
+        let active_decals = data["activeDecals"].as_array().cloned().unwrap_or_default();
         web_card(ui, |ui| {
             ui.horizontal_wrapped(|ui| {
                 let accent = ui.visuals().selection.stroke.color.gamma_multiply(0.6);
-                if ui.add(egui::Button::new("Browse Catalog").fill(if custom { egui::Color32::TRANSPARENT } else { accent })).clicked() {
-                    actions.push(action("source", json!("catalog"), Value::Null));
+                let tab = |ui: &mut egui::Ui, text: String, selected: bool| {
+                    ui.add(egui::Button::new(text).fill(if selected { accent } else { egui::Color32::TRANSPARENT })).clicked() && !selected
+                };
+                if tab(ui, "Browse Catalog".into(), !show_active && !custom) {
+                    view.active_tab = false;
+                    if custom { actions.push(action("source", json!("catalog"), Value::Null)); }
                 }
-                if ui.add(egui::Button::new("Installed").fill(if custom { accent } else { egui::Color32::TRANSPARENT })).clicked() {
-                    actions.push(action("source", json!("custom"), Value::Null));
+                if tab(ui, "Installed".into(), !show_active && custom) {
+                    view.active_tab = false;
+                    if !custom { actions.push(action("source", json!("custom"), Value::Null)); }
+                }
+                if decal {
+                    let text = match active_decals.len() { 0 => label("activeTab"), count => format!("{} · {count}", label("activeTab")) };
+                    if tab(ui, text, show_active) {
+                        view.active_tab = true;
+                        view.pending_restore.clear();
+                    }
                 }
                 if ui.button(label("refresh")).clicked() {
                     actions.push(action("refresh", Value::Null, Value::Null));
@@ -5777,22 +5795,61 @@ impl HebnixApp {
                     actions.push(action("ring", Value::Null, Value::Null));
                 }
             });
-            if custom {
-                ui.checkbox(&mut view.applied, label("applied"));
-            } else {
-                ui.checkbox(&mut view.downloaded, label("downloaded"));
-            }
-            ui.add(egui::TextEdit::singleline(&mut view.search).hint_text(label("search")).desired_width(f32::INFINITY));
+            // Search, with the Show applied / View downloaded filter beside it on the right.
+            ui.horizontal(|ui| {
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    let changed = match (show_active, custom) {
+                        (true, _) => false,
+                        (false, true) => ui.checkbox(&mut view.applied, label("applied")).changed(),
+                        (false, false) => ui.checkbox(&mut view.downloaded, label("downloaded")).changed(),
+                    };
+                    if changed { view.page = 0; }
+                    if ui.add(egui::TextEdit::singleline(&mut view.search).hint_text(label("search")).desired_width(ui.available_width())).changed() {
+                        view.page = 0;
+                    }
+                });
+            });
         });
         ui.add_space(8.0);
         let term = view.search.trim().to_lowercase();
+        if show_active {
+            // Each patched target is a tile: the first click asks, the second restores it.
+            let rows: Vec<&Value> = active_decals.iter()
+                .filter(|row| format!("{} {}", val_str(&row["name"]), val_str(&row["target"])).to_lowercase().contains(&term))
+                .collect();
+            if !active_decals.iter().any(|row| row["id"].as_str() == Some(view.pending_restore.as_str())) {
+                view.pending_restore.clear();
+            }
+            let enabled = !busy && !has_error;
+            ui.horizontal_wrapped(|ui| {
+                for row in &rows {
+                    let id = val_str(&row["id"]);
+                    let confirming = view.pending_restore == id;
+                    let detail = label(if confirming { "confirmRemove" } else { "remove" });
+                    let clicked = ui.push_id(&id, |ui| {
+                        web_tile(ui, &val_str(&row["target"]), row["image"].as_str(), &detail, confirming, enabled)
+                    }).inner;
+                    if clicked {
+                        if confirming {
+                            view.pending_restore.clear();
+                            actions.push(action("restore", json!(id), Value::Null));
+                        } else {
+                            view.pending_restore = id;
+                        }
+                    }
+                }
+            });
+            if rows.is_empty() {
+                web_muted(ui, &if active_decals.is_empty() { label("empty") } else { "No matching items.".into() });
+            }
+        } else {
         let source = if custom { data["rows"].clone() } else { data["catalog"]["rows"].clone() };
         let items: Vec<Value> = source.as_array().cloned().unwrap_or_default().into_iter().filter(|item| {
             let text = format!("{} {}", val_str(&item["name"]), val_str(&item["author"])).to_lowercase();
             text.contains(&term) && if custom { !view.applied || item["active"].as_bool().unwrap_or(false) } else { !view.downloaded || item["downloaded"].as_bool().unwrap_or(false) }
         }).collect();
         let card_w = 175.0;
-        let width = if decal { ui.available_width() * 0.62 } else { ui.available_width() };
+        let width = ui.available_width();
         let per_row = ((width / (card_w + 16.0)).floor() as usize).max(1);
         let page_size = (per_row * 3).min(36);
         let pages = items.len().div_ceil(page_size).max(1);
@@ -5829,32 +5886,9 @@ impl HebnixApp {
                     });
                 }
             });
-            if decal {
-                web_card(ui, |ui| {
-                    let active = data["activeDecals"].as_array().cloned().unwrap_or_default();
-                    web_heading(ui, &format!("{} · {}", label("active"), active.len()));
-                    if active.is_empty() {
-                        web_muted(ui, &label("empty"));
-                    }
-                    for row in &active {
-                        ui.separator();
-                        ui.horizontal(|ui| {
-                            if let Some(image) = row["image"].as_str().filter(|text| !text.is_empty()) {
-                                web_image(ui, image, egui::vec2(42.0, 42.0));
-                            }
-                            ui.vertical(|ui| {
-                                ui.label(egui::RichText::new(val_str(&row["name"])).strong().small());
-                                web_muted(ui, &val_str(&row["target"]));
-                            });
-                            if ui.add_enabled(!busy, egui::Button::new("Restore")).clicked() {
-                                actions.push(action("restore", row["id"].clone(), Value::Null));
-                            }
-                        });
-                    }
-                });
-            }
         });
-        if decal && custom && has_error {
+        }
+        if decal && custom && has_error && !show_active {
             if let Some(error) = data["catalogError"].as_str().filter(|text| !text.is_empty()) {
                 web_card(ui, |ui| {
                     ui.colored_label(ui.visuals().error_fg_color, error);
@@ -5971,15 +6005,38 @@ impl HebnixApp {
                     } else {
                         let filter_id = egui::Id::new(("decal_filter", val_str(&id)));
                         let mut filter: String = ui.ctx().data(|d| d.get_temp(filter_id)).unwrap_or_default();
-                        ui.add(egui::TextEdit::singleline(&mut filter).hint_text("Filter decals").desired_width(f32::INFINITY));
-                        let lower = filter.trim().to_lowercase();
                         let options: Vec<(String, String)> = targets.iter()
-                            .filter(|entry| val_str(&entry[0]) == target || format!("{} {}", val_str(&entry[1]), val_str(&entry[0])).to_lowercase().contains(&lower))
                             .map(|entry| (val_str(&entry[0]), format!("{}{}", val_str(&entry[1]), if entry[2].as_bool().unwrap_or(false) { " (patched)" } else { "" })))
                             .collect();
-                        if let Some(value) = web_select(ui, ("decal_target", val_str(&id)), &target, &options, !busy) {
-                            actions.push(action("target", id.clone(), json!(value)));
-                        }
+                        let shown = options.iter().find(|(value, _)| *value == target).map_or_else(|| label("target"), |(_, text)| text.clone());
+                        // The filter sits inside the popup, as in the classic decal page.
+                        ui.add_enabled_ui(!busy, |ui| {
+                            egui::ComboBox::from_id_salt(("decal_target", val_str(&id)))
+                                .width(ui.available_width())
+                                .height(300.0)
+                                .close_behavior(egui::PopupCloseBehavior::IgnoreClicks)
+                                .selected_text(shown)
+                                .show_ui(ui, |ui| {
+                                    ui.horizontal(|ui| {
+                                        ui.add(egui::TextEdit::singleline(&mut filter).hint_text("Filter decals").desired_width(ui.available_width() - 24.0));
+                                        if ui.small_button("×").clicked() {
+                                            filter.clear();
+                                        }
+                                    });
+                                    ui.separator();
+                                    let lower = filter.trim().to_lowercase();
+                                    let mut any = false;
+                                    for (value, text) in &options {
+                                        if *value != target && !format!("{text} {value}").to_lowercase().contains(&lower) { continue; }
+                                        any = true;
+                                        if ui.selectable_label(*value == target, text).clicked() {
+                                            if *value != target { actions.push(action("target", id.clone(), json!(value))); }
+                                            ui.close();
+                                        }
+                                    }
+                                    if !any { web_muted(ui, "No matches."); }
+                                });
+                        });
                         ui.ctx().data_mut(|d| d.insert_temp(filter_id, filter));
                     }
                     if data["speed"].as_bool().unwrap_or(false) {
