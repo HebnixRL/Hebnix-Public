@@ -355,6 +355,7 @@ impl HebnixApp {
                 (!line.is_empty()).then(|| {
                     for (tag, label) in [
                         ("[Added]", "changelog-added"),
+                        ("[Changed]", "changelog-changed"),
                         ("[Fixed]", "changelog-fixed"),
                         ("[Removed]", "changelog-removed"),
                     ] {

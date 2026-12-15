@@ -106,6 +106,7 @@ update-required-banner = Hay una actualización obligatoria de Hebnix disponible
 changelog-title = Registro de cambios
 changelog-heading = Hebnix v{ $version }
 changelog-added = AÑADIDO:
+changelog-changed = CAMBIADO:
 changelog-fixed = CORREGIDO:
 changelog-removed = ELIMINADO:
 btn-ok = Aceptar

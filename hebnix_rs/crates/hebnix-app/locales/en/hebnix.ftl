@@ -268,6 +268,7 @@ appimage-update-later = Later
 changelog-title = Change Log
 changelog-heading = Hebnix v{ $version }
 changelog-added = ADDED:
+changelog-changed = CHANGED:
 changelog-fixed = FIXED:
 changelog-removed = REMOVED:
 
