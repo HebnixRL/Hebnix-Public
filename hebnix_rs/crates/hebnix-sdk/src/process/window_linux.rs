@@ -70,6 +70,12 @@ enum Compositor {
     Other,
 }
 
+/// Hyprland turns an xdg maximize request into real fullscreen, so callers
+/// must not ask for maximize there.
+pub fn is_hyprland() -> bool {
+    matches!(compositor(), Compositor::Hyprland)
+}
+
 fn compositor() -> Compositor {
     static DETECTED: std::sync::OnceLock<Compositor> = std::sync::OnceLock::new();
     *DETECTED.get_or_init(|| {

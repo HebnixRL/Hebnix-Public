@@ -2939,7 +2939,9 @@ impl HebnixApp {
                 ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
             }
         }
-        if !hidden && std::mem::take(&mut self.restore_maximized) {
+        // Hyprland maps a maximize request to fullscreen, which is what F2
+        // sometimes did to the window, so it is never asked there.
+        if !hidden && std::mem::take(&mut self.restore_maximized) && !hebnix_sdk::process::is_hyprland() {
             ctx.send_viewport_cmd(egui::ViewportCommand::Maximized(true));
         }
 
