@@ -278,13 +278,13 @@ fn scan(catalog: Value, cooked: &Path) -> Result<Vec<Anthem>, String> {
         let Some(upk) = v["upk_path"].as_str() else {
             continue;
         };
-        if file_name(upk, "upk").is_ok() && cooked.join(upk).is_file() {
+        if file_name(upk, "upk").is_ok() && crate::patcher::game_path::resolve(cooked, upk).is_file() {
             groups.entry(upk.to_string()).or_default().push(v);
         }
     }
     let mut entries = Vec::new();
     for (upk, values) in groups {
-        let package = UpkPackage::load(&cooked.join(&upk));
+        let package = UpkPackage::load(&crate::patcher::game_path::resolve(cooked, &upk));
         for v in values {
             let internal = v["internal_name"].as_str().unwrap().to_string();
             let result = package
@@ -695,7 +695,7 @@ impl AnthemPatcherState {
     }
 
     fn web_thumbnail(&mut self, cooked: &Path, anthem: &Anthem, ctx: &egui::Context) -> Option<String> {
-        let path = cooked.join(&anthem.thumbnail);
+        let path = crate::patcher::game_path::resolve(cooked, &anthem.thumbnail);
         let key = path.to_string_lossy().into_owned();
         if let std::collections::hash_map::Entry::Vacant(entry) = self.thumbnails.entry(key.clone()) {
             entry.insert(None);
@@ -901,7 +901,7 @@ impl AnthemPatcherState {
         });
     }
     fn thumbnail(&mut self, ui: &mut egui::Ui, cooked: &Path, anthem: &Anthem, height: f32) {
-        let path = cooked.join(&anthem.thumbnail);
+        let path = crate::patcher::game_path::resolve(cooked, &anthem.thumbnail);
         let key = path.to_string_lossy().into_owned();
         if !self.thumbnails.contains_key(&key) {
             self.thumbnails.insert(key.clone(), None);

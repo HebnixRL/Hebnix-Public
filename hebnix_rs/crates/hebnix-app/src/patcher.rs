@@ -12,6 +12,7 @@ pub mod shared_state;
 pub(crate) mod slot_ledger;
 pub mod delete_backups;
 pub mod game_path;
+pub(crate) mod hashed_packages;
 pub mod ball;
 mod live_ball;
 pub mod ball_visual;

@@ -341,6 +341,30 @@ fn main() -> eframe::Result {
 
 #[cfg(target_os = "windows")]
 fn main() -> eframe::Result {
+    // TEMP-HASHED-DUMP: remove after verification
+    if let (Some(flag), Some(dir), Some(out)) = (std::env::args().nth(1), std::env::args().nth(2), std::env::args().nth(3)) {
+        if flag == "--temp-dump-hashed" {
+            let started = std::time::Instant::now();
+            let dir = std::path::PathBuf::from(dir);
+            let names = patcher::hashed_packages::names(&dir);
+            let mut text = format!("{} names in {} ms\n", names.len(), started.elapsed().as_millis());
+            for (name, file) in &names {
+                text.push_str(&format!("{name}\t{}\n", file.file_name().unwrap().to_string_lossy()));
+            }
+            for probe in ["body_TwilightEagleT1_SF.upk", "body_TwilightEagleT1_T_SF.upk", "body_TwilightEagleT2_SF.upk", "wheel_twilighteagle_SF.upk", "engineaudio_twilighteagle_SF.upk", "Skin_TwilightEagleT1_Flames_SF.upk", "body_eagle_SF.upk"] {
+                text.push_str(&format!("PROBE {probe} -> {}\n", patcher::game_path::resolve(&dir, probe).display()));
+            }
+            text.push_str("PER-FILE\n");
+            let mut files: Vec<_> = std::fs::read_dir(&dir).unwrap().flatten().map(|e| e.path()).filter(|p| { let n = p.file_name().unwrap().to_string_lossy().to_string(); n.starts_with('p') && n.len() > 21 && n[1..21].chars().all(|c| c.is_ascii_hexdigit()) && n.to_ascii_lowercase().ends_with("_sf.upk") }).collect();
+            files.sort();
+            for file in files {
+                let names = patcher::hashed_packages::package_names(&file).unwrap_or_else(|e| vec![format!("ERR {e}")]);
+                text.push_str(&format!("{}\t{}\n", file.file_name().unwrap().to_string_lossy(), names.join(",")));
+            }
+            let _ = std::fs::write(out, text);
+            return Ok(());
+        }
+    }
     if patcher::workshop_menu::handle_uninstall_worker() { return Ok(()); }
     if let Some(parent_pid) = watchdog::parent_pid() {
         watchdog::run(parent_pid);
