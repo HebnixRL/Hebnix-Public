@@ -180,6 +180,19 @@ pub fn is_hyprland() -> bool {
     std::env::var_os("HYPRLAND_INSTANCE_SIGNATURE").is_some_and(|value| !value.is_empty())
 }
 
+/// Move the hidden window out of the way so it can't hold focus (Hyprland only).
+pub fn park_main_window() {
+    hebnix_sdk::process::park_own_window();
+}
+
+pub fn park_main_window_when_mapped() {
+    hebnix_sdk::process::park_own_window_when_mapped();
+}
+
+pub fn unpark_main_window() {
+    hebnix_sdk::process::unpark_own_window();
+}
+
 // "Minimize to Tray" setting, mirrored here so the hotkey and tray threads
 // can read it without going through the app
 static MINIMIZE_TO_TRAY: AtomicBool = AtomicBool::new(false);

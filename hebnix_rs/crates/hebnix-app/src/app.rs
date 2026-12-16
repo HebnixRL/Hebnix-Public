@@ -1584,6 +1584,8 @@ impl HebnixApp {
         if hidden {
             winutil::set_main_window_invisible(true);
             cc.egui_ctx.send_viewport_cmd(egui::ViewportCommand::MousePassthrough(true));
+            #[cfg(target_os = "linux")]
+            winutil::park_main_window_when_mapped();
         }
         app.plugin_mgr.shared.borrow_mut().is_gui_open = !hidden;
         app.refresh_stats_api_viewer();
@@ -2948,8 +2950,10 @@ impl HebnixApp {
         if hidden {
             self.topmost = false;
             winutil::set_main_window_topmost(false);
+            winutil::park_main_window();
             winutil::restore_foreground();
         } else {
+            winutil::unpark_main_window();
             if self.topmost || hebnix_sdk::process::is_rocket_league_focused() {
                 self.topmost = true;
                 winutil::set_main_window_topmost(true);
@@ -2958,7 +2962,8 @@ impl HebnixApp {
             // raised over the game. focus_main_window() also moves it onto the
             // game's workspace, so only do that when popping over the game;
             // otherwise F2 from another workspace would drag the user back.
-            if self.topmost {
+            // XWayland always takes focus on show, so the window is typeable at once.
+            if self.topmost || self.config.settings.hide_method == crate::config::HideMethod::XWayland {
                 winutil::focus_main_window();
             }
             self.restore_window_geometry(self.topmost);
@@ -3283,6 +3288,49 @@ impl HebnixApp {
         });
     }
 
+    /// On Hyprland XWayland the compositor ignores StartDrag, so the bar moves
+    /// the window itself: cursor delta since the press, from the window's
+    /// position at the press. Native Wayland drags fine through StartDrag.
+    #[cfg(target_os = "linux")]
+    fn drag_titlebar(&self, ctx: &egui::Context, bar_resp: &egui::Response) {
+        type DragState = ((i32, i32), (i32, i32));
+        let hypr_drag = egui::Id::new("hyprland_titlebar_drag");
+        if !(hebnix_sdk::process::is_hyprland()
+            && self.config.settings.hide_method == crate::config::HideMethod::XWayland)
+        {
+            if bar_resp.drag_started() {
+                ctx.send_viewport_cmd(egui::ViewportCommand::StartDrag);
+            }
+            return;
+        }
+        if bar_resp.drag_started() {
+            let outer = ctx.input(|i| i.viewport().outer_rect);
+            if let (Some(cursor), Some(outer)) = (hebnix_sdk::process::cursor_position(), outer) {
+                let win = (outer.min.x as i32, outer.min.y as i32);
+                ctx.data_mut(|d| d.insert_temp::<DragState>(hypr_drag, (cursor, win)));
+            }
+        }
+        if bar_resp.dragged()
+            && let Some((start, win)) = ctx.data(|d| d.get_temp::<DragState>(hypr_drag))
+            && let Some(cursor) = hebnix_sdk::process::cursor_position()
+        {
+            hebnix_sdk::process::move_own_window(
+                win.0 + cursor.0 - start.0,
+                win.1 + cursor.1 - start.1,
+            );
+        }
+        if bar_resp.drag_stopped() {
+            ctx.data_mut(|d| d.remove::<DragState>(hypr_drag));
+        }
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    fn drag_titlebar(&self, ctx: &egui::Context, bar_resp: &egui::Response) {
+        if bar_resp.drag_started() {
+            ctx.send_viewport_cmd(egui::ViewportCommand::StartDrag);
+        }
+    }
+
     /// Custom titlebar: the window has no compositor chrome (decorations are off), so
     /// this thin strip is the drag handle and the only close/minimize buttons.
     #[cfg(target_os = "linux")]
@@ -3293,9 +3341,7 @@ impl HebnixApp {
             egui::vec2(ui.available_width(), 22.0),
             egui::Sense::click_and_drag(),
         );
-        if bar_resp.drag_started() {
-            ctx.send_viewport_cmd(egui::ViewportCommand::StartDrag);
-        }
+        self.drag_titlebar(ctx, &bar_resp);
         let mut bar_ui = ui.new_child(
             egui::UiBuilder::new().max_rect(bar_rect).layout(egui::Layout::left_to_right(egui::Align::Center)),
         );

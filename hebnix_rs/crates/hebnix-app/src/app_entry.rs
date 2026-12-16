@@ -320,6 +320,11 @@ fn main() -> eframe::Result {
     let x11 = cfg.settings.hide_method.use_x11(has("NIRI_SOCKET"), has("DISPLAY"));
     tracing::info!(method = ?cfg.settings.hide_method, x11, "main window backend");
     if x11 {
+        // winit guesses the scale from the monitor's physical size (1.1667 here),
+        // which made the XWayland window 17% bigger than the native one.
+        if !has("WINIT_X11_SCALE_FACTOR") {
+            unsafe { std::env::set_var("WINIT_X11_SCALE_FACTOR", "1") };
+        }
         options.event_loop_builder = Some(Box::new(|builder| {
             use winit::platform::x11::EventLoopBuilderExtX11;
             builder.with_x11();
