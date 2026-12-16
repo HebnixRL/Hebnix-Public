@@ -7781,6 +7781,38 @@ impl HebnixApp {
         }
     }
 
+    /// KDE without kdotool: overlays can't follow the game window. Shown once
+    /// per run until it's installed.
+    #[cfg(target_os = "linux")]
+    fn render_kdotool_notice(&mut self, ctx: &egui::Context) {
+        let dismissed = egui::Id::new("kdotool-notice-dismissed");
+        if !hebnix_sdk::process::kdotool_missing() || ctx.data(|data| data.get_temp(dismissed).unwrap_or(false)) {
+            return;
+        }
+        egui::Window::new("kdotool is missing")
+            .id(egui::Id::new("kdotool-notice"))
+            .collapsible(false)
+            .resizable(false)
+            .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
+            .show(ctx, |ui| {
+                ui.set_max_width(440.0);
+                ui.label(
+                    "On KDE, Hebnix needs kdotool to find the Rocket League window. Without it, \
+                     overlays assume the game fills the screen and may show in the wrong place or \
+                     over other windows.",
+                );
+                ui.add_space(4.0);
+                ui.label("Install the kdotool package, then restart Hebnix:");
+                ui.monospace("Arch: paru -S kdotool");
+                ui.monospace("Fedora: sudo dnf install kdotool");
+                ui.monospace("Bazzite: rpm-ostree install kdotool, then reboot");
+                ui.add_space(8.0);
+                if ui.button(t("tray-close")).clicked() {
+                    ctx.data_mut(|data| data.insert_temp(dismissed, true));
+                }
+            });
+    }
+
     fn start_app_update(&mut self, info: crate::update::UpdateInfo, ctx: &egui::Context) {
         self.update_downloading = true;
         self.update_error = None;
@@ -9387,6 +9419,8 @@ impl eframe::App for HebnixApp {
             self.render_appimage_banner(ctx);
             #[cfg(target_os = "linux")]
             self.render_desktop_notice(ctx);
+            #[cfg(target_os = "linux")]
+            self.render_kdotool_notice(ctx);
             let repair_was_running = self.epic_repair.running;
             if wry_ui {
                 self.epic_repair.poll();
