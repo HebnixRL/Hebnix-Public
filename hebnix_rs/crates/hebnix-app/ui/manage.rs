@@ -31,6 +31,7 @@ pub(super) const STUDIO_APPEARANCE: &[(super::ItemsMode, &str)] = &[
         super::ItemsMode::MenuTextures,
         "nav-menu-textures-experimental",
     ),
+    (super::ItemsMode::StartupMusic, "nav-startup-music"),
 ];
 
 pub(super) const STUDIO_CUSTOM: &[(Option<super::PatcherSubTab>, &str)] = &[
@@ -95,7 +96,7 @@ impl HebnixApp {
             Tab::Patcher => matches!(
                 self.items_mode,
                 super::ItemsMode::SpeedPatch | super::ItemsMode::GoalExplosion | super::ItemsMode::Manage | super::ItemsMode::WheelAlignment
-                    | super::ItemsMode::GameColours | super::ItemsMode::BallAppearance | super::ItemsMode::MenuTextures | super::ItemsMode::History
+                    | super::ItemsMode::GameColours | super::ItemsMode::BallAppearance | super::ItemsMode::MenuTextures | super::ItemsMode::StartupMusic | super::ItemsMode::History
             ) || self.on_studio_asset_page(),
             Tab::Workshop => matches!(self.workshop.view, crate::ui::workshop::WorkshopView::InGameMenu | crate::ui::workshop::WorkshopView::Import | crate::ui::workshop::WorkshopView::Multiplayer | crate::ui::workshop::WorkshopView::MenuMap),
             Tab::Items => matches!(
@@ -150,6 +151,9 @@ impl HebnixApp {
             Tab::Patcher => {
                 let mut model = if self.items_mode == super::ItemsMode::MenuTextures {
                     self.web_menu_textures(ui.ctx())
+                } else if self.items_mode == super::ItemsMode::StartupMusic {
+                    let cooked = self.swapper_cooked_path();
+                    self.startup_music.web_snapshot(ui.ctx(), &cooked)
                 } else if matches!(self.items_mode, super::ItemsMode::GameColours | super::ItemsMode::BallAppearance) {
                     let backups = self.swapper_cooked_path().join("Backups");
                     self.colours.web_snapshot(self.items_mode == super::ItemsMode::BallAppearance, &backups)
@@ -1582,6 +1586,10 @@ impl HebnixApp {
                 let cooked = self.swapper_cooked_path();
                 self.upk_history.web_action(&cooked, &key, index, value, ctx);
             }
+            ManageAction::StartupMusic { key, value } if self.tab == Tab::Patcher && self.items_mode == super::ItemsMode::StartupMusic => {
+                let cooked = self.swapper_cooked_path();
+                self.startup_music.web_run(&cooked, &key, &value);
+            }
             ManageAction::MenuTextures { key, value } if self.tab == Tab::Patcher && self.items_mode == super::ItemsMode::MenuTextures => {
                 self.web_menu_texture_action(&key, value, ctx);
             }
@@ -2386,7 +2394,7 @@ impl HebnixApp {
                 self.items_mode,
                 super::ItemsMode::SpeedPatch | super::ItemsMode::GoalExplosion | super::ItemsMode::Manage | super::ItemsMode::WheelAlignment
                     | super::ItemsMode::GameColours | super::ItemsMode::BallAppearance
-                    | super::ItemsMode::MenuTextures | super::ItemsMode::History
+                    | super::ItemsMode::MenuTextures | super::ItemsMode::StartupMusic | super::ItemsMode::History
             ) || self.on_studio_asset_page(),
             Tab::Workshop => matches!(self.workshop.view, crate::ui::workshop::WorkshopView::Import | crate::ui::workshop::WorkshopView::MenuMap | crate::ui::workshop::WorkshopView::InGameMenu | crate::ui::workshop::WorkshopView::Multiplayer),
             _ => false,
@@ -2472,6 +2480,7 @@ impl HebnixApp {
                 "studio-active" => Self::egui_studio_active(ui, data, &mut actions),
                 "maintenance" => Self::egui_maintenance(ui, data, &mut actions),
                 "menu-textures" => Self::egui_menu_textures(ui, data, &mut actions),
+                "startup-music" => Self::egui_startup_music(ui, data, &mut actions),
                 "upk-history" => Self::egui_upk_history(ui, data, &mut actions),
                 "studio-asset" => Self::egui_studio_asset(ui, data, &mut actions),
                 "item-artwork" => Self::egui_item_artwork(ui, data, &mut actions),
@@ -5494,6 +5503,53 @@ fn web_tile(ui: &mut egui::Ui, name: &str, image: Option<&str>, detail: &str, se
 }
 
 impl HebnixApp {
+    fn egui_startup_music(ui: &mut egui::Ui, data: &Value, actions: &mut Vec<Value>) {
+        let action = |key: &str, value: Value| json!({ "type": "startup_music", "key": key, "value": value });
+        let busy = data["busy"].as_bool().unwrap_or(false);
+        let labels = &data["labels"];
+        let label = |key: &str| labels[key].as_str().unwrap_or_default().to_owned();
+        let selected = val_str(&data["selected"]);
+        web_card(ui, |ui| {
+            web_muted(ui, data["description"].as_str().unwrap_or_default());
+            let id = egui::Id::new("startup_music_filter");
+            let mut term: String = ui.ctx().data(|d| d.get_temp(id)).unwrap_or_else(|| val_str(&data["filter"]));
+            if ui.add(egui::TextEdit::singleline(&mut term).hint_text(label("search")).desired_width(f32::INFINITY)).changed() {
+                actions.push(action("filter", json!(term)));
+            }
+            ui.ctx().data_mut(|d| d.insert_temp(id, term));
+            if data["loading"].as_bool().unwrap_or(false) {
+                ui.horizontal(|ui| { ui.spinner(); ui.label(label("loading")); });
+            }
+            egui::ScrollArea::vertical().id_salt("startup_music_songs").max_height(320.0).show(ui, |ui| {
+                for song in data["songs"].as_array().into_iter().flatten() {
+                    let cue = val_str(&song["cue"]);
+                    if ui.add_enabled_ui(!busy, |ui| ui.selectable_label(cue == selected, val_str(&song["title"])).clicked()).inner {
+                        actions.push(action("select", json!(cue)));
+                    }
+                }
+                if data["total"].as_u64().unwrap_or(0) > data["shown"].as_u64().unwrap_or(0) {
+                    ui.label(egui::RichText::new(label("more")).weak());
+                }
+            });
+            if let Some(error) = data["error"].as_str().filter(|text| !text.is_empty()) {
+                ui.label(error);
+            }
+            ui.horizontal(|ui| {
+                if web_primary(ui, &label("apply"), !busy && !selected.is_empty()) {
+                    actions.push(action("apply", Value::Null));
+                }
+                if ui.add_enabled(!busy && data["active"].as_bool().unwrap_or(false), egui::Button::new(label("restore"))).clicked() {
+                    actions.push(action("restore", Value::Null));
+                }
+                if busy { ui.spinner(); }
+            });
+            let status = data["status"].as_str().unwrap_or_default();
+            if !status.is_empty() {
+                ui.label(egui::RichText::new(status).small());
+            }
+        });
+    }
+
     fn egui_menu_textures(ui: &mut egui::Ui, data: &Value, actions: &mut Vec<Value>) {
         let action = |key: &str, value: Value| json!({ "type": "menu_textures", "key": key, "value": value });
         let busy = data["busy"].as_bool().unwrap_or(false);

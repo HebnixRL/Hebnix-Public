@@ -48,6 +48,7 @@ pub mod bots_freeplay;
 pub mod freeplay_checkpoint;
 pub mod hebnix_settings;
 pub mod menu_access;
+pub mod startup_music;
 pub mod font_glyphs;
 pub mod forfeit_command;
 pub(crate) mod chat_test_cleanup;

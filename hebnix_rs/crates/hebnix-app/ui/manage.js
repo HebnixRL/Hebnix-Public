@@ -3420,6 +3420,38 @@ function goalExplosion() {
   });
 }
 
+function startupMusic() {
+  const content = studioPage();
+  const action = (key, value = null) => send({ type: "startup_music", key, value });
+  const card = panel();
+  card.append(element("h2", "h6", state.title), element("p", "text-body-secondary", state.description));
+  const search = element("input", "form-control form-control-sm mb-2");
+  search.type = "search";
+  search.placeholder = state.labels.search;
+  search.setAttribute("aria-label", state.labels.search);
+  search.value = state.filter;
+  search.addEventListener("input", () => action("filter", search.value));
+  card.append(search);
+  if (state.loading) card.append(element("p", "small text-body-secondary", state.labels.loading));
+  const list = element("div", "list-group mb-2");
+  list.style.maxHeight = "320px";
+  list.style.overflowY = "auto";
+  for (const song of state.songs) {
+    const row = element("button", "list-group-item list-group-item-action py-1" + (song.cue === state.selected ? " active" : ""), song.title);
+    row.type = "button";
+    row.disabled = state.busy;
+    row.addEventListener("click", () => action("select", song.cue));
+    list.append(row);
+  }
+  card.append(list);
+  if (state.total > state.shown) card.append(element("p", "small text-body-secondary", state.labels.more));
+  if (state.error) card.append(element("p", "small text-danger", state.error));
+  card.append(button(state.labels.apply, () => action("apply"), state.busy || !state.selected, "primary"), " ",
+    button(state.labels.restore, () => action("restore"), state.busy || !state.active));
+  if (state.status || state.busy) card.append(element("p", "small mt-2 mb-0", state.status || "Working…"));
+  content.append(card);
+}
+
 function speedPatch() {
   const labels = state.labels;
   const section = studioPage();
@@ -4052,6 +4084,7 @@ function renderContent() {
   if (state.page === "studio-active") return studioActive();
   if (state.page === "studio-asset") return studioAsset();
   if (state.page === "menu-textures") return menuTextures();
+  if (state.page === "startup-music") return startupMusic();
   if (state.page === "maintenance") return maintenance();
   if (state.page === "controller-menu") return controllerMenu();
   if (state.page === "plugin-window") return floatingPlugin();

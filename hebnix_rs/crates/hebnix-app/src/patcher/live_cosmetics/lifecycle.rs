@@ -481,6 +481,9 @@ pub fn reconcile_async() {
                     if let Err(error) = super::super::freeplay_checkpoint::reapply(&cooked) {
                         tracing::warn!("Freeplay checkpoint reapply: {error}");
                     }
+                    if let Err(error) = super::super::startup_music::reapply(&cooked) {
+                        tracing::warn!("Startup music reapply: {error}");
+                    }
                     if let Err(error) = super::super::hebnix_settings::reapply(&cooked) {
                         tracing::warn!("Hebnix Settings in game reapply: {error}");
                     }

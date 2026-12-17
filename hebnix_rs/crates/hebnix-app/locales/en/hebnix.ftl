@@ -1216,3 +1216,15 @@ workshop-menu-lock-title = Enable the in-game Workshop menu
 workshop-menu-lock-body = Browse Maps and Add Maps need Rocket League's in-game Workshop menu. Enable it to continue. Installed maps will then show up in the game's Workshop menu.
 workshop-menu-lock-enable = Enable in-game Workshop menu
 workshop-menu-lock-busy = Enabling…
+
+nav-startup-music = Startup Music
+startup-music-title = Startup music
+startup-music-description = Pick the song Rocket League plays on its title screen, along with its album cover. It replaces whatever song the game would use, so it stays even when Psyonix changes the theme. Rocket League must be closed.
+startup-music-search = Search songs
+startup-music-loading = Reading the song list…
+startup-music-more = { $count } more songs. Search to narrow the list.
+startup-music-apply = Apply
+startup-music-restore = Restore
+startup-music-applied = Startup music is now { $song }. Start Rocket League to hear it.
+startup-music-restored = Startup music is back to the game's own song.
+startup-music-active = Startup music: { $song }.
