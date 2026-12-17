@@ -105,7 +105,9 @@ pub fn scan(cooked: &Path) -> Result<Vec<Song>, String> {
     let mut cover_export: HashMap<String, usize> = HashMap::new();
     let mut cues: Vec<(String, String)> = Vec::new();
     for (i, entry) in upk.exports.iter().enumerate() {
+        // class_of writes an instance-suffixed name ("Texture2D_-2") for most objects
         let class = upk.class_of(entry);
+        let class = super::upk_package::strip(&class);
         if class != "AkSoundCue" && class != "Texture2D" {
             continue;
         }
