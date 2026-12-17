@@ -3444,6 +3444,7 @@ function startupMusic() {
     list.append(row);
   }
   card.append(list);
+  if (!state.total && !state.loading) card.append(element("p", "small text-body-secondary", state.labels.none));
   if (state.total > state.shown) card.append(element("p", "small text-body-secondary", state.labels.more));
   if (state.error) card.append(element("p", "small text-danger", state.error));
   card.append(button(state.labels.apply, () => action("apply"), state.busy || !state.selected, "primary"), " ",

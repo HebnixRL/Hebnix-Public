@@ -1228,3 +1228,4 @@ startup-music-restore = Restore
 startup-music-applied = Startup music is now { $song }. Start Rocket League to hear it.
 startup-music-restored = Startup music is back to the game's own song.
 startup-music-active = Startup music: { $song }.
+startup-music-none = No songs match that search.

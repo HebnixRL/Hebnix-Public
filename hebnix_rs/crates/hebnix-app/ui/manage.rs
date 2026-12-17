@@ -5527,6 +5527,9 @@ impl HebnixApp {
                         actions.push(action("select", json!(cue)));
                     }
                 }
+                if data["total"].as_u64() == Some(0) && !data["loading"].as_bool().unwrap_or(false) {
+                    ui.label(egui::RichText::new(label("none")).weak());
+                }
                 if data["total"].as_u64().unwrap_or(0) > data["shown"].as_u64().unwrap_or(0) {
                     ui.label(egui::RichText::new(label("more")).weak());
                 }

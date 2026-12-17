@@ -20,6 +20,8 @@ const STATE: &str = "song.json";
 const DEFAULT_SONG: &str = "MX_OST_Season24.PrimateAndNersha_Gravity_RLedit";
 const DEFAULT_COVER: &str = "UI_MusicPlaylistThumbs.ArtistSingles.PrimateAndNersha_Gravity";
 const COVERS: &str = "UI_MusicPlaylistThumbs.";
+/// The cover for an old main-menu theme that has none of its own: the theme's default icon.
+const FALLBACK_COVER: &str = "UI_MusicPlaylistThumbs.Monstercat2022";
 /// How many rows the pages draw at once; the filter narrows the rest.
 const SHOWN: usize = 150;
 
@@ -39,7 +41,7 @@ fn default_song() -> Song {
 /// "MX_OST_Season24.PrimateAndNersha_Gravity_RLedit" -> "Primate And Nersha - Gravity".
 fn title_of(cue: &str) -> String {
     let name = cue.rsplit('.').next().unwrap_or(cue);
-    let name = strip_edit(name);
+    let name = strip_edit(name.strip_prefix("MX_").unwrap_or(name));
     let mut out = String::new();
     let chars: Vec<char> = name.chars().collect();
     for (i, &c) in chars.iter().enumerate() {
@@ -115,9 +117,17 @@ pub fn scan(cooked: &Path) -> Result<Vec<Song>, String> {
     let mut chosen: HashMap<String, (String, String)> = HashMap::new();
     cues.sort();
     for (path, name) in cues {
-        let key = strip_edit(&name).to_ascii_lowercase();
-        let Some(options) = covers.get(&key) else { continue };
-        let cover = options.iter().find(|c| c.contains(".ArtistSingles.")).or_else(|| options.first()).cloned().unwrap_or_default();
+        let key = strip_edit(name.strip_prefix("MX_").unwrap_or(&name)).to_ascii_lowercase();
+        let pick = |options: &Vec<String>| options.iter().find(|c| c.contains(".ArtistSingles.")).or_else(|| options.first()).cloned().unwrap_or_default();
+        let cover = match covers.get(&key) {
+            Some(options) => pick(options),
+            // an old main-menu theme: a cover named like it with a suffix ("..._VIP"), else the default
+            None if path.starts_with("MX_MainMenu.") => covers.iter()
+                .filter(|(cover_name, _)| cover_name.starts_with(&key))
+                .min_by_key(|(cover_name, _)| cover_name.len())
+                .map_or_else(|| FALLBACK_COVER.to_owned(), |(_, options)| pick(options)),
+            None => continue,
+        };
         match chosen.get(&key) {
             Some((have, _)) if is_rl_edit(have.rsplit('.').next().unwrap_or(have)) || !is_rl_edit(&name) => {}
             _ => { chosen.insert(key, (path, cover)); }
@@ -302,7 +312,7 @@ impl State {
             "busy": self.busy(), "status": status,
             "labels": {
                 "search": t("startup-music-search"), "apply": t("startup-music-apply"), "restore": t("startup-music-restore"),
-                "loading": t("startup-music-loading"),
+                "loading": t("startup-music-loading"), "none": t("startup-music-none"),
                 "more": t_args("startup-music-more", &[("count", (total.saturating_sub(SHOWN) as i64).into())]),
             },
         })
@@ -329,6 +339,9 @@ impl State {
                 if ui.add_enabled_ui(!busy, |ui| ui.selectable_label(selected, title.as_str()).clicked()).inner {
                     picked = Some(cue.clone());
                 }
+            }
+            if total == 0 && !matches!(self.songs, Songs::Loading(_)) {
+                ui.label(egui::RichText::new(t("startup-music-none")).weak());
             }
             if total > visible.len() {
                 ui.label(egui::RichText::new(t_args("startup-music-more", &[("count", (total - visible.len()).into())])).weak());
