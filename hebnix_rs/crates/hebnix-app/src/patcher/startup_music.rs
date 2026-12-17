@@ -26,6 +26,9 @@ const FALLBACK_COVER: &str = "UI_MusicPlaylistThumbs.Monstercat2022";
 const SHOWN: usize = 1000;
 /// Cover thumbnails are drawn this big (pixels) and kept as small PNGs.
 const THUMB: u32 = 192;
+/// The seconds into the song the title track may start at, and the logo times the game allows.
+pub(crate) const START_RANGE: std::ops::RangeInclusive<f32> = 0.0..=600.0;
+pub(crate) const LOGO_RANGE: std::ops::RangeInclusive<f32> = 2.5..=5.0;
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Song {
@@ -37,6 +40,18 @@ pub struct Song {
     /// The cover as a URL the pages can draw. Not saved.
     #[serde(skip)]
     pub image: Option<String>,
+}
+
+/// What the patch is set to: the song, how far in it starts and how long the startup logo shows
+/// (0 for the game's own).
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct Saved {
+    #[serde(flatten)]
+    pub song: Song,
+    #[serde(default)]
+    pub start: f32,
+    #[serde(default)]
+    pub logo: f32,
 }
 
 fn default_song() -> Song {
@@ -81,18 +96,32 @@ fn valid_path(path: &str) -> bool {
     !path.is_empty() && path.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '.' | '-'))
 }
 
-/// The patch source with `song` named in it.
-fn render_source(song: &Song) -> Result<String, String> {
+/// The patch source with the song and its settings named in it.
+fn render_source(saved: &Saved) -> Result<String, String> {
+    let song = &saved.song;
     if !valid_path(&song.cue) || !valid_path(&song.cover) {
         return Err("That song has a name Hebnix can't use.".into());
     }
-    let (cue_line, cover_line) = (format!("local SONG = \"{DEFAULT_SONG}\""), format!("local COVER = \"{DEFAULT_COVER}\""));
-    if !SOURCE.contains(&cue_line) || !SOURCE.contains(&cover_line) {
-        return Err("The startup music patch this build carries is damaged.".into());
+    if !saved.start.is_finite() || !START_RANGE.contains(&saved.start) {
+        return Err("The start time must be between 0 and 600 seconds.".into());
     }
-    Ok(SOURCE
-        .replacen(&cue_line, &format!("local SONG = \"{}\"", song.cue), 1)
-        .replacen(&cover_line, &format!("local COVER = \"{}\"", song.cover), 1))
+    if !saved.logo.is_finite() || (saved.logo != 0.0 && !LOGO_RANGE.contains(&saved.logo)) {
+        return Err("The logo time must be 0 (the game's own) or between 2.5 and 5 seconds.".into());
+    }
+    let lines = [
+        (format!("local SONG = \"{DEFAULT_SONG}\""), format!("local SONG = \"{}\"", song.cue)),
+        (format!("local COVER = \"{DEFAULT_COVER}\""), format!("local COVER = \"{}\"", song.cover)),
+        ("local START_SECONDS = 0.0".to_owned(), format!("local START_SECONDS = {:.3}", saved.start)),
+        ("local LOGO_SECONDS = 0.0".to_owned(), format!("local LOGO_SECONDS = {:.3}", saved.logo)),
+    ];
+    let mut source = SOURCE.to_owned();
+    for (old, new) in lines {
+        if !source.contains(&old) {
+            return Err("The startup music patch this build carries is damaged.".into());
+        }
+        source = source.replacen(&old, &new, 1);
+    }
+    Ok(source)
 }
 
 /// Every song with a cover in the live package: a cue whose name (without "_RLedit") matches a
@@ -168,12 +197,12 @@ fn state_path(backups: &Path) -> std::path::PathBuf {
 }
 
 /// The song the patch is set to, if it is on.
-pub fn current(backups: &Path) -> Option<Song> {
+pub fn current(backups: &Path) -> Option<Saved> {
     serde_json::from_slice(&std::fs::read(state_path(backups)).ok()?).ok()
 }
 
-pub fn enable(cooked: &Path, song: &Song) -> Result<(), String> {
-    let source = render_source(song)?;
+pub fn enable(cooked: &Path, saved: &Saved) -> Result<(), String> {
+    let source = render_source(saved)?;
     external_patch::install(cooked, ID, &source).map_err(|error| {
         match error.split_once("already hooked by external:") {
             Some((_, other)) => format!("The Dev patch '{other}' already changes these functions. Remove it in the Dev patches window first."),
@@ -182,7 +211,7 @@ pub fn enable(cooked: &Path, song: &Song) -> Result<(), String> {
     })?;
     let path = state_path(&cooked.join("Backups"));
     std::fs::create_dir_all(path.parent().unwrap_or(cooked)).map_err(|e| e.to_string())?;
-    std::fs::write(path, serde_json::to_vec(song).map_err(|e| e.to_string())?).map_err(|e| e.to_string())
+    std::fs::write(path, serde_json::to_vec(saved).map_err(|e| e.to_string())?).map_err(|e| e.to_string())
 }
 
 pub fn restore(cooked: &Path, backups: &Path) -> Result<(), String> {
@@ -194,8 +223,8 @@ pub fn restore(cooked: &Path, backups: &Path) -> Result<(), String> {
 /// Put the song back after a verify or another feature rewrote TAGame.upk, and move it to the
 /// patch this build carries.
 pub(crate) fn reapply(cooked: &Path) -> Result<(), String> {
-    let Some(song) = current(&cooked.join("Backups")) else { return Ok(()) };
-    external_patch::reapply(cooked, ID, &render_source(&song)?)
+    let Some(saved) = current(&cooked.join("Backups")) else { return Ok(()) };
+    external_patch::reapply(cooked, ID, &render_source(&saved)?)
 }
 
 enum Songs {
@@ -210,13 +239,16 @@ pub struct State {
     songs: Songs,
     selected: Option<String>,
     filter: String,
+    /// Seconds into the song to start at, and the startup logo time (0 for the game's own).
+    start: f32,
+    logo: f32,
     job: Option<std::sync::mpsc::Receiver<Result<String, String>>>,
     status: String,
 }
 
 impl Default for State {
     fn default() -> Self {
-        Self { songs: Songs::Unloaded, selected: None, filter: String::new(), job: None, status: String::new() }
+        Self { songs: Songs::Unloaded, selected: None, filter: String::new(), start: 0.0, logo: 0.0, job: None, status: String::new() }
     }
 }
 
@@ -241,7 +273,10 @@ impl State {
             }
         }
         if self.selected.is_none() {
-            self.selected = Some(current(backups).map_or_else(|| DEFAULT_SONG.to_owned(), |song| song.cue));
+            let saved = current(backups);
+            self.start = saved.as_ref().map_or(0.0, |saved| saved.start);
+            self.logo = saved.as_ref().map_or(0.0, |saved| saved.logo);
+            self.selected = Some(saved.map_or_else(|| DEFAULT_SONG.to_owned(), |saved| saved.song.cue));
         }
         if let Some(job) = &self.job {
             match job.try_recv() {
@@ -271,6 +306,7 @@ impl State {
     fn start(&mut self, cooked: &Path, restore_stock: bool) {
         use crate::i18n::{t, t_args};
         if self.busy() { return; }
+        let (start, logo) = (self.start, self.logo);
         let song = if restore_stock {
             None
         } else {
@@ -289,7 +325,10 @@ impl State {
         self.status.clear();
         std::thread::spawn(move || {
             let result = match song {
-                Some(song) => enable(&cooked, &song).map(|_| t_args("startup-music-applied", &[("song", song.title.into())])),
+                Some(song) => {
+                    let title = song.title.clone();
+                    enable(&cooked, &Saved { song, start, logo }).map(|_| t_args("startup-music-applied", &[("song", title.into())]))
+                }
                 None => restore(&cooked, &backups).map(|_| t("startup-music-restored")),
             };
             let _ = tx.send(result);
@@ -301,6 +340,8 @@ impl State {
         match (key, value) {
             ("select", serde_json::Value::String(cue)) => self.selected = Some(cue.clone()),
             ("filter", serde_json::Value::String(text)) => self.filter = text.clone(),
+            ("start", value) => if let Some(seconds) = value.as_f64().map(|s| s as f32).filter(|s| START_RANGE.contains(s)) { self.start = seconds },
+            ("logo", value) => if let Some(seconds) = value.as_f64().map(|s| s as f32).filter(|s| *s == 0.0 || LOGO_RANGE.contains(s)) { self.logo = seconds },
             ("apply", _) => self.start(cooked, false),
             ("restore", _) => self.start(cooked, true),
             _ => {}
@@ -317,8 +358,8 @@ impl State {
         let rows: Vec<_> = visible.iter().take(SHOWN).map(|song| serde_json::json!({ "cue": song.cue, "title": song.title, "image": song.image })).collect();
         let status = if !self.status.is_empty() {
             self.status.clone()
-        } else if let Some(song) = &active {
-            t_args("startup-music-active", &[("song", song.title.clone().into())])
+        } else if let Some(saved) = &active {
+            t_args("startup-music-active", &[("song", saved.song.title.clone().into())])
         } else {
             String::new()
         };
@@ -327,12 +368,15 @@ impl State {
             "title": t("startup-music-title"), "description": t("startup-music-description"),
             "songs": rows, "total": total, "shown": SHOWN,
             "selected": self.selected, "filter": self.filter, "active": active.is_some(),
+            "start": self.start, "startMax": START_RANGE.end(), "logo": self.logo, "logoMin": LOGO_RANGE.start(), "logoMax": LOGO_RANGE.end(),
             "loading": matches!(self.songs, Songs::Loading(_) | Songs::Unloaded),
             "error": if let Songs::Failed(error) = &self.songs { error.as_str() } else { "" },
             "busy": self.busy(), "status": status,
             "labels": {
                 "search": t("startup-music-search"), "apply": t("startup-music-apply"), "restore": t("startup-music-restore"),
                 "loading": t("startup-music-loading"), "none": t("startup-music-none"),
+                "start": t("startup-music-start"), "startHint": t("startup-music-start-hint"),
+                "logo": t("startup-music-logo"), "logoHint": t("startup-music-logo-hint"),
                 "more": t_args("startup-music-more", &[("count", (total.saturating_sub(SHOWN) as i64).into())]),
             },
         })
@@ -372,6 +416,17 @@ impl State {
         if let Some(cue) = picked { self.selected = Some(cue); }
         if let Songs::Failed(error) = &self.songs { ui.label(error); }
         ui.add_space(8.0);
+        ui.horizontal(|ui| {
+            ui.label(t("startup-music-start"));
+            ui.add_enabled(!busy, egui::DragValue::new(&mut self.start).range(START_RANGE).speed(0.5).suffix(" s").max_decimals(1))
+                .on_hover_text(t("startup-music-start-hint"));
+            ui.add_space(12.0);
+            ui.label(t("startup-music-logo"));
+            ui.add_enabled(!busy, egui::DragValue::new(&mut self.logo).range(0.0..=*LOGO_RANGE.end()).speed(0.05).suffix(" s").max_decimals(2))
+                .on_hover_text(t("startup-music-logo-hint"));
+            if self.logo != 0.0 && self.logo < *LOGO_RANGE.start() { self.logo = *LOGO_RANGE.start(); }
+        });
+        ui.add_space(8.0);
         let active = current(backups).is_some();
         ui.horizontal(|ui| {
             if ui.add_enabled(!busy && self.selected.is_some(), egui::Button::new(t("startup-music-apply"))).clicked() {
@@ -385,7 +440,7 @@ impl State {
         let status = if !self.status.is_empty() {
             self.status.clone()
         } else {
-            current(backups).map(|song| t_args("startup-music-active", &[("song", song.title.into())])).unwrap_or_default()
+            current(backups).map(|saved| t_args("startup-music-active", &[("song", saved.song.title.into())])).unwrap_or_default()
         };
         if !status.is_empty() { ui.label(status); }
     }

@@ -5539,6 +5539,22 @@ impl HebnixApp {
             if let Some(error) = data["error"].as_str().filter(|text| !text.is_empty()) {
                 ui.label(error);
             }
+            ui.horizontal_wrapped(|ui| {
+                for (key, id, max, speed, decimals) in [("start", "startup_music_start", data["startMax"].as_f64().unwrap_or(600.0), 0.5, 1), ("logo", "startup_music_logo", data["logoMax"].as_f64().unwrap_or(5.0), 0.05, 2)] {
+                    let id = egui::Id::new(id);
+                    let mut value: f64 = ui.ctx().data(|d| d.get_temp(id)).unwrap_or_else(|| data[key].as_f64().unwrap_or(0.0));
+                    ui.label(label(key)).on_hover_text(label(&format!("{key}Hint")));
+                    let response = ui.add_enabled(!busy, egui::DragValue::new(&mut value).range(0.0..=max).speed(speed).suffix(" s").max_decimals(decimals))
+                        .on_hover_text(label(&format!("{key}Hint")));
+                    if response.changed() {
+                        // the logo is 0 (the game's own) or at least the game's minimum
+                        let min = data["logoMin"].as_f64().unwrap_or(2.5);
+                        if key == "logo" && value != 0.0 && value < min { value = min; }
+                        actions.push(action(key, json!(value)));
+                    }
+                    ui.ctx().data_mut(|d| d.insert_temp(id, value));
+                }
+            });
             ui.horizontal(|ui| {
                 if web_primary(ui, &label("apply"), !busy && !selected.is_empty()) {
                     actions.push(action("apply", Value::Null));

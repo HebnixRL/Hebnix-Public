@@ -1229,3 +1229,7 @@ startup-music-applied = Startup music is now { $song }. Start Rocket League to h
 startup-music-restored = Startup music is back to the game's own song.
 startup-music-active = Startup music: { $song }.
 startup-music-none = No songs match that search.
+startup-music-start = Start at
+startup-music-start-hint = Skip this many seconds into the song when the title screen starts it. 0 plays it from the beginning.
+startup-music-logo = Logo time
+startup-music-logo-hint = How long the startup logo stays up, between 2.5 and 5 seconds. 0 keeps the game's own time.

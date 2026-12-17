@@ -3459,6 +3459,27 @@ function startupMusic() {
   if (!state.total && !state.loading) card.append(element("p", "small text-body-secondary", state.labels.none));
   if (state.total > state.shown) card.append(element("p", "small text-body-secondary", state.labels.more));
   if (state.error) card.append(element("p", "small text-danger", state.error));
+  const timing = element("div", "d-flex flex-wrap align-items-center gap-2 mb-2");
+  for (const [key, min, max, step] of [["start", 0, state.startMax, 0.5], ["logo", 0, state.logoMax, 0.05]]) {
+    const input = element("input", "form-control form-control-sm w-auto");
+    input.type = "number";
+    input.min = String(min);
+    input.max = String(max);
+    input.step = String(step);
+    input.value = String(state[key]);
+    input.disabled = state.busy;
+    input.title = state.labels[key + "Hint"];
+    input.setAttribute("aria-label", state.labels[key]);
+    input.addEventListener("change", () => {
+      let value = Math.max(min, Math.min(max, Number(input.value) || 0));
+      if (key === "logo" && value && value < state.logoMin) value = state.logoMin;
+      action(key, value);
+    });
+    const label = element("span", "small", state.labels[key]);
+    label.title = state.labels[key + "Hint"];
+    timing.append(label, input, element("span", "small text-body-secondary", "s"));
+  }
+  card.append(timing);
   card.append(button(state.labels.apply, () => action("apply"), state.busy || !state.selected, "primary"), " ",
     button(state.labels.restore, () => action("restore"), state.busy || !state.active));
   if (state.status || state.busy) card.append(element("p", "small mt-2 mb-0", state.status || "Working…"));

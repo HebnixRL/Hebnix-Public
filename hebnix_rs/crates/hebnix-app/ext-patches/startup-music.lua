@@ -16,6 +16,9 @@
 
 local SONG = "MX_OST_Season24.PrimateAndNersha_Gravity_RLedit"
 local COVER = "UI_MusicPlaylistThumbs.ArtistSingles.PrimateAndNersha_Gravity"
+-- Optional extras, off at 0. Hebnix fills them from its Startup Music page.
+local START_SECONDS = 0.0 -- start the song this many seconds in
+local LOGO_SECONDS = 0.0 -- how long the startup logo shows (the game clamps it to 2.5 to 5 s)
 local STOCK_SONG = "MX_OST_Monstercat_Vol2020.Slushii_AllINeed_RLEdit"
 local STOCK_COVER = "UI_MusicPlaylistThumbs.ArtistSingles.Slushii_AllINeed"
 
@@ -37,7 +40,33 @@ local function set_first(prop, value)
     "\x00\x01", "\x57\x00\x00", ZERO, title_tracks), E("\x20", value))
 end
 
-insert_before_tail(APPLY_ICONS, E(set_first("Track", ref(SONG)), set_first("Icon", ref(COVER))), TAIL)
+local hook = E(set_first("Track", ref(SONG)), set_first("Icon", ref(COVER)))
+if LOGO_SECONDS > 0 then
+  -- StartupLogoDisplayDurationMS belongs to PlaylistTitleTrack, the struct TitleTracks holds
+  hook = E(hook, E("\x0f", E("\x35", ref("MusicTheme_TA.PlaylistTitleTrack.StartupLogoDisplayDurationMS"),
+    ref("MusicTheme_TA.PlaylistTitleTrack"), "\x00\x01", "\x57\x00\x00", ZERO, title_tracks),
+    E("\x1e", string.pack("<f", LOGO_SECONDS * 1000))))
+end
+insert_before_tail(APPLY_ICONS, hook, TAIL)
+
+-- ---- 1b. start time ------------------------------------------------------------------------
+-- PlayMusicTrack(Track) plays the cue; while the title tracks are active (bTitleTracksActive,
+-- which the game clears once the first one finishes) it then calls
+-- AkMusicDevice.Seek(Track.Cue, START_SECONDS). Inserted before the function's closing
+-- `return`, so no jump target moves; the function's own jumps to its end land on the new code.
+if START_SECONDS > 0 then
+  local PLAY = "GFxData_MusicPlayer_TA.PlayMusicTrack"
+  local old_play = old_script(PLAY)
+  local END = "\x04\x0b\x4c" -- return; Nothing; EndOfScript
+  assert(bytes(old_play):sub(-3) == END, "GFxData_MusicPlayer_TA.PlayMusicTrack changed in this RL version")
+  local function u16(n) return string.pack("<H", n) end
+  local cue = E("\x5e", E("\x19\x00", E("\x2b", ref(PLAY .. ".Track")), u16(9), ref("MusicTrack_TA.Cue"), "\x00",
+    E("\x01", ref("MusicTrack_TA.Cue"))))
+  local call = E("\x1c", ref("AkAudio.AkMusicDevice.Seek"), E(cue, E("\x1e", string.pack("<f", START_SECONDS))), "\x16")
+  local seek = E("\x5e", E("\x12\x00", E("\x20", ref("AkAudio.AkMusicDevice")), u16(mem(call)), NULL, "\x00", call))
+  local active = E("\x2d", E("\x01", ref("GFxData_MusicPlayer_TA.bTitleTracksActive")))
+  insert_before_tail(PLAY, assemble({ { "jn", "done", active }, { "stmt", seek }, { "lbl", "done" } }, mem(old_play) - 3), 3)
+end
 
 -- ---- 2. the shipped theme (offline) ---------------------------------------------------------
 
