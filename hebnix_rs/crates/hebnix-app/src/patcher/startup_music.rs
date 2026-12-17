@@ -23,7 +23,9 @@ const COVERS: &str = "UI_MusicPlaylistThumbs.";
 /// The cover for an old main-menu theme that has none of its own: the theme's default icon.
 const FALLBACK_COVER: &str = "UI_MusicPlaylistThumbs.Monstercat2022";
 /// How many rows the pages draw at once; the filter narrows the rest.
-const SHOWN: usize = 150;
+const SHOWN: usize = 1000;
+/// Cover thumbnails are drawn this big (pixels) and kept as small PNGs.
+const THUMB: u32 = 192;
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Song {
@@ -32,10 +34,13 @@ pub struct Song {
     /// The cover texture's path in TAGame.upk.
     pub cover: String,
     pub title: String,
+    /// The cover as a URL the pages can draw. Not saved.
+    #[serde(skip)]
+    pub image: Option<String>,
 }
 
 fn default_song() -> Song {
-    Song { cue: DEFAULT_SONG.into(), cover: DEFAULT_COVER.into(), title: title_of(DEFAULT_SONG) }
+    Song { cue: DEFAULT_SONG.into(), cover: DEFAULT_COVER.into(), title: title_of(DEFAULT_SONG), image: None }
 }
 
 /// "MX_OST_Season24.PrimateAndNersha_Gravity_RLedit" -> "Primate And Nersha - Gravity".
@@ -97,6 +102,7 @@ pub fn scan(cooked: &Path) -> Result<Vec<Song>, String> {
     let upk = UpkPackage::load(&game_path::resolve(cooked, PACKAGE))?;
     // cover texture by lower-cased song name; a single's own cover beats an album's
     let mut covers: HashMap<String, Vec<String>> = HashMap::new();
+    let mut cover_export: HashMap<String, usize> = HashMap::new();
     let mut cues: Vec<(String, String)> = Vec::new();
     for (i, entry) in upk.exports.iter().enumerate() {
         let class = upk.class_of(entry);
@@ -111,6 +117,7 @@ pub fn scan(cooked: &Path) -> Result<Vec<Song>, String> {
             }
         } else if let Some(rest) = path.strip_prefix(COVERS) {
             let name = rest.rsplit('.').next().unwrap_or(rest).to_ascii_lowercase();
+            cover_export.insert(path.clone(), i);
             covers.entry(name).or_default().push(path);
         }
     }
@@ -137,8 +144,19 @@ pub fn scan(cooked: &Path) -> Result<Vec<Song>, String> {
         .into_values()
         // the patch looks both up by path, and a path with two matches is refused
         .filter(|(cue, cover)| valid_path(cue) && valid_path(cover) && upk.find_objects(cue).len() == 1 && upk.find_objects(cover).len() == 1)
-        .map(|(cue, cover)| Song { title: title_of(&cue), cue, cover })
+        .map(|(cue, cover)| Song { title: title_of(&cue), cue, cover, image: None })
         .collect();
+    // one decode per cover; the fallback cover is shared by many songs
+    let directory = game_path::resolve(cooked, PACKAGE).parent().map(Path::to_path_buf).unwrap_or_else(|| cooked.to_path_buf());
+    let mut images: HashMap<String, Option<String>> = HashMap::new();
+    for song in &mut songs {
+        song.image = images.entry(song.cover.clone()).or_insert_with(|| {
+            let entry = upk.exports.get(*cover_export.get(&song.cover)?)?;
+            let pixels = super::cosmetic_thumbnail::texture(&upk, entry, &directory).ok()?;
+            let small = image::DynamicImage::ImageRgba8(pixels).thumbnail(THUMB, THUMB).to_rgba8();
+            crate::ui::browser::image_url(&super::cosmetic_thumbnail::preview_png(small).ok()?)
+        }).clone();
+    }
     songs.sort_by_key(|song| song.title.to_lowercase());
     Ok(songs)
 }
@@ -294,7 +312,7 @@ impl State {
         let active = current(&backups);
         let visible = self.visible();
         let total = visible.len();
-        let rows: Vec<_> = visible.iter().take(SHOWN).map(|song| serde_json::json!({ "cue": song.cue, "title": song.title })).collect();
+        let rows: Vec<_> = visible.iter().take(SHOWN).map(|song| serde_json::json!({ "cue": song.cue, "title": song.title, "image": song.image })).collect();
         let status = if !self.status.is_empty() {
             self.status.clone()
         } else if let Some(song) = &active {
@@ -327,19 +345,21 @@ impl State {
         ui.add_space(8.0);
         let busy = self.busy();
         ui.add(egui::TextEdit::singleline(&mut self.filter).hint_text(t("startup-music-search")).desired_width(f32::INFINITY));
-        let visible: Vec<(String, String)> = self.visible().iter().take(SHOWN).map(|song| (song.cue.clone(), song.title.clone())).collect();
+        let visible: Vec<(String, String, Option<String>)> = self.visible().iter().take(SHOWN).map(|song| (song.cue.clone(), song.title.clone(), song.image.clone())).collect();
         let total = self.visible().len();
         let mut picked = None;
-        egui::ScrollArea::vertical().id_salt("startup_music_songs").max_height(320.0).show(ui, |ui| {
+        egui::ScrollArea::vertical().id_salt("startup_music_songs").max_height(420.0).show(ui, |ui| {
             if matches!(self.songs, Songs::Loading(_)) {
                 ui.horizontal(|ui| { ui.spinner(); ui.label(t("startup-music-loading")); });
             }
-            for (cue, title) in &visible {
-                let selected = self.selected.as_deref() == Some(cue.as_str());
-                if ui.add_enabled_ui(!busy, |ui| ui.selectable_label(selected, title.as_str()).clicked()).inner {
-                    picked = Some(cue.clone());
+            ui.horizontal_wrapped(|ui| {
+                for (cue, title, image) in &visible {
+                    let selected = self.selected.as_deref() == Some(cue.as_str());
+                    if song_tile(ui, title, image.as_deref(), selected, !busy) {
+                        picked = Some(cue.clone());
+                    }
                 }
-            }
+            });
             if total == 0 && !matches!(self.songs, Songs::Loading(_)) {
                 ui.label(egui::RichText::new(t("startup-music-none")).weak());
             }
@@ -367,4 +387,30 @@ impl State {
         };
         if !status.is_empty() { ui.label(status); }
     }
+}
+
+/// A catalog tile: the cover above the title.
+fn song_tile(ui: &mut eframe::egui::Ui, title: &str, image: Option<&str>, selected: bool, enabled: bool) -> bool {
+    use eframe::egui;
+    let accent = ui.visuals().selection.stroke.color;
+    let size = egui::vec2(120.0, 150.0);
+    let (rect, response) = ui.allocate_exact_size(size, if enabled { egui::Sense::click() } else { egui::Sense::hover() });
+    let line = if selected { accent } else { ui.visuals().widgets.noninteractive.bg_stroke.color };
+    let fill = if selected {
+        accent.gamma_multiply(0.45)
+    } else if response.hovered() && enabled {
+        ui.visuals().widgets.hovered.weak_bg_fill
+    } else {
+        egui::Color32::TRANSPARENT
+    };
+    ui.painter().rect(rect, 6.0, fill, egui::Stroke::new(1.0, line), egui::StrokeKind::Inside);
+    if let Some(url) = image {
+        let art = egui::Rect::from_min_size(rect.min + egui::vec2(10.0, 6.0), egui::vec2(100.0, 100.0));
+        ui.put(art, egui::Image::from_uri(url.to_owned()).fit_to_exact_size(art.size()));
+    }
+    let color = if enabled { ui.visuals().text_color() } else { ui.visuals().weak_text_color() };
+    let text = ui.painter().layout(title.to_owned(), egui::FontId::proportional(12.0), color, size.x - 10.0);
+    let at = egui::pos2(rect.center().x - text.size().x / 2.0, rect.bottom() - 40.0);
+    ui.painter().with_clip_rect(rect).galley(at, text, color);
+    response.on_hover_text(title).clicked() && enabled
 }

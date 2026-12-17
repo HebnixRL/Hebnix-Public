@@ -3433,15 +3433,27 @@ function startupMusic() {
   search.addEventListener("input", () => action("filter", search.value));
   card.append(search);
   if (state.loading) card.append(element("p", "small text-body-secondary", state.labels.loading));
-  const list = element("div", "list-group mb-2");
-  list.style.maxHeight = "320px";
+  const list = element("div", "d-flex flex-wrap gap-2 mb-2");
+  list.style.maxHeight = "460px";
   list.style.overflowY = "auto";
   for (const song of state.songs) {
-    const row = element("button", "list-group-item list-group-item-action py-1" + (song.cue === state.selected ? " active" : ""), song.title);
-    row.type = "button";
-    row.disabled = state.busy;
-    row.addEventListener("click", () => action("select", song.cue));
-    list.append(row);
+    const tile = element("button", "btn btn-sm d-flex flex-column align-items-center text-break " + (song.cue === state.selected ? "btn-primary" : "btn-outline-secondary"));
+    tile.type = "button";
+    tile.style.width = "120px";
+    tile.disabled = state.busy;
+    tile.title = song.title;
+    if (song.image) {
+      const cover = element("img", "object-fit-contain mb-1");
+      cover.src = song.image;
+      cover.alt = "";
+      cover.width = 100;
+      cover.height = 100;
+      cover.loading = "lazy";
+      tile.append(cover);
+    }
+    tile.append(element("span", "small", song.title));
+    tile.addEventListener("click", () => action("select", song.cue));
+    list.append(tile);
   }
   card.append(list);
   if (!state.total && !state.loading) card.append(element("p", "small text-body-secondary", state.labels.none));

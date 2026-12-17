@@ -5520,13 +5520,15 @@ impl HebnixApp {
             if data["loading"].as_bool().unwrap_or(false) {
                 ui.horizontal(|ui| { ui.spinner(); ui.label(label("loading")); });
             }
-            egui::ScrollArea::vertical().id_salt("startup_music_songs").max_height(320.0).show(ui, |ui| {
-                for song in data["songs"].as_array().into_iter().flatten() {
-                    let cue = val_str(&song["cue"]);
-                    if ui.add_enabled_ui(!busy, |ui| ui.selectable_label(cue == selected, val_str(&song["title"])).clicked()).inner {
-                        actions.push(action("select", json!(cue)));
+            egui::ScrollArea::vertical().id_salt("startup_music_songs").max_height(460.0).show(ui, |ui| {
+                ui.horizontal_wrapped(|ui| {
+                    for song in data["songs"].as_array().into_iter().flatten() {
+                        let cue = val_str(&song["cue"]);
+                        if web_tile(ui, &val_str(&song["title"]), song["image"].as_str(), "", cue == selected, !busy) {
+                            actions.push(action("select", json!(cue)));
+                        }
                     }
-                }
+                });
                 if data["total"].as_u64() == Some(0) && !data["loading"].as_bool().unwrap_or(false) {
                     ui.label(egui::RichText::new(label("none")).weak());
                 }
