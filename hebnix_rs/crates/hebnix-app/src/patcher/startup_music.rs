@@ -408,7 +408,8 @@ fn song_tile(ui: &mut eframe::egui::Ui, title: &str, image: Option<&str>, select
     ui.painter().rect(rect, 6.0, fill, egui::Stroke::new(1.0, line), egui::StrokeKind::Inside);
     if let Some(url) = image {
         let art = egui::Rect::from_min_size(rect.min + egui::vec2(10.0, 6.0), egui::vec2(100.0, 100.0));
-        ui.put(art, egui::Image::from_uri(url.to_owned()).fit_to_exact_size(art.size()));
+        // painted in place: ui.put would move the wrapped row's cursor and stagger the tiles
+        egui::Image::from_uri(url.to_owned()).fit_to_exact_size(art.size()).paint_at(ui, art);
     }
     let color = if enabled { ui.visuals().text_color() } else { ui.visuals().weak_text_color() };
     let text = ui.painter().layout(title.to_owned(), egui::FontId::proportional(12.0), color, size.x - 10.0);
