@@ -47,7 +47,7 @@
 
 use std::io::{Read, Write};
 use std::os::unix::net::UnixStream;
-use std::sync::{Mutex, Once};
+use std::sync::{Mutex, Once, OnceLock};
 use std::time::{Duration, Instant};
 
 use super::{i3ipc, x11};
@@ -127,9 +127,26 @@ fn warn_kdotool_missing_once() {
     ONCE.call_once(|| {
         tracing::warn!(
             "process::window: KDE detected but `kdotool` isn't on PATH -- window focus/geometry \
-             tracking needs it (AUR: kdotool-bin). Falling back to \"always focused\"."
+             tracking needs it (package: kdotool). Assuming RL is focused and fills the monitor."
         );
     });
+}
+
+/// KDE Wayland without `kdotool`: the game window can't be found, so RL is
+/// treated as focused and filling the monitor. Checked once per run.
+pub fn kdotool_missing() -> bool {
+    static MISSING: OnceLock<bool> = OnceLock::new();
+    compositor() == Compositor::Kwin
+        && *MISSING.get_or_init(|| {
+            let missing = std::process::Command::new("kdotool")
+                .arg("--version")
+                .output()
+                .is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound);
+            if missing {
+                warn_kdotool_missing_once();
+            }
+            missing
+        })
 }
 
 // ===================== Hyprland backend =====================
@@ -926,6 +943,7 @@ fn rocket_league_focused_now() -> bool {
             };
             json.get("pid").and_then(Value::as_i64) == Some(pid as i64)
         }
+        Compositor::Kwin if kdotool_missing() => true,
         Compositor::Kwin => {
             let Some(active_pid) = kdotool_line(&["getactivewindow", "getwindowpid"]) else {
                 return false;
@@ -991,6 +1009,10 @@ pub fn get_rocket_league_window_rect() -> Option<(i32, i32, i32, i32)> {
             } else {
                 None
             }
+        }
+        Compositor::Kwin if kdotool_missing() => {
+            let (w, h) = rocket_league_monitor_size();
+            Some((0, 0, w, h))
         }
         Compositor::Kwin => kwin_rl_window_rect(),
         Compositor::Niri => niri_rl_window_rect(),
@@ -1390,7 +1412,7 @@ fn rocket_league_monitor_size_now() -> (i32, i32) {
                             size.get("height")?.as_i64()? as i32,
                         ))
                     };
-                    if let Some(rect) = get_rocket_league_window_rect() {
+                    if let Some(rect) = kwin_rl_window_rect() {
                         let (cx, cy) = ((rect.0 + rect.2) / 2, (rect.1 + rect.3) / 2);
                         for out in arr {
                             if let Some((x, y, w, h)) = get_wh(out) {
