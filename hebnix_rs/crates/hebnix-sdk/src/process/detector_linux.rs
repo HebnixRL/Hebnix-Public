@@ -132,25 +132,56 @@ pub fn get_save_data_path(platform: RlPlatform) -> PathBuf {
 /// plugin overlays) on desktops with many processes. Anything that must
 /// know the game is closed right now uses `rocket_league_running_checked`.
 pub fn is_rocket_league_running() -> bool {
-    use std::sync::Mutex;
-    use std::time::{Duration, Instant};
-    static CACHE: Mutex<Option<(Instant, bool)>> = Mutex::new(None);
-    let mut cache = CACHE.lock().unwrap_or_else(|e| e.into_inner());
-    if let Some((at, running)) = *cache {
-        if at.elapsed() < Duration::from_millis(500) {
-            return running;
+    rocket_league_pid().is_some()
+}
+
+/// start time of a process in clock ticks since boot (/proc/<pid>/stat field 22).
+/// A reused pid has a different one, so (pid, start time) identifies a process.
+pub(crate) fn proc_start(pid: u32) -> Option<u64> {
+    let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+    // comm may contain spaces and parens: the numeric fields start after the last ')'
+    stat.rsplit_once(')')?.1.split_whitespace().nth(19)?.parse().ok()
+}
+
+fn scan_rocket_league_pid() -> Option<u32> {
+    for entry in std::fs::read_dir("/proc").ok()?.flatten() {
+        let Ok(pid) = entry.file_name().to_string_lossy().parse::<u32>() else {
+            continue;
+        };
+        let Ok(comm) = std::fs::read_to_string(entry.path().join("comm")) else {
+            continue;
+        };
+        if comm.to_lowercase().contains("rocketleague") {
+            return Some(pid);
         }
     }
-    let mut sys = System::new();
-    sys.refresh_processes_specifics(ProcessesToUpdate::All, true, ProcessRefreshKind::nothing());
-    let running = sys.processes().values().any(|p| {
-        p.name()
-            .to_string_lossy()
-            .to_lowercase()
-            .contains("rocketleague")
-    });
-    *cache = Some((Instant::now(), running));
-    running
+    None
+}
+
+/// pid of the running RocketLeague process. A found pid is kept and only
+/// re-checked by start time (one small read), so a running game costs no scan.
+/// Without a game it walks /proc at most every 3s.
+pub fn rocket_league_pid() -> Option<u32> {
+    use std::sync::Mutex;
+    use std::time::{Duration, Instant};
+    struct Cache {
+        found: Option<(u32, u64)>,
+        scanned: Option<Instant>,
+    }
+    static CACHE: Mutex<Cache> = Mutex::new(Cache { found: None, scanned: None });
+    let mut cache = CACHE.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some((pid, start)) = cache.found {
+        if proc_start(pid) == Some(start) {
+            return Some(pid);
+        }
+        cache.found = None;
+    }
+    if cache.scanned.is_some_and(|at| at.elapsed() < Duration::from_secs(3)) {
+        return None;
+    }
+    cache.scanned = Some(Instant::now());
+    cache.found = scan_rocket_league_pid().and_then(|pid| Some((pid, proc_start(pid)?)));
+    cache.found.map(|(pid, _)| pid)
 }
 
 /// Fallible name-only enumeration for operations that require confirmed closure.
