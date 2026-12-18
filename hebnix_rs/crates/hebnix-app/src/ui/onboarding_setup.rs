@@ -73,7 +73,8 @@ impl HebnixApp {
             }
             Phase::Close { asked } => {
                 message = "Closing Rocket League...".into();
-                if !hebnix_sdk::process::is_rocket_league_running() {
+                // uncached: the cached check lags up to a second behind a game that just started
+                if !hebnix_sdk::process::detector::rocket_league_running_checked().unwrap_or(true) {
                     state.phase = Phase::Review;
                     ctx.request_repaint();
                 } else {

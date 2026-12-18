@@ -417,7 +417,8 @@ pub fn find_installed_game() -> Option<PathBuf> {
 pub fn force_close_rocket_league() -> std::io::Result<()> {
     use std::os::windows::process::CommandExt;
     let mut failure = None;
-    for pid in rocket_league_pids() {
+    // a fresh scan: the cached one can still say the game is closed right after it starts
+    for pid in scan_rocket_league_pids() {
         let output = std::process::Command::new("taskkill")
             .args(["/F", "/PID", &pid.to_string()])
             .creation_flags(0x0800_0000)
