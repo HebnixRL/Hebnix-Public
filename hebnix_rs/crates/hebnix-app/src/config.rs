@@ -264,7 +264,7 @@ impl Default for SettingsCfg {
             onboarded: true,
             edition: crate::edition::Edition::Full,
             edition_chosen: false,
-            remove_patches_on_close: true,
+            remove_patches_on_close: false,
             dismissed_close_game_notice: false,
             live_cosmetics_enabled: true,
             interface_choice_version: 0,

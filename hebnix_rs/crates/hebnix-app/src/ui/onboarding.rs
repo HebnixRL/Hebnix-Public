@@ -407,11 +407,23 @@ impl HebnixApp {
             .map(|((id, ..), _)| *id)
             .collect();
         self.onboarding_picked = self.onboarding_queue.clone();
+        self.onboarding_total = self.onboarding_queue.len();
         self.onboarding_failed.clear();
         ctx.data_mut(|d| {
             d.remove::<Vec<bool>>(egui::Id::new(PICKS));
             d.remove::<bool>(egui::Id::new(UPLOAD));
         });
+    }
+
+    /// (installed, total) of the features picked in the intro, while any are still installing.
+    pub(super) fn onboarding_progress(&self) -> Option<(usize, usize)> {
+        if self.onboarding_picked.is_empty() {
+            return None;
+        }
+        let busy = self.any_patch_busy() || crate::patcher::live_cosmetics::busy() || self.dashboard_feature_operation.is_some();
+        let remaining = self.onboarding_queue.len() + usize::from(busy);
+        let total = self.onboarding_total.max(remaining);
+        Some((total - remaining, total))
     }
 
     /// Ctrl+Alt+Shift+O replays the intro. Nothing is saved until it is finished.
@@ -546,4 +558,12 @@ fn feature_icon(id: &str) -> egui::ImageSource<'static> {
         "hebnix-settings" => egui::include_image!("../../assets/onboarding/icons/settings.svg"),
         _ => egui::include_image!("../../assets/onboarding/icons/clipboard-paste.svg"),
     }
+}
+
+/// The bar beside "Launch without EAC": shown until every feature picked in the intro is installed.
+pub(super) fn install_bar(ui: &mut egui::Ui, (done, total): (usize, usize)) {
+    let fraction = if total == 0 { 1.0 } else { done as f32 / total as f32 };
+    ui.add(egui::ProgressBar::new(fraction)
+        .desired_width(300.0)
+        .text(format!("Installing features {done}/{total}. Wait before starting the game")));
 }

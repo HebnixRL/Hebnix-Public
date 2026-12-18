@@ -823,6 +823,8 @@ pub struct HebnixApp {
     onboarding_picked: Vec<&'static str>,
     /// Picked features that were not on after the queue finished.
     onboarding_failed: Vec<&'static str>,
+    /// How many features the intro queued, for the progress bar on the Dashboard.
+    onboarding_total: usize,
     packet_rate: Option<String>,
     port_value: Option<String>,
     web_port_value: Option<String>,
@@ -1507,6 +1509,7 @@ impl HebnixApp {
             onboarding_queue: Vec::new(),
             onboarding_picked: Vec::new(),
             onboarding_failed: Vec::new(),
+            onboarding_total: 0,
             packet_rate: None,
             port_value: None,
             web_port_value: None,

@@ -43,6 +43,15 @@ fn log_paths(root: &Path) {
     }
 }
 
+/// Ends RocketLeague_EAC.exe, the anticheat launcher that owns the error dialog.
+fn kill_eac_launcher() {
+    use std::os::windows::process::CommandExt;
+    let _ = std::process::Command::new("taskkill")
+        .args(["/F", "/IM", "RocketLeague_EAC.exe"])
+        .creation_flags(0x0800_0000)
+        .output();
+}
+
 impl HebnixApp {
     /// Draws the setup step. Returns true once it is over (finished or skipped).
     pub(super) fn render_onboarding_setup(&mut self, ui: &mut egui::Ui) -> bool {
@@ -86,7 +95,14 @@ impl HebnixApp {
                     if asked.is_none() {
                         // the same call as the "Stop Rocket League" button
                         std::thread::spawn(|| {
-                            if let Err(error) = crate::winutil::kill_rocket_league() {
+                            let result = crate::winutil::kill_rocket_league();
+                            // the anticheat launcher shows "Launch Error (10009)" a moment after the
+                            // game dies, so keep ending it for a few seconds
+                            for _ in 0..16 {
+                                kill_eac_launcher();
+                                std::thread::sleep(Duration::from_millis(500));
+                            }
+                            if let Err(error) = result {
                                 tracing::warn!("[Setup] could not close Rocket League: {error}");
                             }
                         });
@@ -125,71 +141,62 @@ impl HebnixApp {
         let report = state.report;
 
         egui::CentralPanel::default().show(ui, |ui| {
-            ui.vertical_centered(|ui| {
-                ui.set_max_width(720.0);
-                ui.add_space(40.0);
-                ui.heading(egui::RichText::new("Set up Rocket League").size(26.0).strong());
-                ui.add_space(16.0);
-                if report {
-                    for problem in &state.problems {
-                        ui.colored_label(ui.visuals().error_fg_color, problem);
-                    }
-                    ui.add_space(12.0);
-                    done = ui.button("Continue").clicked();
-                } else if matches!(state.phase, Phase::Locate) {
-                    let accent = ui.visuals().selection.bg_fill;
-                    egui::Frame::new()
-                        .fill(accent.gamma_multiply(0.25))
-                        .stroke(egui::Stroke::new(2.0, accent))
-                        .corner_radius(10)
-                        .inner_margin(24)
-                        .show(ui, |ui| {
-                            ui.vertical_centered(|ui| {
-                                ui.label(egui::RichText::new("Open Rocket League now").size(32.0).strong());
-                                ui.add_space(6.0);
-                                ui.label(egui::RichText::new("Hebnix could not find the game on its own. Start it yourself and Hebnix does the rest.").size(16.0));
-                                ui.add_space(14.0);
-                                ui.horizontal(|ui| {
-                                    ui.spacing_mut().item_spacing.x = 8.0;
-                                    ui.add(egui::Spinner::new());
-                                    ui.label(egui::RichText::new("Waiting for Rocket League to start...").size(16.0).strong());
-                                });
-                            });
+            let available = ui.available_width();
+            let width = available.min(460.0);
+            ui.add_space(48.0);
+            ui.horizontal_top(|ui| {
+                ui.add_space(((available - width) / 2.0).max(0.0));
+                ui.vertical(|ui| {
+                    ui.set_width(width);
+                    let locating = matches!(state.phase, Phase::Locate) && !report;
+                    ui.label(egui::RichText::new(if locating { "Open Rocket League" } else { "Setting up Rocket League" }).size(22.0).strong());
+                    ui.add_space(4.0);
+                    if report {
+                        for problem in &state.problems {
+                            ui.add(egui::Label::new(egui::RichText::new(problem).color(ui.visuals().error_fg_color)).wrap());
+                        }
+                        ui.add_space(12.0);
+                        done = ui.button("Continue").clicked();
+                    } else if locating {
+                        ui.add(egui::Label::new(egui::RichText::new("Hebnix needs the game running once to find its files.").weak()).wrap());
+                        ui.add_space(14.0);
+                        ui.horizontal(|ui| {
+                            ui.add(egui::Spinner::new().size(16.0));
+                            ui.label("Waiting for Rocket League to start");
                         });
-                    ui.add_space(16.0);
-                    for (number, step) in [
-                        "Launch Rocket League from Steam or Epic.",
-                        "Wait until you reach the main menu.",
-                        "Hebnix notes where the game is, closes it, sets the Stats API and installs your features. Nothing else to click.",
-                    ].iter().enumerate() {
-                        ui.add(egui::Label::new(egui::RichText::new(format!("{}.  {step}", number + 1)).size(15.0)).wrap());
-                        ui.add_space(4.0);
-                    }
-                    ui.add_space(24.0);
-                    ui.separator();
-                    ui.add_space(8.0);
-                    ui.label(egui::RichText::new("Cannot start the game, or it is installed somewhere unusual?").weak());
-                    ui.horizontal(|ui| {
-                        if ui.small_button("Choose the Rocket League folder").clicked() {
-                            if let Some(dir) = rfd::FileDialog::new().set_title("Select the Rocket League folder").pick_folder() {
-                                if hebnix_sdk::process::is_game_root(&dir) {
-                                    self.config.settings.rl_path = dir.to_string_lossy().into_owned();
-                                } else {
-                                    state.problems.push(format!("{} has no TAGame\\CookedPCConsole folder.", dir.display()));
+                        ui.add_space(14.0);
+                        for (number, step) in [
+                            "Start Rocket League from Steam or Epic.",
+                            "Hebnix then closes it, sets the Stats API and installs your features.",
+                        ].iter().enumerate() {
+                            ui.add(egui::Label::new(format!("{}.  {step}", number + 1)).wrap());
+                        }
+                        ui.add_space(6.0);
+                        ui.add(egui::Label::new(egui::RichText::new("The game closes by itself. Do not wait for the main menu.").weak()).wrap());
+                        ui.add_space(26.0);
+                        ui.horizontal(|ui| {
+                            if ui.small_button("Choose the game folder").clicked() {
+                                if let Some(dir) = rfd::FileDialog::new().set_title("Select the Rocket League folder").pick_folder() {
+                                    if hebnix_sdk::process::is_game_root(&dir) {
+                                        self.config.settings.rl_path = dir.to_string_lossy().into_owned();
+                                    } else {
+                                        state.problems.push(format!("{} has no TAGame\\CookedPCConsole folder.", dir.display()));
+                                    }
                                 }
                             }
+                            skip = ui.small_button("Skip for now").clicked();
+                        });
+                        for problem in &state.problems {
+                            ui.add(egui::Label::new(egui::RichText::new(problem).color(ui.visuals().error_fg_color)).wrap());
                         }
-                        skip = ui.small_button("Skip for now").clicked();
-                    });
-                    for problem in &state.problems {
-                        ui.colored_label(ui.visuals().error_fg_color, problem);
+                    } else {
+                        ui.add_space(10.0);
+                        ui.horizontal(|ui| {
+                            ui.add(egui::Spinner::new().size(16.0));
+                            ui.label(message.as_str());
+                        });
                     }
-                } else {
-                    ui.horizontal(|ui| {
-                        ui.add(egui::Spinner::new());
-                        ui.label(egui::RichText::new(message.as_str()).size(16.0));
-                    });
-                }
+                });
             });
         });
         if skip {
