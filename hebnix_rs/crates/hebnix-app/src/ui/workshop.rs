@@ -919,7 +919,7 @@ impl Default for MultiplayerState {
             wizard_started: false,
             reconnect_enabled: false,
             disconnect_on_close: false,
-            player_online_toasts: true,
+            player_online_toasts: false,
             peer_presence: HashMap::new(),
             resume_pending: false,
             host_name: "Hebnix Workshop".to_string(),
@@ -1060,7 +1060,7 @@ impl WorkshopState {
         {
             multiplayer.relay_only = settings["relay_only"].as_bool().unwrap_or(false);
             multiplayer.disconnect_on_close = settings["disconnect_on_close"].as_bool().unwrap_or(false);
-            multiplayer.player_online_toasts = settings["player_online_toasts"].as_bool().unwrap_or(true);
+            multiplayer.player_online_toasts = settings["player_online_toasts"].as_bool().unwrap_or(false);
             multiplayer.reconnect_enabled = !multiplayer.disconnect_on_close
                 && settings["reconnect"].as_bool().or_else(|| settings["auto_connect"].as_bool()).unwrap_or(false);
             multiplayer.resume_pending = multiplayer.reconnect_enabled;

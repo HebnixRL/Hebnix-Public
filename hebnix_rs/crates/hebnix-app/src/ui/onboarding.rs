@@ -145,7 +145,15 @@ impl HebnixApp {
             next = render_onboarding_edition(ui, &mut lite);
             ctx.data_mut(|d| d.insert_temp(edition_id, lite));
         } else if stage == 3 {
-            done = self.render_onboarding_setup(ui);
+            // only reached on Windows: the features screen skips it elsewhere
+            #[cfg(windows)]
+            {
+                done = self.render_onboarding_setup(ui);
+            }
+            #[cfg(not(windows))]
+            {
+                done = true;
+            }
         } else if stage == 2 {
             done = self.render_onboarding_features(ui, &mut stage);
             // the game is closed and set up before the picks install
