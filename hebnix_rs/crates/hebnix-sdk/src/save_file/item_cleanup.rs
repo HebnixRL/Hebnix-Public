@@ -238,7 +238,11 @@ impl Document {
         }
         let dec = aes_decrypt(encrypted);
         if u32_at(&dec, 0)? != 0xF005_BA11 || u32_at(&dec, 4)? != 0x7FFF_FFFF {
-            return Err("unrecognized Rocket League save header; original left unchanged".into());
+            // the decrypted words say whether it is another key, another file type or a modified save
+            return Err(format!(
+                "unrecognized Rocket League save header (words {:08X} {:08X}, {} bytes); original left unchanged",
+                u32_at(&dec, 0)?, u32_at(&dec, 4)?, raw.len()
+            ));
         }
         // Version fields are opaque metadata, retained verbatim in `header`.
         // Compatibility is established by the checked object/property layout
