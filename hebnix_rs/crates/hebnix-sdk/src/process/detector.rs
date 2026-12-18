@@ -370,3 +370,43 @@ pub fn find_process(name: &str) -> Option<u32> {
         result
     }
 }
+
+/// whether `root` is a Rocket League install Hebnix can patch
+pub fn is_game_root(root: &Path) -> bool {
+    root.join("TAGame").join("CookedPCConsole").is_dir()
+}
+
+/// a Rocket League install found on disk without the game running: the Epic launcher's
+/// manifest, then the default Epic folder, then every Steam library. None if there is none.
+pub fn find_installed_game() -> Option<PathBuf> {
+    let mut candidates: Vec<PathBuf> = Vec::new();
+    let manifests = Path::new(r"C:\ProgramData\Epic\EpicGamesLauncher\Data\Manifests");
+    if let Ok(entries) = std::fs::read_dir(manifests) {
+        for entry in entries.flatten() {
+            let Ok(text) = std::fs::read_to_string(entry.path()) else { continue };
+            let Ok(value) = serde_json::from_str::<serde_json::Value>(&text) else { continue };
+            let app = value.get("AppName").and_then(|v| v.as_str()).unwrap_or("");
+            let name = value.get("DisplayName").and_then(|v| v.as_str()).unwrap_or("");
+            if app == "Sugar" || name == "Rocket League" {
+                if let Some(dir) = value.get("InstallLocation").and_then(|v| v.as_str()) {
+                    candidates.push(PathBuf::from(dir));
+                }
+            }
+        }
+    }
+    candidates.push(PathBuf::from(r"C:\Program Files\Epic Games\rocketleague"));
+    for steam in [r"C:\Program Files (x86)\Steam", r"C:\Program Files\Steam"] {
+        let steam = PathBuf::from(steam);
+        let mut libraries = vec![steam.clone()];
+        if let Ok(vdf) = std::fs::read_to_string(steam.join("steamapps").join("libraryfolders.vdf")) {
+            for line in vdf.lines() {
+                let parts: Vec<&str> = line.split('"').collect();
+                if parts.len() >= 4 && parts[1] == "path" {
+                    libraries.push(PathBuf::from(parts[3].replace("\\\\", "\\")));
+                }
+            }
+        }
+        candidates.extend(libraries.into_iter().map(|l| l.join("steamapps").join("common").join("rocketleague")));
+    }
+    candidates.into_iter().find(|c| is_game_root(c))
+}

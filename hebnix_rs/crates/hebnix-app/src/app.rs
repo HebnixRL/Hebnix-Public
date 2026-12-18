@@ -16,6 +16,9 @@ mod wry_plugin_window;
 mod home;
 #[path = "ui/onboarding.rs"]
 mod onboarding;
+#[cfg(windows)]
+#[path = "ui/onboarding_setup.rs"]
+mod onboarding_setup;
 #[path = "ui/edition_switch.rs"]
 mod edition_switch;
 #[path = "ui/home_tracker.rs"]

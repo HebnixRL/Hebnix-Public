@@ -144,8 +144,17 @@ impl HebnixApp {
         if stage == 0 {
             next = render_onboarding_edition(ui, &mut lite);
             ctx.data_mut(|d| d.insert_temp(edition_id, lite));
-        } else if stage >= 2 {
+        } else if stage == 3 {
+            done = self.render_onboarding_setup(ui);
+        } else if stage == 2 {
             done = self.render_onboarding_features(ui, &mut stage);
+            // the game is closed and set up before the picks install
+            #[cfg(windows)]
+            if done {
+                done = false;
+                stage = 3;
+                ctx.request_repaint();
+            }
             ctx.data_mut(|d| d.insert_temp(stage_id, stage));
         } else {
             egui::CentralPanel::default().show(ui, |ui| {
@@ -285,7 +294,8 @@ impl HebnixApp {
                 }
             } else {
                 self.apply_edition(crate::edition::Edition::Full, &ctx);
-                if !edition_only {
+                let skipped = ctx.data_mut(|d| d.remove_temp::<bool>(egui::Id::new("onboarding_setup_skipped"))).unwrap_or(false);
+                if !edition_only && !skipped {
                     self.queue_onboarding_features(&ctx);
                 }
             }
