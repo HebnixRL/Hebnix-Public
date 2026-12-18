@@ -74,10 +74,11 @@ pub(super) fn fields(data: &[u8]) -> Result<(Vec<Field>, usize)> {
         }
         let (tag, next) = text(data, next)?;
         let len = u32_at(data, next)? as usize;
-        // Object arrays are repeated ObjectProperty entries with an array index.
-        let index = u32_at(data, next + 4)?;
-        if len > MAX_SAVE || (index != 0 && tag != "ObjectProperty") {
-            return Err("unsupported property length/index".into());
+        // The next four bytes are the array index: fixed-size arrays (object
+        // lists, `TeamPaints`) repeat the property once per element. Elements
+        // are kept verbatim, and `field` refuses to pick between them.
+        if len > MAX_SAVE {
+            return Err("unsupported property length".into());
         }
         let mut start = next + 8;
         let mut struct_type = None;
@@ -592,6 +593,28 @@ pub fn plan_saved_values_cleanup(raw: &[u8], prefix: &str) -> Result<Option<(Vec
         return Err("saved-values cleanup verification failed".into());
     }
     Ok(Some((bytes, removed)))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::save_file::binary_serializer::write_ue3;
+
+    #[test]
+    fn reads_fixed_size_struct_arrays() {
+        let mut data = Vec::new();
+        for index in 0..2u32 {
+            data.extend(write_ue3("TeamPaints"));
+            data.extend(write_ue3("StructProperty"));
+            data.extend(4u32.to_le_bytes());
+            data.extend(index.to_le_bytes());
+            data.extend(write_ue3("TeamPaint"));
+            data.extend([0; 4]);
+        }
+        data.extend(write_ue3("None"));
+        let (props, end) = fields(&data).unwrap();
+        assert_eq!((props.len(), end), (2, data.len()));
+    }
 }
 
 /// Plan only: the caller owns process exclusion, backups and atomic installation.

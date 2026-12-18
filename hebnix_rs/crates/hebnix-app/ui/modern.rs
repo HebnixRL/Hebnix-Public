@@ -620,6 +620,8 @@ struct RocketView {
     webview: WebView,
     shown: bool,
     bounds: Option<Rect>,
+    /// The theme the page was last given; None until it says it is ready for one.
+    theme: Option<String>,
 }
 
 #[cfg(windows)]
@@ -1064,7 +1066,7 @@ impl Navigation {
         if self.rocket.is_none() && !self.rocket_tried {
             self.rocket_tried = true;
             match Self::build_rocket(&self.parent, &self.ctx, self.rocket_sender.clone()) {
-                Ok(webview) => self.rocket = Some(RocketView { webview, shown: false, bounds: None }),
+                Ok(webview) => self.rocket = Some(RocketView { webview, shown: false, bounds: None, theme: None }),
                 Err(error) => tracing::warn!(%error, "could not initialize Rocket Create"),
             }
         }
@@ -1078,6 +1080,10 @@ impl Navigation {
         if rocket.bounds != Some(bounds) {
             rocket.webview.set_bounds(bounds)?;
             rocket.bounds = Some(bounds);
+        }
+        if rocket.theme.as_ref().is_some_and(|theme| *theme != self.theme) {
+            rocket.webview.evaluate_script(&format!("window.__hebnix?.setTheme({})", self.theme))?;
+            rocket.theme = Some(self.theme.clone());
         }
         if !rocket.shown {
             rocket.webview.set_visible(true)?;
@@ -1096,6 +1102,10 @@ impl Navigation {
         let mut actions = Vec::new();
         while let Ok(message) = self.rocket_messages.try_recv() {
             if let Ok(message) = serde_json::from_str(&message) {
+                // a freshly loaded page needs the theme again
+                if matches!(message, RocketMessage::Ready) && let Some(rocket) = &mut self.rocket {
+                    rocket.theme = Some(String::new());
+                }
                 actions.push(Action::RocketCreate(message));
             }
         }

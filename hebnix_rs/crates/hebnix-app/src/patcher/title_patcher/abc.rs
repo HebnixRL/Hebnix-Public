@@ -1207,16 +1207,125 @@ fn replace_body_code(data: &[u8], body: &Body, new_code: &[u8]) -> Vec<u8> {
     out
 }
 
-/// Extend the team's existing colour transform to the visible boost fill.
-/// The fingerprint guards the two branch offsets we relocate and the
-/// multiname operands reused from the inspected HUD method.
-pub(in crate::patcher) fn patch_boost_ring(
-    data: &[u8],
-    enable: bool,
-) -> Result<Option<(Vec<u8>, usize)>> {
-    use sha2::{Digest, Sha256};
+struct Instruction {
+    at: usize,
+    opcode: u8,
+    /// First index operand (a multiname for property and class opcodes).
+    index: usize,
+    /// Where a branch lands.
+    target: Option<usize>,
+}
 
-    let abc = Abc::parse(data)?;
+fn instructions(code: &[u8]) -> Result<Vec<Instruction>> {
+    let mut r = Reader { data: code, at: 0 };
+    let mut out = Vec::new();
+    while r.at < code.len() {
+        let at = r.at;
+        let opcode = r.byte()?;
+        let (mut index, mut target) = (0, None);
+        match opcode {
+            0x0c..=0x1a => {
+                let s = r.take(3)?;
+                let relative = i32::from_le_bytes([0, s[0], s[1], s[2]]) >> 8;
+                target = Some(
+                    r.at.checked_add_signed(relative as isize)
+                        .filter(|to| *to < code.len())
+                        .ok_or("Invalid method branch")?,
+                );
+            }
+            0x24 | 0x65 => {
+                r.byte()?;
+            }
+            0x04..=0x06 | 0x08 | 0x25 | 0x2c..=0x2f | 0x31 | 0x40..=0x42 | 0x49 | 0x53
+            | 0x55 | 0x56 | 0x58..=0x5a | 0x5d | 0x5e | 0x60..=0x63 | 0x66 | 0x68 | 0x6a
+            | 0x6c..=0x6f | 0x80 | 0x86 | 0x92 | 0x94 | 0xb2 | 0xc2 | 0xc3 => {
+                index = r.index()?;
+            }
+            0x32 | 0x43..=0x46 | 0x4a | 0x4c | 0x4e | 0x4f => {
+                index = r.index()?;
+                r.index()?;
+            }
+            0x01..=0x03 | 0x07 | 0x09 | 0x1c..=0x21 | 0x23 | 0x26..=0x2b | 0x30 | 0x47 | 0x48
+            | 0x57 | 0x64 | 0x70..=0x78 | 0x81 | 0x82 | 0x85 | 0x87 | 0x90 | 0x91 | 0x93
+            | 0x95..=0x97 | 0xa0..=0xb1 | 0xb3 | 0xb4 | 0xc0 | 0xc1 | 0xc4..=0xc7
+            | 0xd0..=0xd7 => {}
+            _ => return Err(format!("Unsupported method instruction 0x{opcode:02x}")),
+        }
+        out.push(Instruction { at, opcode, index, target });
+    }
+    Ok(out)
+}
+
+/// The team-coloured branch of `onTeamColorChanged` ends by jumping over the
+/// normal branch to the final return. Returns that jump and that return.
+fn colour_branch_ends(abc: &Abc, list: &[Instruction]) -> Option<(usize, usize)> {
+    let read = list.windows(2).position(|pair| {
+        pair[0].opcode == 0x66
+            && abc.name(pair[0].index).is_ok_and(|name| name.local == "m_bTeamColored")
+            && pair[1].opcode == 0x12
+    })?;
+    let normal = list[read + 1].target?;
+    let jump = &list[list.iter().position(|i| i.at == normal)?.checked_sub(1)?];
+    let last = list.last()?;
+    (last.opcode == RETURN_VOID && jump.opcode == 0x10 && jump.target == Some(last.at))
+        .then_some((jump.at, last.at))
+}
+
+/// Inserts `team` ahead of the team branch's closing jump and `normal` ahead of
+/// the final return, moving every branch to match.
+fn add_ring_colours(abc: &Abc, code: &[u8], team: &[u8], normal: &[u8]) -> Result<Vec<u8>> {
+    let list = instructions(code)?;
+    let (jump, last) = colour_branch_ends(abc, &list)
+        .ok_or("This Rocket League build has an unsupported boost HUD colour handler")?;
+    let mut out = code[..jump].to_vec();
+    out.extend(team);
+    out.extend(&code[jump..last]);
+    out.extend(normal);
+    out.extend(&code[last..]);
+    for i in &list {
+        let Some(to) = i.target else { continue };
+        let from = i.at + if i.at >= jump { team.len() } else { 0 }
+            + if i.at >= last { normal.len() } else { 0 };
+        // A branch onto an insertion point runs the new code first, except the
+        // team branch's jump, which must still skip the normal colours.
+        let moved = to
+            + if to > jump { team.len() } else { 0 }
+            + if to == last && i.at == jump { normal.len() } else { 0 };
+        bind(&mut out, from + 1, moved)?;
+    }
+    Ok(out)
+}
+
+/// Undoes `add_ring_colours`, or None when the code isn't its exact output.
+fn remove_ring_colours(abc: &Abc, code: &[u8], team: &[u8], normal: &[u8]) -> Result<Option<Vec<u8>>> {
+    let list = instructions(code)?;
+    let Some((jump, last)) = colour_branch_ends(abc, &list) else {
+        return Ok(None);
+    };
+    let (Some(team_at), Some(normal_at)) = (jump.checked_sub(team.len()), last.checked_sub(normal.len())) else {
+        return Ok(None);
+    };
+    if &code[team_at..jump] != team || &code[normal_at..last] != normal || normal_at < jump {
+        return Ok(None);
+    }
+    let shift = |x: usize| {
+        x - x.saturating_sub(team_at).min(team.len()) - x.saturating_sub(normal_at).min(normal.len())
+    };
+    let mut out = code[..team_at].to_vec();
+    out.extend(&code[jump..normal_at]);
+    out.extend(&code[last..]);
+    for i in &list {
+        let inserted = (team_at..jump).contains(&i.at) || (normal_at..last).contains(&i.at);
+        if let (false, Some(to)) = (inserted, i.target) {
+            bind(&mut out, shift(i.at) + 1, shift(to))?;
+        }
+    }
+    Ok((add_ring_colours(abc, &out, team, normal)? == code).then_some(out))
+}
+
+/// A `BoostMeterView` method and the name index of `fillProgressBar`, or None
+/// for an ABC without that class.
+fn boost_method<'a>(abc: &'a Abc, name: &str) -> Result<Option<(&'a Body, usize)>> {
     let Some(owner) = abc.classes.iter().find(|class| {
         abc.name(class.name)
             .is_ok_and(|name| name.full == "tagame.hud:BoostMeterView")
@@ -1230,71 +1339,157 @@ pub(in crate::patcher) fn patch_boost_ring(
             .find(|field| abc.name(field.name).is_ok_and(|entry| entry.local == name))
             .ok_or_else(|| format!("Boost HUD is missing {name}"))
     };
-    let method = field("onTeamColorChanged")?
+    let method = field(name)?
         .method
-        .ok_or("Missing boost colour handler")?;
+        .ok_or_else(|| format!("Missing boost HUD method {name}"))?;
     let body = abc
         .bodies
         .iter()
         .find(|body| body.id == method)
-        .ok_or("Missing boost colour handler body")?;
-    let code = &data[body.code.clone()];
-    const ORIGINAL: &str = "d646e74d8c2eb0ea3ffb40ddd7db79a99d7d133df2b65fe2ce7e7057df98c93f";
-    const TEAM_DISABLED_BRANCH: usize = 21;
-    const END_OF_TEAM_BLOCK: usize = 231;
-    const START_OF_NORMAL_BLOCK: usize = 235;
-    const FINAL_RETURN: usize = 378;
-
-    let mut receiver = vec![GET_LOCAL_0];
-    op(&mut receiver, 0x66, field("fillProgressBar")?.name);
-    // Copy the existing transform getter and setter on backgroundMovieClip.
-    const TRANSFORM: &[u8] = &[0x66, 0x96, 0x53];
-    const SET_COLOR_TRANSFORM: &[u8] = &[0x61, 0x99, 0x03];
-    receiver.extend(TRANSFORM);
-    let mut team = receiver.clone();
-    // this.m_teamStyle.colorTransform
-    team.extend([GET_LOCAL_0, 0x66, 0xac, 0x1d, 0x66, 0x99, 0x03]);
-    team.extend(SET_COLOR_TRANSFORM);
-    let mut normal = receiver;
-    // new ColorTransform() restores the original texture colours.
-    normal.extend([0x5d, 0x08, 0x4a, 0x08, 0x00]);
-    normal.extend(SET_COLOR_TRANSFORM);
+        .ok_or_else(|| format!("Missing boost HUD method body {name}"))?;
     if body.exceptions != 0 {
-        return Err("This Rocket League build has an unsupported boost HUD colour handler".into());
+        return Err(format!("This Rocket League build has an unsupported boost HUD {name}"));
     }
-    let patched = code.len() == FINAL_RETURN + 1 + team.len() + normal.len()
-        && code[END_OF_TEAM_BLOCK..].starts_with(&team)
-        && code.ends_with(&[normal.as_slice(), &[RETURN_VOID]].concat());
-    if patched {
-        let mut original = code[..END_OF_TEAM_BLOCK].to_vec();
-        let jump = branch(&mut original, 0x10);
-        original.extend(&code[START_OF_NORMAL_BLOCK + team.len()..FINAL_RETURN + team.len()]);
-        original.push(RETURN_VOID);
-        bind(&mut original, TEAM_DISABLED_BRANCH, START_OF_NORMAL_BLOCK)?;
-        bind(&mut original, jump, FINAL_RETURN)?;
-        if hex::encode(Sha256::digest(&original)) != ORIGINAL {
-            return Err("The team-coloured boost ring was modified by another patch".into());
-        }
-        return Ok((!enable).then(|| (replace_body_code(data, body, &original), 1)));
-    }
-    if !enable {
-        return Ok(None);
-    }
-    if hex::encode(Sha256::digest(code)) != ORIGINAL {
-        return Err("This Rocket League build has an unsupported boost HUD colour handler".into());
-    }
+    Ok(Some((body, field("fillProgressBar")?.name)))
+}
 
-    let mut replacement = code[..END_OF_TEAM_BLOCK].to_vec();
-    replacement.extend(team);
-    let jump = branch(&mut replacement, 0x10);
-    let normal_start = replacement.len();
-    replacement.extend(&code[START_OF_NORMAL_BLOCK..FINAL_RETURN]);
-    replacement.extend(normal);
-    let return_at = replacement.len();
-    replacement.push(RETURN_VOID);
-    bind(&mut replacement, TEAM_DISABLED_BRANCH, normal_start)?;
-    bind(&mut replacement, jump, return_at)?;
-    Ok(Some((replace_body_code(data, body, &replacement), 1)))
+/// Keeps the team colour after a boost pickup: the game tweens `fillProgressBar`
+/// back to `COLOR_NORMAL`, so it gets the same team-or-normal choice the game
+/// makes for `fillProgressBarTinted`. None when there is nothing to change.
+fn patch_pickup_tween(data: &[u8], enable: bool) -> Result<Option<Vec<u8>>> {
+    const UNSUPPORTED: &str = "This Rocket League build has an unsupported boost pickup animation";
+    let abc = Abc::parse(data)?;
+    let Some((body, fill)) = boost_method(&abc, "onBoostChanged")? else {
+        return Ok(None);
+    };
+    let code = &data[body.code.clone()];
+    let list = instructions(code)?;
+    let named = |i: &Instruction, opcode: u8, local: &str| {
+        i.opcode == opcode && abc.name(i.index).is_ok_and(|name| name.local == local)
+    };
+    // to(this.fillProgressBar, duration, {colorTransform: <value>, ...})
+    let value = list
+        .windows(4)
+        .find(|w| {
+            w[0].opcode == 0x66
+                && w[0].index == fill
+                && w[1].opcode == 0x2f
+                && w[2].opcode == 0x2c
+        })
+        .map(|w| w[3].at)
+        .ok_or(UNSUPPORTED)?;
+    let operand = |opcode: u8, local: &str| {
+        list.iter()
+            .find(|i| named(i, opcode, local))
+            .map(|i| i.index)
+            .ok_or(UNSUPPORTED)
+    };
+    let normal_colour = operand(GET_LEX, "COLOR_NORMAL")?;
+    let mut plain = Vec::new();
+    op(&mut plain, GET_LEX, normal_colour);
+    let mut team = vec![GET_LOCAL_0];
+    op(&mut team, 0x66, operand(0x66, "m_bTeamColored")?);
+    let skip_team = branch(&mut team, 0x12);
+    team.push(GET_LOCAL_0);
+    op(&mut team, 0x66, operand(0x66, "m_teamStyle")?);
+    op(&mut team, 0x66, operand(0x66, "colorTransform")?);
+    team.push(0x82); // coerce_a
+    let skip_normal = branch(&mut team, 0x10);
+    let normal = team.len();
+    team.extend(&plain);
+    team.push(0x82);
+    let end = team.len();
+    bind(&mut team, skip_team, normal)?;
+    bind(&mut team, skip_normal, end)?;
+
+    let (from, to) = if code[value..].starts_with(&team) {
+        if enable {
+            return Ok(None);
+        }
+        (&team, &plain)
+    } else if code[value..].starts_with(&plain) {
+        if !enable {
+            return Ok(None);
+        }
+        (&plain, &team)
+    } else {
+        return Err("The boost pickup animation was modified by another patch".into());
+    };
+    let old_end = value + from.len();
+    let shift = |x: usize| if x >= old_end { x - from.len() + to.len() } else { x };
+    let mut out = code[..value].to_vec();
+    out.extend(to);
+    out.extend(&code[old_end..]);
+    for i in &list {
+        // Branches inside the replaced value go with it.
+        if let (false, Some(target)) = ((value..old_end).contains(&i.at), i.target) {
+            bind(&mut out, shift(i.at) + 1, shift(target))?;
+        }
+    }
+    Ok(Some(replace_body_code(data, body, &out)))
+}
+
+/// Extend the team's existing colour transform to the visible boost fill, both
+/// when the team colour changes and after a boost pickup.
+pub(in crate::patcher) fn patch_boost_ring(
+    data: &[u8],
+    enable: bool,
+) -> Result<Option<(Vec<u8>, usize)>> {
+    let handler = patch_colour_handler(data, enable)?;
+    let tween = patch_pickup_tween(handler.as_deref().unwrap_or(data), enable)?;
+    let methods = usize::from(handler.is_some()) + usize::from(tween.is_some());
+    Ok(tween.or(handler).map(|data| (data, methods)))
+}
+
+/// Patch state comes from the handler's own instructions: the game never
+/// colours `fillProgressBar` there, so a handler that does has been patched.
+fn patch_colour_handler(data: &[u8], enable: bool) -> Result<Option<Vec<u8>>> {
+    let abc = Abc::parse(data)?;
+    let Some((body, fill)) = boost_method(&abc, "onTeamColorChanged")? else {
+        return Ok(None);
+    };
+    let code = &data[body.code.clone()];
+    let list = instructions(code)?;
+    // The operands come from the handler itself: name indices move between builds.
+    let operand = |opcode: u8, local: &str| {
+        list.iter()
+            .find(|i| i.opcode == opcode && abc.name(i.index).is_ok_and(|name| name.local == local))
+            .map(|i| i.index)
+            .ok_or_else(|| format!("Boost HUD colour handler no longer uses {local}"))
+    };
+    let transform = operand(0x66, "transform")?;
+    let set_colour = operand(0x61, "colorTransform")?;
+    let colour_class = operand(0x80, "ColorTransform")?;
+    let mut receiver = vec![GET_LOCAL_0];
+    op(&mut receiver, 0x66, fill);
+    op(&mut receiver, 0x66, transform);
+    // this.fillProgressBar.transform.colorTransform = this.m_teamStyle.colorTransform
+    let mut team = receiver.clone();
+    team.push(GET_LOCAL_0);
+    op(&mut team, 0x66, operand(0x66, "m_teamStyle")?);
+    op(&mut team, 0x66, operand(0x66, "colorTransform")?);
+    op(&mut team, 0x61, set_colour);
+    // new ColorTransform() restores the original texture colours.
+    let mut normal = receiver;
+    op(&mut normal, 0x5d, colour_class);
+    op(&mut normal, 0x4a, colour_class);
+    normal.push(0);
+    op(&mut normal, 0x61, set_colour);
+
+    let patched = list.iter().any(|i| i.opcode == 0x66 && i.index == fill);
+    let replacement = match (patched, enable) {
+        (true, _) => {
+            let original = remove_ring_colours(&abc, code, &team, &normal)?
+                .ok_or("The team-coloured boost ring was modified by another patch")?;
+            if enable {
+                return Ok(None);
+            }
+            original
+        }
+        (false, true) => add_ring_colours(&abc, code, &team, &normal)?,
+        (false, false) => return Ok(None),
+    };
+    Ok(Some(replace_body_code(data, body, &replacement)))
 }
 
 trait NameAndMethod {
