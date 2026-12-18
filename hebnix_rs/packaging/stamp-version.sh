@@ -15,7 +15,6 @@ for f in Cargo.toml crates/hebnix-sdk/Cargo.toml crates/hebnix-app/Cargo.toml; d
     sed -i "0,/^version = \"[^\"]*\"/s//version = \"$V\"/" "$f"
 done
 sed -i "s/\(hebnix-sdk = { version = \"\)[^\"]*\"/\1$V\"/" crates/hebnix-app/Cargo.toml
-sed -i "s/\(pub const APP_VERSION: &str = \"\)[^\"]*\"/\1$V\"/" \
-    crates/hebnix-app/src/app.rs crates/hebnix-app/src/lite_app.rs
+sed -i "s/\(pub const APP_VERSION: &str = \"\)[^\"]*\"/\1$V\"/" crates/hebnix-app/src/app.rs
 
-grep -rn "$V" Cargo.toml crates/*/Cargo.toml crates/hebnix-app/src/app.rs crates/hebnix-app/src/lite_app.rs | grep -c . | xargs echo "stamped $V in places:"
+grep -rn "$V" Cargo.toml crates/*/Cargo.toml crates/hebnix-app/src/app.rs | grep -c . | xargs echo "stamped $V in places:"
