@@ -395,7 +395,7 @@ pub fn apply_theme(
     match name {
         "Dark" => {
             ctx.set_theme(egui::Theme::Dark);
-            ctx.set_visuals_of(egui::Theme::Dark, egui::Visuals::dark());
+            ctx.set_visuals_of(egui::Theme::Dark, near_black_visuals());
             apply_font(ctx, fonts_dir, None);
             Ok(())
         }
@@ -561,4 +561,24 @@ pub fn apply_theme(
             Ok(())
         }
     }
+}
+
+/// The built-in Dark: egui's dark visuals with the greys pushed close to black.
+fn near_black_visuals() -> egui::Visuals {
+    let mut v = egui::Visuals::dark();
+    let grey = |n: u8| egui::Color32::from_gray(n);
+    v.panel_fill = grey(12);
+    v.window_fill = grey(14);
+    v.extreme_bg_color = grey(6);
+    v.faint_bg_color = grey(18);
+    v.widgets.noninteractive.bg_fill = grey(14);
+    v.widgets.noninteractive.weak_bg_fill = grey(14);
+    v.widgets.noninteractive.bg_stroke.color = grey(38);
+    v.widgets.inactive.bg_fill = grey(32);
+    v.widgets.inactive.weak_bg_fill = grey(32);
+    v.widgets.hovered.bg_fill = grey(44);
+    v.widgets.hovered.weak_bg_fill = grey(44);
+    v.widgets.active.bg_fill = grey(38);
+    v.widgets.active.weak_bg_fill = grey(38);
+    v
 }

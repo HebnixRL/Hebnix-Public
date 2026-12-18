@@ -133,7 +133,7 @@ impl HebnixApp {
         let edition_only = self.config.settings.onboarded;
         let ctx = ui.ctx().clone();
         let horizontal_id = egui::Id::new("onboarding_horizontal");
-        let mut horizontal = ctx.data_mut(|d| d.get_temp::<u8>(horizontal_id).unwrap_or(0));
+        let mut horizontal = ctx.data_mut(|d| d.get_temp::<u8>(horizontal_id).unwrap_or(1));
         let stage_id = egui::Id::new(STAGE);
         let mut stage = ctx.data_mut(|d| d.get_temp::<u8>(stage_id).unwrap_or(0));
         let edition_id = egui::Id::new(EDITION);
@@ -176,9 +176,9 @@ impl HebnixApp {
                             });
                             ui.add_space(20.0);
                             let cards = [
-                                (0, "Wry", "Web interface with a sidebar and theme fonts.",
+                                (0, "Wry", "Web interface with a sidebar and theme fonts. Uses more RAM.",
                                     egui::include_image!("../../assets/onboarding/wry.png")),
-                                (1, "Modern", "Sidebar on the left. Menus fold open under each section.",
+                                (1, "Modern", "Sidebar on the left. Menus fold open under each section. Uses less RAM than Wry.",
                                     egui::include_image!("../../assets/onboarding/modern.jpg")),
                                 (2, "Legacy", "Tabs across the top, leaving more room for each page.",
                                     egui::include_image!("../../assets/onboarding/horizontal.jpg")),

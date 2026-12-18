@@ -59,7 +59,8 @@ impl HebnixApp {
                 let saved = PathBuf::from(&self.config.settings.rl_path);
                 let found = Some(saved).filter(|p| hebnix_sdk::process::is_game_root(p))
                     .or_else(|| hebnix_sdk::process::find_rocket_league().map(|i| i.root_dir).filter(|p| hebnix_sdk::process::is_game_root(p)))
-                    .or_else(hebnix_sdk::process::find_installed_game);
+                    // HEBNIX_SETUP_NO_SCAN: test switch to see the "open the game" screen
+                    .or_else(|| std::env::var_os("HEBNIX_SETUP_NO_SCAN").is_none().then(hebnix_sdk::process::find_installed_game).flatten());
                 if let Some(root) = found {
                     log_paths(&root);
                     self.auto_resolve_paths(&root.to_string_lossy());
@@ -67,8 +68,7 @@ impl HebnixApp {
                     state.phase = Phase::Close { asked: None };
                     ctx.request_repaint();
                 } else {
-                    message = "Rocket League was not found. Open it and Hebnix will pick it up, or browse to its folder.".into();
-                    ctx.request_repaint_after(Duration::from_secs(1));
+                                        ctx.request_repaint_after(Duration::from_secs(1));
                 }
             }
             Phase::Close { asked } => {
@@ -130,11 +130,41 @@ impl HebnixApp {
                     }
                     ui.add_space(12.0);
                     done = ui.button("Continue").clicked();
-                } else {
-                    ui.add(egui::Label::new(message.as_str()).wrap());
-                    ui.add_space(12.0);
-                    if matches!(state.phase, Phase::Locate) {
-                        if ui.button("Browse...").clicked() {
+                } else if matches!(state.phase, Phase::Locate) {
+                    let accent = ui.visuals().selection.bg_fill;
+                    egui::Frame::new()
+                        .fill(accent.gamma_multiply(0.25))
+                        .stroke(egui::Stroke::new(2.0, accent))
+                        .corner_radius(10)
+                        .inner_margin(24)
+                        .show(ui, |ui| {
+                            ui.vertical_centered(|ui| {
+                                ui.label(egui::RichText::new("Open Rocket League now").size(32.0).strong());
+                                ui.add_space(6.0);
+                                ui.label(egui::RichText::new("Hebnix could not find the game on its own. Start it yourself and Hebnix does the rest.").size(16.0));
+                                ui.add_space(14.0);
+                                ui.horizontal(|ui| {
+                                    ui.spacing_mut().item_spacing.x = 8.0;
+                                    ui.add(egui::Spinner::new());
+                                    ui.label(egui::RichText::new("Waiting for Rocket League to start...").size(16.0).strong());
+                                });
+                            });
+                        });
+                    ui.add_space(16.0);
+                    for (number, step) in [
+                        "Launch Rocket League from Steam or Epic.",
+                        "Wait until you reach the main menu.",
+                        "Hebnix notes where the game is, closes it, sets the Stats API and installs your features. Nothing else to click.",
+                    ].iter().enumerate() {
+                        ui.add(egui::Label::new(egui::RichText::new(format!("{}.  {step}", number + 1)).size(15.0)).wrap());
+                        ui.add_space(4.0);
+                    }
+                    ui.add_space(24.0);
+                    ui.separator();
+                    ui.add_space(8.0);
+                    ui.label(egui::RichText::new("Cannot start the game, or it is installed somewhere unusual?").weak());
+                    ui.horizontal(|ui| {
+                        if ui.small_button("Choose the Rocket League folder").clicked() {
                             if let Some(dir) = rfd::FileDialog::new().set_title("Select the Rocket League folder").pick_folder() {
                                 if hebnix_sdk::process::is_game_root(&dir) {
                                     self.config.settings.rl_path = dir.to_string_lossy().into_owned();
@@ -143,12 +173,16 @@ impl HebnixApp {
                                 }
                             }
                         }
-                        for problem in &state.problems {
-                            ui.colored_label(ui.visuals().error_fg_color, problem);
-                        }
-                        ui.add_space(8.0);
-                        skip = ui.button("Skip for now").clicked();
+                        skip = ui.small_button("Skip for now").clicked();
+                    });
+                    for problem in &state.problems {
+                        ui.colored_label(ui.visuals().error_fg_color, problem);
                     }
+                } else {
+                    ui.horizontal(|ui| {
+                        ui.add(egui::Spinner::new());
+                        ui.label(egui::RichText::new(message.as_str()).size(16.0));
+                    });
                 }
             });
         });
