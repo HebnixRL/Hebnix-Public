@@ -870,6 +870,9 @@ impl HebnixApp {
         if self.dashboard_feature_operation.as_ref().is_some_and(|(key, _)| !self.dashboard_feature_busy(key)) {
             self.dashboard_feature_operation = None;
         }
+        // the game mods only collect their finished jobs while their snapshot is built, which the
+        // Wry UI does only with the Game Mods page open: poll here or the last job never ends
+        let _ = self.web_game_mods(ctx);
         let busy = self.any_patch_busy() || crate::patcher::live_cosmetics::busy() || self.dashboard_feature_operation.is_some();
         if self.onboarding_queue.is_empty() {
             if busy { ctx.request_repaint_after(std::time::Duration::from_millis(500)); return; }
