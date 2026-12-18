@@ -33,7 +33,8 @@ impl SecretSequenceListener {
                         progress = 0;
                         last_key_at = None;
                         was_down = [false; 6];
-                        std::thread::sleep(Duration::from_millis(10));
+                        // only a focused Hebnix window can enter the sequence
+                        std::thread::sleep(Duration::from_millis(100));
                         continue;
                     }
 

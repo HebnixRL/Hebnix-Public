@@ -163,36 +163,49 @@ fn account_display_names(save_dir: &Path) -> std::collections::HashMap<String, S
 /// Return the newest save per account, ordered from newest to oldest.
 /// Names from launch logs are optional labels, never a requirement for discovery.
 /// Generic profile names and historical tournament creator names are not used.
+/// With no path, accounts from both the Steam and Epic folders are returned,
+/// the detected folder's first.
 pub fn find_save_accounts(save_data_path: Option<&Path>) -> Vec<SaveAccount> {
-    let Some(dir) = save_data_path
-        .map(PathBuf::from)
-        .or_else(detect_save_data_path)
-    else {
-        return Vec::new();
+    let dirs = match save_data_path {
+        Some(path) => vec![path.to_path_buf()],
+        None => {
+            let mut dirs: Vec<PathBuf> = detect_save_data_path().into_iter().collect();
+            if let Some(docs) = crate::utils::paths::documents_dir() {
+                for rel in [SAVE_PATH_STEAM, SAVE_PATH_EPIC] {
+                    let dir = docs.join(rel);
+                    if !dirs.contains(&dir) {
+                        dirs.push(dir);
+                    }
+                }
+            }
+            dirs
+        }
     };
-    let names = account_display_names(&dir);
     let mut seen = std::collections::HashSet::new();
     let mut accounts = Vec::new();
-    for (_, path) in account_save_files(&dir) {
-        let stem = path
-            .file_stem()
-            .and_then(|value| value.to_str())
-            .unwrap_or_default();
-        let account_id = stem.split('_').next().unwrap_or(stem).to_ascii_lowercase();
-        if !seen.insert(account_id.clone()) {
-            continue;
+    for dir in dirs {
+        let names = account_display_names(&dir);
+        for (_, path) in account_save_files(&dir) {
+            let stem = path
+                .file_stem()
+                .and_then(|value| value.to_str())
+                .unwrap_or_default();
+            let account_id = stem.split('_').next().unwrap_or(stem).to_ascii_lowercase();
+            if !seen.insert(account_id.clone()) {
+                continue;
+            }
+            let display_name = names
+                .get(&account_id)
+                .map(|name| name.trim())
+                .filter(|name| !name.is_empty())
+                .map(str::to_string)
+                .unwrap_or_else(|| format!("Account ({account_id})"));
+            accounts.push(SaveAccount {
+                account_id,
+                display_name,
+                path,
+            });
         }
-        let display_name = names
-            .get(&account_id)
-            .map(|name| name.trim())
-            .filter(|name| !name.is_empty())
-            .map(str::to_string)
-            .unwrap_or_else(|| format!("Account ({account_id})"));
-        accounts.push(SaveAccount {
-            account_id,
-            display_name,
-            path,
-        });
     }
     accounts
 }

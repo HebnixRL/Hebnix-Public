@@ -178,7 +178,81 @@
   setInterval(mount, 1000);
   document.addEventListener("DOMContentLoaded", () => { mount(); post({ type: "ready" }); });
 
+  // Hebnix's built-in Dark theme, which the app sends as null.
+  const dark = { mode: "dark", background: "#10141d", surface: "#171d2a", input: "#1f2739", text: "#e9eef9",
+    muted: "#a5b1c9", border: "#2b3549", accent: "#0d6efd", warn: "#ffda6a", error: "#ea868f" };
+
+  // Rocket Create hardcodes its colours, so they are overridden rule by rule. The html[data-hebnix]
+  // prefix outranks the site's own selectors.
+  const themeStyle = document.createElement("style");
+  const H = "html[data-hebnix]";
+  const rule = (selectors, body) => selectors.split(",").map(selector => `${H} ${selector.trim()}`).join(",") + `{${body}}`;
+  themeStyle.textContent = [
+    `${H}{color-scheme:var(--h-mode);background:var(--h-bg);color:var(--h-text)}`,
+    rule("body, .studio-app, .canvas-area", "background:var(--h-bg);color:var(--h-text)"),
+    rule(".topbar, .documentbar, .optionsbar, .tools, .parts, .sidebar, .right-sidebar, .sidebar-tabs, .layer-blend, .layer-actions, .swatches",
+      "background:var(--h-surface);border-color:var(--h-border)"),
+    rule(".document, .layout-switch, .layout-switch .selected, .pane-tag, .view-presets, .uv-transform-hint, .secondary, .car-choices button, .export-summary, .reference-buttons button, .layer-thumbnail.text, .shortcut-list kbd",
+      "background:var(--h-input);border-color:var(--h-border);color:var(--h-text)"),
+    rule(".modal, .layer-context-menu", "background:var(--h-surface);border-color:var(--h-border);color:var(--h-text)"),
+    rule(".viewport-pane", "background:radial-gradient(ellipse at 50% 45%, color-mix(in srgb, var(--h-bg), var(--h-text) 18%) 0%, var(--h-surface) 48%, var(--h-bg) 100%)"),
+    rule(".uv-pane", "border-color:var(--h-border);background-color:var(--h-bg);--h-check:var(--h-surface);background-image:linear-gradient(45deg,var(--h-check) 25%,transparent 25%),linear-gradient(-45deg,var(--h-check) 25%,transparent 25%),linear-gradient(45deg,transparent 75%,var(--h-check) 75%),linear-gradient(-45deg,transparent 75%,var(--h-check) 75%)"),
+    rule(".section-title, .left-bottom, .toolbar-rule, .optionsbar i, .saved-projects button, .saved-project-row, .layer-context-menu button:last-child, .layer-thumbnail, .font-import",
+      "border-color:var(--h-border)"),
+    rule("input, select, textarea, .field input, .field select, .field textarea", "background-color:var(--h-input);color:var(--h-text);border-color:var(--h-border)"),
+    rule(".document input", "background:transparent"),
+    rule(".muted, .eyebrow, .section-title, .section-title button, .car-label small, .parts > p, .check-row, .save-indicator, .field, .color-field, .range-field, .layer-info small, .document > span, .part-number, .part-toggle, .panel-list button, .tools .icon-button, .layer-row .icon-button, .layer-actions, .base-layer, .base-layer small, .optionsbar label, .tool-name, .sidebar-tabs button, .export-summary span, .saved-projects small, .car-choices small, .car-choices button > span:not(.car-choice-top), .pane-heading, .uv-caption, .uv-caption span, .viewport-hint, .image-edit-heading, .modal-close, .text-button, .layer-context-menu kbd",
+      "color:var(--h-muted);text-shadow:none"),
+    rule(".car-choice-top, .export-summary > svg, .orange, .document > svg, .brand b, .font-import", "color:var(--h-accent)"),
+    rule(".warning", "color:var(--h-warn)"),
+    rule(".layer-context-menu button:last-child", "color:var(--h-error)"),
+    rule("button:hover", "background:color-mix(in srgb, var(--h-accent) 22%, var(--h-surface));color:var(--h-text)"),
+    rule(".export-button, .primary, .brand-icon, .tools .active, .view-presets button:first-child, .statusbar",
+      "background:var(--h-accent);border-color:var(--h-accent);color:var(--h-on-accent)"),
+    rule(".statusbar button, .statusbar b", "color:var(--h-on-accent)"),
+    rule(".status-dot", "background:var(--h-on-accent)"),
+    rule(".export-button:hover, .primary:hover, .tools .active:hover", "background:color-mix(in srgb, var(--h-accent), var(--h-text) 15%);color:var(--h-on-accent)"),
+    rule(".tools .active", "box-shadow:none"),
+    rule(".panel-list .selected, .layer-row.selected, .car-choices button.chosen",
+      "background:color-mix(in srgb, var(--h-accent) 30%, var(--h-surface));border-color:var(--h-accent);color:var(--h-text)"),
+    rule(".panel-list .selected .part-number", "color:var(--h-accent);background:var(--h-accent)"),
+    rule(".selection-dot", "background:var(--h-accent)"),
+    rule(".sidebar-tabs .selected", "background:var(--h-surface);color:var(--h-text);border-bottom-color:var(--h-accent)"),
+    rule("input[type=checkbox], input[type=range], .numeric-control input[type=range]", "accent-color:var(--h-accent)"),
+    rule("button:focus-visible, input:focus-visible, select:focus-visible, textarea:focus-visible, .swatches .chosen", "outline-color:var(--h-accent)"),
+    `${H} ::-webkit-scrollbar-thumb{background:var(--h-border)}`,
+    `${H} :is(.hebnix-menu,.hebnix-toast){background:var(--h-surface);color:var(--h-text);border-color:var(--h-border)}`,
+    `${H} .hebnix-toast.bad{border-color:var(--h-error)}`,
+    `${H} .hebnix-toast.good{border-color:var(--h-accent)}`,
+    `${H} .hebnix-menu button:hover{background:var(--h-input)}`,
+  ].join("\n");
+
+  // Black or white, whichever reads better on the accent colour.
+  function onColour(colour) {
+    const context = document.createElement("canvas").getContext("2d");
+    context.fillStyle = colour;
+    context.fillRect(0, 0, 1, 1);
+    const [r, g, b] = context.getImageData(0, 0, 1, 1).data;
+    return r * 299 + g * 587 + b * 114 > 150000 ? "#000" : "#fff";
+  }
+
+  function setTheme(theme) {
+    const values = theme || dark;
+    const root = document.documentElement;
+    if (!themeStyle.isConnected) document.head.append(themeStyle);
+    root.dataset.hebnix = "theme";
+    const set = (name, value) => root.style.setProperty(name, value);
+    set("--h-mode", values.mode === "light" ? "light" : "dark");
+    for (const key of ["surface", "input", "text", "muted", "border", "accent", "warn", "error"]) set("--h-" + key, values[key]);
+    set("--h-bg", values.background);
+    set("--h-on-accent", onColour(values.accent));
+    // theme font files live on Hebnix's own protocol, so only installed families apply here
+    const family = !values.fontFile && values.font ? JSON.stringify(values.font) + ", " : "";
+    root.style.fontFamily = family + '"Segoe UI", Arial, sans-serif';
+  }
+
   window.__hebnix = {
+    setTheme,
     setInstalled(items) { state.installed = items; renderMenu(); },
     toast,
     openZip(name, base64) {

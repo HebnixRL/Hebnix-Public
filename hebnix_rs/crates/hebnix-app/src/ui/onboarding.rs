@@ -133,7 +133,7 @@ impl HebnixApp {
         let edition_only = self.config.settings.onboarded;
         let ctx = ui.ctx().clone();
         let horizontal_id = egui::Id::new("onboarding_horizontal");
-        let mut horizontal = ctx.data_mut(|d| d.get_temp::<u8>(horizontal_id).unwrap_or(0));
+        let mut horizontal = ctx.data_mut(|d| d.get_temp::<u8>(horizontal_id).unwrap_or(1));
         let stage_id = egui::Id::new(STAGE);
         let mut stage = ctx.data_mut(|d| d.get_temp::<u8>(stage_id).unwrap_or(0));
         let edition_id = egui::Id::new(EDITION);
@@ -144,8 +144,25 @@ impl HebnixApp {
         if stage == 0 {
             next = render_onboarding_edition(ui, &mut lite);
             ctx.data_mut(|d| d.insert_temp(edition_id, lite));
-        } else if stage >= 2 {
+        } else if stage == 3 {
+            // only reached on Windows: the features screen skips it elsewhere
+            #[cfg(windows)]
+            {
+                done = self.render_onboarding_setup(ui);
+            }
+            #[cfg(not(windows))]
+            {
+                done = true;
+            }
+        } else if stage == 2 {
             done = self.render_onboarding_features(ui, &mut stage);
+            // the game is closed and set up before the picks install
+            #[cfg(windows)]
+            if done {
+                done = false;
+                stage = 3;
+                ctx.request_repaint();
+            }
             ctx.data_mut(|d| d.insert_temp(stage_id, stage));
         } else {
             egui::CentralPanel::default().show(ui, |ui| {
@@ -167,9 +184,9 @@ impl HebnixApp {
                             });
                             ui.add_space(20.0);
                             let cards = [
-                                (0, "Wry", "Web interface with a sidebar and theme fonts.",
+                                (0, "Wry", "Web interface with a sidebar and theme fonts. Uses more RAM.",
                                     egui::include_image!("../../assets/onboarding/wry.png")),
-                                (1, "Modern", "Sidebar on the left. Menus fold open under each section.",
+                                (1, "Modern", "Sidebar on the left. Menus fold open under each section. Uses less RAM than Wry.",
                                     egui::include_image!("../../assets/onboarding/modern.jpg")),
                                 (2, "Legacy", "Tabs across the top, leaving more room for each page.",
                                     egui::include_image!("../../assets/onboarding/horizontal.jpg")),
@@ -285,7 +302,8 @@ impl HebnixApp {
                 }
             } else {
                 self.apply_edition(crate::edition::Edition::Full, &ctx);
-                if !edition_only {
+                let skipped = ctx.data_mut(|d| d.remove_temp::<bool>(egui::Id::new("onboarding_setup_skipped"))).unwrap_or(false);
+                if !edition_only && !skipped {
                     self.queue_onboarding_features(&ctx);
                 }
             }
@@ -397,11 +415,23 @@ impl HebnixApp {
             .map(|((id, ..), _)| *id)
             .collect();
         self.onboarding_picked = self.onboarding_queue.clone();
+        self.onboarding_total = self.onboarding_queue.len();
         self.onboarding_failed.clear();
         ctx.data_mut(|d| {
             d.remove::<Vec<bool>>(egui::Id::new(PICKS));
             d.remove::<bool>(egui::Id::new(UPLOAD));
         });
+    }
+
+    /// (installed, total) of the features picked in the intro, while any are still installing.
+    pub(super) fn onboarding_progress(&self) -> Option<(usize, usize)> {
+        if self.onboarding_picked.is_empty() {
+            return None;
+        }
+        let busy = self.any_patch_busy() || crate::patcher::live_cosmetics::busy() || self.dashboard_feature_operation.is_some();
+        let remaining = self.onboarding_queue.len() + usize::from(busy);
+        let total = self.onboarding_total.max(remaining);
+        Some((total - remaining, total))
     }
 
     /// Ctrl+Alt+Shift+O replays the intro. Nothing is saved until it is finished.
@@ -536,4 +566,12 @@ fn feature_icon(id: &str) -> egui::ImageSource<'static> {
         "hebnix-settings" => egui::include_image!("../../assets/onboarding/icons/settings.svg"),
         _ => egui::include_image!("../../assets/onboarding/icons/clipboard-paste.svg"),
     }
+}
+
+/// The bar beside "Launch without EAC": shown until every feature picked in the intro is installed.
+pub(super) fn install_bar(ui: &mut egui::Ui, (done, total): (usize, usize)) {
+    let fraction = if total == 0 { 1.0 } else { done as f32 / total as f32 };
+    ui.add(egui::ProgressBar::new(fraction)
+        .desired_width(300.0)
+        .text(format!("Installing features {done}/{total}. Wait before starting the game")));
 }

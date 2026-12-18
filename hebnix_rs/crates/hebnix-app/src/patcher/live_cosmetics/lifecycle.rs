@@ -872,8 +872,19 @@ fn reconcile_movies(r: &mut Receipt, install: bool, owner: u32) -> Result<(), St
         if current_hash != a.before && current_hash != a.after && !a.older.contains(&current_hash) {
             let before = read_blob(&a.before)?;
             let after = read_blob(&a.after)?;
-            let (rebased_before, rebased_after) = super::movies::rebase_owned(&mut p, &a.file, &before, &after)
-                .map_err(|error| format!("{} has conflicting movie edits: {error}. Recovery kept them untouched", a.file))?;
+            let conflict = |error: String| format!("{} has conflicting movie edits: {error}. Recovery kept them untouched. With Rocket League closed, verify the game files in your launcher, then try again", a.file);
+            let (rebased_before, rebased_after) = match super::movies::rebase_owned(&mut p, &a.file, &before, &after) {
+                Ok(pair) => pair,
+                Err(error) => {
+                    if super::movies::holds_live_code(&p, &a.file)? { return Err(conflict(error)); }
+                    // The journal's delta describes a movie that is gone, such as one with
+                    // standalone Chat Paste that has since been reset to the game's own.
+                    // There is nothing to take out, and installing starts from this movie.
+                    if !install { continue; }
+                    let (_, before, after) = super::movies::prepare(&r.cooked, &a.file, None).map_err(conflict)?;
+                    (before, after)
+                }
+            };
             let mut known = vec![a.before.clone(), a.after.clone(), current_hash.clone()];
             known.retain(|value| !a.older.contains(value));
             a.older.extend(known);

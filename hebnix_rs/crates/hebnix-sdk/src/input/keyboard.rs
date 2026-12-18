@@ -110,11 +110,12 @@ const NAMED_KEYS: [(&str, i32); 94] = [
 
 /// key name to windows vk code
 pub fn name_to_vk(key: &str) -> Option<i32> {
-    let lower = key.trim().to_lowercase();
-    if let Some((_, vk)) = NAMED_KEYS.iter().find(|(n, _)| *n == lower) {
+    // polled every 10ms by the hotkey threads, so no allocation here
+    let key = key.trim();
+    if let Some((_, vk)) = NAMED_KEYS.iter().find(|(n, _)| n.eq_ignore_ascii_case(key)) {
         return Some(*vk);
     }
-    let mut chars = lower.chars();
+    let mut chars = key.chars();
     if let (Some(c), None) = (chars.next(), chars.next()) {
         if c.is_ascii_alphanumeric() {
             return Some(c.to_ascii_uppercase() as i32);

@@ -519,17 +519,22 @@ fn is_http_url(path: &str) -> bool {
     path.starts_with("https://") || path.starts_with("http://")
 }
 
-/// cached asset bytes
+/// cached asset bytes. a failed read is tried again next time, so a file added
+/// while the plugin is running is picked up; it is only logged the first time.
 fn load_asset(host: &HostCtx, rel: &str) -> Option<std::sync::Arc<[u8]>> {
-    if let Some(cached) = host.assets.borrow().get(rel) {
-        return cached.clone();
+    let cached = host.assets.borrow().get(rel).cloned();
+    if let Some(Some(bytes)) = &cached {
+        return Some(bytes.clone());
     }
+    let failed_before = cached.is_some();
     let loaded = asset_path(&host.dir, rel)
         .and_then(|p| std::fs::read(&p).map_err(|e| format!("{rel}: {e}")));
     let entry = match loaded {
         Ok(bytes) => Some(std::sync::Arc::<[u8]>::from(bytes)),
         Err(e) => {
-            host.log(&e);
+            if !failed_before {
+                host.log(&e);
+            }
             None
         }
     };

@@ -517,6 +517,7 @@ impl HebnixApp {
         let bright = (u32::from(accent.r()) * 3 + u32::from(accent.g()) * 6 + u32::from(accent.b())) / 10 > 150;
         let ink = if bright { egui::Color32::from_rgb(16, 18, 28) } else { egui::Color32::WHITE };
         let mut start = false;
+        let progress = self.onboarding_progress();
         card.show(ui, |ui| {
             ui.set_width(ui.available_width());
             let label = egui::RichText::new(if running { "Stop Rocket League  ■" } else { "Start Rocket League  ▶" }).size(15.0).color(ink);
@@ -525,6 +526,7 @@ impl HebnixApp {
             ui.horizontal_wrapped(|ui| {
                 start = ui.add(button).clicked();
                 if ui.checkbox(&mut self.config.rl_launch.without_eac, "Launch without EAC").changed() { self.save_config(); }
+                if let Some(progress) = progress { super::onboarding::install_bar(ui, progress); }
             });
             #[cfg(target_os = "linux")]
             no_eac_setup_hint(ui, &self.config.rl_launch);
@@ -749,9 +751,11 @@ impl HebnixApp {
                 }
                 let running = self.last_rl_open;
                 let mut start = false;
+                let progress = self.onboarding_progress();
                 ui.horizontal_wrapped(|ui| {
                     start = ui.button(if running { "Stop Rocket League  ■" } else { "Start Rocket League  ▶" }).clicked();
                     if ui.checkbox(&mut self.config.rl_launch.without_eac, "Launch without EAC").changed() { self.save_config(); }
+                    if let Some(progress) = progress { super::onboarding::install_bar(ui, progress); }
                 });
                 #[cfg(target_os = "linux")]
                 no_eac_setup_hint(ui, &self.config.rl_launch);

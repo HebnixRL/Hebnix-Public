@@ -874,7 +874,14 @@ impl HebnixApp {
         if self.onboarding_queue.is_empty() {
             if busy { ctx.request_repaint_after(std::time::Duration::from_millis(500)); return; }
             let picked = std::mem::take(&mut self.onboarding_picked);
+            let wants_slots = picked.iter().any(|id| matches!(*id, "feature_workshop" | "lan-commands"));
             self.onboarding_failed = picked.into_iter().filter(|id| !self.onboarding_feature_on(id)).collect();
+            // the game only knows slot names that exist when it starts: make them now, so the
+            // first launch after setup already has them and needs no restart
+            let cooked = self.swapper_cooked_path();
+            if wants_slots || crate::patcher::workshop_lan_trial::enabled(&cooked) {
+                crate::patcher::workshop_slots::ensure_pool(&cooked);
+            }
             return;
         }
         if hebnix_sdk::process::is_rocket_league_running() || busy {

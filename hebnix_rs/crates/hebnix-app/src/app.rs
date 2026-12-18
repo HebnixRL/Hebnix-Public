@@ -16,6 +16,9 @@ mod wry_plugin_window;
 mod home;
 #[path = "ui/onboarding.rs"]
 mod onboarding;
+#[cfg(windows)]
+#[path = "ui/onboarding_setup.rs"]
+mod onboarding_setup;
 #[path = "ui/edition_switch.rs"]
 mod edition_switch;
 #[path = "ui/home_tracker.rs"]
@@ -60,7 +63,7 @@ use crate::ui::console::ConsoleState;
 use crate::ui::workshop::{ImageState, WorkshopState};
 use crate::winutil;
 
-pub const APP_VERSION: &str = "2.5.0";
+pub const APP_VERSION: &str = "2.5.1";
 
 pub const DEFAULT_WIDTH: f32 = 1250.0;
 pub const DEFAULT_HEIGHT: f32 = 700.0;
@@ -820,6 +823,8 @@ pub struct HebnixApp {
     onboarding_picked: Vec<&'static str>,
     /// Picked features that were not on after the queue finished.
     onboarding_failed: Vec<&'static str>,
+    /// How many features the intro queued, for the progress bar on the Dashboard.
+    onboarding_total: usize,
     packet_rate: Option<String>,
     port_value: Option<String>,
     web_port_value: Option<String>,
@@ -1504,6 +1509,7 @@ impl HebnixApp {
             onboarding_queue: Vec::new(),
             onboarding_picked: Vec::new(),
             onboarding_failed: Vec::new(),
+            onboarding_total: 0,
             packet_rate: None,
             port_value: None,
             web_port_value: None,

@@ -48,6 +48,20 @@ pub fn prepare(cooked: &Path, file: &str, baseline: Option<&[u8]>) -> R<(String,
     Ok((export.to_string(), before, after))
 }
 
+/// False when the movie holds none of the code a journal can own: the game files
+/// were verified or updated, or the package was restored from a clean backup.
+pub fn holds_live_code(package: &UpkPackage, file: &str) -> R<bool> {
+    let (file, path) = FILES.iter().find(|(name, _)| *name == file).copied().ok_or("Unknown live movie")?;
+    let current = Movie { package: file, export: path, patched: &[], vanilla: "" }.movie(package)?;
+    let hud = file == FILES[0].0;
+    let found = std::cell::Cell::new(false);
+    movie::rewrite(&current, &|data| {
+        if if hud { abc::has_chat_paste(data)? } else { abc::instant_suite_hook(data)?.is_some() } { found.set(true); }
+        Ok(None)
+    })?;
+    Ok(found.get() || (hud && (super::boost_movie::enabled(&current)? || movie::live_boost(&current, false)? != current)))
+}
+
 /// Rebase only the journal-owned movie delta onto a changed export. Named ABC
 /// blocks and their template edits are verified; unrelated tags/blocks survive.
 pub fn rebase_owned(
