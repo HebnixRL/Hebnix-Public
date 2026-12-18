@@ -53,7 +53,6 @@ use std::time::{Duration, Instant};
 use super::{i3ipc, x11};
 use serde::Deserialize;
 use serde_json::Value;
-use sysinfo::{ProcessRefreshKind, ProcessesToUpdate, System};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Compositor {
@@ -875,11 +874,17 @@ fn i3_float_own(compositor: Compositor, own_pid: u32, pop_over: bool) -> bool {
 /// cached RL pid, the process scan / kdotool round-trip costs real time and
 /// the focus helpers run several times a second.
 fn cached_rl_pid() -> Option<u32> {
-    static CACHE: Mutex<Option<(Instant, Option<u32>)>> = Mutex::new(None);
+    // a live pid is re-checked by start time instead of expiring, so the
+    // compositor isn't asked again every 3s while the game runs
+    static CACHE: Mutex<Option<(Instant, Option<(u32, u64)>)>> = Mutex::new(None);
     let mut cache = CACHE.lock().unwrap();
-    if let Some((ts, pid)) = *cache {
-        if ts.elapsed() < Duration::from_secs(3) {
-            return pid;
+    if let Some((ts, found)) = *cache {
+        match found {
+            Some((pid, start)) if super::detector::proc_start(pid) == Some(start) => {
+                return Some(pid);
+            }
+            None if ts.elapsed() < Duration::from_secs(3) => return None,
+            _ => {}
         }
     }
     let pid = match compositor() {
@@ -889,20 +894,11 @@ fn cached_rl_pid() -> Option<u32> {
         c @ (Compositor::Sway | Compositor::I3 | Compositor::X11) => generic_rl_pid(c),
         Compositor::Other => None,
     }
-    .or_else(|| {
-        let mut sys = System::new();
-        sys.refresh_processes_specifics(ProcessesToUpdate::All, true, ProcessRefreshKind::nothing());
-        sys.processes()
-            .iter()
-            .find(|(_, p)| {
-                p.name()
-                    .to_string_lossy()
-                    .to_lowercase()
-                    .contains("rocketleague")
-            })
-            .map(|(pid, _)| pid.as_u32())
-    });
-    *cache = Some((Instant::now(), pid));
+    .or_else(super::detector::rocket_league_pid);
+    *cache = Some((
+        Instant::now(),
+        pid.and_then(|pid| Some((pid, super::detector::proc_start(pid)?))),
+    ));
     pid
 }
 

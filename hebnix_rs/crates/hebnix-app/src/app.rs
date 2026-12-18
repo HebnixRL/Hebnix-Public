@@ -9778,8 +9778,10 @@ impl HebnixApp {
             Duration::from_millis(16)
         } else if fast {
             Duration::from_millis(fast_ms)
+        } else if self.hidden {
+            Duration::from_secs(2)
         } else {
-            Duration::from_millis(500)
+            Duration::from_secs(1)
         };
         ctx.request_repaint_after(heartbeat);
     }
