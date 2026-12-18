@@ -36,6 +36,23 @@ fn default_base_dir() -> Option<PathBuf> {
 }
 
 pub fn base_dir() -> PathBuf {
+    use std::sync::Mutex;
+    use std::time::{Duration, Instant};
+    // called from every frame by dozens of sites, each one resolving the exe
+    // path and statting the directory again
+    static CACHE: Mutex<Option<(Instant, PathBuf)>> = Mutex::new(None);
+    let mut cache = CACHE.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some((at, dir)) = cache.as_ref() {
+        if at.elapsed() < Duration::from_secs(2) {
+            return dir.clone();
+        }
+    }
+    let dir = resolve_base_dir();
+    *cache = Some((Instant::now(), dir.clone()));
+    dir
+}
+
+fn resolve_base_dir() -> PathBuf {
     let dir = std::env::var_os("HEBNIX_BASE_DIR")
         .filter(|value| !value.is_empty())
         .map(PathBuf::from)

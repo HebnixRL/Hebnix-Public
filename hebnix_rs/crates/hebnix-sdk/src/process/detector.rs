@@ -96,7 +96,89 @@ pub fn get_save_data_path(platform: RlPlatform) -> PathBuf {
 /// toolhelp snapshot only, so no process gets opened. sysinfo opened a handle
 /// to every process (the eac protected game too) on each call, and the callers
 /// poll several times a second, which made the game stutter.
-fn rocket_league_pids() -> Vec<u32> {
+pub(super) fn rocket_league_pids() -> Vec<u32> {
+    use std::sync::Mutex;
+    use std::time::{Duration, Instant};
+    // every caller shares one snapshot per second. a snapshot walks every
+    // process and page-faults heavily, and it ran several times a second even
+    // while hebnix sat hidden in the tray.
+    static CACHE: Mutex<Option<(Instant, Vec<u32>)>> = Mutex::new(None);
+    let mut cache = CACHE.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some((at, pids)) = cache.as_ref() {
+        if at.elapsed() < Duration::from_secs(1) {
+            return pids.clone();
+        }
+    }
+    let pids = scan_rocket_league_pids();
+    *cache = Some((Instant::now(), pids.clone()));
+    pids
+}
+
+fn scan_rocket_league_pids() -> Vec<u32> {
+    nt_scan_rocket_league_pids().unwrap_or_else(toolhelp_scan_rocket_league_pids)
+}
+
+#[link(name = "ntdll", kind = "raw-dylib")]
+unsafe extern "system" {
+    fn NtQuerySystemInformation(class: u32, info: *mut u8, len: u32, ret: *mut u32) -> i32;
+}
+
+/// the same pids from one system information call. the toolhelp snapshot below
+/// copies every process first, which cost about 8ms per scan.
+fn nt_scan_rocket_league_pids() -> Option<Vec<u32>> {
+    use std::sync::Mutex;
+    const SYSTEM_PROCESS_INFORMATION: u32 = 5;
+    const LENGTH_MISMATCH: i32 = 0xC000_0004u32 as i32;
+    const NEEDLE: &[u8] = b"rocketleague";
+    static BUF: Mutex<Vec<u8>> = Mutex::new(Vec::new());
+    let mut buf = BUF.lock().unwrap_or_else(|e| e.into_inner());
+    if buf.is_empty() {
+        buf.resize(512 * 1024, 0);
+    }
+    for _ in 0..4 {
+        let mut needed = 0u32;
+        let status = unsafe {
+            NtQuerySystemInformation(SYSTEM_PROCESS_INFORMATION, buf.as_mut_ptr(), buf.len() as u32, &mut needed)
+        };
+        if status == LENGTH_MISMATCH {
+            let len = needed as usize + 64 * 1024;
+            buf.resize(len, 0);
+            continue;
+        }
+        if status < 0 {
+            return None;
+        }
+        // x64 SYSTEM_PROCESS_INFORMATION: next entry @0, ImageName @56 (length) and @64 (pointer
+        // into this buffer), UniqueProcessId @80
+        let range = buf.as_ptr() as usize..buf.as_ptr() as usize + buf.len();
+        let mut pids = Vec::new();
+        let mut offset = 0usize;
+        loop {
+            let entry = buf.get(offset..offset + 88)?;
+            let next = u32::from_le_bytes(entry[0..4].try_into().ok()?) as usize;
+            let name_len = u16::from_le_bytes(entry[56..58].try_into().ok()?) as usize / 2;
+            let name_ptr = usize::from_le_bytes(entry[64..72].try_into().ok()?);
+            let pid = usize::from_le_bytes(entry[80..88].try_into().ok()?) as u32;
+            if name_len >= NEEDLE.len() && range.contains(&name_ptr) && name_ptr + name_len * 2 <= range.end {
+                let name = unsafe { std::slice::from_raw_parts(name_ptr as *const u16, name_len) };
+                let hit = name.windows(NEEDLE.len()).any(|w| {
+                    w.iter().zip(NEEDLE).all(|(&c, &n)| c < 128 && (c as u8).to_ascii_lowercase() == n)
+                });
+                if hit {
+                    pids.push(pid);
+                }
+            }
+            if next == 0 {
+                break;
+            }
+            offset += next;
+        }
+        return Some(pids);
+    }
+    None
+}
+
+fn toolhelp_scan_rocket_league_pids() -> Vec<u32> {
     use windows::Win32::Foundation::CloseHandle;
     use windows::Win32::System::Diagnostics::ToolHelp::{
         CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW,

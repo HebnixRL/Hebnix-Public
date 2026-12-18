@@ -25,7 +25,7 @@ fn cached_rl_pid() -> Option<u32> {
                 // Toolhelp does not need to open the protected game process.
                 // Use the same PID source as close/detection, not a richer
                 // sysinfo scan that can lose the name after EAC locks it.
-                Some(super::detector::find_process("rocketleague.exe"))
+                Some(super::detector::rocket_league_pids().first().copied())
             })
         })
         .snapshot()

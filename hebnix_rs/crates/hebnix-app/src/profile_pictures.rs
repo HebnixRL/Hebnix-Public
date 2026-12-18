@@ -429,7 +429,9 @@ impl State {
             self.set_enabled(ctx, game, true);
         }
         self.prune_gallery();
-        ctx.request_repaint_after(Duration::from_secs(1));
+        // an off feature has nothing to animate; the 3s account check still gets its turn
+        let busy = self.enabled || self.pending.is_some();
+        ctx.request_repaint_after(Duration::from_secs(if busy { 1 } else { 5 }));
     }
     fn upload(&mut self, ctx: &egui::Context, id: String) {
         let Some(owner) = self.owner.clone() else {

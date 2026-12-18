@@ -417,7 +417,8 @@ impl State {
                 self.patch_ready = Some(ready);
                 self.patch_probe = None;
             }
-            ctx.request_repaint_after(Duration::from_secs(2));
+            // the package stamp is only a file stat; poll it fast only while a probe runs
+            ctx.request_repaint_after(Duration::from_secs(if self.patch_probe.is_some() { 2 } else { 5 }));
         }
     }
 }

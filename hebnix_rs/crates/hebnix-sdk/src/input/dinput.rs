@@ -188,6 +188,7 @@ static LAYOUT: AtomicU8 = AtomicU8::new(0);
 static PS_GEN: AtomicU8 = AtomicU8::new(0);
 
 fn current_layout() -> Option<Layout> {
+    start_dinput_monitor();
     match LAYOUT.load(Ordering::Relaxed) {
         1 => Some(Layout::Xbox),
         2 => Some(Layout::PlayStation),
@@ -238,11 +239,13 @@ fn set_layout(layout: Option<Layout>, ps_gen: Option<PsGen>) {
 /// true if a dinput controller is connected (only meaningful after
 /// start_dinput_monitor)
 pub fn is_dinput_connected() -> bool {
+    start_dinput_monitor();
     CONNECTED.load(Ordering::Relaxed)
 }
 
 /// sorted list of currently held canonical button names
 pub fn get_dinput_inputs() -> Vec<String> {
+    start_dinput_monitor();
     let mut list: Vec<String> = pressed_set()
         .lock()
         .unwrap()
@@ -256,6 +259,7 @@ pub fn get_dinput_inputs() -> Vec<String> {
 /// sorted list of currently held raw codes (paddles/misc buttons gilrs
 /// can't name - see raw_pressed_set)
 pub fn get_dinput_raw_inputs() -> Vec<u32> {
+    start_dinput_monitor();
     let mut list: Vec<u32> = raw_pressed_set().lock().unwrap().iter().copied().collect();
     list.sort_unstable();
     list
@@ -263,6 +267,7 @@ pub fn get_dinput_raw_inputs() -> Vec<u32> {
 
 /// is this raw code currently held
 pub fn is_dinput_raw_pressed(code: u32) -> bool {
+    start_dinput_monitor();
     raw_pressed_set().lock().unwrap().contains(&code)
 }
 
@@ -295,6 +300,38 @@ fn read_pressed(gamepad: &Gamepad) -> HashSet<&'static str> {
 
 // gilrs 0.10's windows backend (Windows.Gaming.Input) never reports the
 // DualSense at all, while winmm sees it fine, so it's read from there instead.
+/// whether any Sony hid device is attached. one raw input list call, while the winmm
+/// scan below opens every joystick slot (about 8ms). an unreadable list counts as attached.
+fn sony_pad_attached() -> bool {
+    use windows::Win32::UI::Input::{
+        GetRawInputDeviceInfoW, GetRawInputDeviceList, RAWINPUTDEVICELIST, RID_DEVICE_INFO,
+        RIDI_DEVICEINFO, RIM_TYPEHID,
+    };
+    let size = size_of::<RAWINPUTDEVICELIST>() as u32;
+    let mut count = 0u32;
+    unsafe {
+        if GetRawInputDeviceList(None, &mut count, size) == u32::MAX {
+            return true;
+        }
+        let mut list = vec![RAWINPUTDEVICELIST::default(); count as usize];
+        let found = GetRawInputDeviceList(Some(list.as_mut_ptr()), &mut count, size);
+        if found == u32::MAX {
+            return true;
+        }
+        list.iter().take(found as usize).filter(|d| d.dwType == RIM_TYPEHID).any(|d| {
+            let mut info = RID_DEVICE_INFO { cbSize: size_of::<RID_DEVICE_INFO>() as u32, ..Default::default() };
+            let mut len = info.cbSize;
+            let read = GetRawInputDeviceInfoW(
+                Some(d.hDevice),
+                RIDI_DEVICEINFO,
+                Some(&mut info as *mut _ as *mut std::ffi::c_void),
+                &mut len,
+            );
+            read == u32::MAX || info.Anonymous.hid.dwVendorId == u32::from(SONY_VID)
+        })
+    }
+}
+
 // winmm id of a connected dualsense, if any
 fn find_winmm_ds5() -> Option<u32> {
     (0..unsafe { joyGetNumDevs() }).find(|&id| {
@@ -393,6 +430,7 @@ fn read_winmm_ds5(id: u32) -> Option<Ds5Pad> {
 }
 
 /// spawn the bg thread that reads controller state and reconnects on drop.
+/// every reader calls this, so the thread only exists once something asks for a pad.
 /// safe to call twice.
 pub fn start_dinput_monitor() {
     if MONITOR_STARTED.swap(true, Ordering::SeqCst) {
@@ -462,9 +500,9 @@ fn monitor_loop() {
             }
             None => {
                 active = None;
-                // scanning walks every winmm slot, so only once a second
-                if ds5.is_none() && last_ds5_scan.is_none_or(|t| t.elapsed() >= Duration::from_secs(1)) {
-                    ds5 = find_winmm_ds5();
+                // scanning walks every winmm slot (registry and driver-store reads, about 8ms), so only every 5 seconds
+                if ds5.is_none() && last_ds5_scan.is_none_or(|t| t.elapsed() >= Duration::from_secs(5)) {
+                    ds5 = if sony_pad_attached() { find_winmm_ds5() } else { None };
                     last_ds5_scan = Some(Instant::now());
                 }
                 match ds5.and_then(read_winmm_ds5) {

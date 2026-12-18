@@ -6,7 +6,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::input::dinput::{
     DINPUT_BUTTONS, button_display, get_dinput_inputs, get_dinput_raw_inputs,
-    is_dinput_raw_pressed, start_dinput_monitor,
+    is_dinput_raw_pressed,
 };
 use crate::input::keyboard::is_key_pressed;
 
@@ -425,10 +425,9 @@ pub fn detect_any_hotkey(timeout: Option<Duration>) -> Option<HotkeyBind> {
     }
 }
 
-/// init controller backends, call once at startup. starts the dinput
-/// monitor thread, xinput needs no init.
+/// init controller backends, call once at startup. the dinput monitor starts
+/// on first read, xinput needs no init.
 pub fn init_controllers() {
-    start_dinput_monitor();
     // Start discovery while the app initializes, before plugins begin polling.
     super::game_actions::init_action_bind_cache();
 }
