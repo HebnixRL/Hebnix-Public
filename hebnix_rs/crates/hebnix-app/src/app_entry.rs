@@ -246,6 +246,13 @@ fn dcomp_wgpu_options() -> eframe::egui_wgpu::WgpuConfiguration {
         } else {
             wgpu::Dx12SwapchainKind::DxgiFromVisual
         };
+        // the default Performance hint reserves 128MB+ device and 64MB+ host blocks up front
+        // for a UI that needs a few MB. MemoryUsage uses 8MB/4MB blocks.
+        let base = std::sync::Arc::clone(&setup.device_descriptor);
+        setup.device_descriptor = std::sync::Arc::new(move |adapter| wgpu::DeviceDescriptor {
+            memory_hints: wgpu::MemoryHints::MemoryUsage,
+            ..base(adapter)
+        });
     }
     options
 }
