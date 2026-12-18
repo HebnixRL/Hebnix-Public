@@ -16,9 +16,8 @@ fn enabled(p: &UpkPackage, domain: Script) -> R<Script> {
     Ok(native(0xcc, &[lookup(p, domain, ".enabled")?, text("1")]))
 }
 fn colour_channel(p: &UpkPackage, domain: Script, index: usize) -> R<Script> {
-    let time = cast(STRING_TO_FLOAT, get(p, "HbxRainbowTime")?);
-    let phase = [0., -std::f32::consts::TAU / 3., std::f32::consts::TAU / 3.][index];
-    let rainbow = native(0xae, &[float(0.5), native(0xab, &[float(0.5), native(0xbb, &[native(0xae, &[native(0xab, &[time, float(std::f32::consts::TAU / 6.)]), float(phase)])])])]);
+    // Written each rainbow tick by the gradient hook, custom or stock.
+    let rainbow = cast(STRING_TO_FLOAT, get_dynamic(p, join(join(text("HbxGrad."), domain.clone()), text([".r", ".g", ".b"][index])))?);
     let fixed = virtual_call(p, "FClamp", &[cast(STRING_TO_FLOAT, lookup(p, domain.clone(), [".r", ".g", ".b"][index])?), float(0.), float(1.)])?;
     let allowed = choose(native(0xc0, &[domain.clone(), text("goal_explosion")]),
         native(0xcc, &[lookup(p, domain, ".rainbow")?, text("1")]), raw(&[0x28]))?;
@@ -623,7 +622,7 @@ fn refresh_paints(p: &UpkPackage, base: usize, mesh: Script) -> R<Script> {
             cast(STRING_TO_FLOAT, get(p, "HbxRainbowTime")?), float(4.)])));
         let phase = choose(one_shot, text(""), frame)?;
         let animated = native(0xcc, &[lookup(p, domain.clone(), ".rainbow")?, text("1")]);
-        let stamp = join(join(get(p, "HbxLiveCache")?, choose(animated, phase, text(""))?), get(p, "HbxLoadoutGeneration")?);
+        let stamp = join(join(super::live_generation(p)?, choose(animated, phase, text(""))?), get(p, "HbxLoadoutGeneration")?);
         let mesh_target = dynamic(p, "Engine.MeshComponent", target.clone())?;
         let material = choose(not_null(mesh_target.clone()), context(p, mesh_target,
             call(p, "Engine.MeshComponent.GetMaterial", &[int(0)])?, Some("Engine.MeshComponent.GetMaterial.ReturnValue"))?, raw(&[0x2a]))?;
@@ -649,6 +648,32 @@ fn refresh_paints(p: &UpkPackage, base: usize, mesh: Script) -> R<Script> {
     out.append(&guard(at, ready, loop_body)?);
     out.append(&set(p, "HbxNativePaintReplay", text("0"))?);
     Ok(out)
+}
+
+/// Rebuild the car's materials once when a paint is switched on or off. A paint
+/// set back to Default otherwise keeps its last live colour until the garage
+/// rebuilds the car. This is the same sequence the garage and the decal swap use.
+/// Runs inside the ApplyColorsToCar dispatch, which fires only when settings change.
+pub(super) fn defaults_rebuild(p: &UpkPackage, base: usize) -> R<Script> {
+    let mesh = raw(&[0x17]);
+    let mask = get(p, "HbxLive.paints.mask")?;
+    let key = join(text("HbxPaintsMask."), call(p, "Core.Object.PathName", &[mesh.clone()])?);
+    let stored = get_dynamic(p, key.clone())?;
+    let changed = native(0xc0, &[mask.clone(), stored.clone()]);
+    let start = base + 3 + changed.mem_size();
+    // A car seen for the first time only records the mask; there is nothing to undo.
+    let known = native(0xc0, &[stored, text("")]);
+    // Our dispatch must not intercept the engine's own ApplyColorsToCar calls
+    // made by the rebuild, or it would recurse.
+    let mut rebuild = set(p, "HbxPaintDispatch", text("0"))?;
+    rebuild.append(&context(p, mesh.clone(), call(p, "CarMeshComponentBase_TA.ResetMaterials", &[mesh.clone()])?, None)?);
+    rebuild.append(&context(p, mesh.clone(), call(p, "CarMeshComponentBase_TA.InitMaterials", &[])?, None)?);
+    rebuild.append(&context(p, mesh.clone(), call(p, "CarMeshComponentBase_TA.ApplyPaintSettings", &[])?, None)?);
+    rebuild.append(&context(p, mesh.clone(), call(p, "CarMeshComponentBase_TA.SetMeshMaterialColors", &[mesh])?, None)?);
+    rebuild.append(&set(p, "HbxPaintDispatch", text("1"))?);
+    let mut body = guard(start, known, rebuild)?;
+    body.append(&set_dynamic(p, key, mask)?);
+    guard(base, changed, body)
 }
 
 pub(super) fn refresh_mesh(p: &UpkPackage, base: usize) -> R<Script> {
@@ -822,7 +847,7 @@ pub(super) fn vanity_stamp(p: &UpkPackage, key: &str) -> R<Script> {
     // The validated settings cache changes only when the file changes. Read
     // it once rather than expanding five provider lookups into both tick hooks.
     // Changes to another setting can cause one harmless extra update.
-    let mut stamp = get(p, "HbxLiveCache")?;
+    let mut stamp = super::live_generation(p)?;
     // Four expensive UI/one-shot FX updates per second for rainbow, independent
     // of the 10 Hz continuous car-material clock.
     if key == "goal_explosion" { return Ok(stamp); }

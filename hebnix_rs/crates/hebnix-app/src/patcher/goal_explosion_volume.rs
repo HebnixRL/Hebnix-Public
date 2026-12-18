@@ -128,6 +128,23 @@ fn write_live(path: &Path, bytes: &[u8]) -> Result<(), String> {
     copied.map(|_| ()).map_err(|e| format!("Could not write {}: {e}", path.display()))
 }
 
+/// Set aside originals of banks which are neither the original nor what Hebnix
+/// makes from it, as the game replaced those.
+fn retire_replaced(cooked: &Path, backups: &Path) -> Result<(), String> {
+    let dir = backups.join(DIR);
+    let gain = current(backups);
+    for bank in &manifest()?.banks {
+        let path = dir.join(&bank.bank);
+        let (Ok(original), Ok(live)) = (std::fs::read(&path), std::fs::read(cooked.join(&bank.bank))) else {
+            continue;
+        };
+        if live != original && gain.is_some_and(|gain| !patch_bytes(&original, bank, gain).is_ok_and(|ours| ours == live)) {
+            super::backup_guard::retire(backups, &path)?;
+        }
+    }
+    Ok(())
+}
+
 /// Set every goal explosion bank's Play targets to `gain` dB, from the backed-up originals.
 pub fn apply(cooked: &Path, backups: &Path, gain: f32) -> Result<(), String> {
     if !(MIN_DB..=MAX_DB).contains(&gain) {
@@ -138,6 +155,7 @@ pub fn apply(cooked: &Path, backups: &Path, gain: f32) -> Result<(), String> {
     let manifest = manifest()?;
     let dir = backups.join(DIR);
     std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+    retire_replaced(cooked, backups)?;
     for bank in &manifest.banks {
         let original = dir.join(&bank.bank);
         if original.exists() {
@@ -166,6 +184,7 @@ pub fn restore(cooked: &Path, backups: &Path) -> Result<(), String> {
     }
     ensure_closed()?;
     super::backup_guard::check_install(cooked, backups)?;
+    retire_replaced(cooked, backups)?;
     let manifest = manifest()?;
     for bank in &manifest.banks {
         let original = dir.join(&bank.bank);

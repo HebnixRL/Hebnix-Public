@@ -1,0 +1,69 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'self'; script-src 'self'; connect-src 'self'; img-src 'self' data:">
+  <title>Hebnix Map Viewer</title>
+  <link rel="stylesheet" href="/style.css">
+</head>
+<body>
+  <header class="bar">
+    <strong class="brand">Hebnix <span>Map Viewer</span></strong>
+    <label class="inline"><span class="muted">Arena</span><select id="host"></select></label>
+    <label class="inline"><span class="muted">Map</span><select id="full-map" title="Load another arena in its place"></select></label>
+    <span class="spacer"></span>
+    <button id="folder-toggle" type="button" class="ghost" aria-expanded="false"><span id="path-status" class="muted">Game folder</span></button>
+    <div id="folder" class="popover card" hidden>
+      <h2>Rocket League folder</h2>
+      <input id="path" type="text" spellcheck="false" placeholder="C:\Program Files\Epic Games\rocketleague">
+      <div class="row">
+        <button id="use-path" type="button" class="small">Use</button>
+        <button id="browse" type="button" class="small">Browse…</button>
+        <button id="detect" type="button" class="small">Detect</button>
+      </div>
+    </div>
+  </header>
+
+  <div class="layout">
+    <aside class="side">
+      <div class="side-head">
+        <h2>Background</h2>
+        <button id="reset" type="button" class="small ghost">Reset</button>
+      </div>
+      <div id="groups"></div>
+      <div class="group-row arena-row">
+        <span class="swatch" data-g="arena"></span>
+        <span class="group-label">Arena &amp; pitch</span>
+        <button type="button" class="eye" data-eye="arena" title="Show or hide">●</button>
+      </div>
+      <div class="toggles">
+        <label class="check"><input id="highlight" type="checkbox" checked> Highlight swaps</label>
+        <label class="check"><input id="fog-on" type="checkbox" checked> Fog</label>
+        <label class="check"><input id="grade-on" type="checkbox" checked> Grading</label>
+      </div>
+
+      <div class="side-head"><h2>Hebnix code</h2></div>
+      <div class="row">
+        <input id="code" type="text" readonly placeholder="Make a change to get a code">
+        <button id="copy" type="button" class="small" disabled>Copy</button>
+      </div>
+      <div class="row">
+        <input id="import" type="text" spellcheck="false" placeholder="Paste HBX1.… to load it">
+        <button id="import-go" type="button" class="small">Load</button>
+      </div>
+      <p id="code-status" class="muted small-text" role="status"></p>
+    </aside>
+
+    <main class="stage">
+      <canvas id="view"></canvas>
+      <div id="loading" class="overlay top" hidden><span class="spinner"></span><span id="loading-text">Loading…</span></div>
+      <div id="message" class="overlay center" hidden></div>
+      <div id="stats" class="overlay bottom-left muted"></div>
+      <div class="overlay bottom-right help muted"><span id="zoom-level"></span>Drag to look · Scroll to zoom · Click to inspect · R to reset</div>
+      <div id="selection" class="overlay top-right card" hidden></div>
+    </main>
+  </div>
+  <script src="/viewer.js"></script>
+  <script src="/app.js"></script>
+</body>
+</html>

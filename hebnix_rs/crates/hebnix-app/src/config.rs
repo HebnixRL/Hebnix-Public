@@ -188,10 +188,17 @@ pub struct SettingsCfg {
     pub overlay_refresh_fps: u32,
     /// prefix console lines with the local time they were written
     pub console_timestamps: bool,
-    /// The first-start layout picker was answered. A config saved before it existed
-    /// counts as answered, so only a fresh install sees it.
+    /// The first-start edition and layout pickers were answered. A config saved before
+    /// they existed counts as answered, so only a fresh install sees them.
     pub onboarded: bool,
+    /// Full (the whole suite) or Lite (plugins only, never patches the game).
+    pub edition: crate::edition::Edition,
+    /// The user picked `edition`. Unset in a config from before there were editions,
+    /// which is asked once, onboarded or not.
+    pub edition_chosen: bool,
     pub remove_patches_on_close: bool,
+    /// The "Close Rocket League to install or uninstall features" banner was closed.
+    pub dismissed_close_game_notice: bool,
     pub live_cosmetics_enabled: bool,
     /// Version of the startup interface choice (includes Wry from version 1).
     pub interface_choice_version: u32,
@@ -255,7 +262,10 @@ impl Default for SettingsCfg {
             overlay_refresh_fps: 30,
             console_timestamps: true,
             onboarded: true,
+            edition: crate::edition::Edition::Full,
+            edition_chosen: false,
             remove_patches_on_close: true,
+            dismissed_close_game_notice: false,
             live_cosmetics_enabled: true,
             interface_choice_version: 0,
             wry_reset_2_4_1: false,
@@ -418,6 +428,24 @@ impl Default for ReplayUploadCfg {
             visibility: "private".to_string(),
             group_id: String::new(),
             debug_logging: false,
+        }
+    }
+}
+
+/// Bot Detection: tag a live match with a hotkey and check its replay on whosbotting.com.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct BotDetectionCfg {
+    pub enabled: bool,
+    /// Key that tags the current match for a bot check. Empty means no key.
+    pub hotkey: String,
+}
+
+impl Default for BotDetectionCfg {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            hotkey: "f9".to_string(),
         }
     }
 }
@@ -605,6 +633,7 @@ pub struct Config {
     pub speed_patch: SpeedPatchCfg,
     pub game_mods: GameModsCfg,
     pub replay_upload: ReplayUploadCfg,
+    pub bot_detection: BotDetectionCfg,
     pub scoreboard: ScoreboardCfg,
     pub action_button: ActionButtonCfg,
     /// enabled state keyed by plugin slug
@@ -618,11 +647,28 @@ static SAVE_GENERATION: std::sync::atomic::AtomicU64 = std::sync::atomic::Atomic
 impl Config {
     /// load config.toml, else import an old config.ini, else defaults
     pub fn load(base_dir: &Path) -> Self {
+        let cfg = Self::load_inner(base_dir);
+        crate::edition::set(cfg.settings.edition);
+        cfg
+    }
+
+    fn load_inner(base_dir: &Path) -> Self {
         let toml_path = base_dir.join("config.toml");
         if let Ok(text) = std::fs::read_to_string(&toml_path) {
             match toml::from_str::<Config>(&text) {
                 Ok(mut cfg) => {
                     cfg.action_button.normalize();
+                    // a config from the standalone Lite has no edition: keep it Lite
+                    let has_edition = text
+                        .parse::<toml::Table>()
+                        .ok()
+                        .and_then(|table| table.get("settings")?.as_table().map(|s| s.contains_key("edition")))
+                        .unwrap_or(false);
+                    if !has_edition && crate::edition::running_as_legacy_lite() {
+                        cfg.settings.edition = crate::edition::Edition::Lite;
+                        cfg.settings.edition_chosen = true;
+                        let _ = cfg.save(base_dir);
+                    }
                     // the picker is egui, and the Wry webviews would cover it
                     #[cfg(windows)]
                     if !cfg.settings.onboarded {
@@ -735,11 +781,9 @@ impl Config {
         std::fs::rename(&tmp, &path)?;
         SAVE_GENERATION.fetch_add(1, std::sync::atomic::Ordering::Release);
 
-        #[cfg(not(feature = "lite"))]
-        // keep active patch state with the game installation
+        // keep active patch state with the game installation; Lite never touches the game folder
         let game_root = Path::new(&self.settings.rl_path);
-        #[cfg(not(feature = "lite"))]
-        if game_root.is_dir() {
+        if !self.settings.edition.is_lite() && game_root.is_dir() {
             let marker = serde_json::json!({
                 "game_path": game_root.to_string_lossy(),
                 "patcher": &self.patcher,

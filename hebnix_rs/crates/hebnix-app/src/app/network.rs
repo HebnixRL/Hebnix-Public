@@ -276,6 +276,49 @@ fn request(
     })
 }
 
+#[derive(Clone)]
+struct Avatar {
+    uri: String,
+    bytes: Arc<[u8]>,
+}
+
+fn fetch_avatar(session: &Session, player_id: &str) -> Option<Avatar> {
+    use base64::Engine;
+    if player_id.is_empty()
+        || !player_id.bytes().all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_'))
+    {
+        return None;
+    }
+    let client = reqwest::blocking::Client::builder()
+        .timeout(Duration::from_secs(12))
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .ok()?;
+    let reply = client
+        .get(format!("{REQUEST}/players/{player_id}/avatar"))
+        .bearer_auth(&session.token)
+        .header("X-Hebnix-Device", &session.device)
+        .header("X-App-Token", hebnix_sdk::req_auth::app_token().ok()?)
+        .send()
+        .ok()?;
+    if !reply.status().is_success() {
+        return None;
+    }
+    let kind = reply
+        .headers()
+        .get(reqwest::header::CONTENT_TYPE)
+        .and_then(|value| value.to_str().ok())
+        .map(|value| value.split(';').next().unwrap_or_default().trim().to_ascii_lowercase())?;
+    if !matches!(kind.as_str(), "image/png" | "image/jpeg" | "image/webp" | "image/gif") {
+        return None;
+    }
+    let bytes = reply.bytes().ok().filter(|bytes| !bytes.is_empty() && bytes.len() <= 512 * 1024)?;
+    Some(Avatar {
+        uri: format!("data:{kind};base64,{}", base64::engine::general_purpose::STANDARD.encode(&bytes)),
+        bytes: Arc::from(bytes.as_ref()),
+    })
+}
+
 fn local_player_link() -> Option<Value> {
     let (platform, id, _) =
         hebnix_sdk::utils::parse_primary_id(&hebnix_sdk::log::local_player_id()?)?;
@@ -416,6 +459,11 @@ pub(super) struct Network {
     account_settings_session: Option<String>,
     account_settings_requested: bool,
     friend_code_input: String,
+    avatars: HashMap<String, Option<Avatar>>,
+    avatar_job: Option<mpsc::Receiver<(String, Option<Avatar>)>>,
+    friend_open: std::collections::HashSet<String>,
+    friend_link: HashMap<String, usize>,
+    friend_query: String,
     view: View,
     confirm_block: Option<String>,
     confirm_remove: Option<String>,
@@ -444,7 +492,9 @@ impl Network {
                 }).collect();
                 json!({
                     "id": player.player_id, "name": player.username, "status": player.status,
-                    "direction": player.direction, "presence": player.presence_label(), "links": links,
+                    "direction": player.direction, "presence": player.presence_label(), "online": player.online(),
+                    "avatar": self.avatars.get(&player.player_id).and_then(|avatar| avatar.as_ref()).map(|avatar| avatar.uri.as_str()),
+                    "links": links,
                 })
             }).collect();
         json!({
@@ -467,6 +517,10 @@ impl Network {
                 if let Err(error) = self.notification_settings.save() {
                     self.error = error.to_string();
                 }
+                return;
+            }
+            SignOut => {
+                self.sign_out();
                 return;
             }
             _ if !self.actions_enabled() => return,
@@ -537,6 +591,39 @@ impl Network {
             }
             _ => {}
         }
+    }
+
+    fn sign_out(&mut self) {
+        if let Some(session) = &mut self.session {
+            session.token.clear();
+            session.player_id = None;
+            if let Err(error) = credential(Some(session)) {
+                self.error = error;
+                return;
+            }
+        }
+        self.error.clear();
+        self.job = None;
+        self.snapshot = None;
+        self.last_online.clear();
+        self.first_directory = None;
+        self.linked = None;
+        self.next_link_check = None;
+        self.next_poll = None;
+        self.next_heartbeat = None;
+        self.account_settings = None;
+        self.account_settings_session = None;
+        self.account_settings_requested = false;
+        self.friend_ranks.clear();
+        self.avatars.clear();
+        self.avatar_job = None;
+        self.friend_open.clear();
+        self.friend_link.clear();
+        self.friend_query.clear();
+        self.friend_code_input.clear();
+        self.confirm_block = None;
+        self.confirm_remove = None;
+        self.view = View::Friends;
     }
 
     fn start(
@@ -621,6 +708,7 @@ impl Network {
         self.notification_settings.load();
         self.poll_match_users(ctx, toasts, now);
         self.poll_live(ctx, toasts, now);
+        self.poll_avatars(ctx);
         if let Some(job) = &self.job {
             let result = match job.try_recv() {
                 Ok(result) => result,
@@ -779,6 +867,38 @@ impl Network {
         });
     }
 
+    fn poll_avatars(&mut self, ctx: &egui::Context) {
+        if let Some(rx) = &self.avatar_job {
+            match rx.try_recv() {
+                Ok((id, avatar)) => {
+                    self.avatar_job = None;
+                    self.avatars.insert(id, avatar);
+                    ctx.request_repaint();
+                }
+                Err(mpsc::TryRecvError::Empty) => return,
+                Err(mpsc::TryRecvError::Disconnected) => self.avatar_job = None,
+            }
+        }
+        let Some(session) = self.session.clone().filter(|session| !session.token.is_empty()) else {
+            return;
+        };
+        let Some(id) = self.snapshot.iter().flat_map(|snapshot| &snapshot.friends)
+            .map(|player| &player.player_id)
+            .find(|id| !self.avatars.contains_key(*id))
+            .cloned()
+        else {
+            return;
+        };
+        let (tx, rx) = mpsc::channel();
+        self.avatar_job = Some(rx);
+        let ctx = ctx.clone();
+        std::thread::spawn(move || {
+            let avatar = fetch_avatar(&session, &id);
+            let _ = tx.send((id, avatar));
+            ctx.request_repaint();
+        });
+    }
+
     fn apply_snapshot(
         &mut self,
         mut snapshot: Snapshot,
@@ -863,7 +983,7 @@ impl Network {
                     });
                 });
                 ui.separator();
-                let size = egui::vec2(width, crate::ui::toasts::toolbar_popup_body_height(ui));
+                let size = egui::vec2(width, crate::ui::toasts::toolbar_popup_body_height(ui) + 100.0);
                 ui.allocate_ui_with_layout(size, *ui.layout(), |ui| {
                     ui.set_height(size.y);
                     egui::ScrollArea::vertical()
@@ -921,21 +1041,49 @@ impl Network {
         }
 
         if !self.error.is_empty() {
-            ui.label(&self.error);
+            ui.colored_label(WARNING, &self.error);
         }
+        let incoming = self
+            .snapshot
+            .iter()
+            .flat_map(|snapshot| &snapshot.friends)
+            .filter(|player| player.status == "pending" && player.direction == "incoming")
+            .count();
+        let mut tabs = vec![
+            (View::Friends, "Friends".to_owned()),
+            (
+                View::Pending,
+                if incoming > 0 {
+                    format!("Requests ({incoming})")
+                } else {
+                    "Requests".to_owned()
+                },
+            ),
+        ];
+        if signed_in.is_some() {
+            tabs.push((View::AddFriend, "Add".to_owned()));
+        }
+        tabs.push((View::Settings, "Settings".to_owned()));
         ui.horizontal(|ui| {
-            ui.selectable_value(&mut self.view, View::Friends, "Friends");
-            ui.selectable_value(&mut self.view, View::Pending, "Pending");
-            if signed_in.is_some() {
-                ui.selectable_value(&mut self.view, View::AddFriend, "Add Friend");
+            let gap = ui.spacing().item_spacing.x;
+            let width = (ui.available_width() - gap * (tabs.len() as f32 - 1.0)) / tabs.len() as f32;
+            for (view, label) in tabs {
+                let selected = self.view == view;
+                if ui
+                    .add_sized([width.floor(), 26.0], egui::Button::selectable(selected, label))
+                    .clicked()
+                {
+                    self.view = view;
+                }
             }
-            ui.selectable_value(&mut self.view, View::Settings, "Settings");
         });
+        ui.add_space(2.0);
         ui.separator();
+        let can_act = self.actions_enabled();
         if self.view == View::AddFriend || self.view == View::Settings {
             if let Some(session) = signed_in.as_ref() {
                 if self.account_settings.is_none()
-                    && self.actions_enabled()
+                    && can_act
                     && (!self.account_settings_requested
                         || ui.button("Retry loading Network settings").clicked())
                 {
@@ -948,19 +1096,36 @@ impl Network {
             let Some(session) = signed_in else {
                 return;
             };
-            ui.label("Enter Friend Code:");
-            let edited =
-                ui.add(egui::TextEdit::singleline(&mut self.friend_code_input).char_limit(8));
-            if edited.changed() {
-                self.friend_code_input
-                    .retain(|ch| ch.is_ascii_alphanumeric());
-                self.friend_code_input.make_ascii_uppercase();
-            }
-            let enabled = self.friend_code_input.len() == 8 && self.actions_enabled();
-            if ui
-                .add_enabled(enabled, egui::Button::new("Send friend request"))
-                .clicked()
-            {
+            section_label(ui, "Add a friend");
+            let mut send = false;
+            ui.horizontal(|ui| {
+                let button_width = 72.0;
+                let edit_width = (ui.available_width() - button_width - ui.spacing().item_spacing.x).max(60.0);
+                let edit = ui.add_sized(
+                    [edit_width, 26.0],
+                    egui::TextEdit::singleline(&mut self.friend_code_input)
+                        .char_limit(8)
+                        .hint_text("FRIEND CODE")
+                        .font(egui::TextStyle::Monospace),
+                );
+                if edit.changed() {
+                    self.friend_code_input.retain(|ch| ch.is_ascii_alphanumeric());
+                    self.friend_code_input.make_ascii_uppercase();
+                }
+                let ready = self.friend_code_input.len() == 8 && can_act;
+                let submitted = edit.lost_focus() && ui.input(|input| input.key_pressed(egui::Key::Enter));
+                let clicked = ui
+                    .add_enabled_ui(ready, |ui| {
+                        ui.add_sized(
+                            [button_width, 26.0],
+                            egui::Button::new(egui::RichText::new("Send").strong()).fill(ACCENT),
+                        )
+                        .clicked()
+                    })
+                    .inner;
+                send = ready && (clicked || submitted);
+            });
+            if send {
                 let code = self.friend_code_input.clone();
                 self.start(ui.ctx(), move |client| {
                     request(
@@ -974,39 +1139,54 @@ impl Network {
                     Ok(Update::FriendRequestSent)
                 });
             }
-            ui.label("Your Friend Code");
+            section_label(ui, "Your friend code");
             if let Some(settings) = &self.account_settings {
-                ui.add(egui::TextEdit::singleline(
-                    &mut settings.friend_code.as_str(),
-                ));
+                let code = settings.friend_code.clone();
+                egui::Frame::group(ui.style())
+                    .corner_radius(egui::CornerRadius::same(10))
+                    .inner_margin(egui::Margin::symmetric(10, 8))
+                    .show(ui, |ui| {
+                        ui.set_width(ui.available_width());
+                        ui.horizontal(|ui| {
+                            ui.label(egui::RichText::new(&code).monospace().size(18.0).strong());
+                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                if ui.button("Copy").clicked() {
+                                    ui.ctx().copy_text(code.clone());
+                                }
+                            });
+                        });
+                    });
+                ui.weak("Friends enter this code to send you a request.");
+            } else {
+                ui.weak("Loading friend code…");
             }
             return;
         }
         if self.view == View::Settings {
+            section_label(ui, "Presence");
             if let (Some(session), Some(settings)) =
                 (signed_in.as_ref(), self.account_settings.as_ref())
             {
-                let mut selected = if settings.presence_visibility == "offline" {
+                let current = if settings.presence_visibility == "offline" {
                     "offline"
                 } else {
                     "friends"
                 };
-                let label = match selected {
-                    "offline" => "Offline",
-                    _ => "Online for Friends",
-                };
-                ui.horizontal(|ui| {
-                    ui.label("Presence");
-                    ui.add_enabled_ui(self.actions_enabled(), |ui| {
-                        egui::ComboBox::from_id_salt("network_presence_visibility")
-                            .selected_text(label)
-                            .show_ui(ui, |ui| {
-                                for (value, label) in
-                                    [("friends", "Online for Friends"), ("offline", "Offline")]
-                                {
-                                    ui.selectable_value(&mut selected, value, label);
-                                }
-                            });
+                let mut selected = current;
+                ui.add_enabled_ui(can_act, |ui| {
+                    ui.horizontal(|ui| {
+                        let gap = ui.spacing().item_spacing.x;
+                        let width = ((ui.available_width() - gap) / 2.0).floor();
+                        for (value, label) in
+                            [("friends", "Online for friends"), ("offline", "Appear offline")]
+                        {
+                            if ui
+                                .add_sized([width, 26.0], egui::Button::selectable(current == value, label))
+                                .clicked()
+                            {
+                                selected = value;
+                            }
+                        }
                     });
                 });
                 if selected != settings.presence_visibility
@@ -1015,17 +1195,22 @@ impl Network {
                     let value = selected.to_owned();
                     self.account_settings_request(ui.ctx(), session.clone(), Some(value));
                 }
+            } else if signed_in.is_some() {
+                ui.weak("Loading Network settings…");
+            } else {
+                ui.weak("Sign in to control who sees you online.");
             }
+            section_label(ui, "Notifications");
             let changed = ui
                 .checkbox(
                     &mut self.notification_settings.hide_match_users,
-                    "Don’t Notify About Hebnix Users In Game",
+                    "Don’t notify about Hebnix users in game",
                 )
                 .changed();
             let hidden = ui
                 .checkbox(
                     &mut self.notification_settings.hide,
-                    "Hide All Presence Notifications",
+                    "Hide all presence notifications",
                 )
                 .changed();
             if changed || hidden {
@@ -1033,178 +1218,270 @@ impl Network {
                     self.error = error.to_string();
                 }
             }
+            if signed_in.is_some() {
+                section_label(ui, "Account");
+                if ui
+                    .add_sized(
+                        [ui.available_width(), 26.0],
+                        egui::Button::new(egui::RichText::new("Log out of Discord").color(DANGER)),
+                    )
+                    .clicked()
+                {
+                    self.sign_out();
+                }
+            }
             return;
         }
-        let Some(session) = self
-            .session
-            .clone()
-            .filter(|session| !session.token.is_empty())
-        else {
-            ui.add_enabled_ui(self.actions_enabled(), |ui| {
-                if ui.button("Sign in with Discord").clicked() {
-                    let session = self.session.clone().unwrap_or_else(|| Session {
-                        device: secret(),
-                        token: String::new(),
-                        player_id: None,
-                    });
-                    self.start(ui.ctx(), move |client| {
-                        credential(Some(&session))?;
-                        sign_in(client, session)
-                    });
+        let Some(session) = signed_in else {
+            ui.vertical_centered(|ui| {
+                ui.add_space(24.0);
+                ui.heading("Connect with friends");
+                ui.add(egui::Label::new(
+                    egui::RichText::new("Sign in with Discord to see who’s online, compare ranks and send invites.")
+                        .weak(),
+                ));
+                ui.add_space(8.0);
+                ui.add_enabled_ui(can_act, |ui| {
+                    if ui.button("Sign in with Discord").clicked() {
+                        let session = self.session.clone().unwrap_or_else(|| Session {
+                            device: secret(),
+                            token: String::new(),
+                            player_id: None,
+                        });
+                        self.start(ui.ctx(), move |client| {
+                            credential(Some(&session))?;
+                            sign_in(client, session)
+                        });
+                    }
+                });
+                if self.job.is_some() {
+                    ui.label("Waiting for Discord sign-in…");
                 }
             });
-            if self.job.is_some() {
-                ui.label("Waiting for Discord sign-in…");
-            }
             return;
         };
         let Some(snapshot) = self.snapshot.as_ref() else {
             if self.job.is_some() {
-                ui.spinner();
+                empty_state(ui, "Loading Network…", "Fetching your friends.");
             }
             return;
         };
         if self.rocket_league_running {
             for warning in &snapshot.unavailable_updates {
-                ui.label(warning);
+                ui.colored_label(WARNING, warning);
             }
+        }
+        if self.view == View::Friends
+            && snapshot.friends.iter().filter(|p| p.status == "accepted").count() > 6
+        {
+            ui.add(
+                egui::TextEdit::singleline(&mut self.friend_query)
+                    .hint_text("Search friends or linked accounts")
+                    .desired_width(f32::INFINITY),
+            );
+            ui.add_space(2.0);
         }
         let mut operation = None;
         let mut rank_lookup = None;
-        let enabled = self.actions_enabled();
+        let enabled = can_act;
         ui.scope(|ui| {
             ui.add_enabled_ui(enabled, |ui| match self.view {
                 View::Friends => {
-                    for player in snapshot.friends.iter().filter(|p| p.status == "accepted") {
-                        let color = if player.online() {
-                            egui::Color32::WHITE
-                        } else {
-                            egui::Color32::LIGHT_GRAY
-                        };
-                        let title = format!("{} - {}", player.username, player.presence_label());
-                        egui::CollapsingHeader::new(egui::RichText::new(title).color(color))
-                            .id_salt(&player.player_id)
-                            .show(ui, |ui| {
-                                for link in &player.links {
-                                    let key = format!("{}:{}", link.platform, link.platform_id);
-                                    if link.display_name.is_empty() {
-                                        ui.label(&link.platform);
-                                    } else {
-                                        ui.label(format!(
-                                            "{} ({})",
-                                            link.display_name, link.platform
-                                        ));
+                    let mut friends: Vec<&Player> =
+                        snapshot.friends.iter().filter(|p| p.status == "accepted").collect();
+                    friends.sort_by_key(|player| player.username.to_lowercase());
+                    if friends.is_empty() {
+                        empty_state(ui, "No friends yet", "Share your friend code or add someone from the Add tab.");
+                        return;
+                    }
+                    let query = self.friend_query.trim().to_lowercase();
+                    if !query.is_empty() {
+                        friends.retain(|player| {
+                            player.username.to_lowercase().contains(&query)
+                                || player.links.iter().any(|link| link.display_name.to_lowercase().contains(&query))
+                        });
+                        if friends.is_empty() {
+                            empty_state(ui, "No matches", "Nobody matches that search.");
+                            return;
+                        }
+                    }
+                    for (title, online) in [("Online", true), ("Offline", false)] {
+                        let group: Vec<&Player> =
+                            friends.iter().copied().filter(|p| p.online() == online).collect();
+                        if group.is_empty() {
+                            continue;
+                        }
+                        section_label(ui, &format!("{title} · {}", group.len()));
+                        for player in group {
+                            let id = &player.player_id;
+                            let open = self.friend_open.contains(id);
+                            let mut toggle = false;
+                            card_frame(ui).show(ui, |ui| {
+                                ui.set_width(ui.available_width());
+                                if player_header(ui, &self.avatars, player, Some(open)).clicked() {
+                                    toggle = true;
+                                }
+                                if !open {
+                                    return;
+                                }
+                                ui.separator();
+                                if player.links.is_empty() {
+                                    ui.weak("No game accounts linked yet.");
+                                } else {
+                                    let wanted = self.friend_link.get(id).copied().unwrap_or(0);
+                                    let index = if wanted < player.links.len() { wanted } else { 0 };
+                                    if player.links.len() > 1 {
+                                        ui.horizontal_wrapped(|ui| {
+                                            for (i, link) in player.links.iter().enumerate() {
+                                                let label = if link.display_name.is_empty() {
+                                                    platform_name(&link.platform)
+                                                } else {
+                                                    link.display_name.as_str()
+                                                };
+                                                let chip = ui.add(egui::Button::selectable(i == index, label));
+                                                if chip.on_hover_text(platform_name(&link.platform)).clicked() {
+                                                    self.friend_link.insert(id.clone(), i);
+                                                }
+                                            }
+                                        });
                                     }
-                                    if let Some(stats) = self.friend_ranks.get(&key) {
-                                        if let Some(error) = &stats.error {
-                                            ui.label(error);
-                                        } else if stats.ranks.is_empty() {
-                                            ui.label("No ranked playlists");
-                                        } else {
-                                            let mut entries: Vec<_> =
-                                                stats.ranks.values().collect();
-                                            entries.sort_by_key(|rank| rank.playlist_id);
-                                            let selector = ui.id().with((&key, "rank_playlist"));
-                                            let mut selected = ui
-                                                .data_mut(|data| data.get_temp::<i64>(selector))
-                                                .unwrap_or(entries[0].playlist_id);
-                                            selected = entries
-                                                .iter()
-                                                .find(|rank| rank.playlist_id == selected)
-                                                .unwrap_or(&entries[0])
-                                                .playlist_id;
-                                            egui::ComboBox::from_id_salt(&key)
-                                                .selected_text(
-                                                    &stats.ranks[&selected].playlist_name,
-                                                )
-                                                .show_ui(ui, |ui| {
-                                                    for rank in entries {
-                                                        ui.selectable_value(
-                                                            &mut selected,
-                                                            rank.playlist_id,
-                                                            &rank.playlist_name,
-                                                        );
-                                                    }
-                                                });
-                                            ui.data_mut(|data| {
-                                                data.insert_temp(selector, selected)
-                                            });
-                                            let rank = &stats.ranks[&selected];
-                                            ui.label(format!(
-                                                "{} {}",
-                                                rank.tier_name, rank.division_name
-                                            ));
-                                        }
+                                    let link = &player.links[index];
+                                    let account = if link.display_name.is_empty() {
+                                        platform_name(&link.platform).to_owned()
+                                    } else if player.links.len() > 1 {
+                                        platform_name(&link.platform).to_owned()
                                     } else {
-                                        ui.label("Loading ranks...");
-                                        if enabled && rank_lookup.is_none() {
-                                            rank_lookup = Some((key, link.clone()));
+                                        format!("{} · {}", link.display_name, platform_name(&link.platform))
+                                    };
+                                    ui.add(egui::Label::new(egui::RichText::new(account).weak()).truncate());
+                                    ui.add_space(2.0);
+                                    let key = format!("{}:{}", link.platform, link.platform_id);
+                                    match self.friend_ranks.get(&key) {
+                                        Some(stats) => {
+                                            if let Some(error) = &stats.error {
+                                                ui.colored_label(WARNING, error);
+                                            } else if stats.ranks.is_empty() {
+                                                ui.weak("No ranked playlists");
+                                            } else {
+                                                let mut entries: Vec<_> = stats.ranks.values().collect();
+                                                entries.sort_by_key(|rank| rank.playlist_id);
+                                                let tiles: Vec<(String, String)> = entries
+                                                    .into_iter()
+                                                    .map(|rank| {
+                                                        (
+                                                            rank.playlist_name.clone(),
+                                                            format!("{} {}", rank.tier_name, rank.division_name),
+                                                        )
+                                                    })
+                                                    .collect();
+                                                rank_grid(ui, &key, &tiles);
+                                            }
+                                        }
+                                        None => {
+                                            ui.horizontal(|ui| {
+                                                ui.spinner();
+                                                ui.weak("Loading ranks…");
+                                            });
+                                            if enabled && rank_lookup.is_none() {
+                                                rank_lookup = Some((key, link.clone()));
+                                            }
                                         }
                                     }
                                 }
-                                if self.confirm_remove.as_deref() == Some(player.player_id.as_str())
-                                {
-                                    ui.horizontal(|ui| {
+                                ui.add_space(4.0);
+                                ui.horizontal(|ui| {
+                                    if self.confirm_remove.as_deref() == Some(id.as_str()) {
                                         ui.label("Remove this friend?");
-                                        if ui.button("Remove").clicked() {
-                                            operation = Some((player.player_id.clone(), "remove"));
+                                        if ui.add(danger_button("Confirm")).clicked() {
+                                            operation = Some((id.clone(), "remove"));
                                             self.confirm_remove = None;
                                         }
                                         if ui.button("Cancel").clicked() {
                                             self.confirm_remove = None;
                                         }
-                                    });
-                                } else if ui.button("Remove Friend").clicked() {
-                                    self.confirm_remove = Some(player.player_id.clone());
-                                    self.confirm_block = None;
-                                }
-                                if self.confirm_block.as_deref() == Some(player.player_id.as_str())
-                                {
-                                    ui.horizontal(|ui| {
-                                        ui.label("Are you sure?");
-                                        if ui.button("Yes").clicked() {
-                                            operation = Some((player.player_id.clone(), "block"));
+                                    } else if self.confirm_block.as_deref() == Some(id.as_str()) {
+                                        ui.label("Block this player?");
+                                        if ui.add(danger_button("Confirm")).clicked() {
+                                            operation = Some((id.clone(), "block"));
                                             self.confirm_block = None;
                                         }
-                                        if ui.button("No").clicked() {
+                                        if ui.button("Cancel").clicked() {
                                             self.confirm_block = None;
                                         }
-                                    });
-                                } else if ui.button("Block").clicked() {
-                                    self.confirm_block = Some(player.player_id.clone());
-                                    self.confirm_remove = None;
-                                }
+                                    } else {
+                                        if ui.button("Remove").clicked() {
+                                            self.confirm_remove = Some(id.clone());
+                                            self.confirm_block = None;
+                                        }
+                                        if ui.add(danger_button("Block")).clicked() {
+                                            self.confirm_block = Some(id.clone());
+                                            self.confirm_remove = None;
+                                        }
+                                    }
+                                });
                             });
+                            if toggle {
+                                if open {
+                                    self.friend_open.remove(id);
+                                } else {
+                                    self.friend_open.insert(id.clone());
+                                }
+                            }
+                        }
                     }
                 }
                 View::Pending => {
-                    egui::CollapsingHeader::new("Blocked players").show(ui, |ui| {
-                        for player in snapshot.friends.iter().filter(|p| p.status == "blocked") {
-                            ui.horizontal(|ui| {
-                                ui.label(&player.username);
-                                if ui.button("Unblock").clicked() {
-                                    operation = Some((player.player_id.clone(), "unblock"));
-                                }
+                    let incoming: Vec<&Player> = snapshot
+                        .friends
+                        .iter()
+                        .filter(|p| p.status == "pending" && p.direction == "incoming")
+                        .collect();
+                    let sent: Vec<&Player> = snapshot
+                        .friends
+                        .iter()
+                        .filter(|p| p.status == "pending" && p.direction != "incoming")
+                        .collect();
+                    let blocked: Vec<&Player> =
+                        snapshot.friends.iter().filter(|p| p.status == "blocked").collect();
+                    if incoming.is_empty() && sent.is_empty() && blocked.is_empty() {
+                        empty_state(ui, "All caught up", "No requests, sent invites or blocked players.");
+                        return;
+                    }
+                    for (title, list) in [("Incoming", incoming), ("Sent", sent), ("Blocked", blocked)] {
+                        if list.is_empty() {
+                            continue;
+                        }
+                        section_label(ui, &format!("{title} · {}", list.len()));
+                        for player in list {
+                            let id = &player.player_id;
+                            card_frame(ui).show(ui, |ui| {
+                                ui.set_width(ui.available_width());
+                                player_header(ui, &self.avatars, player, None);
+                                ui.add_space(2.0);
+                                ui.horizontal(|ui| {
+                                    if player.status == "blocked" {
+                                        if ui.button("Unblock").clicked() {
+                                            operation = Some((id.clone(), "unblock"));
+                                        }
+                                        return;
+                                    }
+                                    if player.direction == "incoming" {
+                                        if ui
+                                            .add(egui::Button::new(egui::RichText::new("Accept").strong()).fill(ACCENT))
+                                            .clicked()
+                                        {
+                                            operation = Some((id.clone(), "accept"));
+                                        }
+                                        if ui.button("Deny").clicked() {
+                                            operation = Some((id.clone(), "deny"));
+                                        }
+                                    }
+                                    if ui.add(danger_button("Block")).clicked() {
+                                        operation = Some((id.clone(), "block"));
+                                    }
+                                });
                             });
                         }
-                    });
-                    for player in snapshot.friends.iter().filter(|p| p.status == "pending") {
-                        ui.horizontal(|ui| {
-                            ui.label(&player.username);
-                            if player.direction == "incoming" {
-                                if ui.button("Accept").clicked() {
-                                    operation = Some((player.player_id.clone(), "accept"));
-                                }
-                                if ui.button("Deny").clicked() {
-                                    operation = Some((player.player_id.clone(), "deny"));
-                                }
-                            } else {
-                                ui.label("Request sent");
-                            }
-                            if ui.button("Block").clicked() {
-                                operation = Some((player.player_id.clone(), "block"));
-                            }
-                        });
                     }
                 }
                 View::Settings | View::AddFriend => {}
@@ -1242,10 +1519,160 @@ impl Network {
     }
 }
 
+const WARNING: egui::Color32 = egui::Color32::from_rgb(255, 196, 112);
+const DANGER: egui::Color32 = egui::Color32::from_rgb(255, 125, 125);
+const ONLINE: egui::Color32 = egui::Color32::from_rgb(95, 211, 141);
+const ACCENT: egui::Color32 = egui::Color32::from_rgb(38, 99, 170);
+
+fn platform_name(platform: &str) -> &str {
+    match platform {
+        "steam" => "Steam",
+        "epic" => "Epic",
+        "psn" => "PlayStation",
+        "xbox" => "Xbox",
+        "switch" => "Switch",
+        other => other,
+    }
+}
+
+fn danger_button(text: &str) -> egui::Button<'_> {
+    egui::Button::new(egui::RichText::new(text).color(DANGER))
+}
+
+fn section_label(ui: &mut egui::Ui, text: &str) {
+    ui.add_space(6.0);
+    ui.label(egui::RichText::new(text.to_uppercase()).small().weak());
+    ui.add_space(2.0);
+}
+
+fn empty_state(ui: &mut egui::Ui, title: &str, text: &str) {
+    ui.vertical_centered(|ui| {
+        ui.add_space(24.0);
+        ui.label(egui::RichText::new(title).strong());
+        ui.add(egui::Label::new(egui::RichText::new(text).weak()).wrap());
+        ui.add_space(24.0);
+    });
+}
+
+fn card_frame(ui: &egui::Ui) -> egui::Frame {
+    egui::Frame::group(ui.style())
+        .corner_radius(egui::CornerRadius::same(10))
+        .inner_margin(egui::Margin::symmetric(8, 6))
+        .outer_margin(egui::Margin::symmetric(0, 2))
+}
+
+fn rank_grid(ui: &mut egui::Ui, salt: &str, entries: &[(String, String)]) {
+    let gap = 6.0;
+    let width = ((ui.available_width() - gap) / 2.0).floor().max(60.0);
+    egui::Grid::new(("network_ranks", salt))
+        .num_columns(2)
+        .spacing([gap, gap])
+        .show(ui, |ui| {
+            for (index, (mode, rank)) in entries.iter().enumerate() {
+                egui::Frame::new()
+                    .fill(ui.visuals().extreme_bg_color)
+                    .corner_radius(egui::CornerRadius::same(8))
+                    .inner_margin(egui::Margin::symmetric(8, 5))
+                    .show(ui, |ui| {
+                        ui.set_width(width - 16.0);
+                        ui.add(egui::Label::new(egui::RichText::new(mode).small().weak()).truncate());
+                        ui.add(egui::Label::new(egui::RichText::new(rank).strong()).truncate());
+                    });
+                if index % 2 == 1 {
+                    ui.end_row();
+                }
+            }
+        });
+}
+
+fn avatar_ui(ui: &mut egui::Ui, avatars: &HashMap<String, Option<Avatar>>, player: &Player, size: f32) {
+    let (rect, _) = ui.allocate_exact_size(egui::vec2(size, size), egui::Sense::hover());
+    if !ui.is_rect_visible(rect) {
+        return;
+    }
+    let avatar = avatars.get(&player.player_id).and_then(|avatar| avatar.as_ref());
+    let hue = player
+        .username
+        .chars()
+        .fold(0u32, |hash, ch| hash.wrapping_mul(31).wrapping_add(ch as u32))
+        % 360;
+    let tint = egui::Color32::from(egui::ecolor::Hsva::new(hue as f32 / 360.0, 0.38, 0.5, 1.0));
+    let painter = ui.painter();
+    painter.circle_filled(rect.center(), size / 2.0, tint);
+    if let Some(avatar) = avatar {
+        egui::Image::from_bytes(
+            format!("bytes://hebnix-avatar-{}", player.player_id),
+            avatar.bytes.clone(),
+        )
+        .fit_to_exact_size(rect.size())
+        .corner_radius(size / 2.0)
+        .paint_at(ui, rect);
+    } else {
+        let letter = player.username.trim().chars().next().unwrap_or('?').to_uppercase().to_string();
+        painter.text(
+            rect.center(),
+            egui::Align2::CENTER_CENTER,
+            letter,
+            egui::FontId::proportional(size * 0.45),
+            egui::Color32::WHITE,
+        );
+    }
+    if player.status == "accepted" {
+        let colour = if player.online() { ONLINE } else { egui::Color32::from_gray(110) };
+        painter.circle(
+            rect.right_bottom() - egui::vec2(4.0, 4.0),
+            5.5,
+            colour,
+            egui::Stroke::new(2.0, ui.visuals().window_fill()),
+        );
+    }
+}
+
+fn player_header(
+    ui: &mut egui::Ui,
+    avatars: &HashMap<String, Option<Avatar>>,
+    player: &Player,
+    open: Option<bool>,
+) -> egui::Response {
+    let width = ui.available_width();
+    let row = ui.horizontal(|ui| {
+        avatar_ui(ui, avatars, player, 36.0);
+        ui.vertical(|ui| {
+            ui.set_width((width - 36.0 - 22.0 - ui.spacing().item_spacing.x * 2.0).max(40.0));
+            ui.add(egui::Label::new(egui::RichText::new(&player.username).strong()).truncate());
+            let (text, colour) = match player.status.as_str() {
+                "accepted" => (
+                    player.presence_label(),
+                    if player.online() { ONLINE } else { ui.visuals().weak_text_color() },
+                ),
+                "blocked" => ("Blocked", ui.visuals().weak_text_color()),
+                _ if player.direction == "incoming" => ("Wants to be friends", ui.visuals().weak_text_color()),
+                _ => ("Request sent", ui.visuals().weak_text_color()),
+            };
+            ui.add(egui::Label::new(egui::RichText::new(text).small().color(colour)).truncate());
+        });
+        if let Some(open) = open {
+            let (_, icon) = ui.allocate_exact_size(egui::vec2(14.0, 14.0), egui::Sense::hover());
+            egui::collapsing_header::paint_default_icon(ui, if open { 1.0 } else { 0.0 }, &icon);
+        }
+    });
+    if open.is_some() {
+        ui.interact(
+            row.response.rect,
+            ui.id().with(("network_header", &player.player_id)),
+            egui::Sense::click(),
+        )
+        .on_hover_cursor(egui::CursorIcon::PointingHand)
+    } else {
+        row.response
+    }
+}
+
 #[derive(Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub(crate) enum WebAction {
     SignIn,
+    SignOut,
     LoadSettings,
     Presence { value: String },
     Notifications { hide_match_users: bool, hide_presence: bool },

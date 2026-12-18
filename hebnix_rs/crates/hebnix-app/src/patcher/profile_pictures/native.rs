@@ -129,10 +129,6 @@ fn platform_present(platform: Code) -> Code {
     int_not_equal(Code::raw(&[0x38, 0x3a]).then(platform), Code::raw(&[0x25]))
 }
 
-fn persona_row_found(index: Code) -> Code {
-    int_not_equal(index, Code::raw(&[0x1d, 0xff, 0xff, 0xff, 0xff]))
-}
-
 fn id_member(package: &UpkPackage, id: Code, member: &str) -> Result<Code, String> {
     Ok(Code::raw(&[0x35])
         .reference(object(
@@ -349,14 +345,10 @@ fn generic_callback(package: &UpkPackage, original: &[u8]) -> Result<(Vec<u8>, i
     // Prefix mismatch goes to vanilla Workshop behavior. Failed avatar
     // downloads return without changing any player's current texture.
     let texture_base = 3 + prefix.memory();
-    let friends = friends_completion(
-        package,
-        target_id(package)?,
-        texture_base + 3 + texture.memory() + assignment.memory(),
-    )?;
-    let assignment = assignment.then(friends);
-    // The friends block already contains an absolute guard; validate its
-    // constituents at construction and bind the outer guard here.
+    // Friend rows are updated through cached_persona_picture in the persona
+    // hooks. The callback no longer borrows WorkshopItemIdx or looks up
+    // personas: that raised "Accessed None" in OnEventImageDownloaded and
+    // could hand HandleGetAvatar an invalid row.
     validate(&texture)?;
     let end = u16::try_from(texture_base + 3 + texture.memory() + assignment.memory())
         .map_err(|_| "Friend callback branch overflow")?;
@@ -470,51 +462,6 @@ fn cached_persona_picture(package: &UpkPackage, base: usize) -> Result<Code, Str
         .then(variable(package, 0x01, "GFxData_Persona_TA.PlayerAvatar")?)
         .then(texture.clone());
     guarded(condition_not_none(texture), assign, base)
-}
-
-fn friends_completion(package: &UpkPackage, id: Code, base: usize) -> Result<Code, String> {
-    // Friends own Texture properties, not GFxData_PlayerAvatar rows. Look up
-    // only the downloaded identity, and never create a persona for a stranger.
-    // Borrow the callback's existing int local; vanilla initializes it itself.
-    let index = variable(package, 0x2b, &format!("{CALLBACK}.WorkshopItemIdx"))?;
-    let lookup = context(
-        data_row(package, "GFxData_Personas_TA")?,
-        call(package, "GFxData_Personas_TA.GetFromMap", id.clone())?,
-        object(package, "GFxData_Personas_TA.GetFromMap.ReturnValue")?,
-    )?;
-    let assign = Code::raw(&[0x0f]).then(index.clone()).then(lookup);
-    validate(&assign)?;
-    let store = field(
-        package,
-        variable(package, 0x01, "ProjectX.GFxDataRow_X.Shell")?,
-        "ProjectX.GFxShell_X.DataStore",
-    )?;
-    let row = context(
-        store,
-        call(
-            package,
-            "ProjectX.GFxDataStore_X.GetObject",
-            Code::raw(&[0x20])
-                .reference(object(package, "GFxData_Persona_TA")?)
-                .then(index.clone()),
-        )?,
-        object(package, "ProjectX.GFxDataStore_X.GetObject.ReturnValue")?,
-    )?;
-    let row = Code::raw(&[0x2e])
-        .reference(object(package, "GFxData_Persona_TA")?)
-        .then(row);
-    let update = context(
-        row,
-        call(
-            package,
-            "GFxData_Persona_TA.HandleGetAvatar",
-            id.then(image_texture(package)?).then(text("")),
-        )?,
-        0,
-    )?;
-    let found = persona_row_found(index);
-    let update = guarded(found, update, base + assign.memory())?;
-    Ok(assign.then(update))
 }
 
 fn replace_function(

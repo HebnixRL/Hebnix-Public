@@ -174,7 +174,7 @@ fn embed_version_resources() {
 
     parts.resize(4, 0);
 
-    for (bin, description) in [("hebnix", "Hebnix"), ("hebnix-lite", "Hebnix Lite")] {
+    for (bin, description) in [("hebnix", "Hebnix")] {
         let rc = write_version_rc(bin, description, &version, &parts);
 
         embed_resource::compile_for(rc, [bin], embed_resource::NONE)

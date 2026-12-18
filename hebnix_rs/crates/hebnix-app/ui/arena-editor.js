@@ -288,7 +288,9 @@ function renderEditor() {
   editorDialog = dialog;
   const body = [element("h2", "h5", "Background for " + model.name)];
   if (model.level) body.push(element("p", "small text-body-secondary mb-1", "This arena loads " + model.level + "; the background changes that map."));
+  if (model.full) body.push(targetPickers(model));
   body.push(element("p", "small text-body-secondary", "Each group keeps the arena's own scenery unless you pick a map to take it from."));
+  body.push(presetBar(model));
   const rows = element("div", "arena-editor-groups");
   pickerPreviews.clear();
   pickerPreviews.add(model.host);
@@ -315,6 +317,70 @@ function renderEditor() {
   scheduleVisiblePreviews();
   if (fresh) openModal(dialog, closeEditor);
   else if (focused) document.getElementById(focused)?.focus({ preventScroll: true });
+}
+
+let presetName = "";
+
+function selectField(id, label, value, options, change) {
+  const wrap = element("div", "d-flex align-items-center gap-2 mb-2");
+  const text = element("label", "form-label small mb-0", label);
+  text.htmlFor = id;
+  text.style.minWidth = "7rem";
+  const select = element("select", "form-select form-select-sm");
+  select.id = id;
+  select.disabled = locked();
+  for (const [optionValue, name] of options) {
+    const option = element("option", "", name);
+    option.value = optionValue;
+    select.append(option);
+  }
+  select.value = value;
+  select.addEventListener("change", () => change(select.value));
+  wrap.append(text, select);
+  return wrap;
+}
+
+// An imported code can change the arena and the map it loads before it is applied.
+function targetPickers(model) {
+  const box = element("div", "mb-2");
+  box.append(
+    selectField("arena-import-host", "Arena", model.host, model.arenas.map(arena => [arena.id, arena.name]),
+      host => send({ type: "edit_host", host })),
+    selectField("arena-import-map", "Map it loads", model.map,
+      [["", "Keep current"], ["-", "None (its own map)"]]
+        .concat(model.arenas.filter(arena => arena.id !== model.host).map(arena => [arena.id, arena.name])),
+      map => send({ type: "edit_map", map })));
+  return box;
+}
+
+// Saved backgrounds: load one into any arena, or save the current mix for later.
+function presetBar(model) {
+  const bar = element("div", "arena-presets mb-3");
+  const list = element("div", "d-flex flex-wrap align-items-center gap-1 mb-2");
+  list.append(element("span", "small text-body-secondary me-1", "Saved backgrounds:"));
+  if (!model.presets.length) list.append(element("span", "small text-body-secondary", "none yet"));
+  for (const preset of model.presets) {
+    const load = button(preset.name, () => send({ type: "preset_load", name: preset.name }), locked());
+    load.title = preset.summary;
+    const remove = button("×", () => send({ type: "preset_delete", name: preset.name }), locked());
+    remove.title = "Delete this saved background";
+    remove.setAttribute("aria-label", "Delete " + preset.name);
+    list.append(load, remove);
+  }
+  const save = element("div", "d-flex gap-2");
+  const input = element("input", "form-control form-control-sm");
+  input.id = "arena-preset-name";
+  input.type = "text";
+  input.maxLength = 40;
+  input.placeholder = "Name this mix";
+  input.value = presetName;
+  input.addEventListener("input", () => { presetName = input.value; });
+  const submit = button("Save mix", () => send({ type: "preset_save", name: presetName }), locked() || !model.can_save);
+  submit.title = "Save this mix to use on other arenas";
+  save.append(input, submit);
+  bar.append(list, save);
+  if (model.note) bar.append(element("p", "small text-body-secondary mt-1 mb-0", model.note));
+  return bar;
 }
 
 const plural = (count, word) => `${count} ${word}${count === 1 ? "" : "s"}`;
@@ -516,7 +582,7 @@ function renderImport() {
     else ready = true;
   }
   const actions = element("div", "d-flex gap-2 justify-content-end mt-3");
-  actions.append(button("Cancel", () => closeImport()), button("Import", () => closeImport("import_apply"), !ready || locked(), "primary"));
+  actions.append(button("Cancel", () => closeImport()), button("Edit and apply", () => closeImport("import_apply"), !ready || locked(), "primary"));
   parts.push(actions);
   importPreview.replaceChildren(...parts);
 }

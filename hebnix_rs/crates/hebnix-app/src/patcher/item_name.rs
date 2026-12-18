@@ -232,6 +232,29 @@ fn decode(bytes: &[u8]) -> Result<(Vec<u8>, [u8; 32]), String> {
     Err("Could not decrypt Rocket League localization".into())
 }
 
+/// Set aside the record and original of a localization file the game replaced:
+/// none of the names Hebnix wrote are in it any more.
+pub(super) fn retire_replaced(cooked: &Path, backups: &Path, to: &Path) -> Result<(), String> {
+    for language in languages(cooked) {
+        let manifest = load(backups, &language)?;
+        if manifest.patches.is_empty() {
+            continue;
+        }
+        let Ok(live) = fs::read(cooked.join(&language)) else { continue };
+        let Ok(labels) = decode(&live).and_then(|(plain, _)| parse(&plain)) else { continue };
+        if labels.0.iter().any(|label| manifest.patches.iter().any(|patch| label.field == patch.field && label.name == patch.name)) {
+            continue;
+        }
+        let from = directory(backups, &language)?;
+        let moved = to.join("ItemName").join(&language);
+        fs::create_dir_all(to.join("ItemName"))
+            .and_then(|()| fs::rename(&from, &moved))
+            .map_err(|e| format!("Could not set aside the old item names: {e}"))?;
+        crate::toast::console(format!("[Backups] The game replaced {language}; its old item names were moved aside"));
+    }
+    Ok(())
+}
+
 fn snapshot(backups: &Path, file: &str, manifest: &Manifest) -> Result<Vec<u8>, String> {
     let bytes = fs::read(directory(backups, file)?.join("original.bin"))
         .map_err(|e| format!("Item-name backup unavailable: {e}"))?;

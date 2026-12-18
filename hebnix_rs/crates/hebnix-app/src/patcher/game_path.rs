@@ -4,12 +4,26 @@
 //! always match the on-disk casing (`park_sfx` vs `Park_SFX.upk`). Windows does
 //! not care, but Linux filesystems are case-sensitive, so every lookup of a
 //! file inside the game folder goes through [`resolve`].
+//!
+//! Some packages also ship under hashed file names (see
+//! [`super::hashed_packages`]): when `<package>_SF.upk` is not on disk,
+//! [`resolve`] returns the hashed file that holds that package.
 use std::path::{Path, PathBuf};
+
+/// `resolved` if it exists, else the hashed file holding the package `name`,
+/// else `resolved` (so a new file keeps the requested name).
+fn or_hashed(dir: &Path, name: &Path, resolved: PathBuf) -> PathBuf {
+    if !super::hashed_packages::applies(name) || resolved.exists() {
+        return resolved;
+    }
+    super::hashed_packages::lookup(dir, name).unwrap_or(resolved)
+}
 
 /// Windows filesystems are case-insensitive, so a plain join is enough.
 #[cfg(target_os = "windows")]
 pub fn resolve(dir: &Path, name: impl AsRef<Path>) -> PathBuf {
-    dir.join(name)
+    let name = name.as_ref();
+    or_hashed(dir, name, dir.join(name))
 }
 
 #[cfg(target_os = "linux")]
@@ -82,7 +96,7 @@ mod linux {
                 None => resolved.join(part),
             };
         }
-        resolved
+        super::or_hashed(dir, name, resolved)
     }
 
     fn lookup(dir: &Path, name: Option<&str>) -> Option<OsString> {

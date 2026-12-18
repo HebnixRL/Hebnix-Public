@@ -608,9 +608,8 @@ impl CarPatcherState {
 
         let car_backups = Self::backup_dir(backups_dir);
         let backup_name = format!("{}.bak", target.upk_path);
-        backup_guard::prepare(cooked_pc, &car_backups, "car-build.sha256", |name| {
-            name.to_ascii_lowercase().ends_with(".upk.bak")
-        })?;
+        backup_guard::check_install(cooked_pc, &car_backups)?;
+        fs::create_dir_all(&car_backups).map_err(|error| error.to_string())?;
         let backup_path = car_backups.join(&backup_name);
         if !backup_path.is_file() {
             fs::copy(&live_path, &backup_path)
@@ -695,19 +694,13 @@ impl CarPatcherState {
         }
         let target_upk = upk_file_name(target_upk)?;
         let car_backups = Self::backup_dir(backups_dir);
-        if let Err(error) =
-            backup_guard::check(cooked_pc, &car_backups, "car-build.sha256", |name| {
-                name.to_ascii_lowercase().ends_with(".upk.bak")
-            })
-        {
-            if error.starts_with("Rocket League was updated") {
-                self.active_cars.clear();
-                config.patcher.active_cars.clear();
-                let _ = config.save(&self.base_dir);
-            }
-            return Err(error);
-        }
+        backup_guard::check_install(cooked_pc, &car_backups)?;
         let backup = car_backups.join(format!("{target_upk}.bak"));
+        if !backup.is_file() && backup_guard::was_retired(&car_backups, Path::new(&format!("{target_upk}.bak"))) {
+            self.active_cars.remove(&target_upk);
+            config.patcher.active_cars = self.active_cars.clone();
+            return config.save(&self.base_dir).map_err(|error| error.to_string());
+        }
         if !backup.is_file() {
             return Err(format!("No original backup exists for {target_upk}"));
         }

@@ -31,7 +31,17 @@ enum Analysis {
 pub(crate) struct Editor {
     host: String,
     plan: Plan,
+    /// Only for an imported code, which edits the map swap and the arena too: `None` leaves
+    /// the arena's map as it is, `Some(None)` removes its swap.
+    map: Option<Option<String>>,
+    /// Shows the arena and map pickers.
+    full: bool,
+    /// What the last preset or import left out.
+    note: String,
 }
+
+/// Saved background mixes, by name.
+type Presets = std::collections::BTreeMap<String, Plan>;
 
 /// A pasted share code and what applying it would do.
 #[derive(Clone, Default)]
@@ -55,6 +65,7 @@ pub(crate) struct ImportPreview {
     existing: Option<HostChange>,
 }
 
+#[derive(Clone)]
 enum Job {
     Change { host: String, map: Option<Option<String>>, background: Option<Plan> },
     Restore(String),
@@ -83,6 +94,13 @@ pub struct BackgroundChangerState {
     search: String,
     editor: Option<Editor>,
     import: Option<Import>,
+    presets: Presets,
+    preset_name: String,
+    /// The job that is running, kept in case Rocket League's update stops it.
+    last_job: Option<Job>,
+    /// A job that stopped because Rocket League needs repatching; it runs once that is done.
+    retry: Option<Job>,
+    repatch_wanted: bool,
     /// Work a button asked for while the page was drawing
     pending: Option<Job>,
     pending_refresh: bool,
@@ -109,6 +127,11 @@ impl Default for BackgroundChangerState {
             search: String::new(),
             editor: None,
             import: None,
+            presets: Presets::new(),
+            preset_name: String::new(),
+            last_job: None,
+            retry: None,
+            repatch_wanted: false,
             pending: None,
             pending_refresh: false,
             web: web::Previews::default(),
@@ -138,6 +161,7 @@ impl BackgroundChangerState {
             self.web.reanalyze = true;
         }
         self.last_rl_path = rl_path.to_string();
+        self.presets = Self::load_presets();
         self.changes = engine::changes(&Self::state_dir());
         let cooked = Self::cooked_dir(rl_path);
         self.installed = engine::installed_arenas(&cooked);
@@ -240,6 +264,7 @@ impl BackgroundChangerState {
             return;
         }
         self.busy = true;
+        self.last_job = Some(job.clone());
         self.status = match &job {
             Job::Change { .. } => "Building the arena…".to_string(),
             Job::Restore(_) => t("launch-restoring-the-original-arena"),
@@ -370,9 +395,177 @@ impl BackgroundChangerState {
             }
             Err(error) => {
                 self.status = error.clone();
+                // Rocket League updated: Hebnix repatches, then runs the job again
+                if error.contains(crate::patcher::backup_guard::STALE_RESTORE_MESSAGE) {
+                    self.retry = self.last_job.take();
+                    self.repatch_wanted = self.retry.is_some();
+                }
                 format!("[Maps] Arena change failed: {error}")
             }
         }
+    }
+
+    /// Whether the last job stopped because Rocket League needs repatching.
+    pub(crate) fn take_repatch_request(&mut self) -> bool {
+        std::mem::take(&mut self.repatch_wanted)
+    }
+
+    pub(crate) fn cancel_retry(&mut self) {
+        self.retry = None;
+    }
+
+    /// Runs the job that was waiting for the repatch.
+    pub(crate) fn run_retry(&mut self, tx: &Sender<AppMsg>, ctx: &egui::Context) -> bool {
+        match self.retry.take() {
+            Some(job) if !self.busy => {
+                self.launch(job, tx, ctx);
+                true
+            }
+            _ => false,
+        }
+    }
+
+    // ---- saved backgrounds ---------------------------------------------------------------
+
+    fn presets_path() -> PathBuf {
+        Self::state_dir().join("background_presets.json")
+    }
+
+    fn load_presets() -> Presets {
+        std::fs::read(Self::presets_path()).ok().and_then(|bytes| serde_json::from_slice(&bytes).ok()).unwrap_or_default()
+    }
+
+    fn store_presets(&mut self) {
+        let result = std::fs::create_dir_all(Self::state_dir())
+            .map_err(|e| e.to_string())
+            .and_then(|()| serde_json::to_vec_pretty(&self.presets).map_err(|e| e.to_string()))
+            .and_then(|bytes| std::fs::write(Self::presets_path(), bytes).map_err(|e| e.to_string()));
+        if let Err(error) = result {
+            self.status = format!("Could not save your backgrounds: {error}");
+        }
+    }
+
+    /// Saves the editor's mix under a name, replacing any saved background with that name.
+    fn save_preset(&mut self, name: &str) {
+        let name: String = name.trim().chars().take(40).collect();
+        let Some(editor) = self.editor.as_mut() else {
+            return;
+        };
+        if name.is_empty() {
+            editor.note = "Name the background before saving it.".into();
+            return;
+        }
+        if editor.plan.is_empty() {
+            editor.note = "Pick at least one group before saving.".into();
+            return;
+        }
+        editor.note = format!("Saved {name}.");
+        let plan = editor.plan.clone();
+        self.presets.insert(name, plan);
+        self.store_presets();
+    }
+
+    fn delete_preset(&mut self, name: &str) {
+        if self.presets.remove(name).is_some() {
+            self.store_presets();
+        }
+    }
+
+    /// Puts a saved background into the editor. Groups this arena cannot take are left out.
+    fn load_preset(&mut self, name: &str) {
+        let (Some(plan), Some(editor)) = (self.presets.get(name).cloned(), self.editor.clone()) else {
+            return;
+        };
+        let level = self.editor_level(&editor);
+        let (kept, rows) = self.fit_plan(&editor.host, &level, &plan);
+        let skipped = rows.iter().filter(|row| !row.works).count();
+        if let Some(editor) = self.editor.as_mut() {
+            editor.plan = kept;
+            editor.note = match skipped {
+                0 => format!("Loaded {name}."),
+                n => format!("Loaded {name}; {n} group{} not available for this arena {} left out.", if n == 1 { "" } else { "s" }, if n == 1 { "was" } else { "were" }),
+            };
+        }
+    }
+
+    /// The map the editor's arena will load.
+    fn editor_level(&self, editor: &Editor) -> String {
+        match &editor.map {
+            Some(Some(map)) => map.clone(),
+            Some(None) => editor.host.clone(),
+            None => self.level_of(&editor.host),
+        }
+    }
+
+    /// The groups of `plan` that work for `host` loading `level`, and a row for each group.
+    fn fit_plan(&self, host: &str, level: &str, plan: &Plan) -> (Plan, Vec<ImportRow>) {
+        let Some(catalog) = &self.catalog else {
+            return (plan.clone(), Vec::new());
+        };
+        let mut rows = Vec::new();
+        let mut kept = Plan::new();
+        for (group, source) in plan {
+            let source_id = catalog.maps.keys().find(|id| id.eq_ignore_ascii_case(source)).cloned().unwrap_or(source.clone());
+            let works = catalog.sources(level, host, *group).iter().any(|s| s == &source_id) && {
+                let mut next = kept.clone();
+                next.insert(*group, source_id.clone());
+                catalog.check(host, level, &next).is_ok()
+            };
+            if works {
+                kept.insert(*group, source_id.clone());
+            }
+            rows.push(ImportRow { group: *group, source: source_id, works });
+        }
+        (kept, rows)
+    }
+
+    /// The imported editor's arena or map changed: keep the groups that still work.
+    fn refit_editor(&mut self) {
+        let Some(editor) = self.editor.clone() else {
+            return;
+        };
+        let level = self.editor_level(&editor);
+        let (kept, rows) = self.fit_plan(&editor.host, &level, &editor.plan);
+        let skipped = rows.iter().filter(|row| !row.works).count();
+        if let Some(editor) = self.editor.as_mut() {
+            editor.plan = kept;
+            editor.note = if skipped > 0 {
+                format!("{skipped} group{} not available here {} left out.", if skipped == 1 { "" } else { "s" }, if skipped == 1 { "was" } else { "were" })
+            } else {
+                String::new()
+            };
+        }
+    }
+
+    fn set_editor_host(&mut self, host: &str) {
+        let Some(id) = self.arenas().into_iter().map(|(id, _)| id).find(|id| id == host) else {
+            return;
+        };
+        if let Some(editor) = self.editor.as_mut().filter(|e| e.full) {
+            editor.host = id;
+            if editor.map.as_ref().is_some_and(|m| m.as_deref() == Some(editor.host.as_str())) {
+                editor.map = Some(None);
+            }
+        }
+        self.refit_editor();
+    }
+
+    /// `None` keeps the arena's map, `Some(None)` removes its swap.
+    fn set_editor_map(&mut self, map: Option<Option<String>>) {
+        let map = match map {
+            Some(Some(id)) => match self.arenas().into_iter().map(|(arena, _)| arena).find(|arena| *arena == id) {
+                Some(id) => Some(Some(id)),
+                None => return,
+            },
+            other => other,
+        };
+        if let Some(editor) = self.editor.as_mut().filter(|e| e.full) {
+            editor.map = match map {
+                Some(Some(id)) if id == editor.host => Some(None),
+                other => other,
+            };
+        }
+        self.refit_editor();
     }
 
     /// Marks the catalog for a refresh on the next frame; the cached part makes it quick.
@@ -393,20 +586,20 @@ impl BackgroundChangerState {
 
     fn open_editor(&mut self, host: &str) {
         let plan = self.change_of(host).map(|c| c.background.clone()).unwrap_or_default();
-        self.editor = Some(Editor { host: host.to_string(), plan });
+        self.editor = Some(Editor { host: host.to_string(), plan, ..Editor::default() });
     }
 
     /// Why the editor's plan cannot be applied, if so.
     fn editor_problem(&self, editor: &Editor) -> Option<String> {
         let catalog = self.catalog.as_ref()?;
-        catalog.check(&editor.host, &self.level_of(&editor.host), &editor.plan).err()
+        catalog.check(&editor.host, &self.editor_level(editor), &editor.plan).err()
     }
 
     fn editor_budget(&self, editor: &Editor) -> (usize, usize) {
         let Some(catalog) = &self.catalog else {
             return (0, 0);
         };
-        let level = self.level_of(&editor.host);
+        let level = self.editor_level(editor);
         let room = catalog.maps.get(&level).map(|m| m.streams).unwrap_or(0);
         (catalog.streamed_packages(&editor.plan).len(), room)
     }
@@ -416,6 +609,12 @@ impl BackgroundChangerState {
             return;
         };
         if self.editor_problem(&editor).is_some() {
+            return;
+        }
+        if editor.full {
+            // an imported code always applies: it can carry a map swap and a new arena
+            self.editor = None;
+            self.launch(Job::Change { host: editor.host, map: editor.map, background: Some(editor.plan) }, tx, ctx);
             return;
         }
         let unchanged = self.change_of(&editor.host).map(|c| &c.background) == Some(&editor.plan)
@@ -455,26 +654,11 @@ impl BackgroundChangerState {
             .clone()
             .or_else(|| existing.as_ref().and_then(|c| c.map.clone()))
             .unwrap_or_else(|| shared.host.clone());
-        let mut rows = Vec::new();
-        let mut kept = Plan::new();
-        for (group, source) in &shared.background {
-            let source_id = catalog.maps.keys().find(|id| id.eq_ignore_ascii_case(source)).cloned().unwrap_or(source.clone());
-            let works = catalog.sources(&level, &shared.host, *group).iter().any(|s| s == &source_id) && {
-                let mut next = kept.clone();
-                next.insert(*group, source_id.clone());
-                catalog.check(&shared.host, &level, &next).is_ok()
-            };
-            if works {
-                kept.insert(*group, source_id.clone());
-            }
-            rows.push(ImportRow { group: *group, source: source_id, works });
-        }
+        let (kept, rows) = self.fit_plan(&shared.host, &level, &shared.background);
         let blocked = if !host_known {
             Some(format!("{} is not installed.", display_name(&shared.host)))
         } else if !map_known {
             Some(format!("{} is not installed, so the map swap cannot be applied.", display_name(shared.map.as_deref().unwrap_or(""))))
-        } else if shared.map.is_none() && kept.is_empty() {
-            Some("None of these changes work with your installed maps.".into())
         } else {
             None
         };
@@ -482,8 +666,9 @@ impl BackgroundChangerState {
         Some(Ok(ImportPreview { shared, rows, blocked, existing }))
     }
 
-    /// Applies the previewed import. The dialog closes either way.
-    fn apply_import(&mut self, tx: &Sender<AppMsg>, ctx: &egui::Context) {
+    /// Opens the previewed import in the editor, filled in, so it can be changed before it is
+    /// applied. The import dialog closes either way.
+    fn edit_import(&mut self) {
         let preview = self.import_preview();
         self.import = None;
         let preview = match preview {
@@ -498,23 +683,24 @@ impl BackgroundChangerState {
             self.status = blocked;
             return;
         }
-        if self.busy {
-            self.status = "Wait for the current arena change to finish, then import again.".into();
-            return;
-        }
+        let skipped = preview.rows.iter().filter(|row| !row.works).count();
         let shared = preview.shared;
-        let map = shared.map.clone().map(|map| {
+        let map = shared.map.map(|map| {
             self.catalog
                 .as_ref()
                 .and_then(|c| c.maps.keys().find(|id| id.eq_ignore_ascii_case(&map)).cloned())
                 .unwrap_or(map)
         });
-        self.import = None;
-        self.launch(
-            Job::Change { host: shared.host, map: map.map(Some), background: Some(shared.background) },
-            tx,
-            ctx,
-        );
+        self.editor = Some(Editor {
+            host: shared.host,
+            plan: shared.background,
+            map: map.map(Some),
+            full: true,
+            note: match skipped {
+                0 => String::new(),
+                n => format!("{n} group{} from the code {} left out: not available here.", if n == 1 { "" } else { "s" }, if n == 1 { "was" } else { "were" }),
+            },
+        });
     }
 
     // ---- classic layout ------------------------------------------------------------------
@@ -808,18 +994,84 @@ impl BackgroundChangerState {
         let Some(catalog) = self.catalog.clone() else {
             return;
         };
-        let level = self.level_of(&editor.host);
+        let level = self.editor_level(&editor);
         let (used, room) = self.editor_budget(&editor);
         let problem = self.editor_problem(&editor);
         let (mut apply, mut close, mut remove) = (false, false, false);
+        let arenas = self.arenas();
+        let mut preset_name = self.preset_name.clone();
+        let mut act: Option<EditorAct> = None;
         let modal = egui::Modal::new(egui::Id::new("arena_background_editor_classic")).show(ctx, |ui| {
                 ui.set_width(520.0_f32.min((ctx.content_rect().width() - 48.0).max(200.0)));
                 ui.heading(format!("Background for {}", display_name(&editor.host)));
                 ui.separator();
+                if editor.full {
+                    egui::Grid::new("arena_import_targets").num_columns(2).spacing([12.0, 8.0]).show(ui, |ui| {
+                        ui.label("Arena");
+                        egui::ComboBox::from_id_salt("arena_import_host")
+                            .selected_text(display_name(&editor.host))
+                            .width(260.0)
+                            .height(320.0)
+                            .show_ui(ui, |ui| {
+                                for (id, name) in &arenas {
+                                    if ui.selectable_label(*id == editor.host, name).clicked() && *id != editor.host {
+                                        act = Some(EditorAct::Host(id.clone()));
+                                    }
+                                }
+                            });
+                        ui.end_row();
+                        ui.label("Map it loads");
+                        let text = match &editor.map {
+                            None => "Keep current".to_string(),
+                            Some(None) => "None (its own map)".to_string(),
+                            Some(Some(map)) => display_name(map),
+                        };
+                        egui::ComboBox::from_id_salt("arena_import_map").selected_text(text).width(260.0).height(320.0).show_ui(ui, |ui| {
+                            if ui.selectable_label(editor.map.is_none(), "Keep current").clicked() {
+                                act = Some(EditorAct::Map(None));
+                            }
+                            if ui.selectable_label(editor.map == Some(None), "None (its own map)").clicked() {
+                                act = Some(EditorAct::Map(Some(None)));
+                            }
+                            for (id, name) in arenas.iter().filter(|(id, _)| *id != editor.host) {
+                                if ui.selectable_label(editor.map == Some(Some(id.clone())), name).clicked() {
+                                    act = Some(EditorAct::Map(Some(Some(id.clone()))));
+                                }
+                            }
+                        });
+                        ui.end_row();
+                    });
+                    ui.add_space(6.0);
+                }
                 if level != editor.host {
                     ui.weak(format!("This arena loads {}; the background changes that map.", display_name(&level)));
                 }
                 ui.weak("Each group keeps the arena's own scenery unless you pick a map to take it from.");
+                ui.add_space(6.0);
+                ui.horizontal_wrapped(|ui| {
+                    ui.label("Saved backgrounds:");
+                    if self.presets.is_empty() {
+                        ui.weak("none yet");
+                    }
+                    for (name, plan) in &self.presets {
+                        let summary = plan.iter().map(|(g, s)| format!("{}: {}", g.label(), display_name(s))).collect::<Vec<_>>().join("\n");
+                        if ui.button(name).on_hover_text(summary).clicked() {
+                            act = Some(EditorAct::Load(name.clone()));
+                        }
+                        if ui.small_button("x").on_hover_text("Delete this saved background").clicked() {
+                            act = Some(EditorAct::Delete(name.clone()));
+                        }
+                    }
+                });
+                ui.horizontal(|ui| {
+                    ui.add(egui::TextEdit::singleline(&mut preset_name).hint_text("Name this mix").desired_width(180.0));
+                    if ui.add_enabled(!editor.plan.is_empty(), egui::Button::new("Save mix")).clicked() {
+                        act = Some(EditorAct::Save(preset_name.clone()));
+                    }
+                });
+                if !editor.note.is_empty() {
+                    ui.weak(&editor.note);
+                }
                 ui.add_space(6.0);
                 egui::ScrollArea::vertical().max_height(420.0).show(ui, |ui| {
                     egui::Grid::new("arena_background_groups").num_columns(2).spacing([12.0, 8.0]).show(ui, |ui| {
@@ -911,6 +1163,15 @@ impl BackgroundChangerState {
             return;
         }
         self.editor = Some(editor.clone());
+        self.preset_name = preset_name;
+        match act {
+            Some(EditorAct::Host(host)) => self.set_editor_host(&host),
+            Some(EditorAct::Map(map)) => self.set_editor_map(map),
+            Some(EditorAct::Load(name)) => self.load_preset(&name),
+            Some(EditorAct::Save(name)) => self.save_preset(&name),
+            Some(EditorAct::Delete(name)) => self.delete_preset(&name),
+            None => {}
+        }
         if remove {
             self.editor = None;
             self.set_background(editor.host, Plan::new(), tx, ctx);
@@ -919,7 +1180,7 @@ impl BackgroundChangerState {
         }
     }
 
-    fn render_import_window(&mut self, ctx: &egui::Context, tx: &Sender<AppMsg>, running: bool) {
+    fn render_import_window(&mut self, ctx: &egui::Context, _tx: &Sender<AppMsg>, running: bool) {
         let Some(import) = self.import.clone() else {
             return;
         };
@@ -961,7 +1222,7 @@ impl BackgroundChangerState {
                 }
                 ui.add_space(6.0);
                 ui.horizontal(|ui| {
-                    apply = ui.add_enabled(can && !self.busy && !running, egui::Button::new("Import")).clicked();
+                    apply = ui.add_enabled(can && !self.busy && !running, egui::Button::new("Edit and apply")).clicked();
                     close = ui.button(t("render-cancel")).clicked();
                 });
             });
@@ -973,9 +1234,18 @@ impl BackgroundChangerState {
             self.set_import_code(code);
         }
         if apply {
-            self.apply_import(tx, ctx);
+            self.edit_import();
         }
     }
+}
+
+/// Something the background editor's controls asked for while it was drawing.
+enum EditorAct {
+    Host(String),
+    Map(Option<Option<String>>),
+    Load(String),
+    Save(String),
+    Delete(String),
 }
 
 /// What applying an import changes about the host's current state.
@@ -989,9 +1259,10 @@ fn preview_lines(preview: &ImportPreview) -> Vec<String> {
     if preview.existing.as_ref().is_some_and(|c| !c.background.is_empty()) {
         lines.push("Replaces this arena's current background.".into());
     }
-    if preview.shared.background.is_empty() && preview.shared.map.is_some() {
-        lines.push("Removes this arena's background mix.".into());
+    if preview.shared.background.is_empty() {
+        lines.push("None of its background groups work with your installed maps. You can still pick your own next.".into());
     }
+    lines.push("Next you can change anything before it is applied.".into());
     lines
 }
 

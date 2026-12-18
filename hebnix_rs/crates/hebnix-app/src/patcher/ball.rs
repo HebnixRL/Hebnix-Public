@@ -978,6 +978,29 @@ impl PatcherState {
 }
 
 impl PatcherState {
+    /// Installs a Hebnix ZIP made in Rocket Create. A skin saved under a name already in the
+    /// ball folder gets a numbered folder of its own instead of being dropped.
+    pub(crate) fn import_rocket_create(&mut self, name: &str, bytes: &[u8], config: &mut Config, tx: &Sender<AppMsg>) -> Result<(), String> {
+        let mut stem = name.to_string();
+        let mut number = 2;
+        while self.balls_dir.join(&stem).exists() {
+            stem = format!("{name} {number}");
+            number += 1;
+        }
+        let staging = std::env::temp_dir().join(format!("hebnix-rocket-create-{}", std::process::id()));
+        fs::create_dir_all(&staging).map_err(|e| e.to_string())?;
+        let path = staging.join(format!("{stem}.zip"));
+        let result = fs::write(&path, bytes).map_err(|e| e.to_string()).and_then(|()| {
+            if self.import_zip(&path, tx) { Ok(()) } else { Err("The ball skin could not be installed".to_string()) }
+        });
+        let _ = fs::remove_file(&path);
+        result?;
+        self.source = PatchSource::Custom;
+        config.patcher.ball_source = self.source;
+        let _ = config.save(&self.base_dir);
+        Ok(())
+    }
+
     fn web_import(&mut self, path: &Path, config: &mut Config, tx: &Sender<AppMsg>) {
         if self.import_zip(path, tx) {
             self.source = PatchSource::Custom;

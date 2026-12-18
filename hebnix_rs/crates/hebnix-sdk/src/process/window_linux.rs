@@ -47,13 +47,12 @@
 
 use std::io::{Read, Write};
 use std::os::unix::net::UnixStream;
-use std::sync::{Mutex, Once};
+use std::sync::{Mutex, Once, OnceLock};
 use std::time::{Duration, Instant};
 
 use super::{i3ipc, x11};
 use serde::Deserialize;
 use serde_json::Value;
-use sysinfo::{ProcessRefreshKind, ProcessesToUpdate, System};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Compositor {
@@ -68,6 +67,12 @@ enum Compositor {
     /// GNOME/KDE on X11, ...)
     X11,
     Other,
+}
+
+/// Hyprland turns an xdg maximize request into real fullscreen, so callers
+/// must not ask for maximize there.
+pub fn is_hyprland() -> bool {
+    matches!(compositor(), Compositor::Hyprland)
 }
 
 fn compositor() -> Compositor {
@@ -121,9 +126,26 @@ fn warn_kdotool_missing_once() {
     ONCE.call_once(|| {
         tracing::warn!(
             "process::window: KDE detected but `kdotool` isn't on PATH -- window focus/geometry \
-             tracking needs it (AUR: kdotool-bin). Falling back to \"always focused\"."
+             tracking needs it (package: kdotool). Assuming RL is focused and fills the monitor."
         );
     });
+}
+
+/// KDE Wayland without `kdotool`: the game window can't be found, so RL is
+/// treated as focused and filling the monitor. Checked once per run.
+pub fn kdotool_missing() -> bool {
+    static MISSING: OnceLock<bool> = OnceLock::new();
+    compositor() == Compositor::Kwin
+        && *MISSING.get_or_init(|| {
+            let missing = std::process::Command::new("kdotool")
+                .arg("--version")
+                .output()
+                .is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound);
+            if missing {
+                warn_kdotool_missing_once();
+            }
+            missing
+        })
 }
 
 // ===================== Hyprland backend =====================
@@ -173,6 +195,137 @@ fn hyprctl_lua(code: &str) {
         if !reply.starts_with(b"ok") {
             tracing::warn!(code, reply = %String::from_utf8_lossy(&reply), "hyprland: lua call failed");
         }
+    }
+}
+
+/// Move our own window to an absolute position on Hyprland. XWayland drags
+/// (winit's `drag_window`) are ignored by Hyprland, so the titlebar moves it
+/// itself. Selected by class, since XWayland windows don't match by pid.
+pub fn move_own_window(x: i32, y: i32) -> bool {
+    if !matches!(compositor(), Compositor::Hyprland) || !hyprland_lua() {
+        return false;
+    }
+    hyprctl_lua(&format!(
+        "hl.dispatch(hl.dsp.window.move({{ x = {x}, y = {y}, window = 'class:^(Hebnix)$' }}))"
+    ));
+    true
+}
+
+/// Where `park_own_window` took our window from, as a Hyprland workspace selector.
+static PARKED_FROM: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
+/// Bumped on unpark so a pending `park_own_window_when_mapped` gives up.
+static PARK_GENERATION: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+const PARK_WORKSPACE: &str = "special:hebnix";
+
+fn own_hyprland_client() -> Option<Value> {
+    let own = std::process::id() as i64;
+    hyprctl_json("clients")?.as_array()?.iter()
+        .find(|c| {
+            c.get("pid").and_then(Value::as_i64) == Some(own)
+                && c.get("title").and_then(Value::as_str) == Some(OWN_TITLE)
+        })
+        .cloned()
+}
+
+fn hyprland_move_silently(address: &str, workspace: &str) {
+    if hyprland_lua() {
+        hyprland_lua_dispatch(&format!(
+            "hl.dsp.window.move({{ workspace = '{workspace}', window = 'address:{address}', follow = false }})"
+        ));
+    } else {
+        hyprctl_raw(&format!("dispatch movetoworkspacesilent {workspace},address:{address}"));
+    }
+}
+
+/// Focus whatever is under the cursor on the visible workspace: fullscreen
+/// first, then floating, then tiled, most recently used within each.
+fn hyprland_focus_under_cursor() {
+    let Some((x, y)) = cursor_position() else { return };
+    let Some(active) = hyprctl_json("activeworkspace").and_then(|w| w.get("id")?.as_i64()) else { return };
+    let Some(json) = hyprctl_json("clients") else { return };
+    let Some(clients) = json.as_array() else { return };
+    let pair = |c: &Value, key: &str| -> Option<(i64, i64)> {
+        let v = c.get(key)?.as_array()?;
+        Some((v.first()?.as_i64()?, v.get(1)?.as_i64()?))
+    };
+    let under = clients.iter()
+        .filter(|c| c.get("workspace").and_then(|w| w.get("id")).and_then(Value::as_i64) == Some(active))
+        .filter(|c| {
+            let (Some((left, top)), Some((w, h))) = (pair(c, "at"), pair(c, "size")) else { return false };
+            (left..left + w).contains(&(x as i64)) && (top..top + h).contains(&(y as i64))
+        })
+        .min_by_key(|c| {
+            (
+                c.get("fullscreen").and_then(Value::as_i64).unwrap_or(0) == 0,
+                !c.get("floating").and_then(Value::as_bool).unwrap_or(false),
+                c.get("focusHistoryID").and_then(Value::as_i64).unwrap_or(i64::MAX),
+            )
+        });
+    let Some(address) = under.and_then(|c| c.get("address")?.as_str()) else { return };
+    if hyprland_lua() {
+        hyprland_lua_dispatch(&format!("hl.dsp.focus({{ window = 'address:{address}' }})"));
+    } else {
+        hyprctl_raw(&format!("dispatch focuswindow address:{address}"));
+    }
+}
+
+/// Hyprland can't minimize, and a native Wayland window can't unmap itself, so
+/// a "hidden" Hebnix stays mapped and keeps keyboard focus. Move it to a
+/// workspace that is never shown until `unpark_own_window`. XWayland windows
+/// really unmap, so they are left alone.
+pub fn park_own_window() -> bool {
+    if !matches!(compositor(), Compositor::Hyprland) {
+        return false;
+    }
+    let Some(client) = own_hyprland_client() else { return false };
+    if client.get("xwayland").and_then(Value::as_bool) != Some(false) {
+        return false;
+    }
+    let (Some(address), Some(workspace)) =
+        (client.get("address").and_then(Value::as_str), client.get("workspace"))
+    else {
+        return false;
+    };
+    let name = workspace.get("name").and_then(Value::as_str).unwrap_or_default();
+    if name == PARK_WORKSPACE {
+        return true;
+    }
+    let from = match workspace.get("id").and_then(Value::as_i64) {
+        Some(id) if id > 0 => id.to_string(),
+        _ => name.to_string(),
+    };
+    let had_focus = client.get("focusHistoryID").and_then(Value::as_i64) == Some(0);
+    *PARKED_FROM.lock().unwrap() = Some(from);
+    hyprland_move_silently(address, PARK_WORKSPACE);
+    if had_focus {
+        hyprland_focus_under_cursor();
+    }
+    true
+}
+
+/// `park_own_window` for a window that starts hidden and isn't mapped yet.
+pub fn park_own_window_when_mapped() {
+    use std::sync::atomic::Ordering;
+    if !matches!(compositor(), Compositor::Hyprland) {
+        return;
+    }
+    let generation = PARK_GENERATION.load(Ordering::SeqCst);
+    std::thread::spawn(move || {
+        for _ in 0..40 {
+            std::thread::sleep(Duration::from_millis(100));
+            if PARK_GENERATION.load(Ordering::SeqCst) != generation || park_own_window() {
+                return;
+            }
+        }
+    });
+}
+
+/// Put a parked window back on the workspace it came from.
+pub fn unpark_own_window() {
+    PARK_GENERATION.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    let Some(from) = PARKED_FROM.lock().unwrap().take() else { return };
+    if let Some(address) = own_hyprland_client().and_then(|c| c.get("address")?.as_str().map(str::to_owned)) {
+        hyprland_move_silently(&address, &from);
     }
 }
 
@@ -721,11 +874,17 @@ fn i3_float_own(compositor: Compositor, own_pid: u32, pop_over: bool) -> bool {
 /// cached RL pid, the process scan / kdotool round-trip costs real time and
 /// the focus helpers run several times a second.
 fn cached_rl_pid() -> Option<u32> {
-    static CACHE: Mutex<Option<(Instant, Option<u32>)>> = Mutex::new(None);
+    // a live pid is re-checked by start time instead of expiring, so the
+    // compositor isn't asked again every 3s while the game runs
+    static CACHE: Mutex<Option<(Instant, Option<(u32, u64)>)>> = Mutex::new(None);
     let mut cache = CACHE.lock().unwrap();
-    if let Some((ts, pid)) = *cache {
-        if ts.elapsed() < Duration::from_secs(3) {
-            return pid;
+    if let Some((ts, found)) = *cache {
+        match found {
+            Some((pid, start)) if super::detector::proc_start(pid) == Some(start) => {
+                return Some(pid);
+            }
+            None if ts.elapsed() < Duration::from_secs(3) => return None,
+            _ => {}
         }
     }
     let pid = match compositor() {
@@ -735,20 +894,11 @@ fn cached_rl_pid() -> Option<u32> {
         c @ (Compositor::Sway | Compositor::I3 | Compositor::X11) => generic_rl_pid(c),
         Compositor::Other => None,
     }
-    .or_else(|| {
-        let mut sys = System::new();
-        sys.refresh_processes_specifics(ProcessesToUpdate::All, true, ProcessRefreshKind::nothing());
-        sys.processes()
-            .iter()
-            .find(|(_, p)| {
-                p.name()
-                    .to_string_lossy()
-                    .to_lowercase()
-                    .contains("rocketleague")
-            })
-            .map(|(pid, _)| pid.as_u32())
-    });
-    *cache = Some((Instant::now(), pid));
+    .or_else(super::detector::rocket_league_pid);
+    *cache = Some((
+        Instant::now(),
+        pid.and_then(|pid| Some((pid, super::detector::proc_start(pid)?))),
+    ));
     pid
 }
 
@@ -789,6 +939,7 @@ fn rocket_league_focused_now() -> bool {
             };
             json.get("pid").and_then(Value::as_i64) == Some(pid as i64)
         }
+        Compositor::Kwin if kdotool_missing() => true,
         Compositor::Kwin => {
             let Some(active_pid) = kdotool_line(&["getactivewindow", "getwindowpid"]) else {
                 return false;
@@ -855,6 +1006,10 @@ pub fn get_rocket_league_window_rect() -> Option<(i32, i32, i32, i32)> {
                 None
             }
         }
+        Compositor::Kwin if kdotool_missing() => {
+            let (w, h) = rocket_league_monitor_size();
+            Some((0, 0, w, h))
+        }
         Compositor::Kwin => kwin_rl_window_rect(),
         Compositor::Niri => niri_rl_window_rect(),
         c @ (Compositor::Sway | Compositor::I3 | Compositor::X11) => {
@@ -873,6 +1028,37 @@ pub fn get_rocket_league_window_rect() -> Option<(i32, i32, i32, i32)> {
     }
 }
 
+/// A Hyprland config reload (theme and wallpaper tools do one) drops the
+/// window rule and props set at runtime. The hidden window stays mapped on
+/// Wayland, so without them its blur and border show. Put them back.
+fn reapply_on_hyprland_reload() {
+    static WATCHING: std::sync::Once = std::sync::Once::new();
+    WATCHING.call_once(|| {
+        let (Some(runtime_dir), Some(signature)) = (
+            std::env::var_os("XDG_RUNTIME_DIR"),
+            std::env::var_os("HYPRLAND_INSTANCE_SIGNATURE"),
+        ) else {
+            return;
+        };
+        let path = std::path::PathBuf::from(runtime_dir)
+            .join("hypr")
+            .join(signature)
+            .join(".socket2.sock");
+        std::thread::spawn(move || {
+            use std::io::BufRead;
+            let Ok(stream) = UnixStream::connect(path) else {
+                return;
+            };
+            for line in std::io::BufReader::new(stream).split(b'\n').map_while(Result::ok) {
+                if line.starts_with(b"configreloaded>>") {
+                    exempt_own_window_decorations();
+                    reassert_own_window_decorations(std::process::id());
+                }
+            }
+        });
+    });
+}
+
 /// Hyprland-only: exempt our own window from decoration effects some rice
 /// setups apply broadly to floating/scratchpad-style windows (blur,
 /// dim-around) -- these can render as a huge blurred/dimmed halo behind a
@@ -883,8 +1069,8 @@ pub fn get_rocket_league_window_rect() -> Option<(i32, i32, i32, i32)> {
 /// mechanism `hyprctl keyword ...` uses -- this is runtime compositor
 /// state, NOT a write to hyprland.conf, and only matches our own window
 /// class, so it can't touch any other app's tiling/scratchpad/dim
-/// behavior. Lost on Hyprland reload/restart, which is fine since we
-/// re-apply it every time we start.
+/// behavior. A Hyprland reload wipes these rules, so they are re-applied on
+/// every `configreloaded` event.
 ///
 /// No KWin equivalent: kdotool's builtin window-state toggles don't cover
 /// blur/shadow/compositing-exemption, and Plasma's window rules for that
@@ -894,6 +1080,7 @@ pub fn exempt_own_window_decorations() {
     if !hyprland_active() {
         return;
     }
+    reapply_on_hyprland_reload();
     if hyprland_lua() {
         hyprctl_lua(
             "hl.window_rule({ name = 'hebnix-main-window', match = { class = '^(Hebnix)$' }, \
@@ -950,7 +1137,7 @@ pub fn reassert_own_window_decorations(own_pid: u32) {
         return;
     }
     if hyprland_lua() {
-        let window = format!("window = 'pid:{own_pid}'");
+        let window = "window = 'class:^(Hebnix)$'";
         hyprland_lua_dispatch(&format!("hl.dsp.window.float({{ action = 'enable', {window} }})"));
         for (prop, val) in [("no_blur", 1), ("no_shadow", 1), ("no_dim", 1), ("rounding", 0), ("border_size", 0)] {
             hyprland_lua_dispatch(&format!(
@@ -1025,7 +1212,9 @@ pub fn place_own_window(own_pid: u32, x: i32, y: i32, w: i32, h: i32) -> bool {
 pub fn focus_own_window_over_game(own_pid: u32) -> bool {
     match compositor() {
         Compositor::Hyprland if hyprland_lua() => {
-            let window = format!("window = 'pid:{own_pid}'");
+            // XWayland windows don't match by pid in Hyprland, so match by class too.
+            let _ = own_pid;
+            let window = "window = 'class:^(Hebnix)$'".to_string();
             if let Some(ws) = cached_rl_pid().and_then(hyprland_rl_workspace) {
                 hyprland_lua_dispatch(&format!(
                     "hl.dsp.window.move({{ workspace = {ws}, {window}, follow = false }})"
@@ -1219,7 +1408,7 @@ fn rocket_league_monitor_size_now() -> (i32, i32) {
                             size.get("height")?.as_i64()? as i32,
                         ))
                     };
-                    if let Some(rect) = get_rocket_league_window_rect() {
+                    if let Some(rect) = kwin_rl_window_rect() {
                         let (cx, cy) = ((rect.0 + rect.2) / 2, (rect.1 + rect.3) / 2);
                         for out in arr {
                             if let Some((x, y, w, h)) = get_wh(out) {

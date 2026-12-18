@@ -233,23 +233,62 @@ pub fn clear_saved_instances(
     ))
 }
 
+/// Live Cosmetics keeps its working state in the game's saved UI values, which
+/// the game writes into the account save. None of it is needed across sessions,
+/// and older builds left tens of thousands of entries there, which slowed every
+/// read in game and every save write. Removes them all from every account save,
+/// backing each changed save up beside it. Returns the entries removed.
+/// A session leaves a few hundred fixed keys, which the hooks clear at startup;
+/// only a real pile-up is worth rewriting (and backing up) the save for.
+pub fn clear_hebnix_saved_values() -> Result<usize, String> {
+    const PILE_UP: usize = 2000;
+    require_closed()?;
+    let paths = discover()?;
+    let mut removed = 0;
+    execute(&paths, "hbxvalues", require_closed, |raw| {
+        let plan = hebnix_sdk::save_file::item_cleanup::plan_saved_values_cleanup(raw, "Hbx")?;
+        Ok(plan.filter(|(_, count)| *count >= PILE_UP).map(|(bytes, count)| { removed += count; bytes }))
+    })?;
+    Ok(removed)
+}
+
 pub fn loadout_export(path: &Path, position: usize) -> Result<String, String> {
-    let raw = std::fs::read(path).map_err(|e| e.to_string())?;
+    let raw = read_account_save(path)?;
     loadout_edit::export(&raw, position)
 }
 
+/// The account's save file as it is now. Rocket League rotates <id>.save,
+/// <id>_1.save and <id>_2.save, so a path picked earlier can vanish: then this
+/// is the newest save of the same account.
+pub fn account_save(path: &Path) -> Result<PathBuf, String> {
+    if path.is_file() { return Ok(path.to_owned()); }
+    let stem = path.file_stem().and_then(|s| s.to_str()).unwrap_or_default();
+    let account = stem.split('_').next().unwrap_or(stem);
+    path.parent().and_then(|dir| std::fs::read_dir(dir).ok()).into_iter().flatten().flatten()
+        .map(|entry| entry.path())
+        .filter(|p| p.extension().is_some_and(|e| e == "save") && p.file_stem().and_then(|s| s.to_str())
+            .is_some_and(|s| s.split('_').next().unwrap_or(s).eq_ignore_ascii_case(account)))
+        .max_by_key(|p| std::fs::metadata(p).and_then(|m| m.modified()).ok())
+        .ok_or_else(|| format!("Cannot find the Rocket League save {}.", path.display()))
+}
+
+fn read_account_save(path: &Path) -> Result<Vec<u8>, String> {
+    let path = account_save(path)?;
+    std::fs::read(&path).map_err(|e| format!("Cannot read {}: {e}", path.display()))
+}
+
 pub fn loadout_preset(path: &Path, position: usize) -> Result<loadout_code::Preset, String> {
-    let raw = std::fs::read(path).map_err(|e| e.to_string())?;
+    let raw = read_account_save(path)?;
     loadout_edit::export_preset(&raw, position)
 }
 
 pub fn loadout_owned_instances(path: &Path) -> Result<Vec<(i32, u64, u64, i64)>, String> {
-    let raw = std::fs::read(path).map_err(|e| e.to_string())?;
+    let raw = read_account_save(path)?;
     loadout_edit::owned_instances(&raw)
 }
 
 pub fn loadout_order(path: &Path) -> Result<Vec<u32>, String> {
-    let raw = std::fs::read(path).map_err(|e| e.to_string())?;
+    let raw = read_account_save(path)?;
     loadout_edit::preset_order(&raw)
 }
 
@@ -260,9 +299,10 @@ pub fn loadout_export_bakkes(path: &Path, position: usize) -> Result<String, Str
 
 pub fn apply_loadout_edit(path: &Path, edit: &loadout_edit::Edit) -> Result<(), String> {
     if hebnix_sdk::process::detector::rocket_league_running_checked()? {
-        return Err(crate::i18n::t("loadouts-close-game"));
+        // The game owns the save while it runs; Live Cosmetics makes the change in game.
+        return super::delivery::live_loadout::apply(path, edit);
     }
-    execute(&[path.to_owned()], "loadout", require_closed, |raw| {
+    execute(&[account_save(path)?], "loadout", require_closed, |raw| {
         loadout_edit::plan(raw, edit)
     })?;
     Ok(())
@@ -362,6 +402,6 @@ pub fn restore_before_added_items(path: &Path) -> Result<String, String> {
 }
 
 pub fn loadout_summaries(path: &Path) -> Result<Vec<(String, i64)>, String> {
-    let save = hebnix_sdk::save_file::load(path, false).map_err(|e| e.to_string())?;
+    let save = hebnix_sdk::save_file::load(&account_save(path)?, false).map_err(|e| e.to_string())?;
     Ok(save.loadout_sets().into_iter().map(|set| (set.name, set.blue.body())).collect())
 }

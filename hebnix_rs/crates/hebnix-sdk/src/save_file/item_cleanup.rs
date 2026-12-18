@@ -511,6 +511,89 @@ fn old_format_without(raw: &[u8], targets: &BTreeSet<String>) -> Result<bool> {
     Ok(true)
 }
 
+/// A serialized FString's text: ASCII with a positive length, UTF-16 with a negative one.
+fn fstring(data: &[u8]) -> Result<String> {
+    let n = u32_at(data, 0)? as i32;
+    if n == 0 {
+        return Ok(String::new());
+    }
+    if n > 0 {
+        let bytes = data.get(4..4 + n as usize).ok_or("truncated string")?;
+        return Ok(String::from_utf8_lossy(&bytes[..bytes.len() - 1]).into_owned());
+    }
+    let units = n.unsigned_abs() as usize;
+    let bytes = data.get(4..4 + units * 2).ok_or("truncated string")?;
+    let wide: Vec<u16> = bytes.chunks_exact(2).map(|c| u16::from_le_bytes([c[0], c[1]])).collect();
+    Ok(String::from_utf16_lossy(&wide[..units - 1]))
+}
+
+/// Drops `UISavedValues_TA` entries whose key starts with `prefix`. Returns the
+/// new Values payload and how many went, or None when nothing matched.
+fn filter_saved_values(object: &[u8], prefix: &str) -> Result<Option<(Field, Vec<u8>, usize)>> {
+    let (props, _) = fields(object)?;
+    if !props.iter().any(|p| p.name == "Values") {
+        return Ok(None);
+    }
+    let f = field(&props, "Values", "ArrayProperty")?.clone();
+    let src = &object[f.payload.clone()];
+    let count = u32_at(src, 0)? as usize;
+    if count > 1_000_000 {
+        return Err("invalid saved-values count".into());
+    }
+    let (mut at, mut kept, mut payload) = (4usize, 0u32, Vec::new());
+    for _ in 0..count {
+        let entry = src.get(at..).ok_or("truncated saved values")?;
+        let (props, size) = fields(entry)?;
+        let key = props.iter().find(|p| p.name == "Key").map(|p| fstring(&entry[p.payload.clone()])).transpose()?;
+        if !key.is_some_and(|key| key.starts_with(prefix)) {
+            payload.extend_from_slice(&entry[..size]);
+            kept += 1;
+        }
+        at += size;
+    }
+    if at != src.len() {
+        return Err("saved-values length mismatch".into());
+    }
+    let removed = count - kept as usize;
+    if removed == 0 {
+        return Ok(None);
+    }
+    let mut out = kept.to_le_bytes().to_vec();
+    out.extend_from_slice(&payload);
+    Ok(Some((f, out, removed)))
+}
+
+/// Plan only, like `plan_cleanup`: removes every saved UI value whose key starts
+/// with `prefix`. Returns the new save and the entries removed, or None if none.
+pub fn plan_saved_values_cleanup(raw: &[u8], prefix: &str) -> Result<Option<(Vec<u8>, usize)>> {
+    if prefix.is_empty() {
+        return Err("empty saved-value prefix".into());
+    }
+    let mut doc = Document::read(raw)?;
+    // A no-op codec round-trip must reproduce every byte before editing anything.
+    if doc.encode()? != raw {
+        return Err("save does not round-trip losslessly; original left unchanged".into());
+    }
+    let mut removed = 0;
+    for o in doc.objects.iter_mut().filter(|o| o.kind == "TAGame.UISavedValues_TA") {
+        if let Some((f, payload, count)) = filter_saved_values(&o.bytes, prefix)? {
+            replace_field(&mut o.bytes, &f, &payload);
+            removed += count;
+        }
+    }
+    if removed == 0 {
+        return Ok(None);
+    }
+    let bytes = doc.encode()?;
+    let checked = Document::read(&bytes)?;
+    let left = checked.objects.iter().filter(|o| o.kind == "TAGame.UISavedValues_TA")
+        .map(|o| filter_saved_values(&o.bytes, prefix)).collect::<Result<Vec<_>>>()?;
+    if left.iter().any(Option::is_some) || checked.encode()? != bytes {
+        return Err("saved-values cleanup verification failed".into());
+    }
+    Ok(Some((bytes, removed)))
+}
+
 /// Plan only: the caller owns process exclusion, backups and atomic installation.
 pub fn plan_cleanup(raw: &[u8], targets: &BTreeSet<String>) -> Result<CleanupPlan> {
     if targets

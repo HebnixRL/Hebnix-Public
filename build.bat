@@ -51,8 +51,6 @@ if errorlevel 1 (
     popd
     exit /b 1
 )
-echo Building hebnix-lite (release)...
-cargo build --locked --release --bin hebnix-lite --features lite
 set "BUILD_ERR=!errorlevel!"
 popd
 if !BUILD_ERR! neq 0 exit /b !BUILD_ERR!

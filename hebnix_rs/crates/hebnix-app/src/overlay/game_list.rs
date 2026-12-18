@@ -94,13 +94,6 @@ pub fn game_list_forget() {
     GAME.with(|g| g.borrow_mut().sent = None);
 }
 
-// Lite has no Chat functions patch to draw through.
-#[cfg(feature = "lite")]
-fn build(_: &[GameCmd]) -> String {
-    String::new()
-}
-
-#[cfg(not(feature = "lite"))]
 fn build(cmds: &[GameCmd]) -> String {
     use crate::patcher::chat_test::{DRAW_RECORD, IMAGE_KEY};
     let number = |v: f32| format!("{:06}", (v.round() as i64).clamp(-99_999, 999_999));
@@ -199,7 +192,7 @@ fn build(cmds: &[GameCmd]) -> String {
     if list == "0000" { String::new() } else { list }
 }
 
-#[cfg(all(test, not(feature = "lite")))]
+#[cfg(test)]
 mod tests {
     use super::*;
 

@@ -554,6 +554,75 @@ fn read_fname(r: &mut Cursor<'_>, version: u16) -> Result<FName, String> {
     })
 }
 
+/// The names of a package's top-level exports, read from its header alone: no chunk is
+/// decompressed, so this is cheap enough to run over every package in the game folder.
+/// `raw` needs only the file's first `total_header_size` bytes (plus one AES block).
+pub(crate) fn top_level_export_names(raw: &[u8]) -> Result<Vec<String>, String> {
+    let header = read_header(raw)?;
+    let size = encrypted_header_size(&header)?;
+    let encrypted = raw
+        .get(header.name_offset..header.name_offset + size)
+        .ok_or("File too small for encrypted header")?;
+    let mut decrypted = None;
+    if header.licensee_version < 33 {
+        let plain = &raw[header.name_offset..header.total_header_size];
+        if validate_names(plain, header.name_count) {
+            decrypted = Some(plain.to_vec());
+        }
+    }
+    if decrypted.is_none() {
+        for (_, key) in crate::upk_keys::embedded()? {
+            if !first_name_plausible(encrypted, &key, &header) {
+                continue;
+            }
+            let Ok(plain) = crypt_header(encrypted, &key, false, &header) else {
+                continue;
+            };
+            if validate_names(&plain, header.name_count) {
+                decrypted = Some(plain);
+                break;
+            }
+        }
+    }
+    let decrypted = decrypted.ok_or("No embedded key can decrypt this UPK")?;
+    let mut image = raw[..raw.len().min((header.name_offset + decrypted.len()).max(header.total_header_size))].to_vec();
+    image[header.name_offset..header.name_offset + decrypted.len()].copy_from_slice(&decrypted);
+    let mut r = Cursor::at(&image, header.name_offset)?;
+    let mut names = Vec::with_capacity(header.name_count);
+    for _ in 0..header.name_count {
+        names.push(r.fstring()?);
+        r.skip(8)?;
+    }
+    let mut r = Cursor::at(&image, header.export_offset)?;
+    let mut top = Vec::new();
+    for _ in 0..header.export_count {
+        r.i32()?;
+        r.i32()?;
+        let outer_index = r.i32()?;
+        let object_name = read_fname(&mut r, header.file_version)?;
+        r.i32()?;
+        r.i64()?;
+        r.i32()?;
+        if header.licensee_version >= 22 {
+            r.i64()?;
+        } else {
+            r.i32()?;
+        }
+        r.i32()?;
+        let net = non_negative(r.i32()?, "net object count")?;
+        r.skip(net.checked_mul(4).ok_or("Export too large")?)?;
+        r.skip(16)?;
+        r.i32()?;
+        // an instance number makes it `name_N`, never a package name
+        if outer_index == 0 && object_name.instance < 0 {
+            if let Some(name) = names.get(object_name.name_index) {
+                top.push(name.clone());
+            }
+        }
+    }
+    Ok(top)
+}
+
 impl UpkPackage {
     pub fn load(path: &Path) -> Result<Self, String> {
         let raw =

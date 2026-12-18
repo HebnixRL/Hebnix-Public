@@ -528,6 +528,41 @@ fn append_controller_bindings(path: &Path, output: &mut Vec<ConfigurationValue>)
     }
 }
 
+/// Object indexes owned by profiles other than the primary one. Saves keep one
+/// `TAGame.Profile_TA` per local player (split-screen "Player 2" etc.), each
+/// with its own camera, controls and gamepad objects. Only the primary profile
+/// (no `LocalId`, else the first) is the account's real settings.
+fn secondary_profile_objects(save: &crate::save_file::SaveData) -> std::collections::HashSet<usize> {
+    let profiles = save.objects_by_type("TAGame.Profile_TA");
+    let primary = profiles
+        .iter()
+        .position(|profile| {
+            profile
+                .get("LocalId")
+                .and_then(serde_json::Value::as_i64)
+                .unwrap_or(0)
+                == 0
+        })
+        .unwrap_or(0);
+    let mut excluded = std::collections::HashSet::new();
+    for (index, profile) in profiles.iter().enumerate() {
+        if index == primary {
+            continue;
+        }
+        for object in profile
+            .get("SaveObjects")
+            .and_then(serde_json::Value::as_array)
+            .into_iter()
+            .flatten()
+        {
+            if let Some(object) = object.as_u64() {
+                excluded.insert(object as usize);
+            }
+        }
+    }
+    excluded
+}
+
 pub fn list_configuration(path: &Path) -> Result<Vec<ConfigurationValue>, SaveError> {
     let (_, data) = decrypted_save(path)?;
     let save_length = read_i32(&data, 20)?;
@@ -551,8 +586,16 @@ pub fn list_configuration(path: &Path) -> Result<Vec<ConfigurationValue>, SaveEr
         objects.push((type_name, position));
     }
     let payload = &data[payload_start..payload_end];
+    let loaded = crate::save_file::load(path, false).ok();
+    let secondary = loaded
+        .as_ref()
+        .map(secondary_profile_objects)
+        .unwrap_or_default();
     let mut values = Vec::new();
     for (index, (type_name, start)) in objects.iter().enumerate() {
+        if secondary.contains(&index) {
+            continue;
+        }
         let Some(category) = category(type_name) else {
             continue;
         };
@@ -568,8 +611,11 @@ pub fn list_configuration(path: &Path) -> Result<Vec<ConfigurationValue>, SaveEr
         .iter()
         .map(|value| (value.category.clone(), value.name.clone()))
         .collect();
-    if let Ok(save) = crate::save_file::load(path, false) {
+    if let Some(save) = loaded.as_ref() {
         for (index, parsed) in save.parsed_objects().iter().enumerate() {
+            if secondary.contains(&index) {
+                continue;
+            }
             if let Some(category) = category(&parsed.type_name) {
                 append_raw_values(
                     &mut values,

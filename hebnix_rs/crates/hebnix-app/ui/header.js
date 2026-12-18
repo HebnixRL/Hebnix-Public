@@ -103,54 +103,234 @@ function updateOpen(key, open) {
   if (open) openDetails.add(key); else openDetails.delete(key);
 }
 
-function networkPlayer(player) {
-  const data = state.network;
-  const details = element("details", "border-top py-2");
-  const key = "friend:" + player.id;
-  details.open = openDetails.has(key);
-  details.addEventListener("toggle", () => { updateOpen(key, details.open); requestRanks(); });
-  details.append(element("summary", "text-break", player.name + (player.status === "accepted" ? " · " + player.presence : "")));
-  if (player.status === "accepted") {
-    player.links.forEach(link => {
-      const group = element("div", "my-2");
-      group.append(element("div", "small text-body-secondary", [link.name, link.platform].filter(Boolean).join(" · ")));
-      if (link.error) group.append(element("div", "small text-warning", link.error));
-      else if (link.ranks.length) {
-        const select = element("select", "form-select form-select-sm");
-        select.setAttribute("aria-label", "Rank playlist");
-        select.append(...link.ranks.map(rank => new Option(rank.mode + " · " + rank.rank, rank.mode)));
-        const rankKey = key + ":" + link.index;
-        select.value = selectedRanks.get(rankKey) || link.ranks[0].mode;
-        select.addEventListener("change", () => selectedRanks.set(rankKey, select.value));
-        group.append(select);
-      } else group.append(element("small", "text-body-secondary", link.loaded ? "No ranked playlists" : "Ranks not loaded"));
-      details.append(group);
-    });
+let friendQuery = "";
+let searchFocus = false;
+const activeLinks = new Map();
+const PLATFORMS = { steam: "Steam", epic: "Epic", psn: "PlayStation", xbox: "Xbox", switch: "Switch" };
+
+function avatar(player, large = false) {
+  const wrap = element("span", "net-avatar" + (large ? " large" : ""));
+  if (player.avatar) {
+    const image = element("img", "");
+    image.src = player.avatar; image.alt = ""; image.draggable = false;
+    wrap.append(image);
+  } else {
+    let hue = 0;
+    for (const char of player.name) hue = (hue * 31 + char.codePointAt(0)) % 360;
+    wrap.style.background = "hsl(" + hue + " 38% 32%)";
+    wrap.textContent = (Array.from(player.name.trim())[0] || "?").toUpperCase();
   }
-  const controls = element("div", "d-flex gap-2 mt-2 flex-wrap");
-  const operations = player.status === "accepted" ? [["remove", "Remove Friend"], ["block", "Block"]]
+  if (player.status === "accepted") wrap.append(element("i", "net-dot" + (player.online ? " on" : "")));
+  return wrap;
+}
+
+function networkSubtitle(player) {
+  if (player.status === "accepted") return player.presence;
+  if (player.status === "blocked") return "Blocked";
+  return player.direction === "incoming" ? "Wants to be friends" : "Request sent";
+}
+
+function networkActions(player) {
+  const data = state.network;
+  const controls = element("div", "net-actions");
+  const operations = player.status === "accepted" ? [["remove", "Remove"], ["block", "Block"]]
     : player.status === "blocked" ? [["unblock", "Unblock"]]
     : player.direction === "incoming" ? [["accept", "Accept"], ["deny", "Deny"], ["block", "Block"]] : [["block", "Block"]];
-  if (player.status === "pending" && player.direction !== "incoming") controls.append(element("small", "text-body-secondary", "Request sent"));
   operations.forEach(([operation, name]) => {
     const needsConfirm = operation === "block" || operation === "remove";
     const pending = confirmation?.id === player.id && confirmation?.operation === operation;
-    controls.append(button(pending ? "Confirm " + name.toLowerCase() : name, () => {
+    const primary = operation === "accept";
+    const danger = needsConfirm;
+    const node = button(pending ? "Confirm " + name.toLowerCase() : name, () => {
       if (needsConfirm && !pending) { confirmation = { id: player.id, operation }; renderPanel(); }
       else { confirmation = null; network({ type: "friend", id: player.id, operation }); }
-    }, !data.enabled));
+    }, !data.enabled, "btn btn-sm " + (primary ? "btn-primary" : pending ? "btn-danger" : danger ? "btn-outline-danger" : "btn-outline-secondary"));
+    controls.append(node);
     if (pending) controls.append(button("Cancel", () => { confirmation = null; renderPanel(); }));
   });
-  details.append(controls);
-  return details;
+  return controls;
+}
+
+function networkStats(player) {
+  const links = player.links;
+  const box = element("div", "net-stats");
+  if (!links.length) {
+    box.append(element("p", "net-muted", "No game accounts linked yet."));
+    return box;
+  }
+  const wanted = activeLinks.get(player.id);
+  const link = links.find(item => item.index === wanted) || links[0];
+  if (links.length > 1) {
+    const chips = element("div", "net-chips");
+    chips.setAttribute("role", "tablist");
+    links.forEach(item => {
+      const platform = PLATFORMS[item.platform] || item.platform;
+      const chip = button(item.name || platform, () => { activeLinks.set(player.id, item.index); renderPanel(); requestRanks(); }, false, "net-chip");
+      chip.title = platform;
+      chip.classList.toggle("active", item === link);
+      chip.setAttribute("aria-pressed", String(item === link));
+      chips.append(chip);
+    });
+    box.append(chips);
+  }
+  box.append(element("div", "net-account text-truncate", links.length === 1 ? [link.name, PLATFORMS[link.platform] || link.platform].filter(Boolean).join(" · ") : PLATFORMS[link.platform] || link.platform));
+  if (link.error) box.append(element("p", "small text-warning mb-0", link.error));
+  else if (!link.loaded) box.append(element("div", "net-skeleton"));
+  else if (!link.ranks.length) box.append(element("p", "net-muted", "No ranked playlists"));
+  else {
+    const grid = element("div", "net-ranks");
+    link.ranks.forEach(rank => {
+      const tile = element("div", "net-rank");
+      tile.append(element("span", "net-rank-mode", rank.mode), element("span", "net-rank-value", rank.rank));
+      tile.title = rank.mode + " · " + rank.rank;
+      grid.append(tile);
+    });
+    box.append(grid);
+  }
+  return box;
+}
+
+function networkPlayer(player, always = false) {
+  const key = "friend:" + player.id;
+  const open = always || openDetails.has(key);
+  const card = element("div", "net-card" + (open ? " open" : ""));
+  const head = element(always ? "div" : "button", "net-head");
+  if (!always) {
+    head.type = "button";
+    head.setAttribute("aria-expanded", String(open));
+    head.addEventListener("click", () => { updateOpen(key, !open); renderPanel(); requestRanks(); });
+  }
+  const who = element("span", "net-who");
+  who.append(element("span", "net-name", player.name), element("span", "net-sub" + (player.online ? " on" : ""), networkSubtitle(player)));
+  head.append(avatar(player), who);
+  if (!always) head.append(element("span", "net-chev", "›"));
+  card.append(head);
+  if (always) card.append(networkActions(player));
+  else if (open) {
+    const detail = element("div", "net-detail");
+    detail.append(networkStats(player), networkActions(player));
+    card.append(detail);
+  }
+  return card;
 }
 
 function requestRanks() {
   if (state?.panel !== "network" || networkTab !== "friends" || !state.network?.enabled) return;
   for (const player of state.network.players) {
-    if (player.status !== "accepted" || !openDetails.has("friend:" + player.id)) continue;
-    const link = player.links.find(link => !link.loaded);
-    if (link) { network({ type: "ranks", id: player.id, index: link.index }); return; }
+    if (player.status !== "accepted" || !openDetails.has("friend:" + player.id) || !player.links.length) continue;
+    const wanted = activeLinks.get(player.id);
+    const link = player.links.find(item => item.index === wanted) || player.links[0];
+    if (!link.loaded) { network({ type: "ranks", id: player.id, index: link.index }); return; }
+  }
+}
+
+function netGroup(title, count) {
+  return element("h6", "net-group", title + " · " + count);
+}
+
+function netEmpty(title, text) {
+  const box = element("div", "net-empty");
+  box.append(element("strong", "", title), element("span", "", text));
+  return box;
+}
+
+function friendsTab(data) {
+  const friends = data.players.filter(player => player.status === "accepted")
+    .sort((a, b) => a.name.localeCompare(b.name));
+  if (!friends.length) {
+    body.append(data.busy ? netEmpty("Loading Network…", "Fetching your friends.") : netEmpty("No friends yet", "Share your friend code or add someone from the Add tab."));
+    return;
+  }
+  let shown = friends;
+  if (friends.length > 6) {
+    const search = element("input", "form-control form-control-sm net-search");
+    search.type = "search"; search.placeholder = "Search friends or linked accounts"; search.value = friendQuery;
+    search.setAttribute("aria-label", "Search friends");
+    search.addEventListener("input", () => { friendQuery = search.value; searchFocus = true; renderPanel(); });
+    search.addEventListener("blur", () => { searchFocus = false; });
+    body.append(search);
+    if (searchFocus) queueMicrotask(() => { search.focus(); search.setSelectionRange(search.value.length, search.value.length); });
+    const query = friendQuery.trim().toLowerCase();
+    if (query) shown = friends.filter(player => player.name.toLowerCase().includes(query) || player.links.some(link => (link.name || "").toLowerCase().includes(query)));
+  }
+  if (!shown.length) { body.append(netEmpty("No matches", "Nobody matches that search.")); return; }
+  const online = shown.filter(player => player.online);
+  const offline = shown.filter(player => !player.online);
+  [["Online", online], ["Offline", offline]].forEach(([title, list]) => {
+    if (!list.length) return;
+    body.append(netGroup(title, list.length));
+    list.forEach(player => body.append(networkPlayer(player)));
+  });
+  requestRanks();
+}
+
+function requestsTab(data) {
+  const incoming = data.players.filter(player => player.status === "pending" && player.direction === "incoming");
+  const sent = data.players.filter(player => player.status === "pending" && player.direction !== "incoming");
+  const blocked = data.players.filter(player => player.status === "blocked");
+  if (!incoming.length && !sent.length && !blocked.length) {
+    body.append(data.busy ? netEmpty("Loading Network…", "Checking for requests.") : netEmpty("All caught up", "No requests, sent invites or blocked players."));
+    return;
+  }
+  [["Incoming", incoming], ["Sent", sent], ["Blocked", blocked]].forEach(([title, list]) => {
+    if (!list.length) return;
+    body.append(netGroup(title, list.length));
+    list.forEach(player => body.append(networkPlayer(player, true)));
+  });
+}
+
+function addTab(data) {
+  body.append(element("h6", "net-group", "Add a friend"));
+  const row = element("div", "d-flex gap-2");
+  const input = element("input", "form-control form-control-sm net-code");
+  input.maxLength = 8; input.value = codeDraft; input.placeholder = "FRIEND CODE";
+  input.setAttribute("aria-label", "Friend code"); input.autocomplete = "off"; input.spellcheck = false;
+  const submit = button("Send", () => { network({ type: "add", code: codeDraft }); codeDraft = ""; input.value = ""; submit.disabled = true; }, !data.enabled || codeDraft.length !== 8, "btn btn-sm btn-primary px-3");
+  input.addEventListener("input", () => {
+    codeDraft = input.value.replace(/[^a-z0-9]/gi, "").toUpperCase();
+    input.value = codeDraft; submit.disabled = !data.enabled || codeDraft.length !== 8;
+  });
+  input.addEventListener("keydown", event => { if (event.key === "Enter" && !submit.disabled) submit.click(); });
+  row.append(input, submit);
+  body.append(row, element("h6", "net-group mt-4", "Your friend code"));
+  if (data.friend_code) {
+    const mine = element("div", "net-mine");
+    mine.append(element("span", "net-mine-code", data.friend_code));
+    const copy = button("Copy", async () => {
+      try { await navigator.clipboard.writeText(data.friend_code); copy.textContent = "Copied"; }
+      catch { copy.textContent = "Select & copy"; }
+      setTimeout(() => { copy.textContent = "Copy"; }, 1500);
+    });
+    mine.append(copy);
+    body.append(mine, element("p", "net-muted mt-2", "Friends enter this code to send you a request."));
+  } else body.append(button(data.busy ? "Loading friend code…" : "Load friend code", () => network({ type: "load_settings" }), !data.enabled));
+}
+
+function settingsTab(data) {
+  body.append(element("h6", "net-group", "Presence"));
+  if (data.signed_in && data.presence) {
+    const seg = element("div", "net-segment");
+    [["friends", "Online for friends"], ["offline", "Appear offline"]].forEach(([value, label]) => {
+      const choice = button(label, () => network({ type: "presence", value }), !data.enabled, "net-seg");
+      const active = (data.presence === "offline" ? "offline" : "friends") === value;
+      choice.classList.toggle("active", active);
+      choice.setAttribute("aria-pressed", String(active));
+      seg.append(choice);
+    });
+    body.append(seg);
+  } else if (data.signed_in) body.append(button(data.busy ? "Loading settings…" : "Load Network settings", () => network({ type: "load_settings" }), !data.enabled));
+  else body.append(element("p", "net-muted", "Sign in to control who sees you online."));
+  body.append(element("h6", "net-group mt-4", "Notifications"));
+  [["hide_match_users", "Don’t notify about Hebnix users in game"], ["hide_presence", "Hide all presence notifications"]].forEach(([key, label]) => {
+    const row = element("label", "net-switch", label);
+    const input = element("input", "form-check-input");
+    input.type = "checkbox"; input.checked = data[key]; input.setAttribute("role", "switch");
+    input.addEventListener("change", () => network({ type: "notifications", hide_match_users: key === "hide_match_users" ? input.checked : data.hide_match_users, hide_presence: key === "hide_presence" ? input.checked : data.hide_presence }));
+    row.append(input); body.append(row);
+  });
+  if (data.signed_in) {
+    body.append(element("h6", "net-group mt-4", "Account"));
+    body.append(button("Log out of Discord", () => network({ type: "sign_out" }), false, "btn btn-sm btn-outline-danger w-100"));
   }
 }
 
@@ -158,63 +338,33 @@ function networkPanel() {
   const data = state.network;
   if (!data) return;
   if (!data.signed_in && networkTab === "add") networkTab = "friends";
+  const incoming = data.players.filter(player => player.status === "pending" && player.direction === "incoming").length;
   const tabs = element("nav", "network-tabs mb-3");
-  const choices = [["friends", "Friends"], ["pending", "Pending"], ["settings", "Settings"]];
-  if (data.signed_in) choices.splice(2, 0, ["add", "Add Friend"]);
+  const choices = [["friends", "Friends"], ["pending", "Requests"], ["settings", "Settings"]];
+  if (data.signed_in) choices.splice(2, 0, ["add", "Add"]);
+  tabs.style.gridTemplateColumns = "repeat(" + choices.length + ", minmax(0, 1fr))";
   choices.forEach(([value, label]) => {
     const tab = button(label, () => {
       networkTab = value; confirmation = null; renderPanel();
       if ((value === "settings" || value === "add") && data.signed_in && !data.friend_code && data.enabled) network({ type: "load_settings" });
     }, false, "btn btn-sm network-tab");
+    if (value === "pending" && incoming) tab.append(element("span", "net-badge", String(incoming)));
     tab.classList.toggle("active", value === networkTab);
     tab.setAttribute("aria-pressed", String(value === networkTab));
     tabs.append(tab);
   });
   body.append(tabs);
-  if (data.error) body.append(element("p", "text-warning mb-2", data.error));
-  if (networkTab === "settings") {
-    if (data.signed_in && data.presence) {
-      const label = element("label", "form-label d-block", "Presence");
-      const select = element("select", "form-select form-select-sm");
-      select.append(new Option("Online for Friends", "friends"), new Option("Offline", "offline"));
-      select.value = data.presence === "offline" ? "offline" : "friends";
-      select.disabled = !data.enabled;
-      select.addEventListener("change", () => network({ type: "presence", value: select.value }));
-      label.append(select); body.append(label);
-    } else if (data.signed_in) body.append(button(data.busy ? "Loading settings…" : "Load Network settings", () => network({ type: "load_settings" }), !data.enabled));
-    [["hide_match_users", "Don’t Notify About Hebnix Users In Game"], ["hide_presence", "Hide All Presence Notifications"]].forEach(([key, label]) => {
-      const row = element("label", "d-flex align-items-center gap-2 my-2", label);
-      const input = element("input", "form-check-input mt-0");
-      input.type = "checkbox"; input.checked = data[key];
-      input.addEventListener("change", () => network({ type: "notifications", hide_match_users: key === "hide_match_users" ? input.checked : data.hide_match_users, hide_presence: key === "hide_presence" ? input.checked : data.hide_presence }));
-      row.prepend(input); body.append(row);
-    });
-    return;
-  }
-  if (networkTab === "add") {
-    const label = element("label", "form-label d-block", "Enter Friend Code");
-    const input = element("input", "form-control form-control-sm");
-    input.maxLength = 8; input.value = codeDraft;
-    const submit = button("Send friend request", () => { network({ type: "add", code: codeDraft }); codeDraft = ""; input.value = ""; submit.disabled = true; }, !data.enabled || codeDraft.length !== 8);
-    input.addEventListener("input", () => {
-      codeDraft = input.value.replace(/[^a-z0-9]/gi, "").toUpperCase();
-      input.value = codeDraft; submit.disabled = !data.enabled || codeDraft.length !== 8;
-    });
-    label.append(input); body.append(label, submit);
-    if (data.friend_code) body.append(element("p", "mt-2 mb-0", "Your Friend Code · " + data.friend_code));
-    else body.append(button(data.busy ? "Loading friend code…" : "Load friend code", () => network({ type: "load_settings" }), !data.enabled));
-    return;
-  }
+  if (data.error) body.append(element("p", "net-error", data.error));
+  if (networkTab === "settings") return settingsTab(data);
   if (!data.signed_in) {
-    body.append(button(data.busy ? "Waiting for Discord sign-in…" : "Sign in with Discord", () => network({ type: "sign_in" }), !data.enabled));
+    const box = netEmpty("Connect with friends", "Sign in with Discord to see who’s online, compare ranks and send invites.");
+    box.append(button(data.busy ? "Waiting for Discord sign-in…" : "Sign in with Discord", () => network({ type: "sign_in" }), !data.enabled, "btn btn-primary btn-sm mt-3"));
+    body.append(box);
     return;
   }
-  (data.warnings || []).forEach(warning => body.append(element("p", "text-warning mb-2", warning)));
-  const statuses = networkTab === "friends" ? ["accepted"] : ["pending", "blocked"];
-  const players = data.players.filter(player => statuses.includes(player.status));
-  if (!players.length) body.append(element("p", "text-body-secondary mb-0", data.busy ? "Loading Network…" : networkTab === "friends" ? "No friends yet." : "No pending requests or blocked players."));
-  players.forEach(player => body.append(networkPlayer(player)));
-  requestRanks();
+  if (networkTab === "add") return addTab(data);
+  (data.warnings || []).forEach(warning => body.append(element("p", "net-error", warning)));
+  if (networkTab === "pending") requestsTab(data); else friendsTab(data);
 }
 
 function renderPanel() {

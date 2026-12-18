@@ -32,9 +32,7 @@ pub struct HostShared {
     pub is_gui_open: bool,
     pub rl_connected: bool,
     pub in_match: bool,
-    #[cfg(not(feature = "lite"))]
     pub local_chat_enabled: bool,
-    #[cfg(not(feature = "lite"))]
     pub local_chat_socket: Option<std::sync::Arc<hebnix_sdk::stats::websocket::WsStatsClient>>,
     pub app_version: String,
     /// Detected game platform ("steam", "epic", or "" if unknown).
@@ -44,27 +42,22 @@ pub struct HostShared {
     /// files exposed through the deliberately small Lua config API.
     pub rl_config_dir: PathBuf,
     /// The game's CookedPCConsole folder, where the map loading files go.
-    #[cfg(not(feature = "lite"))]
     pub cooked_pc: PathBuf,
     /// Process-local values registered by enabled plugins. Any plugin may read
     /// or write them; ownership is used to clean them up when a plugin unloads.
     pub cvars: CvarRegistry,
     /// The plugin that last turned on `hebnix.ball.show_path`.
-    #[cfg(not(feature = "lite"))]
     pub ball_path_owner: Option<String>,
     /// The StatsAPI socket was connected when last checked.
-    #[cfg(not(feature = "lite"))]
     pub stats_socket_up: bool,
     /// Produced only by UI-thread Lua callbacks and drained every UI logic pass.
     /// Keep bulky browser payloads out of the background game-event queue.
     pub overlay_messages: Vec<(String, serde_json::Value)>,
 }
 
-#[cfg(not(feature = "lite"))]
 pub(crate) const BALL_SHOW: &str = "HebnixBallShow";
 
 /// `HebnixBallShow`'s data that hides the drawn ball path.
-#[cfg(not(feature = "lite"))]
 pub(crate) fn ball_path_hidden() -> serde_json::Value {
     serde_json::json!({ "Time": "", "R": "0", "G": "0", "B": "0", "Marks": "" })
 }
@@ -227,6 +220,8 @@ pub struct HostCtx {
     /// canonicalized directory roots this plugin may read via read_file,
     /// expanded from [permissions] read_roots in its plugin.toml
     pub read_roots: Vec<std::path::PathBuf>,
+    /// hebnix.draw.move: where the user put this plugin's overlay
+    pub layout: RefCell<super::layout::LayoutState>,
 }
 
 impl HostCtx {
@@ -1748,7 +1743,6 @@ pub fn install_api(lua: &Lua, host: Rc<HostCtx>) -> mlua::Result<()> {
     )?;
     // hebnix.chat.history(limit?) -> the last `limit` exported messages (default 100),
     // oldest first, each { time, player, message }. Needs the chat export mod on.
-    #[cfg(not(feature = "lite"))]
     chat.set(
         "history",
         lua.create_function(|lua, limit: Option<usize>| {
@@ -1763,7 +1757,6 @@ pub fn install_api(lua: &Lua, host: Rc<HostCtx>) -> mlua::Result<()> {
             to_lua(lua, &messages)
         })?,
     )?;
-    #[cfg(not(feature = "lite"))]
     {
         let host = Rc::clone(&host);
         // hebnix.chat.msg(text) -> true once queued on the local StatsAPI socket.
@@ -1781,7 +1774,6 @@ pub fn install_api(lua: &Lua, host: Rc<HostCtx>) -> mlua::Result<()> {
     }
     // hebnix.chat.say(text, channel?) -> true once queued. A real chat message from
     // you that other players see; channel "all" (default), "team" or "party".
-    #[cfg(not(feature = "lite"))]
     {
         let host = Rc::clone(&host);
         chat.set("say", lua.create_function(move |_, (text, channel): (String, Option<String>)| {
@@ -1802,7 +1794,6 @@ pub fn install_api(lua: &Lua, host: Rc<HostCtx>) -> mlua::Result<()> {
     // hebnix.game.notice(title, body?) -> the centred notice with an OK button; it takes
     // input until closed, and in a match it shows once the pause menu is open.
     // Both only show to you and need Chat functions and Extended plugins on.
-    #[cfg(not(feature = "lite"))]
     {
         use crate::patcher::chat_test::{Popup, send_popup};
         let game = lua.create_table()?;
@@ -1847,7 +1838,6 @@ pub fn install_api(lua: &Lua, host: Rc<HostCtx>) -> mlua::Result<()> {
     // hebnix.workshop.load(id)    travel to one of them
     // Need the Freeplay patch (Workshop Maps). Allowed online, as in BakkesMod; load a map
     // while connected to a match and you leave it.
-    #[cfg(not(feature = "lite"))]
     {
         let send = |host: &Rc<HostCtx>, target: String| -> mlua::Result<bool> {
             let shared = host.shared.borrow();
@@ -1901,7 +1891,6 @@ pub fn install_api(lua: &Lua, host: Rc<HostCtx>) -> mlua::Result<()> {
     //   hebnix.ball.path(seconds)         -> "BallPath" {step, points = {{x, y, z, vx, vy, vz}, ...}}, one point a step, 0.05 to 6
     //   hebnix.ball.show_path{seconds=, color="#rrggbb", marks=true}  the path drawn in game; show_path(false) hides it
     // Car events, only for your car: "Supersonic" {on} and "Landed".
-    #[cfg(not(feature = "lite"))]
     {
         let bridge = |name: &'static str, data: fn(LuaValue, LuaValue) -> mlua::Result<serde_json::Value>| {
             let host = Rc::clone(&host);
@@ -2507,6 +2496,70 @@ pub fn install_api(lua: &Lua, host: Rc<HostCtx>) -> mlua::Result<()> {
                     return Ok(None::<String>);
                 };
                 Ok(std::str::from_utf8(&bytes).ok().map(str::to_owned))
+            })?,
+        )?;
+    }
+
+    // Names directly inside a folder beneath the plugin's assets directory, such as a plugin's
+    // theme folders. Folders come back with a trailing "/". An empty path lists assets/ itself.
+    {
+        let host = Rc::clone(&host);
+        hebnix.set(
+            "list_asset_dir",
+            lua.create_function(move |lua, rel: Option<String>| {
+                let list = lua.create_table()?;
+                let Ok(root) = host.dir.join("assets").canonicalize() else {
+                    return Ok(list);
+                };
+                let rel = rel.unwrap_or_default();
+                let dir = if rel.trim_matches(['/', '\\']).is_empty() {
+                    root
+                } else {
+                    match asset_path(&host.dir, &rel) {
+                        Ok(path) => path,
+                        Err(_) => return Ok(list),
+                    }
+                };
+                let Ok(entries) = std::fs::read_dir(dir) else {
+                    return Ok(list);
+                };
+                let mut names: Vec<String> = entries
+                    .flatten()
+                    .filter_map(|entry| {
+                        let kind = entry.file_type().ok()?;
+                        if kind.is_symlink() {
+                            return None;
+                        }
+                        let name = entry.file_name().to_str()?.to_owned();
+                        Some(if kind.is_dir() { format!("{name}/") } else { name })
+                    })
+                    .collect();
+                names.sort();
+                for (i, name) in names.into_iter().enumerate() {
+                    list.set(i + 1, name)?;
+                }
+                Ok(list)
+            })?,
+        )?;
+    }
+
+    // Pixel size of an image bundled beneath the plugin's assets directory, as
+    // { width = w, height = h }, or nil when it can't be read.
+    {
+        let host = Rc::clone(&host);
+        hebnix.set(
+            "image_size",
+            lua.create_function(move |lua, rel: String| {
+                let Ok(path) = asset_path(&host.dir, &rel) else {
+                    return Ok(LuaValue::Nil);
+                };
+                let Ok((width, height)) = image::image_dimensions(path) else {
+                    return Ok(LuaValue::Nil);
+                };
+                let size = lua.create_table()?;
+                size.set("width", width)?;
+                size.set("height", height)?;
+                Ok(LuaValue::Table(size))
             })?,
         )?;
     }
@@ -3938,7 +3991,14 @@ pub fn install_api(lua: &Lua, host: Rc<HostCtx>) -> mlua::Result<()> {
 
     // Build the overlay draw table (used by plugin.on_overlay).
     let draw_table = build_draw_table(lua, Rc::clone(&host))?;
+    // hebnix.draw is the same table on_overlay receives, so a page plugin that
+    // never draws can still use hebnix.draw.move
+    let hebnix_draw = draw_table.clone();
     lua.set_named_registry_value(DRAW_TABLE_REGISTRY, draw_table)?;
+    {
+        let hebnix: Table = lua.globals().get("hebnix")?;
+        hebnix.set("draw", hebnix_draw)?;
+    }
 
     Ok(())
 }
@@ -4226,7 +4286,110 @@ fn build_draw_table(lua: &Lua, host: Rc<HostCtx>) -> mlua::Result<Table> {
         )?,
     )?;
 
+    install_move(lua, &draw, host)?;
     Ok(draw)
+}
+
+/// `draw.move`, `draw.move.resize` and `draw.move.reset`, written as plain
+/// assignments:
+///
+///   hebnix.draw.move = true          the user can drag the overlay
+///   hebnix.draw.move.resize = true   the user can resize it
+///   hebnix.draw.move.reset = true    put it back where it started, once
+///
+/// `move` is a boolean you assign and a table you index, which a Lua value
+/// cannot be, so it is never a real field. draw's metatable takes the write and
+/// hands back a proxy table for the read.
+fn install_move(lua: &Lua, draw: &Table, host: Rc<HostCtx>) -> mlua::Result<()> {
+    fn truthy(value: &LuaValue) -> bool {
+        !matches!(value, LuaValue::Nil | LuaValue::Boolean(false))
+    }
+
+    let proxy = lua.create_table()?;
+    let proxy_meta = lua.create_table()?;
+    {
+        let host = Rc::clone(&host);
+        proxy_meta.set(
+            "__index",
+            lua.create_function(move |_, (_, key): (Table, String)| {
+                // reset is an action, it reads back false once done
+                let state = host.layout.borrow();
+                Ok(match key.as_str() {
+                    "resize" => LuaValue::Boolean(state.resize_on),
+                    "min_scale" => LuaValue::Number(state.min_scale as f64),
+                    "max_scale" => LuaValue::Number(state.max_scale as f64),
+                    _ => LuaValue::Boolean(false),
+                })
+            })?,
+        )?;
+    }
+    {
+        let host = Rc::clone(&host);
+        proxy_meta.set(
+            "__newindex",
+            lua.create_function(move |_, (_, key, value): (Table, String, LuaValue)| {
+                match key.as_str() {
+                    "resize" => host.layout.borrow_mut().resize_on = truthy(&value),
+                    // hebnix.draw.move.min_scale = 0.3, how small resize can go
+                    "min_scale" | "max_scale" => {
+                        let number = match value {
+                            LuaValue::Number(n) => Some(n as f32),
+                            LuaValue::Integer(n) => Some(n as f32),
+                            _ => None,
+                        };
+                        let mut state = host.layout.borrow_mut();
+                        if key == "min_scale" {
+                            state.set_limits(number, None);
+                        } else {
+                            state.set_limits(None, number);
+                        }
+                    }
+                    "reset" if truthy(&value) => {
+                        let mut state = host.layout.borrow_mut();
+                        if !state.layout.is_default() {
+                            state.layout = super::layout::Layout::default();
+                            state.save(&mut host.store.borrow_mut());
+                        }
+                    }
+                    "reset" => {}
+                    other => {
+                        return Err(mlua::Error::RuntimeError(format!(
+                            "hebnix.draw.move has resize, reset, min_scale and max_scale, not '{other}'"
+                        )));
+                    }
+                }
+                Ok(())
+            })?,
+        )?;
+    }
+    proxy.set_metatable(Some(proxy_meta))?;
+
+    let meta = lua.create_table()?;
+    {
+        let host = Rc::clone(&host);
+        meta.set(
+            "__newindex",
+            lua.create_function(move |_, (table, key, value): (Table, LuaValue, LuaValue)| {
+                if matches!(&key, LuaValue::String(s) if s.as_bytes() == b"move") {
+                    host.layout.borrow_mut().move_on = truthy(&value);
+                } else {
+                    table.raw_set(key, value)?;
+                }
+                Ok(())
+            })?,
+        )?;
+    }
+    meta.set(
+        "__index",
+        lua.create_function(move |_, (_, key): (Table, LuaValue)| {
+            Ok(match &key {
+                LuaValue::String(s) if s.as_bytes() == b"move" => LuaValue::Table(proxy.clone()),
+                _ => LuaValue::Nil,
+            })
+        })?,
+    )?;
+    draw.set_metatable(Some(meta))?;
+    Ok(())
 }
 
 /// per-state ui bridge table
@@ -4496,11 +4659,17 @@ fn build_ui_table(lua: &Lua, host: Rc<HostCtx>) -> mlua::Result<Table> {
         ui.set(
             "slider",
             lua.create_function(
-                move |_, (key, label, min, max, default): (String, String, f32, f32, Option<f32>)| {
-                    let mut value = host.store.borrow().get_number(&key, default.unwrap_or(min) as f64) as f32;
-                    if let Some(action) = web_settings::widget("slider", &key, serde_json::json!({ "label": label, "value": value, "min": min, "max": max }), true) {
+                move |_, (key, label, min, max, default, step): (String, String, f32, f32, Option<f32>, Option<f32>)| {
+                    // ui.slider(key, label, min, max, default, step): a step of 1 gives whole numbers
+                    let step = step.filter(|step| step.is_finite() && *step > 0.0);
+                    let snap = |value: f32| match step {
+                        Some(step) => (min + ((value - min) / step).round() * step).clamp(min, max.max(min)),
+                        None => value,
+                    };
+                    let mut value = snap(host.store.borrow().get_number(&key, default.unwrap_or(min) as f64) as f32);
+                    if let Some(action) = web_settings::widget("slider", &key, serde_json::json!({ "label": label, "value": value, "min": min, "max": max, "step": step }), true) {
                         if let Some(number) = action.as_ref().and_then(serde_json::Value::as_f64).map(|number| number as f32).filter(|number| number.is_finite() && min <= max) {
-                            value = number.clamp(min, max);
+                            value = snap(number.clamp(min, max));
                             host.store.borrow_mut().set_number(&key, value as f64);
                         }
                         return Ok(value);
@@ -4510,10 +4679,15 @@ fn build_ui_table(lua: &Lua, host: Rc<HostCtx>) -> mlua::Result<Table> {
                         let mut is_changed = false;
                         ui.horizontal(|ui| {
                             ui.label(&label);
-                            is_changed = ui.add(egui::Slider::new(&mut value, min..=max)).changed();
+                            let mut slider = egui::Slider::new(&mut value, min..=max);
+                            if let Some(step) = step {
+                                slider = slider.step_by(step as f64);
+                            }
+                            is_changed = ui.add(slider).changed();
                         });
                         is_changed
                     }).unwrap_or(false);
+                    value = snap(value);
 
                     if changed {
                         host.store.borrow_mut().set_number(&key, value as f64);

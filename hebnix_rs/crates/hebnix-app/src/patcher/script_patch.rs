@@ -138,6 +138,14 @@ pub fn function_payload(old: &[u8], script: &Script) -> Result<Vec<u8>, String> 
     Ok(out)
 }
 
+/// Whether `saved` is a copy of the function `live`: the same export around the
+/// script. Tells a saved original still fits, after its script was patched.
+pub fn same_function(live: &[u8], saved: &[u8]) -> bool {
+    Script::of_function(saved)
+        .and_then(|script| function_payload(live, &script))
+        .is_ok_and(|payload| payload == saved)
+}
+
 /// Replace the script of the function at `path` (e.g. "Ball_TA.SetExplosionFXActor").
 pub fn replace_script(upk: &mut UpkPackage, path: &str, script: &Script) -> Result<(), String> {
     let index = upk

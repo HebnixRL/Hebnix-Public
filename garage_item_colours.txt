@@ -1,0 +1,18 @@
+﻿Crimson | 203, 0, 0
+Lime | 188, 255, 0
+Black | 63, 63, 63
+Sky Blue | 39, 188, 231
+Cobalt | 80, 124, 255
+Burnt Sienna | 149, 75, 0
+Forest Green | 0, 188, 0
+Purple | 137, 0, 188
+Pink | 231, 124, 203
+Orange | 255, 149, 0
+Grey | 137, 137, 137
+Titanium White | 231, 231, 231
+Saffron | 225, 225, 0
+Gold | 232, 196, 118
+Rose Gold | 255, 213, 208
+White Gold | 223, 198, 170
+Onyx | 63, 63, 63
+Platinum | 230, 229, 227

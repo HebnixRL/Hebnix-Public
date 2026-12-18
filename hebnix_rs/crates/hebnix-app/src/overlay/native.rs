@@ -213,6 +213,144 @@ impl Cmd {
     }
 }
 
+/// left, top, right, bottom
+pub type Bounds = (f32, f32, f32, f32);
+
+impl Cmd {
+    /// where it lands, for the box `hebnix.draw.move` shows around a plugin
+    fn bounds(&self) -> Option<Bounds> {
+        let rect = |x: f32, y: f32, w: f32, h: f32| Some((x, y, x + w, y + h));
+        match self {
+            Cmd::Line(x1, y1, x2, y2, _, width) => {
+                let half = width.max(1.0) / 2.0;
+                Some((
+                    x1.min(*x2) - half,
+                    y1.min(*y2) - half,
+                    x1.max(*x2) + half,
+                    y1.max(*y2) + half,
+                ))
+            }
+            Cmd::Rect { x, y, w, h, .. } => rect(*x, *y, *w, *h),
+            Cmd::Gradient(x, y, w, h, ..) => rect(*x, *y, *w, *h),
+            Cmd::Circle(x, y, r, ..) => rect(x - r, y - r, r * 2.0, r * 2.0),
+            Cmd::Text { x, y, s, size, halign, bold, clip, .. } => {
+                let width = match clip {
+                    Some((_, clip_w)) => *clip_w,
+                    None => super::measure_text(s, *size, *bold),
+                };
+                let left = match (clip, halign.as_str()) {
+                    (Some((clip_x, _)), _) => *clip_x,
+                    (None, "center") => x - width / 2.0,
+                    (None, "right") => x - width,
+                    _ => *x,
+                };
+                rect(left, *y, width, size * 1.25)
+            }
+            Cmd::Polygon(points, _) => points.iter().fold(None, |acc: Option<Bounds>, &(px, py)| {
+                Some(acc.map_or((px, py, px, py), |(l, t, r, b)| {
+                    (l.min(px), t.min(py), r.max(px), b.max(py))
+                }))
+            }),
+            Cmd::Image(_, x, y, w, h, ..) => rect(*x, *y, *w, *h),
+            Cmd::Input { x, y, w, h, .. } => rect(*x, *y, *w, *h),
+            Cmd::Capture { x, y, w, h, .. } => rect(*x, *y, *w, *h),
+        }
+    }
+
+    /// move and scale about `origin`, what `hebnix.draw.move` saved
+    fn place(&mut self, origin: (f32, f32), dx: f32, dy: f32, s: f32) {
+        let (ox, oy) = origin;
+        let map = |x: f32, y: f32| (ox + dx + (x - ox) * s, oy + dy + (y - oy) * s);
+        match self {
+            Cmd::Line(x1, y1, x2, y2, _, width) => {
+                (*x1, *y1) = map(*x1, *y1);
+                (*x2, *y2) = map(*x2, *y2);
+                *width *= s;
+            }
+            Cmd::Rect { x, y, w, h, width, radius, .. } => {
+                (*x, *y) = map(*x, *y);
+                *w *= s;
+                *h *= s;
+                *width *= s;
+                *radius *= s;
+            }
+            Cmd::Gradient(x, y, w, h, _, _, radius, _) => {
+                (*x, *y) = map(*x, *y);
+                *w *= s;
+                *h *= s;
+                *radius *= s;
+            }
+            Cmd::Circle(x, y, r, _, width, _) => {
+                (*x, *y) = map(*x, *y);
+                *r *= s;
+                *width *= s;
+            }
+            Cmd::Text { x, y, size, clip, .. } => {
+                (*x, *y) = map(*x, *y);
+                *size *= s;
+                if let Some((clip_x, clip_w)) = clip {
+                    *clip_x = map(*clip_x, 0.0).0;
+                    *clip_w *= s;
+                }
+            }
+            Cmd::Polygon(points, _) => {
+                for point in points {
+                    *point = map(point.0, point.1);
+                }
+            }
+            Cmd::Image(_, x, y, w, h, _, radius) => {
+                (*x, *y) = map(*x, *y);
+                *w *= s;
+                *h *= s;
+                *radius *= s;
+            }
+            Cmd::Input { kind, arg, x, y, w, h, live, .. } => {
+                (*x, *y) = map(*x, *y);
+                *w *= s;
+                *h *= s;
+                // a stick's range is pixels, a trigger's arg is which side
+                if *kind == 'S' {
+                    *arg *= s;
+                }
+                if let Some((lx, ly, lw, lh)) = live {
+                    (*lx, *ly) = map(*lx, *ly);
+                    *lw *= s;
+                    *lh *= s;
+                }
+            }
+            Cmd::Capture { x, y, w, h, .. } => {
+                (*x, *y) = map(*x, *y);
+                *w *= s;
+                *h *= s;
+            }
+        }
+    }
+}
+
+/// the recording so far, to hand to `layer_finish` once one plugin has drawn
+pub fn layer_start() -> usize {
+    RECORDING.with(|r| r.borrow().as_ref().map_or(0, Vec::len))
+}
+
+/// everything recorded since `start` is one plugin's. Returns where it was drawn,
+/// then moves and scales it by that plugin's saved layout.
+pub fn layer_finish(start: usize, layout: crate::plugins::layout::Layout) -> Option<Bounds> {
+    RECORDING.with(|r| {
+        let mut recording = r.borrow_mut();
+        let layer = recording.as_mut()?.get_mut(start..)?;
+        let bounds = layer
+            .iter()
+            .filter_map(Cmd::bounds)
+            .reduce(|a, b| (a.0.min(b.0), a.1.min(b.1), a.2.max(b.2), a.3.max(b.3)))?;
+        if !layout.is_default() {
+            for cmd in layer {
+                cmd.place((bounds.0, bounds.1), layout.dx, layout.dy, layout.scale);
+            }
+        }
+        Some(bounds)
+    })
+}
+
 thread_local! {
     static RECORDING: RefCell<Option<Vec<Cmd>>> = const { RefCell::new(None) };
     /// set while a frame is recorded for the game to draw (Fullscreen compatibility mode)
@@ -358,11 +496,6 @@ const GAME_FONT: f32 = 12.0;
 /// At most one list every this long: each one goes through the Stats API socket.
 const GAME_INTERVAL: std::time::Duration = std::time::Duration::from_millis(66);
 
-// Lite has no Chat functions patch to draw through.
-#[cfg(feature = "lite")]
-fn game_list(_: &[Cmd]) -> String { String::new() }
-
-#[cfg(not(feature = "lite"))]
 fn game_list(cmds: &[Cmd]) -> String {
     use crate::patcher::chat_test::{DRAW_RECORD, IMAGE_KEY};
     let number = |v: f32| format!("{:06}", (v.round() as i64).clamp(-99_999, 999_999));

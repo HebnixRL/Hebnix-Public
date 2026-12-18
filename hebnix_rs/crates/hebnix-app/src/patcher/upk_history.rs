@@ -13,7 +13,7 @@ use std::{
 
 pub(super) const DIR: &str = "UPKHistory";
 
-static INSTALL: Mutex<()> = Mutex::new(());
+static INSTALL: &super::patch_queue::PatchQueue = &super::patch_queue::PATCHES;
 
 #[derive(Clone, Serialize, Deserialize)]
 pub(super) struct Recipe {
@@ -241,7 +241,7 @@ pub(super) fn current_recipe(cooked: &Path, live: &Path) -> Result<Option<Recipe
         .into_iter()
         .find(|entry| entry.file.eq_ignore_ascii_case(&file));
     match entry {
-        Some(entry) if hash(&read(live)?) == entry.after => Ok(entry.recipe),
+        Some(entry) if installed_as(&root(cooked)?, cooked, &file, &entry.after)? => Ok(entry.recipe),
         _ => Ok(None),
     }
 }
@@ -304,6 +304,25 @@ pub(super) fn render_recipe(cooked: &Path, recipe: &Recipe) -> Result<Vec<u8>, S
     })();
     let _ = fs::remove_file(stage);
     result
+}
+
+/// The packages Hebnix has recorded writing to `file`, in any build's history.
+pub(super) fn written_packages(backups: &Path, file: &str) -> Result<Vec<PathBuf>, String> {
+    let builds = match fs::read_dir(backups.join(DIR)) {
+        Ok(builds) => builds,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(e) => return Err(e.to_string()),
+    };
+    let mut written = Vec::new();
+    for build in builds.flatten() {
+        let store = build.path();
+        for entry in entries(&store)? {
+            if entry.file.eq_ignore_ascii_case(file) {
+                written.push(blob_path(&store, &entry.after)?);
+            }
+        }
+    }
+    Ok(written)
 }
 
 /// Install a staged payload and keep both sides of the change.
@@ -502,7 +521,7 @@ fn restored_original(
         }
     }
     original.into_iter().all(|(name, digest)| {
-        valid_sidecar(name) && read(&cooked.join(name)).is_ok_and(|bytes| hash(&bytes) == *digest)
+        valid_sidecar(name) && root(cooked).is_ok_and(|store| read(&cooked.join(name)).is_ok_and(|bytes| holds(&store, digest, &bytes)))
     })
 }
 
@@ -659,7 +678,7 @@ impl History {
                         let latest = rows[0];
                         (latest.after == rows.last()?.before
                             && read(&cooked.join(&latest.file))
-                                .is_ok_and(|bytes| hash(&bytes) == latest.after)
+                                .is_ok_and(|bytes| root(cooked).is_ok_and(|store| holds(&store, &latest.after, &bytes)))
                             && restored_original(cooked, &rows, &latest.after, None))
                         .then_some(file)
                     })
@@ -1051,7 +1070,7 @@ fn restore(cooked: &Path, entry: &Entry, expected: &str, action: Action) -> Resu
     }
     let store = root(cooked)?;
     let before = read(&live)?;
-    if hash(&before) != expected {
+    if !holds(&store, expected, &before) {
         return Err(t("upk-history-conflict").into());
     }
     let rows = entries(&store)?;
@@ -1151,7 +1170,7 @@ fn restore(cooked: &Path, entry: &Entry, expected: &str, action: Action) -> Resu
                 .find(|(file, _)| file == name)
                 .map(|(_, id)| id.as_str())
                 .unwrap_or(id);
-            if hash(&original) != expected {
+            if !holds(&store, expected, &original) {
                 return Err(t("upk-history-conflict"));
             }
             let desired = load_blob(&store, id)?;
@@ -1184,7 +1203,7 @@ fn restore(cooked: &Path, entry: &Entry, expected: &str, action: Action) -> Resu
             let path = backups.join(format!("{name}.bak"));
             if path.is_file() {
                 let original = read(&path)?;
-                if hash(&original) != *id {
+                if !holds(&store, id, &original) {
                     return Err(t("upk-history-conflict"));
                 }
                 replacements.push((path, Some(original), None));
@@ -1238,25 +1257,10 @@ fn rollback(replacements: &[Replacement]) {
     }
 }
 
-/// Check a specific file again immediately before patching or restoring it.
-pub(super) fn check_live_package(cooked: &Path, live: &Path) -> Result<(), String> {
-    let backups = cooked.join("Backups");
-    backup_guard::check_install(cooked, &backups)?;
-    let Some(file) = location(cooked, live) else {
-        return Ok(());
-    };
-    let store = root(cooked)?;
-    let expected = package_expectations(&store)?
-        .into_iter()
-        .find(|(name, _, _)| name.eq_ignore_ascii_case(&file));
-    let replaced = match expected {
-        Some((_, hash, _)) => live_hash(cooked, &file)?.as_deref() != Some(&hash),
-        None => backup_guard::different_version(&backups.join(format!("{file}.bak")), live)?,
-    };
-    if replaced {
-        return Err(format!("{file} changed outside Hebnix. Close Rocket League and run repatch in the Hebnix Console."));
-    }
-    Ok(())
+/// Ready a package for patching or restoring. A file the game replaced is a fine
+/// input: its old backup is set aside, so nothing old can be written over it.
+pub(super) fn check_live_package(cooked: &Path, _live: &Path) -> Result<(), String> {
+    backup_guard::check_install(cooked, &cooked.join("Backups"))
 }
 
 fn package_expectations(store: &Path) -> Result<Vec<(String, String, bool)>, String> {
@@ -1296,9 +1300,10 @@ pub(super) fn replaced_packages(
 ) -> Result<(std::collections::HashSet<String>, usize), String> {
     let mut tracked = std::collections::HashSet::new();
     let mut changed = 0;
-    for (file, expected, _) in package_expectations(&backups.join(DIR).join(build))? {
+    let store = backups.join(DIR).join(build);
+    for (file, expected, _) in package_expectations(&store)? {
         tracked.insert(file.to_ascii_lowercase());
-        if live_hash(cooked, &file)?.as_deref() != Some(&expected) {
+        if !installed_as(&store, cooked, &file, &expected)? {
             changed += 1;
         }
     }
@@ -1314,19 +1319,29 @@ pub(super) fn remaining_repatch_item(
 ) -> Result<Option<String>, String> {
     let store = backups.join(DIR).join(build);
     let rows = entries(&store)?;
+    let mut skipped = std::collections::HashSet::new();
     for row in &rows {
         let direct_item = matches!(row.label.as_str(), "Ball textures" | "Custom decal" | "Decal variant");
-        if direct_item && row.before != row.after && live_hash(cooked, &row.file)?.as_deref() == Some(&row.after) {
+        if direct_item && row.before != row.after && installed_as(&store, cooked, &row.file, &row.after)? {
+            // A decal skin is a copy Hebnix made, not a game file. When its clean copy cannot be
+            // proven, leave it and carry on: the decal is rebuilt from the game files afterwards.
+            if row.file.to_ascii_lowercase().starts_with("hebnix_skin_") {
+                if skipped.insert(row.file.to_ascii_lowercase()) {
+                    tracing::warn!("Repatch left {} as it is: no clean copy to restore", row.file);
+                    crate::toast::console(format!("[Recovery] Skipped {}: no verified clean copy. It is rebuilt when its decal is applied again.", row.file));
+                }
+                continue;
+            }
             return Ok(Some(row.file.clone()));
         }
         if let Some(swap) = &row.swap {
-            if row.before != row.after && live_hash(cooked, &row.file)?.as_deref() == Some(&row.after) {
+            if row.before != row.after && installed_as(&store, cooked, &row.file, &row.after)? {
                 return Ok(Some(row.file.clone()));
             }
             for (name, expected) in &swap.after.sidecars {
                 if valid_sidecar(name)
                     && swap.before.sidecars.iter().any(|(file, before)| file == name && before != expected)
-                    && live_hash(cooked, name)?.as_deref() == Some(expected)
+                    && installed_as(&store, cooked, name, expected)?
                 {
                     return Ok(Some(name.clone()));
                 }
@@ -1336,38 +1351,44 @@ pub(super) fn remaining_repatch_item(
     Ok(None)
 }
 
-fn live_hash(cooked: &Path, file: &str) -> Result<Option<String>, String> {
+/// Whether `bytes` are exactly the kept copy `id`.
+fn holds(store: &Path, id: &str, bytes: &[u8]) -> bool {
+    blob_path(store, id).is_ok_and(|path| fs::read(path).is_ok_and(|saved| saved == bytes))
+}
+
+/// Whether the installed `file` is exactly the kept copy `id`, byte for byte.
+fn installed_as(store: &Path, cooked: &Path, file: &str, id: &str) -> Result<bool, String> {
     let live = super::game_path::resolve(cooked, file);
     if Path::new(file).components().any(|part| !matches!(part, std::path::Component::Normal(_)))
         || (location(cooked, &live).is_none() && !valid_sidecar(file))
     {
         return Err("Invalid UPK history path".into());
     }
-    let mut input = match fs::File::open(&live) {
-        Ok(input) => input,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+    let meta = match fs::metadata(&live) {
+        Ok(meta) => meta,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(false),
         Err(error) => return Err(format!("{}: {error}", live.display())),
     };
-    type Stamp = (u64, std::time::SystemTime, Option<std::time::SystemTime>);
-    static HASHES: std::sync::LazyLock<Mutex<HashMap<PathBuf, (Stamp, String)>>> =
+    let blob = blob_path(store, id)?;
+    if !fs::metadata(&blob).is_ok_and(|saved| saved.len() == meta.len()) {
+        return Ok(false);
+    }
+    // packages are large and this is asked often, so the answer is kept until the file changes
+    type Key = (PathBuf, PathBuf, u64, std::time::SystemTime);
+    static SEEN: std::sync::LazyLock<Mutex<HashMap<Key, bool>>> =
         std::sync::LazyLock::new(|| Mutex::new(HashMap::new()));
-    let stamp = input.metadata().ok().and_then(|meta| {
-        Some((meta.len(), meta.modified().ok()?, meta.created().ok()))
-    });
-    if let Some(stamp) = stamp
-        && let Ok(hashes) = HASHES.lock()
-        && let Some((saved, hash)) = hashes.get(&live)
-        && *saved == stamp
+    let key = meta.modified().ok().map(|modified| (live.clone(), blob.clone(), meta.len(), modified));
+    if let Some(key) = &key
+        && let Ok(seen) = SEEN.lock()
+        && let Some(same) = seen.get(key)
     {
-        return Ok(Some(hash.clone()));
+        return Ok(*same);
     }
-    let mut digest = Sha256::new();
-    std::io::copy(&mut input, &mut digest).map_err(|error| format!("{}: {error}", live.display()))?;
-    let hash = hex::encode(digest.finalize());
-    if let Some(stamp) = stamp && let Ok(mut hashes) = HASHES.lock() {
-        hashes.insert(live, (stamp, hash.clone()));
+    let same = read(&live)? == read(&blob)?;
+    if let Some(key) = key && let Ok(mut seen) = SEEN.lock() {
+        seen.insert(key, same);
     }
-    Ok(Some(hash))
+    Ok(same)
 }
 
 pub(super) fn unchanged_ui_packages(
@@ -1387,7 +1408,7 @@ pub(super) fn unchanged_ui_packages(
             "gfx_workshopmenu_sf.upk" | "gfx_serverbrowsermenu_sf.upk" | "gfx_winnermenu_sf.upk");
         if (hud || title || workshop)
             && !rows.iter().any(|row| row.file.eq_ignore_ascii_case(&file) && row.swap.is_some())
-            && live_hash(cooked, &file)?.as_deref() == Some(&expected)
+            && installed_as(&store, cooked, &file, &expected)?
         {
             retained.insert(file.to_ascii_lowercase());
         }
@@ -1465,9 +1486,9 @@ pub(super) fn restore_repatch_baselines(
         {
             continue;
         }
-        let installed = live_hash(cooked, &latest.file)?;
+        let installed = fs::read(super::game_path::resolve(cooked, &latest.file)).ok();
         let installed_patch = history.iter()
-            .find(|row| installed.as_deref() == Some(row.after.as_str()))
+            .find(|row| installed.as_ref().is_some_and(|bytes| holds(&store, &row.after, bytes)))
             .map_or_else(|| latest.after.clone(), |row| row.after.clone());
         let mut files = HashMap::from([(latest.file.clone(), (first.before.clone(), installed_patch))]);
         for transition in history.iter().rev().filter_map(|row| row.swap.as_ref()) {
@@ -1489,7 +1510,7 @@ pub(super) fn restore_repatch_baselines(
         let backup_dirs = [car_backups.as_path(), backups];
         let baseline = backup_dirs.into_iter().find_map(|dir| {
             let bytes = fs::read(super::game_path::resolve(dir, &backup_name)).ok()?;
-            (hash(&bytes) == first.before).then_some(bytes)
+            holds(&store, &first.before, &bytes).then_some(bytes)
         }).or_else(|| {
             let recorded_backup = history.iter().filter_map(|row| row.swap.as_ref())
                 .flat_map(|swap| &swap.after.backups)
@@ -1507,7 +1528,7 @@ pub(super) fn restore_repatch_baselines(
         };
         for (name, (before, after)) in files {
             let live = super::game_path::resolve(cooked, &name);
-            if before == after || !fs::read(&live).is_ok_and(|bytes| hash(&bytes) == after) {
+            if before == after || !fs::read(&live).is_ok_and(|bytes| holds(&store, &after, &bytes)) {
                 continue;
             }
             let bytes = if name == latest.file {
@@ -1515,7 +1536,7 @@ pub(super) fn restore_repatch_baselines(
             } else {
                 load_blob(&store, &before).or_else(|_| {
                 let saved = read(&backups.join(format!("{name}.bak")))?;
-                if hash(&saved) == before { Ok(saved) } else { Err(format!("No verified backup for {name}")) }
+                if holds(&store, &before, &saved) { Ok(saved) } else { Err(format!("No verified backup for {name}")) }
                 })?
             };
             let key = name.to_ascii_lowercase();
@@ -1533,7 +1554,7 @@ pub(super) fn restore_repatch_baselines(
     }
     for (_, (name, expected, bytes)) in changes {
         let path = super::game_path::resolve(cooked, &name);
-        if hash(&read(&path)?) != expected {
+        if !holds(&store, &expected, &read(&path)?) {
             return Err(format!("{name} changed while preparing its recovery"));
         }
         replace(&path, &bytes)?;
@@ -1558,7 +1579,7 @@ pub(super) fn remaining_patch(cooked: &Path, backups: &Path, retained: &std::col
     };
     for store in stores {
         for (file, expected, patched) in package_expectations(&store)? {
-            if patched && live_hash(cooked, &file)?.as_deref() == Some(&expected)
+            if patched && installed_as(&store, cooked, &file, &expected)?
                 && !retained.contains(&file.to_ascii_lowercase())
             {
                 return Ok(Some(file));

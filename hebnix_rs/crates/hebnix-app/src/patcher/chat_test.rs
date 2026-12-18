@@ -1605,7 +1605,7 @@ fn install(cooked: &Path, on: bool) -> Result<(), String> {
     let before = std::fs::read(&live).map_err(|e| e.to_string())?;
     let mut upk = UpkPackage::from_bytes(before.clone())?;
     if edit(&mut upk, on)? {
-        super::backup_guard::check_install(cooked, &cooked.join("Backups"))?;
+        super::backup_guard::claim_if_empty(cooked, &cooked.join("Backups"))?;
         let after = upk.repacked_fast()?;
         let check = UpkPackage::from_bytes(after.clone())?;
         if !if on { current(&check)? } else { absent(&check)? } {

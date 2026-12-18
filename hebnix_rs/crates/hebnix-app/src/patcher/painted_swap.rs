@@ -40,11 +40,27 @@ const PALETTE: [(&str, [f32; 3]); 18] = [
     ("Platinum", [0.78931373, 0.7817507, 0.7667436]),
 ];
 
+/// The swatch colour of a factory paint, as sRGB for display.
+pub(crate) fn factory_paint_rgb(id: i64) -> Option<[u8; 3]> {
+    let (_, linear) = PALETTE.get(usize::try_from(id - 1).ok()?)?;
+    let encode = |c: f32| {
+        let c = c.clamp(0.0, 1.0);
+        let s = if c <= 0.003_130_8 { c * 12.92 } else { 1.055 * c.powf(1.0 / 2.4) - 0.055 };
+        (s * 255.0).round() as u8
+    };
+    Some(linear.map(encode))
+}
+
 pub(crate) fn factory_paint_label(id: i64) -> String {
     usize::try_from(id - 1)
         .ok()
         .and_then(|index| PALETTE.get(index))
         .map_or_else(|| format!("Paint {id}"), |(name, _)| (*name).into())
+}
+
+/// Every item paint as (palette ID, name, sRGB), in palette order.
+pub(crate) fn item_paints() -> Vec<(u8, &'static str, [u8; 3])> {
+    (1..=PALETTE.len() as u8).map(|id| (id, PALETTE[id as usize - 1].0, SwapPaint::Preset(id).rgb())).collect()
 }
 
 impl SwapPaint {

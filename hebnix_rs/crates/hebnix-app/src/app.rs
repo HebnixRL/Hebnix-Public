@@ -7,6 +7,8 @@ mod modern_routes;
 mod modern_manage;
 #[path = "../ui/dialogs.rs"]
 mod modern_dialogs;
+#[path = "../ui/rocket_create.rs"]
+mod rocket_create;
 #[cfg(windows)]
 #[path = "../ui/plugin_window.rs"]
 mod wry_plugin_window;
@@ -14,6 +16,8 @@ mod wry_plugin_window;
 mod home;
 #[path = "ui/onboarding.rs"]
 mod onboarding;
+#[path = "ui/edition_switch.rs"]
+mod edition_switch;
 #[path = "ui/home_tracker.rs"]
 mod home_tracker;
 #[path = "ui/name.rs"]
@@ -56,7 +60,7 @@ use crate::ui::console::ConsoleState;
 use crate::ui::workshop::{ImageState, WorkshopState};
 use crate::winutil;
 
-pub const APP_VERSION: &str = "2.4.10";
+pub const APP_VERSION: &str = "2.5.0";
 
 pub const DEFAULT_WIDTH: f32 = 1250.0;
 pub const DEFAULT_HEIGHT: f32 = 700.0;
@@ -425,6 +429,20 @@ impl Tab {
         Self::About,
     ];
 
+    /// Hebnix Lite: plugins and live match data, no game patching.
+    const LITE: [Self; 5] = [
+        Self::Home,
+        Self::Plugins,
+        Self::Settings,
+        Self::Console,
+        Self::About,
+    ];
+
+    /// The tabs of the running edition, in sidebar order.
+    fn visible() -> &'static [Self] {
+        if crate::edition::is_lite() { &Self::LITE } else { &Self::ALL }
+    }
+
     /// translated tab name for the UI
     fn label(self) -> String {
         match self {
@@ -464,7 +482,13 @@ impl Tab {
         }
     }
 
+    /// A saved tab that this edition does not have opens Home instead.
     fn from_config_key(key: &str) -> Self {
+        let tab = Self::from_saved_key(key);
+        if Self::visible().contains(&tab) { tab } else { Self::Home }
+    }
+
+    fn from_saved_key(key: &str) -> Self {
         // Keep saved defaults from earlier navigation layouts working.
         match key {
             "Live Editor" | "Cosmetics" | "Colours" | "UPK Studio" | "Patcher" => return Self::Patcher,
@@ -541,6 +565,8 @@ enum ItemsMode {
     ArenaBackgrounds,
     GoalExplosion,
     MenuTextures,
+    StartupMusic,
+    RocketCreate,
     ItemNames,
     Manage,
     ItemsActive,
@@ -561,8 +587,8 @@ impl ItemsMode {
         Some(match self {
             Self::Swapper | Self::Recolour | Self::ItemsActive | Self::Presets => return None,
             Self::SpeedPatch => StudioSection::Appearance,
-            Self::Patching | Self::ItemNames => StudioSection::CustomAssets,
-            Self::WheelAlignment | Self::BallAppearance | Self::GameColours | Self::ArenaBackgrounds | Self::GoalExplosion | Self::MenuTextures => StudioSection::Appearance,
+            Self::Patching | Self::ItemNames | Self::RocketCreate => StudioSection::CustomAssets,
+            Self::WheelAlignment | Self::BallAppearance | Self::GameColours | Self::ArenaBackgrounds | Self::GoalExplosion | Self::MenuTextures | Self::StartupMusic => StudioSection::Appearance,
             Self::Manage => StudioSection::Active,
             Self::History => StudioSection::History,
         })
@@ -597,6 +623,7 @@ enum PatcherSubTab {
 enum ReplaysSubTab {
     AutoUploadReplays,
     ReplayTimeline,
+    BotDetection,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -735,6 +762,8 @@ pub struct HebnixApp {
     plugin_mgr: PluginManager,
     tray: Option<Tray>,
     hotkey: Option<ToggleHotkey>,
+    bot_hotkey: Option<ToggleHotkey>,
+    bot_detection: crate::bot_detection::BotDetection,
     panel: crate::panel::Panel,
     _secretsequence: crate::veryimportantfile::SecretSequenceListener,
 
@@ -833,6 +862,11 @@ pub struct HebnixApp {
     update_progress: crate::update::SharedProgress,
     maintenance: crate::maintenance::UninstallUi,
     maintenance_running: bool,
+    /// Settings > System > Edition: a switch to Lite that is asking or working
+    edition_switch: Option<edition_switch::EditionSwitch>,
+    /// The Wry sidebar lists the tabs of one edition; rebuild it after a switch
+    #[cfg(windows)]
+    pending_tab_rebuild: bool,
     changelog_popup: Option<crate::update::ChangelogEntry>,
     notification_popup: Option<crate::notifications::Notification>,
     req_clock_warning_open: bool,
@@ -894,6 +928,7 @@ pub struct HebnixApp {
     celebration: crate::patcher::celebration::State,
     bots_freeplay: crate::patcher::bots_freeplay::State,
     freeplay_checkpoint: crate::patcher::freeplay_checkpoint::State,
+    startup_music: crate::patcher::startup_music::State,
     hebnix_settings: crate::patcher::hebnix_settings::State,
     menu_access: crate::patcher::menu_access::State,
     font_glyphs: crate::patcher::font_glyphs::State,
@@ -903,7 +938,6 @@ pub struct HebnixApp {
     lan_commands: crate::patcher::lan_commands::State,
     chat_paste: crate::patcher::chat_paste::State,
     instant_suite: crate::patcher::instant_suite::State,
-    #[cfg(not(feature = "lite"))]
     ingame_menu: crate::ingame_menu::Menu,
     swapper: crate::swapper::SwapperState,
     game_update: game_update::State,
@@ -1136,7 +1170,6 @@ impl HebnixApp {
 
         crate::screen::init(tx.clone());
         let mut plugin_mgr = PluginManager::new(plugin_dir.clone(), tx.clone(), APP_VERSION);
-        #[cfg(not(feature = "lite"))]
         { plugin_mgr.shared.borrow_mut().local_chat_socket = Some(Arc::clone(&ws_stats)); }
         plugin_mgr.refresh(&mut config, true);
         let _ = config.save(&base_dir);
@@ -1180,6 +1213,19 @@ impl HebnixApp {
                 #[cfg(target_os = "linux")]
                 winutil::wake_minimized_main_window();
                 let _ = crate::ui_work::send_toggle_control(&tx, &ctx, AppMsg::ToggleVisibility);
+            });
+        }
+
+        // tags the live match for bot detection; the key is dropped while it is switched off
+        let mut bot_hotkey = ToggleHotkey::new();
+        if let Some(hk) = &mut bot_hotkey {
+            if config.bot_detection.enabled {
+                hk.rebind(&config.bot_detection.hotkey);
+            }
+            let tx = control_tx.clone();
+            let ctx = cc.egui_ctx.clone();
+            hk.listen(move || {
+                let _ = crate::ui_work::send_control(&tx, &ctx, AppMsg::BotTagPressed);
             });
         }
 
@@ -1412,6 +1458,8 @@ impl HebnixApp {
             plugin_mgr,
             tray,
             hotkey,
+            bot_hotkey,
+            bot_detection: crate::bot_detection::BotDetection::new(&base_dir),
             panel,
             _secretsequence: secretsequence,
             tab: default_tab,
@@ -1497,6 +1545,9 @@ impl HebnixApp {
             update_progress: Default::default(),
             maintenance: Default::default(),
             maintenance_running: false,
+            edition_switch: None,
+            #[cfg(windows)]
+            pending_tab_rebuild: false,
             changelog_popup: None,
             notification_popup: None,
             req_clock_warning_open: false,
@@ -1556,6 +1607,7 @@ impl HebnixApp {
             celebration: Default::default(),
             bots_freeplay: Default::default(),
             freeplay_checkpoint: Default::default(),
+            startup_music: Default::default(),
             hebnix_settings: Default::default(),
             menu_access: Default::default(),
             font_glyphs: Default::default(),
@@ -1565,7 +1617,6 @@ impl HebnixApp {
             lan_commands: Default::default(),
             chat_paste: Default::default(),
             instant_suite: Default::default(),
-            #[cfg(not(feature = "lite"))]
             ingame_menu: Default::default(),
             swapper,
             game_update: game_update::State::default(),
@@ -1584,11 +1635,17 @@ impl HebnixApp {
         if hidden {
             winutil::set_main_window_invisible(true);
             cc.egui_ctx.send_viewport_cmd(egui::ViewportCommand::MousePassthrough(true));
+            #[cfg(target_os = "linux")]
+            winutil::park_main_window_when_mapped();
         }
         app.plugin_mgr.shared.borrow_mut().is_gui_open = !hidden;
         app.refresh_stats_api_viewer();
         app.check_web_port();
 
+        // Hebnix Lite never patches, spoofs or swaps: none of the setup below runs
+        if crate::edition::is_lite() {
+            app.save_config();
+        } else {
         // Spawned inventory outlives app sessions and patch lifecycle changes.
         // Resume only an explicit selection made in Active Spawned.
         match app.spoofer_mgr.prepare_spawned_inventory_startup() {
@@ -1610,6 +1667,7 @@ impl HebnixApp {
             app.set_hidden(&cc.egui_ctx, false);
         }
         fetch_catalogs(app.tx.clone(), cc.egui_ctx.clone(), &CATALOG_NAMES);
+        }
 
         #[cfg(target_os = "linux")]
         if crate::visibility::begin_change(&cc.egui_ctx, app.hidden) {
@@ -1656,8 +1714,11 @@ impl HebnixApp {
         // Persist patch status beside the currently selected game too.  This
         // keeps Steam and Epic active-state manifests independent across both
         // app restarts and live store switches.
-        let game_root = self.config.settings.rl_path.clone();
-        self.remember_patcher_state(&game_root);
+        // Lite never writes into the game folder
+        if !crate::edition::is_lite() {
+            let game_root = self.config.settings.rl_path.clone();
+            self.remember_patcher_state(&game_root);
+        }
     }
 
     fn remember_username_spoof(&mut self) {
@@ -1756,7 +1817,7 @@ impl HebnixApp {
         || self.patcher_boost.processing_target.is_some()
         || self.patcher_decal.processing_target.is_some()
         || self.patcher_anthem.busy() || self.colours.busy()
-        || self.wheel_alignment.busy() || self.speed_patch.busy() || self.goal_explosion.busy() || self.goal_explosion_volume.busy() || self.forfeit_command.busy() || self.celebration.busy() || self.bots_freeplay.busy() || self.freeplay_checkpoint.busy() || self.hebnix_settings.busy() || self.menu_access.busy() || self.font_glyphs.busy() || self.chat_export.busy() || self.chat_test.busy() || self.lan_commands.busy() || self.chat_paste.busy() || self.instant_suite.busy()
+        || self.wheel_alignment.busy() || self.speed_patch.busy() || self.goal_explosion.busy() || self.goal_explosion_volume.busy() || self.forfeit_command.busy() || self.celebration.busy() || self.bots_freeplay.busy() || self.freeplay_checkpoint.busy() || self.startup_music.busy() || self.hebnix_settings.busy() || self.menu_access.busy() || self.font_glyphs.busy() || self.chat_export.busy() || self.chat_test.busy() || self.lan_commands.busy() || self.chat_paste.busy() || self.instant_suite.busy()
         || self.title_patcher.busy() || self.rank_patch.busy() || self.swapper.busy()
         || self.scoreboard.busy()
         || self.workshop.maintenance_busy()
@@ -2782,6 +2843,7 @@ impl HebnixApp {
     fn poll_modern_navigation(&mut self, ctx: &egui::Context) {
         use crate::modern_ui::Action;
 
+        self.collect_rocket_create_file();
         let Some(navigation) = &mut self.modern_navigation else {
             return;
         };
@@ -2803,6 +2865,11 @@ impl HebnixApp {
                     if self.tab == Tab::Replays && self.replays_subtab == ReplaysSubTab::AutoUploadReplays =>
                 {
                     self.handle_modern_replay_upload(action, ctx);
+                }
+                Action::BotDetection(action)
+                    if self.tab == Tab::Replays && self.replays_subtab == ReplaysSubTab::BotDetection =>
+                {
+                    self.handle_modern_bot_detection(action, ctx);
                 }
                 Action::Console(action) if self.tab == Tab::Console => {
                     self.handle_modern_console(action, ctx);
@@ -2828,6 +2895,7 @@ impl HebnixApp {
                     }
                 }
                 Action::Manage(action) => self.handle_modern_manager(action, ctx),
+                Action::RocketCreate(message) => self.handle_rocket_create(message),
                 Action::Swapper(action)
                     if self.on_active_garage_page() || self.tab == Tab::Items && self.items_subtab == ItemsSubTab::Swapper =>
                 {
@@ -2939,15 +3007,19 @@ impl HebnixApp {
                 ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
             }
         }
-        if !hidden && std::mem::take(&mut self.restore_maximized) {
+        // Hyprland maps a maximize request to fullscreen, which is what F2
+        // sometimes did to the window, so it is never asked there.
+        if !hidden && std::mem::take(&mut self.restore_maximized) && !hebnix_sdk::process::is_hyprland() {
             ctx.send_viewport_cmd(egui::ViewportCommand::Maximized(true));
         }
 
         if hidden {
             self.topmost = false;
             winutil::set_main_window_topmost(false);
+            winutil::park_main_window();
             winutil::restore_foreground();
         } else {
+            winutil::unpark_main_window();
             if self.topmost || hebnix_sdk::process::is_rocket_league_focused() {
                 self.topmost = true;
                 winutil::set_main_window_topmost(true);
@@ -2956,7 +3028,8 @@ impl HebnixApp {
             // raised over the game. focus_main_window() also moves it onto the
             // game's workspace, so only do that when popping over the game;
             // otherwise F2 from another workspace would drag the user back.
-            if self.topmost {
+            // XWayland always takes focus on show, so the window is typeable at once.
+            if self.topmost || self.config.settings.hide_method == crate::config::HideMethod::XWayland {
                 winutil::focus_main_window();
             }
             self.restore_window_geometry(self.topmost);
@@ -3137,7 +3210,7 @@ impl HebnixApp {
                     HebnixSettingsTab::ActionButton,
                     HebnixSettingsTab::System,
                     HebnixSettingsTab::Active,
-                ],
+                ][..if crate::edition::is_lite() { 6 } else { 7 }],
                 &mut self.hebnix_settings_tab,
                 step,
             ),
@@ -3281,6 +3354,49 @@ impl HebnixApp {
         });
     }
 
+    /// On Hyprland XWayland the compositor ignores StartDrag, so the bar moves
+    /// the window itself: cursor delta since the press, from the window's
+    /// position at the press. Native Wayland drags fine through StartDrag.
+    #[cfg(target_os = "linux")]
+    fn drag_titlebar(&self, ctx: &egui::Context, bar_resp: &egui::Response) {
+        type DragState = ((i32, i32), (i32, i32));
+        let hypr_drag = egui::Id::new("hyprland_titlebar_drag");
+        if !(hebnix_sdk::process::is_hyprland()
+            && self.config.settings.hide_method == crate::config::HideMethod::XWayland)
+        {
+            if bar_resp.drag_started() {
+                ctx.send_viewport_cmd(egui::ViewportCommand::StartDrag);
+            }
+            return;
+        }
+        if bar_resp.drag_started() {
+            let outer = ctx.input(|i| i.viewport().outer_rect);
+            if let (Some(cursor), Some(outer)) = (hebnix_sdk::process::cursor_position(), outer) {
+                let win = (outer.min.x as i32, outer.min.y as i32);
+                ctx.data_mut(|d| d.insert_temp::<DragState>(hypr_drag, (cursor, win)));
+            }
+        }
+        if bar_resp.dragged()
+            && let Some((start, win)) = ctx.data(|d| d.get_temp::<DragState>(hypr_drag))
+            && let Some(cursor) = hebnix_sdk::process::cursor_position()
+        {
+            hebnix_sdk::process::move_own_window(
+                win.0 + cursor.0 - start.0,
+                win.1 + cursor.1 - start.1,
+            );
+        }
+        if bar_resp.drag_stopped() {
+            ctx.data_mut(|d| d.remove::<DragState>(hypr_drag));
+        }
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    fn drag_titlebar(&self, ctx: &egui::Context, bar_resp: &egui::Response) {
+        if bar_resp.drag_started() {
+            ctx.send_viewport_cmd(egui::ViewportCommand::StartDrag);
+        }
+    }
+
     /// Custom titlebar: the window has no compositor chrome (decorations are off), so
     /// this thin strip is the drag handle and the only close/minimize buttons.
     #[cfg(target_os = "linux")]
@@ -3291,9 +3407,7 @@ impl HebnixApp {
             egui::vec2(ui.available_width(), 22.0),
             egui::Sense::click_and_drag(),
         );
-        if bar_resp.drag_started() {
-            ctx.send_viewport_cmd(egui::ViewportCommand::StartDrag);
-        }
+        self.drag_titlebar(ctx, &bar_resp);
         let mut bar_ui = ui.new_child(
             egui::UiBuilder::new().max_rect(bar_rect).layout(egui::Layout::left_to_right(egui::Align::Center)),
         );
@@ -3391,9 +3505,35 @@ impl HebnixApp {
                     } else {
                         None
                     };
-                    self.auto_upload_replays.finish_upload(result);
+                    let tagged = self.auto_upload_replays.finish_upload(result);
                     if let Some(message) = message {
                         self.console.write(message);
+                    }
+                    // a tagged match's replay is on this computer now
+                    if let Some(entry) = tagged {
+                        self.start_bot_detection(Path::new(&entry.local_path), "tag", ctx);
+                    }
+                }
+                AppMsg::BotDetectionFinished { id, result } => {
+                    let failed = result.as_ref().err().cloned();
+                    let bots = self.bot_detection.finish(&id, result);
+                    let text = match (bots, failed) {
+                        (Some(0), _) => format!("No bots found in {id}"),
+                        (Some(1), _) => format!("Bot detected in {id}"),
+                        (Some(count), _) => format!("{count} bots detected in {id}"),
+                        (None, Some(error)) => format!("Bot detection failed: {error}"),
+                        (None, None) => String::new(),
+                    };
+                    if !text.is_empty() {
+                        self.console.write(format!("[Bot Detection] {text}"));
+                        self.bot_toast(&text);
+                    }
+                }
+                AppMsg::BotTagPressed => self.tag_match_for_bot_detection(ctx),
+                AppMsg::BotTagHotkeyCaptured(name) => {
+                    self.bot_detection.capturing_hotkey = false;
+                    if let Some(name) = name {
+                        self.update_bot_hotkey(&name);
                     }
                 }
                 AppMsg::GameEvent(event) => self.handle_game_event(event, ctx),
@@ -3574,6 +3714,9 @@ impl HebnixApp {
                             self.update_error = Some(error);
                         }
                     }
+                }
+                AppMsg::EditionSwitched { result, restored } => {
+                    self.finish_edition_switch(result, restored, ctx);
                 }
                 AppMsg::MaintenanceFinished { result, restored, quit } => {
                     self.maintenance_running = false;
@@ -3809,6 +3952,7 @@ impl HebnixApp {
                 AppMsg::BackgroundChangerDone(result) => {
                     let message = self.workshop.finish_background_changer(result);
                     self.console.write(message);
+                    self.repatch_for_arenas(ctx);
                 }
                 AppMsg::MenuMapDone(result) => {
                     let message = self.workshop.finish_menu_map(result);
@@ -4251,6 +4395,86 @@ impl HebnixApp {
         }
     }
 
+    fn bot_toast(&mut self, text: &str) {
+        self.toasts.push(
+            "hebnix-bot-detection",
+            "Bot Detection",
+            text,
+            crate::toast::ToastStyle::default(),
+        );
+    }
+
+    fn start_bot_detection(&mut self, path: &Path, source: &str, ctx: &egui::Context) {
+        if let Err(error) = self
+            .bot_detection
+            .start(path, source, self.tx.clone(), ctx.clone())
+        {
+            self.bot_toast(&format!("Bot detection failed: {error}"));
+        }
+    }
+
+    /// The tag key was pressed: queue the live match's replay for bot detection.
+    fn tag_match_for_bot_detection(&mut self, ctx: &egui::Context) {
+        if !self.config.bot_detection.enabled || !self.replay_options_enabled() {
+            return;
+        }
+        let tagged = if self.in_match {
+            self.auto_upload_replays.tag_current()
+        } else {
+            None
+        };
+        match tagged {
+            Some(crate::auto_upload_replays::Tagged::Ready(entry)) => {
+                self.bot_toast("This match will be checked for bots");
+                self.start_bot_detection(Path::new(&entry.local_path), "tag", ctx);
+            }
+            Some(crate::auto_upload_replays::Tagged::Queued) => {
+                self.bot_toast("This match will be checked for bots");
+            }
+            None => self.bot_toast("You need to be in a match to tag for bot detection."),
+        }
+    }
+
+    /// Bind the tag key while Bot Detection is on, and release it while it is off.
+    fn sync_bot_hotkey(&mut self) {
+        let Some(hotkey) = self.bot_hotkey.as_mut() else {
+            return;
+        };
+        if self.config.bot_detection.enabled && !self.config.bot_detection.hotkey.is_empty() {
+            hotkey.rebind(&self.config.bot_detection.hotkey);
+        } else {
+            hotkey.clear();
+        }
+    }
+
+    fn update_bot_hotkey(&mut self, key_name: &str) {
+        let ok = hebnix_sdk::input::is_bindable_key(&key_name.trim().to_lowercase());
+        if ok {
+            self.config.bot_detection.hotkey = key_name.trim().to_lowercase();
+            self.sync_bot_hotkey();
+            self.save_config();
+        } else {
+            self.console.write(format!(
+                "[Bot Detection] Could not bind '{key_name}'. Keeping '{}'.",
+                self.config.bot_detection.hotkey.to_uppercase()
+            ));
+        }
+    }
+
+    fn start_bot_hotkey_capture(&mut self, ctx: &egui::Context) {
+        if self.bot_detection.capturing_hotkey {
+            return;
+        }
+        self.bot_detection.capturing_hotkey = true;
+        let tx = self.tx.clone();
+        let ctx = ctx.clone();
+        std::thread::spawn(move || {
+            let name = hebnix_sdk::input::detect_hotkey(Some(Duration::from_secs(10)));
+            let _ = tx.send(AppMsg::BotTagHotkeyCaptured(name));
+            ctx.request_repaint();
+        });
+    }
+
     fn start_hotkey_capture(&mut self, ctx: &egui::Context) {
         if self.capturing_hotkey {
             return;
@@ -4499,10 +4723,17 @@ impl HebnixApp {
     fn execute_command(&mut self, raw: String, ctx: &egui::Context) {
         let parts: Vec<String> = raw.split_whitespace().map(str::to_string).collect();
         let cmd = parts.first().map(|s| s.to_lowercase()).unwrap_or_default();
+        let lite = crate::edition::is_lite();
+
+        // Hebnix Lite never patches the game, so the patching commands are not there
+        if lite && matches!(cmd.as_str(), "repatch" | "find" | "spawn" | "swap" | "swaps" | "unswap" | "account" | "open" | "unlock" | "lock") {
+            self.console.write("[Console] Not available in Hebnix Lite. Switch to Hebnix in Settings > System.");
+            return;
+        }
 
         match cmd.as_str() {
             "help" => {
-                self.console.write("[Console] Hebnix Commands:");
+                self.console.write(if lite { "[Console] Hebnix Lite Commands:" } else { "[Console] Hebnix Commands:" });
                 self.console
                     .write("  help                 - shows this list of commands");
                 self.console
@@ -4529,6 +4760,9 @@ impl HebnixApp {
                     .write("  quit                 - force kills the Rocket League process");
                 self.console
                     .write("  restart              - restarts Rocket League through Steam or Epic");
+                if lite {
+                    return;
+                }
                 self.console
                     .write("  repatch              - retries failed item patches");
                 self.console.write("  repatch all          - reapplies all active item patches");
@@ -4754,7 +4988,11 @@ impl HebnixApp {
                 }
             }
             _ => {
-                self.console.write(format!("[Console] Command '{raw}' unrecognized. Options: help, info, plugins list, plugin, cvar, find, spawn, swap, swaps, unswap, account, open, clear, quit, restart"));
+                self.console.write(if lite {
+                    format!("[Console] Command '{raw}' unrecognized. Options: help, info, server, webview, plugins list, plugin, cvar, clear, quit, restart")
+                } else {
+                    format!("[Console] Command '{raw}' unrecognized. Options: help, info, plugins list, plugin, cvar, find, spawn, swap, swaps, unswap, account, open, clear, quit, restart")
+                });
             }
         }
     }
@@ -5769,7 +6007,7 @@ impl HebnixApp {
                     .id_salt("hebnix_settings_names")
                     .show(ui, |ui| {
                         crate::panel::followed(ui, |ui| {
-                            let tabs = [
+                            let mut tabs = vec![
                                 (HebnixSettingsTab::Active, t("nav-active")),
                                 (HebnixSettingsTab::Interface, t("nav-settings-appearance")),
                                 (HebnixSettingsTab::Directories, t("nav-files-folders")),
@@ -5778,6 +6016,10 @@ impl HebnixApp {
                                 (HebnixSettingsTab::Discord, t("settings-nav-discord")),
                                 (HebnixSettingsTab::ActionButton, t("settings-nav-action-button")),
                             ];
+                            // Hebnix Lite never applies swaps or patches, so it has no Active page
+                            if crate::edition::is_lite() {
+                                tabs.remove(0);
+                            }
                             for (value, label) in tabs {
                                 crate::i18n::layout::side_select(ui, &mut self.hebnix_settings_tab, value, label);
                             }
@@ -6159,7 +6401,7 @@ impl HebnixApp {
                                         egui::ComboBox::from_id_salt("default_tab")
                                             .selected_text(selected.label())
                                             .show_ui(ui, |ui| {
-                                                for tab in Tab::ALL {
+                                                for &tab in Tab::visible() {
                                                     ui.selectable_value(
                                                         &mut selected,
                                                         tab,
@@ -6691,6 +6933,23 @@ impl HebnixApp {
                                             "Overlay refresh rate:".to_string(),
                                         ],
                                     );
+                                    ui.horizontal(|ui| {
+                                        crate::i18n::layout::settings_label(ui, label_w, "Edition:".to_string());
+                                        let current = crate::edition::current();
+                                        for (edition, name) in [
+                                            (crate::edition::Edition::Full, "Hebnix"),
+                                            (crate::edition::Edition::Lite, "Hebnix Lite"),
+                                        ] {
+                                            if ui.selectable_label(current == edition, name).clicked() && current != edition {
+                                                self.request_edition(edition, ui.ctx());
+                                            }
+                                        }
+                                    });
+                                    ui.label(egui::RichText::new(if crate::edition::is_lite() {
+                                        "Plugins only. Never patches Rocket League; features are removed when you switch."
+                                    } else {
+                                        "The full suite: item spawning, game patches, swapping and plugins."
+                                    }).weak());
                                     ui.horizontal(|ui| {
                                         crate::i18n::layout::settings_label(ui, label_w, t(START_WITH_SYSTEM_KEY));
                                         if ui.checkbox(&mut self.startup_enabled, "").changed() {
@@ -7240,6 +7499,8 @@ impl HebnixApp {
                 ("noxygalaxy", Some("https://github.com/noxygalaxy")),
                 ("·", None),
                 ("FoxyNoxy", Some("https://github.com/F0xyN0xy")),
+                ("·", None),
+                ("gtripoli", Some("https://github.com/geo242")),
             ]);
             ui.add_space(6.0);
             credits_row(ui, &[
@@ -7731,6 +7992,38 @@ impl HebnixApp {
             self.config.settings.desktop_notice_shown = true;
             self.save_config();
         }
+    }
+
+    /// KDE without kdotool: overlays can't follow the game window. Shown once
+    /// per run until it's installed.
+    #[cfg(target_os = "linux")]
+    fn render_kdotool_notice(&mut self, ctx: &egui::Context) {
+        let dismissed = egui::Id::new("kdotool-notice-dismissed");
+        if !hebnix_sdk::process::kdotool_missing() || ctx.data(|data| data.get_temp(dismissed).unwrap_or(false)) {
+            return;
+        }
+        egui::Window::new("kdotool is missing")
+            .id(egui::Id::new("kdotool-notice"))
+            .collapsible(false)
+            .resizable(false)
+            .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
+            .show(ctx, |ui| {
+                ui.set_max_width(440.0);
+                ui.label(
+                    "On KDE, Hebnix needs kdotool to find the Rocket League window. Without it, \
+                     overlays assume the game fills the screen and may show in the wrong place or \
+                     over other windows.",
+                );
+                ui.add_space(4.0);
+                ui.label("Install the kdotool package, then restart Hebnix:");
+                ui.monospace("Arch: paru -S kdotool");
+                ui.monospace("Fedora: sudo dnf install kdotool");
+                ui.monospace("Bazzite: rpm-ostree install kdotool, then reboot");
+                ui.add_space(8.0);
+                if ui.button(t("tray-close")).clicked() {
+                    ctx.data_mut(|data| data.insert_temp(dismissed, true));
+                }
+            });
     }
 
     fn start_app_update(&mut self, info: crate::update::UpdateInfo, ctx: &egui::Context) {
@@ -8579,8 +8872,10 @@ impl HebnixApp {
     /// by default, off once the game is detected as Borderless or with Fullscreen Override,
     /// or always when that's prioritized.
     fn game_drawn(&self) -> bool {
-        self.config.settings.game_drawn_always
-            || !self.config.settings.fullscreen_override && self.window_mode != Some(WindowMode::Borderless)
+        // Lite has no Chat functions patch for the game to draw through
+        !crate::edition::is_lite()
+            && (self.config.settings.game_drawn_always
+                || !self.config.settings.fullscreen_override && self.window_mode != Some(WindowMode::Borderless))
     }
 
     fn render_game_overlay(&mut self) {
@@ -8607,9 +8902,23 @@ impl HebnixApp {
             .filter(|(_, page, _, _)| page.is_some() && !game_drawn)
             .cloned()
             .collect::<Vec<_>>();
-        self.ensure_webview(!html_layers.is_empty());
+        // hebnix.draw.move: what the user dragged since last frame, then what the
+        // overlay page needs to show. Exclusive fullscreen has no page to drag in.
+        for (slug, layout, done) in crate::webview::host::take_layout_events() {
+            self.plugin_mgr.set_layout(&slug, layout, done);
+        }
+        let layout_items = if game_drawn {
+            Vec::new()
+        } else {
+            self.plugin_mgr.layout_items()
+        };
+        let moving = layout_items.iter().any(|item| {
+            item["move"].as_bool().unwrap_or(false) || item["resize"].as_bool().unwrap_or(false)
+        });
+        self.ensure_webview(!html_layers.is_empty() || moving);
         if let Some(webview) = &mut self.webview {
             webview.sync_pages(&html_layers);
+            webview.set_layout(&layout_items);
         }
         let webview_accepts_input = self
             .webview
@@ -8944,7 +9253,10 @@ impl eframe::App for HebnixApp {
     fn raw_input_hook(&mut self, ctx: &egui::Context, raw_input: &mut egui::RawInput) {
         // eframe calls this before Context::run_ui, outside the active UI pass.
         #[cfg(windows)]
-        self.apply_pending_interface(ctx);
+        {
+            self.apply_pending_tab_rebuild(ctx);
+            self.apply_pending_interface(ctx);
+        }
         if !self.panel.active {
             return;
         }
@@ -8971,6 +9283,10 @@ impl eframe::App for HebnixApp {
         // a slow background task must not prevent the selected hotkey or tray
         // from delivering an already-queued visibility request.
         self.handle_messages(ctx);
+        if crate::edition::is_lite() {
+            self.logic_lite(ctx);
+            return;
+        }
         self.replay_file_picks(ctx);
         // Stock ball synchronization must run with Wry/EGUI pages hidden too.
         // Page-specific polling can miss the entire interval while RL is closed.
@@ -8979,6 +9295,8 @@ impl eframe::App for HebnixApp {
         self.patcher_boost.poll_ops(&self.tx, &mut self.config);
         self.patcher_decal.handle_op_result(&self.tx, &mut self.config);
         if self.live_setup_pending && !self.admin_prompt_open && !self.colour_admin_prompt_open
+            // wait for the edition prompt: Lite takes these features back out
+            && (self.config.settings.edition_chosen || self.hidden) && self.edition_switch.is_none()
             && !self.spoofer_certificate_prompt_open && crate::watchdog::is_ready() {
             // App construction/evaluate_proxies may open the startup admin
             // prompt. Only the final session may begin patching after it closes.
@@ -9028,7 +9346,6 @@ impl eframe::App for HebnixApp {
         self.check_game_update(ctx);
         let cooked = Path::new(&self.config.settings.rl_path).join("TAGame/CookedPCConsole");
         self.chat_test.tick();
-        #[cfg(not(feature = "lite"))]
         {
         let chat = !self.recovery_running() && !self.chat_test.busy()
             && crate::patcher::chat_test::enabled() && crate::patcher::chat_test::installed(&cooked);
@@ -9179,7 +9496,7 @@ impl eframe::App for HebnixApp {
             return;
         }
 
-        if !self.hidden && !self.config.settings.onboarded {
+        if !self.hidden && !(self.config.settings.onboarded && self.config.settings.edition_chosen) {
             if let Some(navigation) = &mut self.modern_navigation { navigation.hide(); }
             self.render_onboarding(ui);
             ctx.request_repaint_after(Duration::from_millis(100));
@@ -9247,7 +9564,7 @@ impl eframe::App for HebnixApp {
                 ui.add_space(4.0);
                 ui.horizontal(|ui| {
                     if !modern_navigation {
-                        for tab in Tab::ALL {
+                        for &tab in Tab::visible() {
                             if tab == Tab::Home {
                                 if ui.add(egui::Button::image(egui::Image::new(egui::include_image!("../assets/navigation/home.svg"))
                                     .fit_to_exact_size(egui::vec2(18.0, 18.0)).tint(ui.visuals().text_color()))
@@ -9315,6 +9632,9 @@ impl eframe::App for HebnixApp {
             self.render_egui_spawn(ctx);
             self.render_onboarding_status(ctx);
             if !wry_ui {
+                if let Some(dialog) = self.edition_dialog() {
+                    self.show_egui_dialog(ctx, &dialog);
+                }
                 self.render_item_clear_prompt(ctx);
                 self.render_admin_prompt(ctx);
                 self.render_item_action_prompt(ctx);
@@ -9339,6 +9659,8 @@ impl eframe::App for HebnixApp {
             self.render_appimage_banner(ctx);
             #[cfg(target_os = "linux")]
             self.render_desktop_notice(ctx);
+            #[cfg(target_os = "linux")]
+            self.render_kdotool_notice(ctx);
             let repair_was_running = self.epic_repair.running;
             if wry_ui {
                 self.epic_repair.poll();
@@ -9393,6 +9715,29 @@ impl eframe::App for HebnixApp {
 }
 
 impl HebnixApp {
+    /// What Hebnix Lite runs each pass: plugins, the overlay and live match data.
+    /// Nothing here reads or writes the game's files.
+    fn logic_lite(&mut self, ctx: &egui::Context) {
+        crate::visibility::poll(ctx);
+        #[cfg(target_os = "linux")]
+        {
+            static REASSERTED: std::sync::Once = std::sync::Once::new();
+            REASSERTED.call_once(|| {
+                hebnix_sdk::process::reassert_own_window_decorations(std::process::id());
+            });
+        }
+        crate::maintenance::acknowledge_update();
+        ctx.request_repaint_after(Duration::from_secs(30));
+        self.home_tracker.tick(ctx);
+        self.deliver_overlay_messages();
+        if winutil::take_minimize_request() && !self.hidden {
+            self.set_hidden(ctx, true);
+        }
+        #[cfg(target_os = "linux")]
+        self.track_window_geometry();
+        self.run_plugins_and_overlay(ctx);
+    }
+
     /// Plugin ticks, plugin windows and the game overlay. Called from `logic()`
     /// because eframe skips `ui()` while the main window is minimized.
     fn run_plugins_and_overlay(&mut self, ctx: &egui::Context) {
@@ -9400,7 +9745,7 @@ impl HebnixApp {
         if self.recovery_running()
             || self.maintenance_running
             || self.update_info.is_some()
-            || (!self.hidden && !self.config.settings.onboarded)
+            || (!self.hidden && !(self.config.settings.onboarded && self.config.settings.edition_chosen))
         {
             return;
         }
@@ -9433,8 +9778,10 @@ impl HebnixApp {
             Duration::from_millis(16)
         } else if fast {
             Duration::from_millis(fast_ms)
+        } else if self.hidden {
+            Duration::from_secs(2)
         } else {
-            Duration::from_millis(500)
+            Duration::from_secs(1)
         };
         ctx.request_repaint_after(heartbeat);
     }
@@ -9611,6 +9958,7 @@ impl HebnixApp {
                                 (ItemsMode::SpeedPatch, "app-speed-patch"),
                                 (ItemsMode::GoalExplosion, "nav-goal-explosion"),
                                 (ItemsMode::MenuTextures, "nav-menu-textures-experimental"),
+                                (ItemsMode::StartupMusic, "nav-startup-music"),
                             ];
                             pages.sort_by_key(|(_, key)| t(key).to_lowercase());
                             for (value, key) in pages {
@@ -10120,6 +10468,13 @@ impl HebnixApp {
                         });
                 } else if mode == ItemsMode::MenuTextures {
                     self.render_menu_textures_page(ui);
+                } else if mode == ItemsMode::StartupMusic {
+                    let locked = self.any_patch_busy();
+                    crate::i18n::layout::bordered_panel(ui, |ui| {
+                        ui.add_enabled_ui(!locked || self.startup_music.busy(), |ui| {
+                            self.startup_music.render(ui, &cooked_pc, &backups_dir);
+                        });
+                    });
                 } else if mode == ItemsMode::GoalExplosion {
                     // scale (Live Cosmetics) and volume (a package patch) share one page
                     crate::patcher::live_cosmetics::render_goal_explosion(ui, &cooked_pc);
@@ -10272,10 +10627,22 @@ impl HebnixApp {
                             ReplaysSubTab::ReplayTimeline,
                             t("nav-replay-library"),
                         );
+                        ui.selectable_value(
+                            &mut self.replays_subtab,
+                            ReplaysSubTab::BotDetection,
+                            t("nav-bot-detection"),
+                        );
                     });
                     ui.separator();
                 }
                 match self.replays_subtab {
+                    ReplaysSubTab::BotDetection => {
+                        if modern_navigation && self.render_modern_bot_detection(ui) {
+                            return;
+                        }
+                        // the egui version of this page comes later
+                        ui.label("Bot Detection is available in the Wry UI.");
+                    }
                     ReplaysSubTab::ReplayTimeline => {
                         if modern_navigation && self.render_modern_manager(ui) {
                             return;
@@ -10310,7 +10677,7 @@ impl HebnixApp {
         }
     }
     fn render_themed_navigation(&mut self, ui: &mut egui::Ui, p: &theme::Presentation, vertical: bool) {
-        let tabs = Tab::ALL;
+        let tabs = Tab::visible();
         let labels: Vec<String> = tabs.iter().map(|tab| tab.label()).collect();
         let pages: Vec<(&str, &str)> = tabs.iter().zip(&labels)
             .map(|(tab, label)| (tab.config_key(), label.as_str())).collect();

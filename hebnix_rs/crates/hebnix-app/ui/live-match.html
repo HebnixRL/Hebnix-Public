@@ -24,7 +24,10 @@
           <label class="form-check mb-0" title="Remove session patches when Hebnix closes. Turn off to keep them installed."><input id="remove-on-close" class="form-check-input" type="checkbox" checked>Remove on close</label></div>
         <p>Manage the features installed in Rocket League.</p>
       </header>
-      <p id="features-notice" class="features-notice" hidden>Close Rocket League to install or uninstall features.</p>
+      <div id="features-notice" class="features-notice alert alert-warning d-flex align-items-center justify-content-between mx-3 mb-2" role="status" hidden>
+        <span>Close Rocket League to install or uninstall features.</span>
+        <button id="features-notice-close" type="button" class="btn-close" aria-label="Close and don't show again"></button>
+      </div>
       <div id="feature-rows"></div>    </section>
     <div class="live-columns">
       <div id="scoreboard">

@@ -9,24 +9,22 @@ const REQUEST: &str = r"..\..\TAGame\HebnixNameBridge\request.txt";
 // Private spelling avoids sharing ownership of the scoreboard's name slot.
 const LOAD: &str = "LOADFILETOSTRING";
 const DELETE: &str = "DELETEFILE";
-const SPECS: [(&str, &str); 4] = [
-    (
-        "GFxData_LocalPlayer_TA.OnShellSet",
-        "67adfde70d0dc6cfe67cdc9a22d596d21dfce290235cd8be58c7450bbf0a8e15",
-    ),
-    (
-        "GFxData_LocalPlayer_TA.OnRemoved",
-        "55e32ffa662fbbf1a2f36a39d30c480bc927cf0df16f2391751bdd384ba6ad0d",
-    ),
-    (
-        "GFxData_LocalPlayer_TA.UpdateName",
-        "1a88dfbbb6becb9a6720bbf763eed56efaaa64a6d4086c981740092016d5d6f0",
-    ),
-    (
-        POLL,
-        "bde64a43e53012b29e2dd6ff0735b4ec9ab859727a4701f768825470af13fbd8",
-    ),
+/// Path, ScriptMemorySize and ScriptSerialSize of each stock function.
+const SPECS: [(&str, usize, usize); 4] = [
+    ("GFxData_LocalPlayer_TA.OnShellSet", 1830, 1206),
+    ("GFxData_LocalPlayer_TA.OnRemoved", 193, 137),
+    ("GFxData_LocalPlayer_TA.UpdateName", 206, 138),
+    (POLL, 3, 3),
 ];
+
+/// Whether a function has its stock size and ending, so none of our code is in it.
+/// A game update rebuilds the references inside it, so its bytes are not fixed.
+fn is_stock(payload: &[u8], memory: usize, storage: usize) -> bool {
+    let size = |at: usize| payload.get(at..at + 4).map(|b| u32::from_le_bytes(b.try_into().unwrap()) as usize);
+    size(40) == Some(memory)
+        && size(44) == Some(storage)
+        && payload.get(48 + storage - 3..48 + storage) == Some(&[0x04, 0x0b, 0x4c])
+}
 
 #[derive(Serialize, Deserialize)]
 struct BridgeReceipt {
@@ -59,20 +57,28 @@ fn is_state(p: &UpkPackage, r: &BridgeReceipt, enabled: bool) -> bool {
                 .is_ok_and(|(_, b)| b == if enabled { &e.patched } else { &e.original })
         })
 }
+/// A receipt the game has moved on from: the functions match neither side of it
+/// and are all stock again, as after a game update. There is nothing to restore.
+fn is_stale(p: &UpkPackage, r: &BridgeReceipt) -> bool {
+    !is_state(p, r, true)
+        && !is_state(p, r, false)
+        && SPECS.iter().all(|(path, memory, storage)| {
+            bytes(p, path).is_ok_and(|(_, b)| is_stock(b, *memory, *storage))
+        })
+}
 pub(crate) fn installed(game: &Path) -> Result<bool, String> {
     if !recorded(game) {
         return Ok(false);
     }
     let r = read(game)?;
     let source = super::super::game_path::resolve(&cooked(game), "TAGame.upk");
-    if r.version != 2
-        || Path::new(&r.source) != source
-        || r.build != super::super::backup_guard::build_id(&cooked(game))?
-    {
-        return Err("Name bridge backup belongs to another game build. Verify game files before reinstalling the trial.".into());
+    if r.version != 2 || Path::new(&r.source) != source {
+        return Err("Name bridge backup belongs to another game installation. Verify game files before reinstalling the trial.".into());
     }
     let p = UpkPackage::load(&source)?;
-    if is_state(&p, &r, true) {
+    if is_stale(&p, &r) {
+        Ok(false)
+    } else if is_state(&p, &r, true) {
         Ok(true)
     } else if is_state(&p, &r, false) {
         Ok(false)
@@ -102,7 +108,7 @@ pub(in crate::patcher) fn retain_recovery_state(cooked: &Path, archive: &Path) -
 }
 
 // Current Epic packages use standard UE bytecode. The old installation uses
-// remapped instructions and is intentionally rejected by the payload hashes.
+// remapped instructions and is intentionally rejected by the stock check.
 fn text(s: &str) -> Code {
     Code::raw(&[0x1f])
         .then(Code::raw(s.as_bytes()))
@@ -356,13 +362,10 @@ fn reserve_names(p: &mut UpkPackage, ledger: &mut Ledger) -> Result<Vec<NameSnap
 
 fn create(p: &mut UpkPackage, ledger: &mut Ledger, build: String, source: String) -> Result<BridgeReceipt, String> {
     // Verify before changing a name or generating any replacement bytecode.
-    for (path, hash) in SPECS {
-        let actual = hex::encode(Sha256::digest(bytes(p, path)?.1));
-        if actual != hash {
+    for (path, memory, storage) in SPECS {
+        if !is_stock(bytes(p, path)?.1, memory, storage) {
             tracing::warn!(
                 function = path,
-                expected = hash,
-                actual = actual.as_str(),
                 package = source.as_str(),
                 "Name bridge layout mismatch"
             );
@@ -373,15 +376,11 @@ fn create(p: &mut UpkPackage, ledger: &mut Ledger, build: String, source: String
     }
     let names = reserve_names(p, ledger)?;
     let mut exports = Vec::new();
-    for (path, _) in SPECS {
+    for (path, ..) in SPECS {
         let (index, old) = bytes(p, path)?;
         let original = old.to_vec();
         let memory = i32::from_le_bytes(original[40..44].try_into().unwrap()) as usize;
         let storage = i32::from_le_bytes(original[44..48].try_into().unwrap()) as usize;
-        if storage < 3 || original.get(48 + storage - 3..48 + storage) != Some(&[0x04, 0x0b, 0x4c])
-        {
-            return Err(format!("Unexpected function ending in {path}"));
-        }
         let mut patched = original.clone();
         if path == POLL {
             let body = poll_body(p)?;
@@ -430,11 +429,15 @@ pub(crate) fn set_enabled(game: &Path, enabled: bool) -> Result<(), String> {
     let build = super::super::backup_guard::build_id(&directory)?;
     let mut p = UpkPackage::load(&source)?;
     let mut ledger = super::super::slot_ledger::open(&directory, &p)?;
-    let r = if recorded(game) {
-        let r = read(game)?;
-        if r.version != 2 || Path::new(&r.source) != source || r.build != build {
+    let mut saved = if recorded(game) { Some(read(game)?) } else { None };
+    if saved.as_ref().is_some_and(|r| is_stale(&p, r)) {
+        fs::remove_file(receipt(game)).map_err(|e| e.to_string())?;
+        saved = None;
+    }
+    let r = if let Some(r) = saved {
+        if r.version != 2 || Path::new(&r.source) != source {
             return Err(
-                "Name bridge backup belongs to another game build; refusing to restore it.".into(),
+                "Name bridge backup belongs to another game installation; refusing to restore it.".into(),
             );
         }
         if !is_state(&p, &r, true) && !is_state(&p, &r, false) {

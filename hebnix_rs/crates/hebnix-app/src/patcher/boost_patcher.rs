@@ -665,6 +665,9 @@ pub(super) fn restore_for_uninstall(cooked: &Path, backups: &Path) -> Result<(),
     }
     crate::patcher::backup_guard::check(cooked, backups, "boost-build.sha256",
         |name| name == format!("{GFX_UPK}.bak"))?;
+    if !backup.is_file() {
+        return crate::patcher::chat_paste::reapply(cooked, backups);
+    }
     restore_boost_textures(&cooked.join(GFX_UPK), &backup)?;
     crate::patcher::chat_paste::reapply(cooked, backups)
 }

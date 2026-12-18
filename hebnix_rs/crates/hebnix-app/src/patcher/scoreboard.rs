@@ -21,26 +21,28 @@ pub(crate) struct Options {
 const NAME: &str = "GFxData_PRI_TA.UpdatePlayerName";
 const DATA: &str = "GFxData_PRI_TA.UpdatePRIData";
 const TITLE: &str = "GFxData_PRI_TA.SetPlayerTitle";
-const SPECS: [(&str, usize, usize, &str); 3] = [
-    (
-        TITLE,
-        569,
-        357,
-        "7bea3b7652b36ed9252c8ee8655dc5ad1fd8ee552ab4b86ef362d8d34ebf7b04",
-    ),
-    (
-        NAME,
-        436,
-        296,
-        "cc62b41da7dbfc0ec1ffdf98e9a2e6b90589923763771122632ea77786b66391",
-    ),
-    (
-        DATA,
-        947,
-        611,
-        "320a1106c05f4679fbd9bae15ed77066857f2aa102eba779f177c289b2f3dd04",
-    ),
-];
+/// Path, ScriptMemorySize and ScriptSerialSize of each stock function.
+const SPECS: [(&str, usize, usize); 3] = [(TITLE, 569, 357), (NAME, 436, 296), (DATA, 947, 611)];
+
+/// Whether a function is free of our hooks and still has the layout they patch.
+/// Read from the script itself: a game update rebuilds the references around it,
+/// so the bytes of an unchanged function differ from build to build.
+fn is_stock(path: &str, memory: usize, storage: usize, payload: &[u8]) -> bool {
+    let size = |at: usize| payload.get(at..at + 4).map(|b| u32::from_le_bytes(b.try_into().unwrap()) as usize);
+    if size(40) != Some(memory) || size(44) != Some(storage) {
+        return false;
+    }
+    let Some(script) = payload.get(48..48 + storage) else { return false };
+    let at = |offset: usize, expected: &[u8]| script.get(offset..offset + expected.len()) == Some(expected);
+    // Every one ends `return; end of script`. The other offsets are the jumps and
+    // the statement boundary which `payload` rewrites.
+    at(storage - 3, &[4, 11, 0x4c])
+        && match path {
+            TITLE => at(59, &[7, 171, 0]) && at(109, &[4, 11]) && at(149, &[7, 95, 1]) && at(223, &[7, 196, 1]),
+            NAME => at(204, &348u16.to_le_bytes()) && at(238, &[4, 11]),
+            _ => true,
+        }
+}
 
 fn concat(left: Code, right: Code) -> Code {
     Code::raw(&[0xf8])
@@ -312,11 +314,10 @@ fn recognize(
     path: &str,
     memory: usize,
     storage: usize,
-    hash: &str,
     actual: &[u8],
     enabled: bool,
 ) -> Result<Option<Vec<u8>>, String> {
-    let stock = |bytes: &[u8]| hex::encode(Sha256::digest(bytes)) == hash;
+    let stock = |bytes: &[u8]| is_stock(path, memory, storage, bytes);
     if path == TITLE {
         if stock(actual) || !enabled {
             return Ok(stock(actual).then(|| actual.to_vec()));
@@ -378,15 +379,15 @@ fn prepare(p: &mut UpkPackage, on: bool) -> Result<bool, String> {
     let (index, enabled) = checked_slot(p)?;
     p.rename_names_same_size(&[(index, LOAD.into())])?;
     let mut changed = enabled != on;
-    for (path, memory, storage, hash) in SPECS {
+    for (path, memory, storage) in SPECS {
         let (idx, actual) = bytes(p, path)?;
         let actual = actual.to_vec();
-        let mut found = recognize(p, path, memory, storage, hash, &actual, enabled)?;
+        let mut found = recognize(p, path, memory, storage, &actual, enabled)?;
         if found.is_none() && enabled {
             // Live cosmetics builds these hooks with its settings gate in every lookup
             // (and wraps the title hook). Its lookups fail on packages without it.
             LIVE_BUILD.with(|live| live.set(true));
-            found = recognize(p, path, memory, storage, hash, &actual, enabled).ok().flatten();
+            found = recognize(p, path, memory, storage, &actual, enabled).ok().flatten();
             LIVE_BUILD.with(|live| live.set(false));
         }
         let original = found.ok_or_else(|| format!("Unrecognized scoreboard hook in {path}"))?;
@@ -499,7 +500,7 @@ pub(crate) fn installed_with_version(game: &Path) -> Result<(Options, bool), Str
 pub(crate) fn prepare_live(raw: RawPackage) -> Result<(RawPackage, Vec<(String, Vec<u8>, Vec<u8>)>, Vec<(usize, String, String)>), String> {
     let mut p = UpkPackage::from_inner(raw);
     let old_names = p.names.clone();
-    let stock = SPECS.iter().all(|(path, _, _, expected)| bytes(&p, path).is_ok_and(|(_, bytes)| hex::encode(Sha256::digest(bytes)) == *expected));
+    let stock = SPECS.iter().all(|(path, memory, storage)| bytes(&p, path).is_ok_and(|(_, bytes)| is_stock(path, *memory, *storage, bytes)));
     if stock {
         let (slot, _) = checked_slot(&p)?;
         p.rename_names_same_size(&[(slot, SLOT.into())])?;
@@ -508,7 +509,7 @@ pub(crate) fn prepare_live(raw: RawPackage) -> Result<(RawPackage, Vec<(String, 
     p.rename_names_same_size(&[(slot, LOAD.into())])?;
     let result = LIVE_BUILD.with(|live| {
         live.set(true);
-        let result = SPECS.iter().map(|(path, memory, storage, _)| {
+        let result = SPECS.iter().map(|(path, memory, storage)| {
             let before = bytes(&p, path)?.1.to_vec();
             let after = payload(&p, path, &before, *memory, *storage, 3)?;
             let after = if *path == TITLE { crate::patcher::live_cosmetics::local_title_payload(&p.inner, &after)? } else { after };

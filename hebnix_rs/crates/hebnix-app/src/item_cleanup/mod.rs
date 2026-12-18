@@ -6,7 +6,7 @@ pub(crate) mod delivery;
 pub(crate) mod retention;
 
 pub use save_cleanup::{
-    add_missing_items, restore_before_added_items,
+    add_missing_items, clear_hebnix_saved_values, restore_before_added_items,
     apply_loadout_edit, loadout_export, loadout_export_bakkes, loadout_order, loadout_owned_instances, loadout_preset, loadout_summaries,
 };
 mod store;
@@ -16,6 +16,26 @@ use std::fs::File;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use store::{ItemStore, atomic_save, load};
+
+/// Items Hebnix spawned for the account a save belongs to, as `(product, instance
+/// upper, instance lower, paint)` like `loadout_owned_instances`. Titles are left out.
+pub fn spawned_loadout_instances(save: &Path) -> Vec<(i32, u64, u64, i64)> {
+    let Some(stem) = save.file_stem().and_then(|stem| stem.to_str()) else { return Vec::new() };
+    let account = stem.split('_').next().unwrap_or(stem);
+    let Ok(store) = load(&crate::config::base_dir()) else { return Vec::new() };
+    store.active.iter()
+        .filter(|(_, item)| item.scope.split('|').nth(1).is_some_and(|id| id.eq_ignore_ascii_case(account)))
+        .filter(|(_, item)| item.product["HebnixTitle"].is_null())
+        .filter_map(|(id, item)| {
+            let product = i32::try_from(item.product["ProductID"].as_i64()?).ok().filter(|product| *product > 0)?;
+            let paint = item.product["Attributes"].as_array().into_iter().flatten()
+                .find(|attribute| attribute["Key"] == "Painted").and_then(|attribute| attribute["Value"].as_i64()).unwrap_or(0);
+            let upper = u64::from_str_radix(id.get(..16)?, 16).ok()?;
+            let lower = u64::from_str_radix(id.get(16..)?, 16).ok()?;
+            Some((product, upper, lower, paint))
+        })
+        .collect()
+}
 
 pub struct ItemStatus {
     pub active: usize,

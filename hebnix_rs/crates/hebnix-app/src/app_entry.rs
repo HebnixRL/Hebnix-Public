@@ -1,5 +1,6 @@
 mod app;
 mod auto_upload_replays;
+mod bot_detection;
 mod replay_metadata;
 mod replay_scan;
 mod replay_timeline;
@@ -21,6 +22,7 @@ mod colours {
     pub use crate::patcher::colours::*;
 }
 mod config;
+mod edition;
 mod image_cache;
 mod cosmetic_thumbnail {
     pub use crate::patcher::cosmetic_thumbnail::*;
@@ -320,6 +322,11 @@ fn main() -> eframe::Result {
     let x11 = cfg.settings.hide_method.use_x11(has("NIRI_SOCKET"), has("DISPLAY"));
     tracing::info!(method = ?cfg.settings.hide_method, x11, "main window backend");
     if x11 {
+        // winit guesses the scale from the monitor's physical size (1.1667 here),
+        // which made the XWayland window 17% bigger than the native one.
+        if !has("WINIT_X11_SCALE_FACTOR") {
+            unsafe { std::env::set_var("WINIT_X11_SCALE_FACTOR", "1") };
+        }
         options.event_loop_builder = Some(Box::new(|builder| {
             use winit::platform::x11::EventLoopBuilderExtX11;
             builder.with_x11();
@@ -341,6 +348,30 @@ fn main() -> eframe::Result {
 
 #[cfg(target_os = "windows")]
 fn main() -> eframe::Result {
+    // TEMP-HASHED-DUMP: remove after verification
+    if let (Some(flag), Some(dir), Some(out)) = (std::env::args().nth(1), std::env::args().nth(2), std::env::args().nth(3)) {
+        if flag == "--temp-dump-hashed" {
+            let started = std::time::Instant::now();
+            let dir = std::path::PathBuf::from(dir);
+            let names = patcher::hashed_packages::names(&dir);
+            let mut text = format!("{} names in {} ms\n", names.len(), started.elapsed().as_millis());
+            for (name, file) in &names {
+                text.push_str(&format!("{name}\t{}\n", file.file_name().unwrap().to_string_lossy()));
+            }
+            for probe in ["body_TwilightEagleT1_SF.upk", "body_TwilightEagleT1_T_SF.upk", "body_TwilightEagleT2_SF.upk", "wheel_twilighteagle_SF.upk", "engineaudio_twilighteagle_SF.upk", "Skin_TwilightEagleT1_Flames_SF.upk", "body_eagle_SF.upk"] {
+                text.push_str(&format!("PROBE {probe} -> {}\n", patcher::game_path::resolve(&dir, probe).display()));
+            }
+            text.push_str("PER-FILE\n");
+            let mut files: Vec<_> = std::fs::read_dir(&dir).unwrap().flatten().map(|e| e.path()).filter(|p| { let n = p.file_name().unwrap().to_string_lossy().to_string(); n.starts_with('p') && n.len() > 21 && n[1..21].chars().all(|c| c.is_ascii_hexdigit()) && n.to_ascii_lowercase().ends_with("_sf.upk") }).collect();
+            files.sort();
+            for file in files {
+                let names = patcher::hashed_packages::package_names(&file).unwrap_or_else(|e| vec![format!("ERR {e}")]);
+                text.push_str(&format!("{}\t{}\n", file.file_name().unwrap().to_string_lossy(), names.join(",")));
+            }
+            let _ = std::fs::write(out, text);
+            return Ok(());
+        }
+    }
     if patcher::workshop_menu::handle_uninstall_worker() { return Ok(()); }
     if let Some(parent_pid) = watchdog::parent_pid() {
         watchdog::run(parent_pid);

@@ -138,12 +138,24 @@ fn payload(p: &UpkPackage, path: &str) -> Result<Vec<u8>, String> {
     let e = &p.exports[index];
     Ok(p.image[e.serial_offset..e.serial_offset + e.serial_size].to_vec())
 }
+fn expected_sizes(path: &str) -> (i32, i32) {
+    if path == TITLE { (99, 63) } else { (255, 183) }
+}
+/// An unpatched game function: it still has the stock memory and byte sizes.
+fn is_stock(path: &str, bytes: &[u8]) -> bool {
+    let expected = expected_sizes(path);
+    bytes.len() >= 48 && bytes[40..44] == expected.0.to_le_bytes() && bytes[44..48] == expected.1.to_le_bytes()
+}
+/// A hook written by this module (possibly by an older build): the saved original
+/// with a prefix inserted after its 48-byte header.
+fn is_ours(bytes: &[u8], original: &[u8]) -> bool {
+    original.len() >= 48
+        && bytes.len() > original.len()
+        && bytes[..40] == original[..40]
+        && bytes.ends_with(&original[48..])
+}
 fn patched(p: &UpkPackage, path: &str, original: &[u8]) -> Result<Vec<u8>, String> {
-    let expected = if path == TITLE {
-        (99i32, 63i32)
-    } else {
-        (255, 183)
-    };
+    let expected = expected_sizes(path);
     if original.len() < 48
         || original[40..44] != expected.0.to_le_bytes()
         || original[44..48] != expected.1.to_le_bytes()
@@ -221,18 +233,28 @@ pub(super) fn stage_mode(
     let mut needs_write = false;
     let mut replacements = Vec::new();
     for path in [TITLE, JOIN] {
-        let original: Vec<u8> =
+        let mut original: Vec<u8> =
             serde_json::from_value(receipt["exports"][path]["original"].clone())
                 .map_err(|e| e.to_string())?;
         let stored: Vec<u8> = serde_json::from_value(receipt["exports"][path]["patched"].clone())
             .map_err(|e| e.to_string())?;
         let current = payload(p, path)?;
         // rebuild so a newer build replaces the code an older build saved in the receipt
-        let changed = patched(p, path, &original)?;
+        let mut changed = patched(p, path, &original)?;
         if current != original && current != stored && current != changed {
-            return Err(format!(
-                "{path} was changed by another patch; leaving it alone"
-            ));
+            if is_stock(path, &current) {
+                // the game function is unpatched but not what the receipt saved
+                // (a game update or a verify): take it as the new original
+                original = current.clone();
+                changed = patched(p, path, &original)?;
+                receipt["exports"][path]["original"] = serde_json::json!(original);
+                needs_write = true;
+            } else if !is_ours(&current, &original) {
+                return Err(format!(
+                    "{path} is edited by something other than Hebnix, so the Workshop LAN trial was not applied. Use Restore on the Workshop menu, or verify the game files, to reset it"
+                ));
+            }
+            // otherwise it is a hook an older build wrote: replaced below
         }
         if stored != changed {
             receipt["exports"][path]["patched"] = serde_json::json!(changed);

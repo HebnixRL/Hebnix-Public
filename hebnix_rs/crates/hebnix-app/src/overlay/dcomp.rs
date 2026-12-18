@@ -32,7 +32,6 @@ use windows::Win32::Graphics::Direct3D11::{
 use windows::Win32::Graphics::DirectComposition::{
     DCompositionCreateDevice, IDCompositionDevice, IDCompositionTarget, IDCompositionVisual,
 };
-#[cfg(not(feature = "lite"))]
 use windows::Win32::Graphics::DirectWrite::IDWriteFactory5;
 use windows::Win32::Graphics::DirectWrite::{
     DWRITE_FACTORY_TYPE_SHARED, DWRITE_FONT_STRETCH_NORMAL, DWRITE_FONT_STYLE_NORMAL,
@@ -194,33 +193,14 @@ fn rl_collection(factory: &IDWriteFactory) -> Option<IDWriteFontCollection> {
     })
 }
 
-// lite ships without the patcher that rebuilds these
-#[cfg(feature = "lite")]
-fn rl_face(_font: &str) -> Option<&'static str> {
-    None
-}
-
-#[cfg(feature = "lite")]
-fn rl_generation() -> u64 {
-    0
-}
-
-#[cfg(not(feature = "lite"))]
 fn rl_generation() -> u64 {
     crate::patcher::rl_font::generation()
 }
 
-#[cfg(not(feature = "lite"))]
 fn rl_face(font: &str) -> Option<&'static str> {
     crate::patcher::rl_font::face_for(font)
 }
 
-#[cfg(feature = "lite")]
-fn build_rl_collection(_factory: &IDWriteFactory) -> Option<IDWriteFontCollection> {
-    None
-}
-
-#[cfg(not(feature = "lite"))]
 fn build_rl_collection(factory: &IDWriteFactory) -> Option<IDWriteFontCollection> {
     let fonts = crate::patcher::rl_font::loaded();
     if fonts.is_empty() {

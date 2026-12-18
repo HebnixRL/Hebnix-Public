@@ -389,6 +389,7 @@ fn live_match(ui: &mut egui::Ui, home: &HomeState, connected: bool, running: boo
 impl HebnixApp {
     pub(super) fn live_match_web_data(&self) -> serde_json::Value {
         use serde_json::json;
+        let lite = crate::edition::is_lite();
         let running = self.last_rl_open;
         let connected = running && self.stats.connected();
         let game = self.home.snapshot.as_ref().filter(|_| connected).map(|state| {
@@ -437,10 +438,12 @@ impl HebnixApp {
             "without_eac": self.config.rl_launch.without_eac,
             "running": running,
             "connected": connected,
-            "live_cosmetics": crate::patcher::live_cosmetics::status_snapshot(self.config.settings.live_cosmetics_enabled),
+            "lite": crate::edition::is_lite(),
+            "live_cosmetics": if lite { serde_json::json!({}) } else { crate::patcher::live_cosmetics::status_snapshot(self.config.settings.live_cosmetics_enabled) },
             "remove_on_close": self.config.settings.remove_patches_on_close,
-            "features_busy": self.any_patch_busy(),
-            "features": self.installed_feature_snapshots(),
+            "notice_dismissed": self.config.settings.dismissed_close_game_notice,
+            "features_busy": !lite && self.any_patch_busy(),
+            "features": if lite { Vec::new() } else { self.installed_feature_snapshots() },
             "running_label": t(if running { "home-running" } else { "home-stopped" }),
             "connection_label": t(if connected { "home-connected" } else { "home-disconnected" }),
             "waiting": t(if !running { "home-launch-hint" } else if !connected { "home-api-hint" } else { "home-match-hint" }),
@@ -465,13 +468,12 @@ impl HebnixApp {
             .stroke(egui::Stroke::new(1.0, border))
             .corner_radius(10)
             .inner_margin(egui::Margin::symmetric(18, 14));
-        let live = crate::patcher::live_cosmetics::status_snapshot(self.config.settings.live_cosmetics_enabled);
-        let live_colour = match live["colour"].as_str() {
-            Some("success") => green,
-            Some("danger") => egui::Color32::LIGHT_RED,
-            _ => egui::Color32::YELLOW,
+        let live = if crate::edition::is_lite() {
+            serde_json::json!({})
+        } else {
+            crate::patcher::live_cosmetics::status_snapshot(self.config.settings.live_cosmetics_enabled)
         };
-        let stat = |ui: &mut egui::Ui, label: &str, value: &str, colour: egui::Color32, tip: &str| {
+        let stat =|ui: &mut egui::Ui, label: &str, value: &str, colour: egui::Color32, tip: &str| {
             ui.vertical(|ui| {
                 ui.label(egui::RichText::new(label).size(12.5).color(visuals.weak_text_color()));
                 ui.add_space(1.0);
@@ -592,7 +594,26 @@ impl HebnixApp {
             });
             ui.label(egui::RichText::new("Manage the features installed in Rocket League.").weak());
             ui.add_space(12.0);
-            if self.last_rl_open { ui.colored_label(egui::Color32::from_rgb(255, 190, 0), "Close Rocket League to install or uninstall features."); }
+            if self.last_rl_open && !self.config.settings.dismissed_close_game_notice {
+                let amber = egui::Color32::from_rgb(255, 190, 0);
+                egui::Frame::new()
+                    .fill(amber.gamma_multiply(0.15))
+                    .stroke(egui::Stroke::new(1.0, amber))
+                    .corner_radius(4.0)
+                    .inner_margin(egui::Margin::symmetric(10, 6))
+                    .show(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            ui.colored_label(amber, "Close Rocket League to install or uninstall features.");
+                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                if ui.small_button("✕").on_hover_text("Don't show this again").clicked() {
+                                    self.config.settings.dismissed_close_game_notice = true;
+                                    self.save_config();
+                                }
+                            });
+                        });
+                    });
+                ui.add_space(6.0);
+            }
             for feature in data["features"].as_array().into_iter().flatten() {
                 ui.separator();
                 ui.add_space(6.0);
@@ -660,6 +681,7 @@ impl HebnixApp {
     }
 
     fn home_page(&mut self, ui: &mut egui::Ui, modern_navigation: bool, connected: bool) {
+        let lite = crate::edition::is_lite();
         match self.home.tab {
             HomeTab::Dashboard if modern_navigation => self.modern_dashboard(ui, connected),
             HomeTab::Dashboard => {
@@ -698,18 +720,20 @@ impl HebnixApp {
                                 "home-disconnected"
                             }),
                         );
-                        ui.separator();
-                        ui.strong("Live Cosmetics");
-                        let live = crate::patcher::live_cosmetics::status_snapshot(self.config.settings.live_cosmetics_enabled);
-                        let colour = match live["colour"].as_str() {
-                            Some("success") => green,
-                            Some("danger") => egui::Color32::LIGHT_RED,
-                            _ => egui::Color32::YELLOW,
-                        };
-                        ui.colored_label(colour, live["label"].as_str().unwrap_or("Installing"))
-                            .on_hover_text(live["detail"].as_str().unwrap_or_default());
+                        if !lite {
+                            ui.separator();
+                            ui.strong("Live Cosmetics");
+                            let live = crate::patcher::live_cosmetics::status_snapshot(self.config.settings.live_cosmetics_enabled);
+                            let colour = match live["colour"].as_str() {
+                                Some("success") => green,
+                                Some("danger") => egui::Color32::LIGHT_RED,
+                                _ => egui::Color32::YELLOW,
+                            };
+                            ui.colored_label(colour, live["label"].as_str().unwrap_or("Installing"))
+                                .on_hover_text(live["detail"].as_str().unwrap_or_default());
+                        }
                     });
-                    if let Some((fraction, text)) = crate::patcher::live_cosmetics::progress_bar() {
+                    if !lite && let Some((fraction, text)) = crate::patcher::live_cosmetics::progress_bar() {
                         ui.add(egui::ProgressBar::new(fraction).desired_width(110.0).desired_height(6.0).corner_radius(3))
                             .on_hover_text(text);
                     }
@@ -719,7 +743,7 @@ impl HebnixApp {
                 if game_folder_unknown(&self.config.settings.rl_path) {
                     ui.colored_label(egui::Color32::LIGHT_RED, egui::RichText::new(OPEN_RL_NOTICE).strong());
                     ui.add_space(8.0);
-                } else if test || crate::patcher::live_cosmetics::status_snapshot(self.config.settings.live_cosmetics_enabled)["label"] == "Error" {
+                } else if test || (!lite && crate::patcher::live_cosmetics::status_snapshot(self.config.settings.live_cosmetics_enabled)["label"] == "Error") {
                     troubleshooting_button(ui);
                     ui.add_space(8.0);
                 }
@@ -743,7 +767,7 @@ impl HebnixApp {
             HomeTab::Tracker if modern_navigation => self.home_tracker.show_modern(ui),
             HomeTab::Tracker => self.home_tracker.show(ui),
         }
-        if self.home.tab == HomeTab::Dashboard { self.installed_features(ui); }
+        if self.home.tab == HomeTab::Dashboard && !lite { self.installed_features(ui); }
     }
 }
 

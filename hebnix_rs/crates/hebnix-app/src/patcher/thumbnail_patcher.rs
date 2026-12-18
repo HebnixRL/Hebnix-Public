@@ -71,11 +71,15 @@ fn load_from(store: &Path) -> Result<Manifest, String> {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Manifest::default()),
         Err(e) => return Err(format!("Could not read thumbnail patches: {e}")),
     };
-    let manifest: Manifest = serde_json::from_slice(&bytes)
+    let mut manifest: Manifest = serde_json::from_slice(&bytes)
         .map_err(|e| format!("Could not read thumbnail patches: {e}"))?;
     if manifest.packages.iter().any(|p| !valid_file(&p.file)) {
         return Err("Invalid thumbnail package filename".into());
     }
+    manifest.packages.retain(|package| {
+        let name = format!("{}.bak", package.file);
+        store.join(&name).is_file() || !backup_guard::was_retired(store, Path::new(&name))
+    });
     Ok(manifest)
 }
 

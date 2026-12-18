@@ -86,6 +86,19 @@ pub struct AutoUploadReplays {
     watch_start: SystemTime,
     active_config: Option<ReplayUploadCfg>,
     refresh_client: Option<Arc<hebnix_sdk::stats::WsStatsClient>>,
+    /// Matches tagged for bot detection: their replay is always saved to this
+    /// computer, through the same queue as every other match.
+    tagged: HashSet<String>,
+    /// GUID of the live match, while one is being played.
+    current_guid: Option<String>,
+}
+
+/// What tagging the live match did.
+pub enum Tagged {
+    /// Its replay is already on this computer.
+    Ready(UploadHistoryEntry),
+    /// Its replay will be saved when the match is over.
+    Queued,
 }
 
 impl AutoUploadReplays {
@@ -108,6 +121,8 @@ impl AutoUploadReplays {
             watch_start: SystemTime::now(),
             active_config: None,
             refresh_client: None,
+            tagged: HashSet::new(),
+            current_guid: None,
         }
     }
     pub fn running(&self) -> bool {
@@ -133,12 +148,43 @@ impl AutoUploadReplays {
     pub fn stop(&mut self) {
         self.running = false;
         self.pending.clear();
+        self.tagged.clear();
         self.checking_match = false;
         self.retry_at = None;
         self.generation.fetch_add(1, Ordering::AcqRel);
         self.status = "Disabled".into();
     }
+
+    /// Tag the live match for bot detection. Matches already queued by normal
+    /// tracking are reused, so a tagged match is downloaded once.
+    pub fn tag_current(&mut self) -> Option<Tagged> {
+        if !self.running {
+            return None;
+        }
+        let guid = self.current_guid.clone()?;
+        if let Some(done) = self.history.iter().find(|done| {
+            match_guid(&done.match_guid).as_ref() == Some(&guid)
+                && !done.local_path.is_empty()
+                && Path::new(&done.local_path).is_file()
+        }) {
+            return Some(Tagged::Ready(done.clone()));
+        }
+        self.tagged.insert(guid.clone());
+        if !self.queued.iter().any(|queued| queued.guid == guid) {
+            self.seen_matches.insert(guid.clone());
+            self.queued.push_back(QueuedMatch {
+                guid,
+                deadline: None,
+            });
+        }
+        self.retry_at = None;
+        Some(Tagged::Queued)
+    }
+
     pub fn track_match(&mut self, guid: Option<&str>) {
+        if let Some(guid) = guid.and_then(match_guid) {
+            self.current_guid = Some(guid);
+        }
         if self.running
             && let Some(guid) = guid.and_then(match_guid)
             && self.seen_matches.insert(guid.clone())
@@ -156,6 +202,7 @@ impl AutoUploadReplays {
     /// The match ended or was left (or the game closed): its replay can now
     /// be looked for, for up to MATCH_TIMEOUT.
     pub fn match_over(&mut self) {
+        self.current_guid = None;
         let mut started = false;
         for queued in self.queued.iter_mut().filter(|queued| !queued.ready()) {
             queued.deadline = Some(Instant::now() + MATCH_TIMEOUT);
@@ -212,7 +259,12 @@ impl AutoUploadReplays {
             self.status = "Waiting for Rocket League to resume replay checks".into();
             return;
         }
-        let local_dir = if config.save_locally {
+        // A tagged match is saved to this computer whatever the save setting is.
+        let tagged_waiting = self
+            .queued
+            .iter()
+            .any(|queued| self.tagged.contains(&queued.guid));
+        let local_dir = if config.save_locally || tagged_waiting {
             match configured_replay_directory(config, game_path, launch) {
                 Ok(path) => Some(path),
                 Err(error) => {
@@ -228,10 +280,13 @@ impl AutoUploadReplays {
             return;
         }
         let original_count = self.queued.len();
+        let tagged = &self.tagged;
+        let history = &self.history;
         self.queued.retain(|queued| {
-            !self.history.iter().any(|done| {
+            let config = config_for(config, tagged.contains(&queued.guid));
+            !history.iter().any(|done| {
                 match_guid(&done.match_guid).as_ref() == Some(&queued.guid)
-                    && completed(done, config, local_dir.as_deref())
+                    && completed(done, &config, local_dir.as_deref())
             })
         });
         if self.queued.is_empty() && !force {
@@ -252,8 +307,13 @@ impl AutoUploadReplays {
         let watch_start = self.watch_start;
         let source_directory = configured_replay_directory(config, &game_path, launch).ok();
         let game_replays = replay_directory(&game_path, launch).ok();
+        let config = config_for(
+            config,
+            target
+                .as_ref()
+                .is_some_and(|queued| self.tagged.contains(&queued.guid)),
+        );
         self.active_config = Some(config.clone());
-        let config = config.clone();
         let history = self.history.clone();
         let generation = Arc::clone(&self.generation);
         let expected_generation = generation.load(Ordering::Acquire);
@@ -325,10 +385,12 @@ impl AutoUploadReplays {
             self.status = format!("Could not start replay worker: {error}");
         }
     }
-    pub fn finish_upload(&mut self, result: UploadResult) {
+    /// Returns the entry of a tagged match once its replay is on this computer.
+    pub fn finish_upload(&mut self, result: UploadResult) -> Option<UploadHistoryEntry> {
         if !self.pending.remove(&result.match_guid) {
-            return;
+            return None;
         }
+        let mut tagged_ready = None;
         // Rotate after the worker finishes so matches that arrived during the
         // check also get a turn before this GUID is retried.
         // The checked match is the first one whose match is over (live ones are
@@ -349,6 +411,9 @@ impl AutoUploadReplays {
                     completed(&entry, config, Path::new(&entry.local_path).parent())
                 });
                 let guid = entry.match_guid.clone();
+                if !entry.local_path.is_empty() && self.tagged.remove(&guid) {
+                    tagged_ready = Some(entry.clone());
+                }
                 self.history.insert(0, entry);
                 // The UI is limited to 20 rows, but the deduplication ledger persists.
                 if let Err(error) = self.save_history() {
@@ -381,6 +446,7 @@ impl AutoUploadReplays {
                 };
             }
         }
+        tagged_ready
     }
     fn save_history(&self) -> Result<(), String> {
         let bytes = serde_json::to_vec_pretty(&self.history).map_err(|e| e.to_string())?;
@@ -460,6 +526,15 @@ fn replace_file(from: &Path, to: &Path) -> Result<(), String> {
         )
     }
     .map_err(|e| e.to_string())
+}
+
+/// The settings a match is delivered with: tagged matches are always saved locally.
+fn config_for(config: &ReplayUploadCfg, tagged: bool) -> ReplayUploadCfg {
+    let mut config = config.clone();
+    if tagged {
+        config.save_locally = true;
+    }
+    config
 }
 
 fn completed(
@@ -936,7 +1011,7 @@ pub fn configured_replay_directory(
     Ok(path)
 }
 
-fn replay_directory_in(documents: &Path, steam: bool) -> PathBuf {
+pub(crate) fn replay_directory_in(documents: &Path, steam: bool) -> PathBuf {
     documents
         .join("My Games")
         .join("Rocket League")

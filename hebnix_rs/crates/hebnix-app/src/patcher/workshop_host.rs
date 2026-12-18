@@ -455,7 +455,8 @@ pub(crate) fn set_freeplay_patch(cooked: &Path, enabled: bool) -> Result<(), Str
     let _guard = super::profile_pictures::PACKAGE_EDIT.lock().map_err(|error| error.to_string())?;
     ensure_closed()?;
     let backups = cooked.join("Backups");
-    super::backup_guard::check_install(cooked, &backups)?;
+    // No build or hash gate: edit_freeplay_bundle reads the UnrealScript itself and only edits
+    // a function that is the original or this patch, so a changed game stops it by its layout.
     let live = game_path::resolve(cooked, PACKAGE);
     let before = std::fs::read(&live).map_err(|error| error.to_string())?;
     let mut upk = UpkPackage::from_bytes(before.clone())?;

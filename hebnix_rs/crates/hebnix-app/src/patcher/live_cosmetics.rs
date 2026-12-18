@@ -6,6 +6,7 @@ mod movies;
 mod boost_movie;
 mod decal_slots;
 pub(crate) use lifecycle::{start, cleanup_after_exit, reinstall_async, uninstall_async, legacy_claims};
+pub(crate) use runtime::LOADOUT_MAGIC;
 use serde::{Deserialize, Serialize};
 use std::{fs, path::{Path, PathBuf}, sync::Mutex};
 
@@ -19,6 +20,23 @@ pub(crate) fn hook_names() -> Vec<&'static str> {
 static SETTINGS_WRITE: Mutex<()> = Mutex::new(());
 static SETTINGS: Mutex<Option<Settings>> = Mutex::new(None);
 static STATUS: Mutex<String> = Mutex::new(String::new());
+/// Problems in optional extras (Workshop menu, LAN trial, chat...). Live Cosmetics
+/// stays installed and working with these; they show as "needs attention", not as
+/// a failed install.
+static WARNINGS: Mutex<Vec<String>> = Mutex::new(Vec::new());
+pub(crate) fn warn(step: &str, message: impl std::fmt::Display) {
+    let line = format!("{step}: {message}");
+    tracing::warn!("Live Cosmetics extra: {line}");
+    if let Ok(mut all) = WARNINGS.lock() {
+        if !all.contains(&line) {
+            crate::toast::console(format!("[Live Cosmetics] Needs attention: {line}"));
+            all.push(line);
+        }
+    }
+}
+pub(crate) fn clear_warnings() {
+    if let Ok(mut all) = WARNINGS.lock() { all.clear(); }
+}
 
 #[derive(Clone, Default, Debug, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
@@ -33,9 +51,62 @@ pub struct Paint {
     pub enabled: bool,
     pub rgb: [u8; 3],
     pub rainbow: bool,
+    /// Item paint picked from the dropdown (1-based palette ID), 0 for a custom colour.
+    pub preset: u8,
+    /// Custom rainbow stops. Only used while `rainbow` is set.
+    pub gradient: Vec<GradientStop>,
 }
 impl Default for Paint {
-    fn default() -> Self { Self { enabled: false, rgb: [255; 3], rainbow: false } }
+    fn default() -> Self { Self { enabled: false, rgb: [255; 3], rainbow: false, preset: 0, gradient: Vec::new() } }
+}
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct GradientStop {
+    /// Position along the gradient, 0 to 1.
+    pub at: f32,
+    pub rgb: [u8; 3],
+}
+impl Default for GradientStop {
+    fn default() -> Self { Self { at: 0., rgb: [255; 3] } }
+}
+pub const MAX_GRADIENT_STOPS: usize = 16;
+/// Evenly spaced samples written for the game; the last one blends back to the first.
+pub(crate) const GRADIENT_SAMPLES: usize = 16;
+/// Paints whose live colour can animate. The others rebuild FX state when repainted.
+pub(crate) const RAINBOW_KEYS: [&str; 10] = ["primary", "secondary", "trim", "decal", "wheels", "antenna", "topper", "banner", "avatar_border", "heatseeker"];
+fn valid_gradient(stops: &[GradientStop]) -> bool {
+    stops.len() <= MAX_GRADIENT_STOPS && stops.iter().all(|stop| stop.at.is_finite() && (0. ..=1.).contains(&stop.at))
+}
+fn srgb_to_linear(value: f32) -> f32 {
+    if value <= 0.04045 { value / 12.92 } else { ((value + 0.055) / 1.055).powf(2.4) }
+}
+/// Colour of the gradient at `at`, interpolated in sRGB like the editor draws it.
+fn gradient_srgb(stops: &[GradientStop], at: f32) -> [f32; 3] {
+    let mut sorted: Vec<_> = stops.iter().collect();
+    sorted.sort_by(|a, b| a.at.total_cmp(&b.at));
+    let rgb = |stop: &GradientStop| stop.rgb.map(|v| v as f32 / 255.);
+    let (Some(first), Some(last)) = (sorted.first(), sorted.last()) else { return [1.; 3]; };
+    if at <= first.at { return rgb(first); }
+    if at >= last.at { return rgb(last); }
+    for pair in sorted.windows(2) {
+        let (a, b) = (pair[0], pair[1]);
+        if at <= b.at {
+            let t = if b.at > a.at { (at - a.at) / (b.at - a.at) } else { 1. };
+            let (a, b) = (rgb(a), rgb(b));
+            return [0, 1, 2].map(|i| a[i] + (b[i] - a[i]) * t);
+        }
+    }
+    rgb(last)
+}
+/// Three linear digits (000-999) per channel for each sample, as the game hook reads them.
+fn gradient_samples(stops: &[GradientStop]) -> String {
+    let mut text = String::with_capacity(GRADIENT_SAMPLES * 9);
+    for i in 0..GRADIENT_SAMPLES {
+        for value in gradient_srgb(stops, i as f32 / (GRADIENT_SAMPLES - 1) as f32) {
+            text.push_str(&format!("{:03}", (srgb_to_linear(value.clamp(0., 1.)) * 999.).round() as u32));
+        }
+    }
+    text
 }
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
@@ -75,6 +146,8 @@ pub struct Settings {
     pub avatar_border: Paint,
     pub scoreboard_mmr: bool,
     pub scoreboard_names: bool,
+    /// Which goals Heatseeker can't score in, as `goal_block::Block::index`.
+    pub goal_block: u8,
     pub stadium: TeamColours,
     pub hud: TeamColours,
     pub hud_matches_stadium: bool,
@@ -83,8 +156,17 @@ pub struct Settings {
     pub instant_mode: u8,
     pub instant_private: bool,
     pub instant_tournaments: bool,
+    /// The custom rainbow last chosen or edited; new custom rainbows start from it.
+    pub last_gradient: Vec<GradientStop>,
+    /// Rainbow speed, 1 to 20. 0 is the default speed.
+    pub rainbow_speed: u8,
 }
+/// The speed of the original six second rainbow.
+pub const DEFAULT_RAINBOW_SPEED: u8 = 5;
 impl Settings {
+    fn paints(&self) -> [(&'static str, &Paint); 14] {
+        [("primary", &self.primary), ("secondary", &self.secondary), ("heatseeker", &self.heatseeker), ("trim", &self.trim), ("wheels", &self.wheels), ("boost", &self.boost), ("decal", &self.decal), ("antenna", &self.antenna), ("topper", &self.topper), ("trail", &self.trail), ("goal_explosion", &self.goal_explosion), ("flip_reset", &self.flip_reset), ("banner", &self.banner), ("avatar_border", &self.avatar_border)]
+    }
     fn validate(&self) -> Result<(), String> {
         if self.player_name.chars().count() > crate::spoofer::MAX_NAME_LENGTH
             || self.player_name.chars().any(char::is_control)
@@ -97,6 +179,10 @@ impl Settings {
         if !self.goal_explosion_scale.is_finite() || (self.goal_explosion_scale != 0. && !(0.1..=10.).contains(&self.goal_explosion_scale)) {
             return Err("Goal explosion scale must be default or between 0.1 and 10".into());
         }
+        if !valid_gradient(&self.last_gradient) || self.paints().iter().any(|(_, paint)| !valid_gradient(&paint.gradient)) {
+            return Err("Custom rainbow is invalid".into());
+        }
+        if self.rainbow_speed > 20 { return Err("Rainbow speed must be between 1 and 20".into()); }
         Ok(())
     }
     fn encode(&self) -> Result<String, String> {
@@ -147,10 +233,15 @@ impl Settings {
         }
         text.push_str(&format!("HbxLive.player-name={}\n", self.player_name));
         text.push_str(&format!("HbxLive.goal-explosion.enabled={}\nHbxLive.goal-explosion.scale={}\n", u8::from(self.goal_explosion_scale != 0.), self.goal_explosion_scale));
-        for (key, paint) in [("primary", &self.primary), ("secondary", &self.secondary), ("heatseeker", &self.heatseeker), ("trim", &self.trim), ("wheels", &self.wheels), ("boost", &self.boost), ("decal", &self.decal), ("antenna", &self.antenna), ("topper", &self.topper), ("trail", &self.trail), ("goal_explosion", &self.goal_explosion), ("flip_reset", &self.flip_reset), ("banner", &self.banner), ("avatar_border", &self.avatar_border)] {
+        for (key, paint) in self.paints() {
             text.push_str(&format!("HbxLive.{key}.enabled={}\n", u8::from(paint.enabled)));
             // Goal FX rebuild particle state when repainted. Keep rainbow disabled.
-            text.push_str(&format!("HbxLive.{key}.rainbow={}\n", u8::from(paint.rainbow && !matches!(key, "goal_explosion" | "boost" | "trail" | "flip_reset"))));
+            // A switched-off paint never animates, whatever its saved rainbow state.
+            let rainbow = paint.enabled && paint.rainbow && RAINBOW_KEYS.contains(&key);
+            text.push_str(&format!("HbxLive.{key}.rainbow={}\n", u8::from(rainbow)));
+            if rainbow && paint.gradient.len() >= 2 {
+                text.push_str(&format!("HbxLive.{key}.gsamples={}\n", gradient_samples(&paint.gradient)));
+            }
             for (channel, value) in ["r", "g", "b"].into_iter().zip(paint.rgb) {
                 // Material parameters use linear RGB.
                 let srgb = value as f32 / 255.;
@@ -158,6 +249,17 @@ impl Settings {
                 text.push_str(&format!("HbxLive.{key}.{channel}={value:.7}\n"));
             }
         }
+        // The hook skips its per-tick rainbow step entirely when nothing animates.
+        let animated = self.paints().iter().any(|(key, paint)| paint.enabled && paint.rainbow && RAINBOW_KEYS.contains(key));
+        text.push_str(&format!("HbxLive.rainbow.any={}\n", u8::from(animated)));
+        let speed = if self.rainbow_speed == 0 { DEFAULT_RAINBOW_SPEED } else { self.rainbow_speed };
+        text.push_str(&format!("HbxLive.rainbow-speed={speed}\n"));
+        // Which car paints are on, one digit each. The game rebuilds the car's
+        // materials once when this changes, so a paint set back to Default shows
+        // its own colour again straight away instead of at the next garage visit.
+        let mask: String = [&self.primary, &self.secondary, &self.trim, &self.decal, &self.wheels, &self.antenna, &self.topper]
+            .iter().map(|paint| if paint.enabled { '1' } else { '0' }).collect();
+        text.push_str(&format!("HbxLive.paints.mask={mask}\n"));
         let item_paints = [&self.trim, &self.wheels, &self.boost, &self.decal, &self.antenna, &self.topper, &self.trail, &self.goal_explosion];
         text.push_str(&format!("HbxLive.items.enabled={}\n", u8::from(item_paints.iter().any(|paint| paint.enabled))));
         // Wheel/boost/UI animation have dedicated update paths. Only these
@@ -189,6 +291,8 @@ impl Settings {
             text.push_str(&format!("HbxLive.bind.{id}={binding}\n"));
         }
         text.push_str(&format!("HbxLive.instant.mode={}\nHbxLive.instant.private={}\nHbxLive.instant.tournaments={}\n", self.instant_mode.min(4), u8::from(self.instant_private), u8::from(self.instant_tournaments)));
+        let block = super::goal_block::Block::from_index(self.goal_block);
+        text.push_str(&format!("HbxLive.goal-block.blue={}\nHbxLive.goal-block.orange={}\n", u8::from(block.blue()), u8::from(block.orange())));
         text.push_str(&format!("HbxLive.scoreboard.mmr={}\nHbxLive.scoreboard.names={}\nHbxLive.end=1\n", u8::from(self.scoreboard_mmr), u8::from(self.scoreboard_names)));
         if text.len() > 8192 { return Err("Live cosmetic settings exceed the runtime file limit".into()); }
         Ok(text)
@@ -207,7 +311,10 @@ fn values() -> Settings {
 }
 pub fn snapshot() -> serde_json::Value {
     let running = hebnix_sdk::process::is_rocket_league_running();
-    serde_json::json!({"settings": values(), "status": STATUS.lock().map(|s| s.clone()).unwrap_or_default(), "running": running,
+    let paints: Vec<_> = super::painted_swap::item_paints().into_iter()
+        .map(|(id, name, rgb)| serde_json::json!({"id": id, "name": name, "rgb": rgb})).collect();
+    serde_json::json!({"settings": values(), "paints": paints, "rainbow_keys": RAINBOW_KEYS, "max_gradient_stops": MAX_GRADIENT_STOPS, "default_rainbow_speed": DEFAULT_RAINBOW_SPEED,
+        "status": STATUS.lock().map(|s| s.clone()).unwrap_or_default(), "running": running,
         "runtime": if running { runtime_report() } else { serde_json::Value::Null }})
 }
 fn parse_runtime_report(text: &str) -> Option<serde_json::Value> {
@@ -238,6 +345,8 @@ pub fn progress_bar() -> Option<(f32, String)> {
 pub fn status_snapshot(enabled: bool) -> serde_json::Value {
     let detail = STATUS.lock().map(|s| s.clone()).unwrap_or_default();
     let installed = detail == "Live features ready";
+    let warnings = WARNINGS.lock().map(|w| w.clone()).unwrap_or_default();
+    let detail = if installed && !warnings.is_empty() { format!("{detail}. Needs attention: {}", warnings.join("; ")) } else { detail };
     let failed = detail.starts_with("Error:");
     let disabled = !enabled;
     let checking = detail.starts_with("Checking installed");
@@ -247,7 +356,8 @@ pub fn status_snapshot(enabled: bool) -> serde_json::Value {
         "progress": progress_bar().map(|(fraction, _)| (fraction.clamp(0., 1.) * 100.).round() as u32).unwrap_or(if installed { 100 } else { 0 }),
         "installing": !disabled && !failed && !installed && !close && !checking,
         "checking": checking,
-        "colour": if failed { "danger" } else if installed { "success" } else if close { "danger" } else { "warning" }, "detail": detail})
+        "colour": if failed { "danger" } else if installed && warnings.is_empty() { "success" } else if installed { "warning" } else if close { "danger" } else { "warning" },
+        "warnings": warnings, "detail": detail})
 }
 fn status(value: impl Into<String>) {
     let value = value.into();
@@ -409,6 +519,19 @@ pub fn set_mod(cooked: &Path, id: &str, enabled: bool, binding: Option<(&str, &s
     let result = update(cooked, settings);
     if let Err(error) = &result { crate::toast::console(format!("[Game Mods] {id}: {error}")); }
     result
+}
+/// The goals Heatseeker is blocked from scoring in. Read from the cached settings in place.
+pub fn goal_block() -> super::goal_block::Block {
+    let index = match SETTINGS.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
+        Some(settings) => settings.goal_block,
+        None => values().goal_block,
+    };
+    super::goal_block::Block::from_index(index)
+}
+pub fn set_goal_block(cooked: &Path, block: super::goal_block::Block) -> Result<(), String> {
+    let mut settings = values();
+    settings.goal_block = block.index();
+    update(cooked, settings)
 }
 pub fn scoreboard_options() -> (bool, bool) { let s = values(); (s.scoreboard_mmr, s.scoreboard_names) }
 pub fn set_scoreboard(game: &Path, mmr: bool, names: bool) -> Result<(), String> {

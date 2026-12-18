@@ -2,9 +2,12 @@
 use super::super::{script_patch::{Script, function_payload}, upk_package::UpkPackage};
 use super::super::slot_ledger::{LIVE_COSMETICS, Ledger, is_hebnix_name, referenced_names};
 // Bump whenever generated hooks or their Game Mods/scoreboard dependencies change.
-pub const REVISION: u32 = 100;
+pub const REVISION: u32 = 112;
 #[path = "inventory.rs"]
 mod inventory;
+#[path = "loadouts.rs"]
+mod loadouts;
+pub(crate) use loadouts::MAGIC as LOADOUT_MAGIC;
 #[path = "animation.rs"]
 mod animation;
 #[path = "boost.rs"]
@@ -304,8 +307,18 @@ fn store_cache(p: &UpkPackage, output: &Script) -> R<Script> {
     changed.append(&condition).raw(&(yes.mem_size() as u16).to_le_bytes()).append(&yes)
         .raw(&(no.mem_size() as u16).to_le_bytes()).append(&no);
     let mut code = set_self(p, "HbxLiveChanged", changed)?;
+    // Change markers compare this short counter, never a copy of the settings:
+    // every saved value is written into the account save.
+    let count = get_self(p, text("HbxLiveGeneration"))?;
+    let next = cast(FLOAT_TO_STRING, native(0xae, &[cast(STRING_TO_FLOAT, count.clone()), float(1.)]));
+    code.append(&set_self(p, "HbxLiveGeneration", items::choose(native(0xcc, &[get_self(p, text("HbxLiveChanged"))?, text("1")]), next, count)?)?);
     code.append(&set_self(p, "HbxLiveCache", output.clone())?);
     Ok(code)
+}
+/// Short stamp of the current settings for change markers. The session token
+/// keeps a marker saved by an earlier game session from matching.
+pub(super) fn live_generation(p: &UpkPackage) -> R<Script> {
+    Ok(native(0xf8, &[native(0xf8, &[items::control_session(p)?, text("#")]), get(p, "HbxLiveGeneration")?]))
 }
 
 fn getter(p: &UpkPackage, settings_path: &std::path::Path, control_path: &std::path::Path) -> R<Vec<u8>> {
@@ -633,7 +646,7 @@ fn rgb(p: &UpkPackage, key: &str) -> R<Script> {
 // Keep channel expressions scalar: projecting a member from a temporary struct
 // without a VM temporary buffer makes native MakeLinearColor write to null.
 fn paint_channel(p: &UpkPackage, key: &str, index: usize) -> R<Script> {
-    let rainbow = rainbow_channel(p, index)?;
+    let rainbow = rainbow_channel(p, key, index)?;
     let fixed = value(p, &format!("{key}.{}", ["r", "g", "b"][index]), 0., 1.)?;
     let mut result = raw(&[0x45]);
     result.append(&flag(p, &format!("{key}.rainbow"))?)
@@ -641,11 +654,85 @@ fn paint_channel(p: &UpkPackage, key: &str, index: usize) -> R<Script> {
         .raw(&u16::try_from(fixed.mem_size()).map_err(|_| "Colour expression overflow")?.to_le_bytes()).append(&fixed);
     Ok(result)
 }
-fn rainbow_channel(p: &UpkPackage, index: usize) -> R<Script> {
-    let time = cast(STRING_TO_FLOAT, get(p, "HbxRainbowTime")?);
+/// The animated colour of a rainbow-capable paint, as `gradients` last wrote it.
+pub(super) fn rainbow_channel(p: &UpkPackage, key: &str, index: usize) -> R<Script> {
+    Ok(cast(STRING_TO_FLOAT, get(p, &format!("HbxGrad.{key}.{}", ["r", "g", "b"][index]))?))
+}
+/// The stock rainbow: three phase-shifted sines with a six second period.
+fn sine_channel(time: Script, index: usize) -> Script {
     let phase = [0., -std::f32::consts::TAU / 3., std::f32::consts::TAU / 3.][index];
-    let rainbow = native(0xae, &[float(0.5), native(0xab, &[float(0.5), native(0xbb, &[native(0xae, &[native(0xab, &[time, float(std::f32::consts::TAU / 6.)]), float(phase)])])])]);
-    Ok(rainbow)
+    native(0xae, &[float(0.5), native(0xab, &[float(0.5), native(0xbb, &[native(0xae, &[native(0xab, &[time, float(std::f32::consts::TAU / 6.)]), float(phase)])])])])
+}
+/// `HbxGradient.run` key for the Contains hook.
+const GRADIENT_RUN: &str = "HbxGradient.run";
+/// Ask the Contains hook to write this frame's rainbow colours. Called after each
+/// HbxRainbowTime update, so every reader of `rainbow_channel` sees one time.
+fn run_gradients(p: &UpkPackage) -> R<Script> { run_contains(p, GRADIENT_RUN) }
+/// Run a Contains-hook dispatch by key, discarding its result.
+fn run_contains(p: &UpkPackage, key: &str) -> R<Script> {
+    let mut run = raw(&[0x0e]);
+    run.object(obj(p, "UISavedValues_TA.Contains.ReturnValue")?).append(&context(p, saved(p)?,
+        call(p, "UISavedValues_TA.Contains", &[cast(0x60, text(key))])?, Some("UISavedValues_TA.Contains.ReturnValue"))?);
+    Ok(run)
+}
+/// Contains prefix: write `HbxGrad.<key>.<r|g|b>` for each rainbow paint. A custom
+/// rainbow walks the sampled gradient over the same six second period as the
+/// stock sine rainbow, blending from its last sample back to its first.
+fn gradients(p: &UpkPackage, base: usize) -> R<Script> {
+    let key = cast(0x57, var(p, 0x2b, "UISavedValues_TA.Contains.Key")?);
+    let requested = native(0xcc, &[key, text(GRADIENT_RUN)]);
+    let start = base + 3 + requested.mem_size();
+    let saved_float = |name: &str| -> R<Script> { Ok(cast(STRING_TO_FLOAT, get_self(p, text(name))?)) };
+    let samples = super::GRADIENT_SAMPLES as f32;
+    // 0xaf: Subtract_FloatFloat; casts 0x44/0x3f: FloatToInt/IntToFloat truncate.
+    let truncate = |value: Script| cast(0x3f, cast(0x44, value));
+    let wrap = |value: Script| native(0xaf, &[value.clone(), native(0xab, &[truncate(native(0xab, &[value, float(1. / samples)])), float(samples)])]);
+    // Settings reads parse the whole settings file. Copy what this runs on into
+    // plain keys once per settings change, never per frame.
+    let generation = get_self(p, text("HbxLiveGeneration"))?;
+    let stale = native(0xc0, &[generation.clone(), get_self(p, text("HbxGradGeneration"))?]);
+    let mut copy = set_self(p, "HbxGradGeneration", generation)?;
+    // The rainbow clock runs at speed / default speed. Clamped, so a file
+    // without the key ("0") runs slowly rather than freezing.
+    copy.append(&set_self(p, "HbxGradSpeed", cast(FLOAT_TO_STRING,
+        virtual_call(p, "FClamp", &[saved_float("HbxLive.rainbow-speed")?, float(1.), float(20.)])?))?);
+    for paint in super::RAINBOW_KEYS {
+        // A missing gsamples reads "0", which is how a stock rainbow is told apart.
+        for (from, to) in [("rainbow", "On"), ("gsamples", "Samples")] {
+            copy.append(&set_self(p, &format!("HbxGrad{to}.{paint}"), get_self(p, text(&format!("HbxLive.{paint}.{from}")))?)?);
+        }
+    }
+    let mut body = guard(start, stale, copy)?;
+    body.append(&set_self(p, "HbxRainbowPhase", cast(FLOAT_TO_STRING, native(0xab, &[saved_float("HbxRainbowTime")?,
+        native(0xab, &[saved_float("HbxGradSpeed")?, float(1. / super::DEFAULT_RAINBOW_SPEED as f32)])])))?);
+    // Position and offsets are stored once per run instead of per channel.
+    body.append(&set_self(p, "HbxGradientPos", cast(FLOAT_TO_STRING,
+        wrap(native(0xab, &[saved_float("HbxRainbowPhase")?, float(samples / 6.)]))))?);
+    // Wrap again: the string round trip can round 15.9999 up to 16.
+    let position = wrap(saved_float("HbxGradientPos")?);
+    let whole = truncate(position.clone());
+    body.append(&set_self(p, "HbxGradientFrac", cast(FLOAT_TO_STRING, native(0xaf, &[position, whole.clone()])))?);
+    body.append(&set_self(p, "HbxGradientA", cast(FLOAT_TO_STRING, native(0xab, &[whole.clone(), float(9.)])))?);
+    body.append(&set_self(p, "HbxGradientB", cast(FLOAT_TO_STRING,
+        native(0xab, &[wrap(native(0xae, &[whole, float(1.)])), float(9.)])))?);
+    for paint in super::RAINBOW_KEYS {
+        let rainbow = native(0xcc, &[get_self(p, text(&format!("HbxGradOn.{paint}")))?, text("1")]);
+        let custom = native(0xc0, &[get_self(p, text(&format!("HbxGradSamples.{paint}")))?, text("0")]);
+        let mut channels = Script::new();
+        for (index, channel) in ["r", "g", "b"].into_iter().enumerate() {
+            let sample = |offset: &str| -> R<Script> {
+                let at = cast(0x44, native(0xae, &[saved_float(offset)?, float(index as f32 * 3. + 0.5)]));
+                Ok(cast(STRING_TO_FLOAT, virtual_call(p, "Mid", &[get_self(p, text(&format!("HbxGradSamples.{paint}")))?, at, int(3)])?))
+            };
+            let (a, b) = (sample("HbxGradientA")?, sample("HbxGradientB")?);
+            let blended = native(0xae, &[a.clone(), native(0xab, &[native(0xaf, &[b, a]), saved_float("HbxGradientFrac")?])]);
+            let value = items::choose(custom.clone(), native(0xab, &[blended, float(1. / 999.)]), sine_channel(saved_float("HbxRainbowPhase")?, index))?;
+            channels.append(&set_self(p, &format!("HbxGrad.{paint}.{channel}"), cast(FLOAT_TO_STRING, value))?);
+        }
+        body.append(&guard(start + body.mem_size(), rainbow, channels)?);
+    }
+    body.append(&ret(raw(&[0x28])));
+    guard(base, requested, body)
 }
 fn paint_rgb(p: &UpkPackage, key: &str) -> R<Script> {
     call(p, "Core.Object.MakeLinearColor", &[paint_channel(p, key, 0)?, paint_channel(p, key, 1)?, paint_channel(p, key, 2)?, float(1.)])
@@ -896,6 +983,8 @@ fn tick_ready(p: &UpkPackage, base: usize, menu: bool, _report: &std::path::Path
     let mut update_name = raw(&[0x0e]);
     update_name.object(obj(p, "UISavedValues_TA.Get.ReturnValue")?).append(&get(p, "HbxPlayerName.refresh")?);
     poll.append(&update_name);
+    // Live loadout edits run only from the main menu's poll.
+    poll.append(&set(p, loadouts::MENU, text(if menu { "1" } else { "0" }))?);
     poll.append(&inventory::trigger(p)?);
     if menu {
         let clock = field(p, var(p, 0x01, "Engine.Actor.WorldInfo")?, "Engine.WorldInfo.RealTimeSeconds")?;
@@ -906,7 +995,7 @@ fn tick_ready(p: &UpkPackage, base: usize, menu: bool, _report: &std::path::Path
         // Refresh once per file change or menu-world change, including disable
         // and malformed-file fallback. Do not disturb match team instances.
         let world = var(p, 0x01, "Engine.Actor.WorldInfo")?;
-        let signature = native(0xf8, &[cast(0x56, world), get(p, "HbxLiveCache")?]);
+        let signature = native(0xf8, &[cast(0x56, world), live_generation(p)?]);
         let changed = native(0xc0, &[get(p, "HbxMenuTeamColoursApplied")?, signature.clone()]);
         let mut update = static_call(p, "GameData_TA", call(p, "GameData_TA.SetDefaultTeamColors", &[])?, None)?;
         update.append(&set_dynamic(p, text("HbxMenuTeamColoursApplied"), signature)?);
@@ -915,7 +1004,7 @@ fn tick_ready(p: &UpkPackage, base: usize, menu: bool, _report: &std::path::Path
         let event = dynamic(p, "GameEvent_Team_TA", call(p, "PlayerController_TA.GetGameEvent", &[])?)?;
         let teams = field(p, event.clone(), "GameEvent_Team_TA.Teams")?;
         let available = native(0xce, &[event.clone(), raw(&[0x2a])]);
-        let signature = native(0xf8, &[cast(0x56, event), get(p, "HbxLiveCache")?]);
+        let signature = native(0xf8, &[cast(0x56, event), live_generation(p)?]);
         let changed = native(0xc0, &[get(p, "HbxTeamColoursApplied")?, signature.clone()]);
         let mut count = raw(&[0x57, 0x01]); count.append(&teams);
         let ready = items::choose(available, native(0x96, &[int(1), count]), raw(&[0x28]))?;
@@ -972,13 +1061,16 @@ fn tick_ready(p: &UpkPackage, base: usize, menu: bool, _report: &std::path::Path
     // the in-match subclass suppressed the entire live render pass in menus.
     let mesh = dynamic(p, "CarMeshComponentBase_TA", mesh)?;
     let render_condition = items::choose(native(0xce, &[mesh.clone(), raw(&[0x2a])]), render_condition, raw(&[0x28]))?;
+    // No rainbow paint, no rainbow work.
+    render.append(&guard(base + body.mem_size() + 3 + render_condition.mem_size() + render.mem_size(), flag(p, "rainbow.any")?, run_gradients(p)?)?);
     // The menu's local car can be the party preview while the garage row owns
     // a different actor. Refresh both; neither actor is guaranteed to tick.
     render.append(&decals::dispatch(p, mesh.clone())?);
     let boost_base = base + body.mem_size() + 3 + render_condition.mem_size() + render.mem_size();
     render.append(&boost::refresh(p, boost_base, mesh.clone(), menu)?);
-    let alignment_key = native(0xf8, &[text("HbxAlignmentRefresh."), cast(0x56, mesh.clone())]);
-    let mut alignment_signature = get(p, "HbxLoadoutGeneration")?;
+    let alignment_key = native(0xf8, &[text("HbxAlignmentRefresh."), cast(0x56, raw(&[0x17]))]);
+    // One key per controller; the mesh is part of the value, so a new car still updates.
+    let mut alignment_signature = native(0xf8, &[native(0xf8, &[items::control_session(p)?, cast(0x56, mesh.clone())]), get(p, "HbxLoadoutGeneration")?]);
     for key in ["camber", "vertical", "lateral"] {
         alignment_signature = native(0xf8, &[native(0xf8, &[alignment_signature, text("|")]), get(p, &format!("HbxLive.{key}"))?]);
     }
@@ -988,8 +1080,8 @@ fn tick_ready(p: &UpkPackage, base: usize, menu: bool, _report: &std::path::Path
     render.append(&guard(base + body.mem_size() + 3 + render_condition.mem_size() + render.mem_size(), changed, alignment)?);
     // Static settings must stop the native material walk entirely. Include
     // real native recaptures so delayed/recreated equipment still updates.
-    let material_key = native(0xf8, &[text("HbxCarColoursApplied."), cast(0x56, mesh.clone())]);
-    let mut signature = native(0xf8, &[get(p, "HbxLiveCache")?, get(p, "HbxLoadoutGeneration")?]);
+    let material_key = native(0xf8, &[text("HbxCarColoursApplied."), cast(0x56, raw(&[0x17]))]);
+    let mut signature = native(0xf8, &[native(0xf8, &[cast(0x56, mesh.clone()), live_generation(p)?]), get(p, "HbxLoadoutGeneration")?]);
     signature = native(0xf8, &[native(0xf8, &[signature, text("|")]), get(p, "HbxPaintCaptureGeneration")?]);
     let changed = native(0xc0, &[signature.clone(), get_dynamic(p, material_key.clone())?]);
     let mut apply = context(p, mesh.clone(), call(p, "CarMeshComponentBase_TA.SetMeshMaterialColors", &[mesh.clone()])?, None)?;
@@ -997,7 +1089,7 @@ fn tick_ready(p: &UpkPackage, base: usize, menu: bool, _report: &std::path::Path
     render.append(&guard(base + body.mem_size() + 3 + render_condition.mem_size() + render.mem_size(), changed, apply)?);
     // Particle-only paints keep their bounded native update clock, independent
     // of the material walk. Static paints still stop after the change pass.
-    let fx_key = native(0xf8, &[text("HbxParticleColoursApplied."), cast(0x56, mesh.clone())]);
+    let fx_key = native(0xf8, &[text("HbxParticleColoursApplied."), cast(0x56, raw(&[0x17]))]);
     let signature = native(0xf8, &[native(0xf8, &[signature, text("|")]), get(p, "HbxInheritedGeneration")?]);
     // Discover attachments which complete asynchronously, without replaying
     // unchanged paints or walking the car's materials on this clock.
@@ -1049,6 +1141,7 @@ fn tick_ready(p: &UpkPackage, base: usize, menu: bool, _report: &std::path::Path
     let ready = items::choose(native(0xce, &[mesh.clone(), raw(&[0x2a])]), ready, raw(&[0x28]))?;
     let mut fast = set_dynamic(p, clock, cast(FLOAT_TO_STRING, native(0xae, &[time.clone(), float(1. / 30.)])))?;
     fast.append(&set(p, "HbxRainbowTime", cast(FLOAT_TO_STRING, time))?);
+    fast.append(&run_gradients(p)?);
     fast.append(&set(p, "HbxAnimationMesh", call(p, "Core.Object.PathName", &[mesh.clone()])?)?);
     fast.append(&set(p, "HbxAnimationPass", text("1"))?);
     let mut discard = raw(&[0x0e]);
@@ -1076,7 +1169,7 @@ fn refresh_wheel_colours_ready(p: &UpkPackage, base: usize, car_mesh: Script) ->
     let wheel_key = native(0xf8, &[text("HbxWheelMaterials."), cast(0x56, car_mesh.clone())]);
     let active_key = native(0xf8, &[wheel_key.clone(), text(".active")]);
     let was_active = native(0xcc, &[get_dynamic(p, active_key.clone())?, text("1")]);
-    let mut stamp = native(0xf8, &[get(p, "HbxLiveCache")?, get(p, "HbxLoadoutGeneration")?]);
+    let mut stamp = native(0xf8, &[live_generation(p)?, get(p, "HbxLoadoutGeneration")?]);
     // Native loadout changes replace the wheel set together. Track the first
     // component plus count as well as generation, including delayed startup.
     let mut count = raw(&[0x57, 1]); count.append(&wheels);
@@ -1190,7 +1283,8 @@ pub fn generate_with_paths(p: &UpkPackage, settings: &std::path::Path, report: &
         Ok(reset)
     })?));
     let condition = native(0xcc, &[get(p, "HbxPaintDispatch")?, text("1")]);
-    let mut replay = items::refresh_mesh(p, 3 + condition.mem_size())?;
+    let mut replay = items::defaults_rebuild(p, 3 + condition.mem_size())?;
+    replay.append(&items::refresh_mesh(p, 3 + condition.mem_size() + replay.mem_size())?);
     replay.append(&ret(raw(&[0x0b])));
     out.push((TARGETS[23].into(), prefix_original(p, TARGETS[23], guard(0, condition, replay)?)?));
     let condition = native(0xcc, &[get(p, "HbxDecalPass")?, text("1")]);
@@ -1220,6 +1314,9 @@ pub fn generate_with_paths(p: &UpkPackage, settings: &std::path::Path, report: &
     out.push((balls::HOOK.into(), p.image[retired.serial_offset..retired.serial_offset + retired.serial_size].to_vec()));
     let mut contains = balls::dispatch(p)?;
     contains.append(&boost_textures::dispatch(p, contains.mem_size())?);
+    contains.append(&gradients(p, contains.mem_size())?);
+    let loadout_directory = report.parent().ok_or("Missing loadout runtime directory")?.join("loadouts");
+    contains.append(&loadouts::dispatch(p, contains.mem_size(), &loadout_directory)?);
     out.push(("UISavedValues_TA.Contains".into(), prefix_original(p, "UISavedValues_TA.Contains", contains)?));
     for path in ["Ball_TA.Reset", "Ball_TA.PostBeginPlay", "Ball_TA.SetBallMesh"] {
         out.push((path.into(), append_original(p, path, |base| balls::actor_ready(p, base))?));
@@ -1229,7 +1326,25 @@ pub fn generate_with_paths(p: &UpkPackage, settings: &std::path::Path, report: &
     // Include the stock export so upgrading an older installation retires its HUD tick hook.
     let hud = &p.exports[obj(p, "GFxHUD_TA.Tick")? as usize - 1];
     out.push(("GFxHUD_TA.Tick".into(), p.image[hud.serial_offset..hud.serial_offset + hud.serial_size].to_vec()));
+    report_hook_budget(&out);
     Ok(out)
+}
+
+/// Bytecode branch addresses are 16 bits, so one function can hold 64 KiB. Say how
+/// full the fullest hooks are, so a new feature can be placed before one overflows.
+fn report_hook_budget(hooks: &[(String, Vec<u8>)]) {
+    const LIMIT: usize = 65535;
+    let mut sizes: Vec<(usize, &str)> = hooks.iter()
+        .filter_map(|(path, bytes)| Script::of_function(bytes).ok().map(|script| (script.mem_size(), path.as_str())))
+        .collect();
+    sizes.sort_by(|a, b| b.0.cmp(&a.0));
+    let line = sizes.iter().take(5)
+        .map(|(size, path)| format!("{} {}%", path.rsplit('.').next().unwrap_or(path), size * 100 / LIMIT))
+        .collect::<Vec<_>>().join(", ");
+    tracing::info!("Live hook fullness: {line}");
+    if sizes.first().is_some_and(|(size, _)| *size * 100 / LIMIT >= 85) {
+        crate::toast::console(format!("[Live Cosmetics] Fullest hooks (of the 64 KB each can hold): {line}"));
+    }
 }
 
 /// All flip reset emitters take their colour from one ParticleModuleColor. Its cooked

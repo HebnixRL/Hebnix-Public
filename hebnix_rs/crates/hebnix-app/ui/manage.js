@@ -1211,13 +1211,31 @@ function freeplay() {
     row.append(element("span", "", setting.label), select);
     panels[setting.group].append(row);
   }
-  if (state.heatseeker) setup.append(element("p", "small text-body-secondary",
-    "Use a Soccar arena and pick a team when the Heatseeker practice lobby opens."));
+  let block = null;
+  if (state.heatseeker) {
+    setup.append(element("p", "small text-body-secondary",
+      "Use a Soccar arena and pick a team when the Heatseeker practice lobby opens."));
+    block = panel();
+    block.append(element("h2", "h6 mb-3", "Block goal"));
+    const row = element("label", "freeplay-setting");
+    const select = element("select", "form-select form-select-sm");
+    state.goalBlock.options.forEach((name, index) => select.append(new Option(name, index)));
+    select.value = String(state.goalBlock.pick);
+    select.disabled = !state.enabled;
+    select.addEventListener("change", () => send({ type: "freeplay_goal_block", value: Number(select.value) }));
+    row.append(element("span", "", "Goal"), select);
+    block.append(row, element("p", "small text-body-secondary",
+      "A blocked goal acts like the backboard: the ball bounces out, then goes for the other net. Only applies when you host."));
+    if (state.goalBlockNeedsLive) block.append(element("p", "small text-body-secondary",
+      "Turn on Live Cosmetics for goal blocking to work."));
+  }
   if (state.lanSession) setup.append(element("p", "small text-body-secondary",
     "This session uses Maps > In-game menu controls."));
   setup.append(button("Reset to defaults", () => send({ type: "freeplay_reset" }), !state.enabled));
-  if (state.status) setup.append(element("p", "small text-body-secondary mt-2 mb-0", state.status));
-  columns.append(ball, rules);
+  const ballColumn = element("div", "freeplay-column");
+  ballColumn.append(ball);
+  if (block) ballColumn.append(block);
+  columns.append(ballColumn, rules);
   rows.append(setup, columns);
 }
 
@@ -1583,7 +1601,7 @@ function profilePictures() {
 }
 
 const loadoutView = { car: null, page: 0, search: "", draft: null, modalKey: "", name: "", previews: "", openSlot: null, itemSearch: "",
-  importOpen: false, importSubmitted: false, palette: null };
+  importOpen: false, importSubmitted: false, palette: null, dialogEl: null, colourEl: null, pendingSlot: null, bothTeams: false };
 
 function loadoutAction(type, data = {}) {
   send({ type: "loadouts", action: { type, ...data } });
@@ -1699,13 +1717,20 @@ function loadoutPreview(url, product) {
     return empty;
   }
   const image = element("img", "loadout-preview");
+  // Drawn in the same frame when the list is rebuilt, so tiles don't blink.
+  image.decoding = "sync";
   image.src = url || "/tracker-logo.png";
   image.alt = "";
   return image;
 }
 
 function loadoutImport(card, labels) {
-  if (!state.closed) card.append(element("p", "text-warning small", labels.closed));
+  // With Live Cosmetics the import is saved while the game runs: its colours go
+  // on the preset in game, and its item swaps wait for the game to close.
+  const ready = state.closed || state.live;
+  if (!ready) card.append(element("p", "text-warning small", "Close Rocket League, or install Live Cosmetics to import while it runs."));
+  else if (!state.closed) card.append(element("p", "text-body-secondary small",
+    "Rocket League is running: the preset's colours change in game. Its item swaps apply when you close the game and apply the preset."));
   if (state.account === null) card.append(element("p", "text-warning small", "Select a Rocket League save from the settings cog before importing."));
   if (!state.import) {
     card.append(element("p", "text-body-secondary small", labels.hint));
@@ -1717,7 +1742,7 @@ function loadoutImport(card, labels) {
     input.addEventListener("input", () => { loadoutView.draft = input.value; });
     const submit = element("button", "btn btn-primary", "Import");
     submit.type = "submit";
-    submit.disabled = !state.closed || state.account === null;
+    submit.disabled = !ready || state.account === null;
     form.addEventListener("submit", event => {
       event.preventDefault();
       if (!submit.disabled) {
@@ -1775,13 +1800,14 @@ function loadoutImport(card, labels) {
     card.append(element("p", "text-warning", plan.preview.error));
   }
   const actions = element("div", "d-flex flex-wrap gap-2");
-  const blocked = !state.closed || !plan.preview?.rows;
+  const blocked = !ready || state.saving || !plan.preview?.rows;
   const save = apply => {
     loadoutView.importSubmitted = true;
     loadoutAction("save_import", { apply });
   };
-  actions.append(button(labels.apply, () => save(true), blocked, "primary"),
-    button(labels.importOnly, () => save(false), blocked));
+  // Applying swaps patches game files, which needs the game closed.
+  actions.append(button(labels.apply, () => save(true), blocked || !state.closed, "primary"),
+    button(labels.importOnly, () => save(false), blocked, state.closed ? undefined : "primary"));
   card.append(actions);
 }
 
@@ -1813,24 +1839,63 @@ function openLoadoutModal(dialog, dismiss) {
   dialog.showModal();
 }
 
+// The loadout dialog stays one element while it is open: app updates change its
+// contents in place, so it never replays its opening animation or loses scroll.
+function closeLoadoutDialogElement() {
+  loadoutView.dialogEl?.remove();
+  loadoutView.dialogEl = null;
+  loadoutView.colourEl?.remove();
+  loadoutView.colourEl = null;
+}
+
 function loadoutDialog(labels) {
   const model = state.dialog;
   if (!model) {
     loadoutView.modalKey = "";
+    closeLoadoutDialogElement();
     return;
   }
-  const dialog = element("dialog", "tracker-detail loadout-dialog");
-  dialog.setAttribute("aria-labelledby", "loadout-modal-title");
+  const key = model.kind + ":" + model.position;
+  let dialog = loadoutView.dialogEl;
+  const fresh = !dialog?.isConnected || key !== loadoutView.modalKey || dialog.classList.contains("is-closing");
+  const kept = {};
+  if (fresh) {
+    closeLoadoutDialogElement();
+    dialog = element("dialog", "tracker-detail loadout-dialog");
+    dialog.setAttribute("aria-labelledby", "loadout-modal-title");
+    loadoutView.dialogEl = dialog;
+    if (model.kind === "edit") {
+      loadoutView.name = model.name;
+      loadoutView.pendingSlot = null;
+      loadoutView.itemSearch = "";
+      loadoutView.bothTeams = false;
+    }
+  } else {
+    // What the user is looking at and typing in survives the rebuild.
+    kept[".loadout-editor-slots"] = dialog.querySelector(".loadout-editor-slots")?.scrollTop;
+    // The item list starts at the top when another slot opens.
+    if (loadoutView.shownSlot === model.active) kept[".loadout-editor-pane"] = dialog.querySelector(".loadout-editor-pane")?.scrollTop;
+    const focused = dialog.contains(document.activeElement) ? document.activeElement : null;
+    if (focused?.matches("input")) kept.focus = [focused.className, focused.selectionStart, focused.selectionEnd];
+    dialog.replaceChildren();
+  }
+  // The app has caught up with the slot the user opened.
+  if (model.kind === "edit" && loadoutView.pendingSlot === model.active) loadoutView.pendingSlot = null;
+  // A slot just opened shows its equipped item; after that the list stays where the user put it.
+  const reveal = model.kind === "edit" && (fresh || loadoutView.shownSlot !== model.active);
+  loadoutView.modalKey = key;
+  loadoutView.shownSlot = model.active;
+
   const heading = element("h2", "h5", labels[model.kind]);
   heading.id = "loadout-modal-title";
+  if (model.kind === "edit") heading.classList.add("visually-hidden");
   dialog.append(heading);
-  const actions = element("div", "d-flex gap-2 justify-content-end mt-3");
-  const cancel = () => dismissDialog(dialog, () => loadoutAction("close"));
+  const actions = element("div", "d-flex gap-2 justify-content-end align-items-center mt-3");
+  const cancel = () => dismissDialog(dialog, () => { closeLoadoutDialogElement(); loadoutAction("close"); });
   actions.append(button(labels.cancel, cancel));
-  const commit = data => dismissDialog(dialog, () => loadoutAction("confirm", data));
+  const commit = data => dismissDialog(dialog, () => { closeLoadoutDialogElement(); loadoutAction("confirm", data); });
   let confirm = () => commit({});
   let submitLabel = labels.confirm;
-  const key = model.kind + ":" + model.position;
   if (model.kind === "delete") {
     dialog.append(element("p", "", model.message));
     submitLabel = labels.delete;
@@ -1840,88 +1905,255 @@ function loadoutDialog(labels) {
     dialog.append(element("p", "", model.name), element("p", "small mb-1", labels.position), position);
     confirm = () => commit({ destination: Number(position.value) });
   } else {
-    if (key !== loadoutView.modalKey) {
-      loadoutView.name = model.name;
-      loadoutView.openSlot = null;
-      loadoutView.itemSearch = "";
-    }
-    const name = element("input", "form-control mb-3");
-    name.value = loadoutView.name;
-    name.setAttribute("aria-label", labels.name);
-    name.addEventListener("input", () => { loadoutView.name = name.value; });
-    dialog.append(name, loadoutSelect("Team", [[0, labels.blue], [1, labels.orange]], model.team,
-      value => loadoutAction("team", { team: Number(value) })));
+    loadoutEditor(dialog, model, labels);
+    const name = dialog.querySelector(".loadout-editor-name");
     confirm = () => { if (name.value.trim()) commit({ name: name.value }); else name.focus(); };
-    if (model.palette.loading) dialog.append(element("p", "small", "Loading colours…"));
-    if (model.palette.error) dialog.append(element("p", "text-warning", model.palette.error));
-    const colours = element("div", "d-flex gap-2 mt-3");
-    for (const colourKey of ["primary", "secondary"]) {
-      if (!model.palette[colourKey]) continue;
-      const choose = button(labels[colourKey], () => {
-        loadoutView.palette = colourKey;
-        loadoutColourDialog(model, labels);
-      });
-      const swatch = element("span", "loadout-current-colour");
-      swatch.style.backgroundColor = "rgb(" + (model.palette[colourKey][model[colourKey]] || [0,0,0]).join(",") + ")";
-      choose.prepend(swatch); colours.append(choose);
+    if (!state.closed) submitLabel = "Save in game";
+    actions.prepend(element("span", "loadout-editor-count me-auto",
+      !model.changes ? "No changes yet" : model.changes === 1 ? "1 change" : model.changes + " changes"));
+  }
+  // Edits and deletes also work in a running game through Live Cosmetics; moves need it closed.
+  const canSave = !state.saving && (state.closed || (state.live && model.kind !== "move"));
+  if (!canSave && !state.saving) dialog.append(element("p", "small text-warning mt-3 mb-0", model.kind === "move" ? labels.closed
+    : "Rocket League is running. Install Live Cosmetics to save changes in game, or close the game."));
+  actions.append(button(submitLabel, confirm, !canSave, model.kind === "delete" ? "danger" : "primary"));
+  dialog.append(actions);
+
+  if (fresh) {
+    dialog.addEventListener("cancel", event => { event.preventDefault(); cancel(); });
+    dialog.addEventListener("click", event => {
+      if (event.target !== dialog) return;
+      const box = dialog.getBoundingClientRect();
+      if (event.clientX < box.left || event.clientX > box.right || event.clientY < box.top || event.clientY > box.bottom) cancel();
+    });
+    document.body.append(dialog);
+    dialog.showModal();
+  } else {
+    for (const [selector, top] of Object.entries(kept)) {
+      const node = selector.startsWith(".") ? dialog.querySelector(selector) : null;
+      if (node && top !== undefined) node.scrollTop = top;
     }
-    dialog.append(colours);
-    dialog.append(element("p", "small text-body-secondary mt-3", labels.owned));
-    for (const slot of model.slots) {
-      const list = element("details", "loadout-slot mb-2");
-      list.open = loadoutView.openSlot === slot.slot;
-      const summary = element("summary", "", slot.name + " · " + slot.current);
-      summary.prepend(loadoutPreview(slot.image, slot.product));
-      list.append(summary);
-      const search = element("input", "form-control form-control-sm my-2");
-      search.placeholder = labels.itemSearch;
-      if (list.open) search.value = loadoutView.itemSearch;
-      search.setAttribute("aria-label", labels.itemSearch + " · " + slot.name);
-      const choices = element("div", "loadout-choices");
-      const filter = () => {
-        const term = search.value.trim().toLowerCase();
-        const owned=slot.choices.map(([label,option,selected])=>({label,selected,choose:()=>loadoutAction("item",{team:model.team,slot:slot.slot,option})}));
-        for(const engine of slot.engines || []) if(!owned.some(item=>item.label===engine.label)) owned.push({label:engine.label,selected:slot.product===engine.product,choose:()=>loadoutAction("stock_engine",{team:model.team,product:engine.product})});
-        owned.sort((a,b)=>a.label.localeCompare(b.label));
-        choices.replaceChildren(...owned.filter(item=>item.label.toLowerCase().includes(term)).map(item=>button(item.label,item.choose,false,item.selected?"primary":"outline-secondary")));
-      };
-      search.addEventListener("input", () => {
-        loadoutView.itemSearch = search.value;
-        filter();
-      });
-      list.addEventListener("toggle", () => {
-        if (list.open) {
-          if (loadoutView.openSlot !== slot.slot) loadoutView.itemSearch = search.value;
-          loadoutView.openSlot = slot.slot;
-          filter();
-        } else if (loadoutView.openSlot === slot.slot) {
-          loadoutView.openSlot = null;
-        }
-      });
-      list.append(search, choices);
-      dialog.append(list);
+    if (kept.focus) {
+      const [className, start, end] = kept.focus;
+      const input = [...dialog.querySelectorAll("input")].find(input => input.className === className);
+      if (input) { input.focus({ preventScroll: true }); try { input.setSelectionRange(start, end); } catch {} }
     }
   }
-  loadoutView.modalKey = key;
-  actions.append(button(submitLabel, confirm, !state.closed, model.kind === "delete" ? "danger" : "primary"));
-  dialog.append(actions);
-  openLoadoutModal(dialog, cancel);
+  const pane = dialog.querySelector(".loadout-editor-pane");
+  const picked = pane?.querySelector(".loadout-editor-choice.is-selected");
+  if (reveal && picked) {
+    // Centre it in the space under the sticky filter.
+    const head = pane.querySelector(".loadout-editor-pane-head")?.offsetHeight || 0;
+    const offset = picked.getBoundingClientRect().top - pane.getBoundingClientRect().top + pane.scrollTop;
+    pane.scrollTop = Math.max(0, offset - head - (pane.clientHeight - head - picked.offsetHeight) / 2);
+  }
   if (loadoutView.palette && model.kind === "edit") loadoutColourDialog(model, labels);
+}
+
+// The preset editor. The name and a Blue/Orange switch on top; every slot on the
+// left with what it holds; the owned items for the open slot on the right, one
+// per row with its thumbnail, and its owned colours under the picked one.
+function loadoutEditor(dialog, model, labels) {
+  dialog.classList.add("loadout-editor");
+  const head = element("div", "loadout-editor-head");
+  const name = element("input", "form-control loadout-editor-name");
+  name.value = loadoutView.name;
+  name.maxLength = 64;
+  name.placeholder = "Preset name";
+  name.setAttribute("aria-label", labels.name || "Preset name");
+  name.addEventListener("input", () => { loadoutView.name = name.value; });
+  const teams = element("div", "btn-group loadout-team-switch");
+  teams.setAttribute("role", "group");
+  teams.setAttribute("aria-label", "Team");
+  for (const [team, text, tone] of [[0, labels.blue, "blue"], [1, labels.orange, "orange"]]) {
+    const pick = button(text, () => { if (model.team !== team) loadoutAction("team", { team }); }, false,
+      model.team === team ? "primary" : "outline-secondary");
+    pick.classList.add("team-" + tone);
+    pick.setAttribute("aria-pressed", String(model.team === team));
+    teams.append(pick);
+  }
+  head.append(name, teams);
+
+  const body = element("div", "loadout-editor-body");
+  const slots = element("div", "loadout-editor-slots");
+  slots.setAttribute("role", "tablist");
+  slots.setAttribute("aria-orientation", "vertical");
+  slots.setAttribute("aria-label", "Slots");
+  const pane = element("div", "loadout-editor-pane");
+  pane.setAttribute("role", "tabpanel");
+  body.append(slots, pane);
+  dialog.append(head, body);
+
+  const open = loadoutView.pendingSlot ?? model.active;
+  const colour = key => model.palette[key]?.[model[key]];
+  const swatch = rgb => {
+    const chip = element("span", "loadout-current-colour");
+    chip.style.backgroundColor = "rgb(" + (rgb || [0, 0, 0]).join(",") + ")";
+    return chip;
+  };
+  const entries = [{ key: "paint", title: "Colours", value: model.palette.loading ? "Loading…" : "Primary and accent",
+    preview: (() => { const both = element("span", "loadout-paint-preview"); both.append(swatch(colour("primary")), swatch(colour("secondary"))); return both; })(),
+    changed: model.paintChanged }];
+  for (const slot of model.slots) entries.push({ key: slot.slot, title: slot.name, value: slot.current, shared: slot.shared,
+    preview: loadoutThumb(slot.image, slot.product), changed: slot.changed });
+  slots.append(...entries.map(entry => {
+    const tab = element("button", "loadout-editor-slot");
+    tab.type = "button";
+    tab.setAttribute("role", "tab");
+    tab.setAttribute("aria-selected", String(open === entry.key));
+    const text = element("span", "loadout-editor-slot-text");
+    const title = element("span", "loadout-editor-slot-name", entry.title);
+    if (entry.shared) title.append(element("span", "loadout-editor-both", "Both teams"));
+    text.append(title, element("span", "loadout-editor-slot-value", entry.value));
+    tab.append(entry.preview, text);
+    if (entry.changed) {
+      const dot = element("span", "loadout-editor-changed");
+      dot.title = "Changed";
+      dot.setAttribute("aria-label", "Changed");
+      tab.append(dot);
+    }
+    tab.addEventListener("click", () => {
+      if (open === entry.key) return;
+      loadoutView.pendingSlot = entry.key;
+      loadoutView.itemSearch = "";
+      for (const other of slots.children) other.setAttribute("aria-selected", String(other === tab));
+      loadoutAction("slot", { slot: entry.key === "paint" ? 255 : entry.key });
+    });
+    return tab;
+  }));
+
+  // The pane shows the slot the app has sent; a tab just clicked fills it on the next update.
+  if (model.active === "paint") {
+    if (model.palette.loading) return pane.append(element("p", "text-body-secondary", "Loading colours…"));
+    if (model.palette.error) return pane.append(element("p", "text-warning", model.palette.error));
+    const palette = (key, title) => {
+      const group = element("section", "loadout-editor-colours");
+      group.append(element("h3", "h6", title));
+      const grid = element("div", "loadout-palette");
+      grid.style.setProperty("--palette-columns", key === "secondary" ? 15 : 10);
+      model.palette[key].forEach(([r, g, b], index) => {
+        const cell = icon("", title + " " + (index + 1), () => loadoutAction("colour", { team: model.team, primary: key === "primary", index }));
+        cell.style.backgroundColor = `rgb(${r},${g},${b})`;
+        cell.setAttribute("aria-pressed", String(index === model[key]));
+        grid.append(cell);
+      });
+      group.append(grid);
+      return group;
+    };
+    pane.append(palette("primary", labels.primary), palette("secondary", labels.secondary));
+    // Any RGB colour is added to the garage palette, which needs the game closed.
+    if (state.closed) pane.append(button("Any colour…", () => { loadoutView.palette = "primary"; loadoutColourDialog(model, labels); }));
+    return;
+  }
+  const slot = model.slots.find(slot => slot.slot === model.active);
+  if (!slot?.choices) return;
+  // The car is always both teams'; anything else goes on both when the switch is on.
+  const both = !slot.shared && loadoutView.bothTeams;
+  const equip = option => loadoutAction("item", { team: model.team, slot: slot.slot, option, both });
+  const options = slot.choices.map(item => ({ ...item, choose: () => equip(item.option) }));
+  // Stock engine sounds are written to the save file, so only offer them with the game closed.
+  if (state.closed) for (const engine of slot.engines || []) {
+    if (!options.some(item => item.product === engine.product)) options.push({ ...engine, colours: [], selected: slot.product === engine.product,
+      choose: () => loadoutAction("stock_engine", { team: model.team, product: engine.product, both }) });
+  }
+  // A steady alphabetical list; the equipped item is highlighted where it falls.
+  options.sort((a, b) => a.label.localeCompare(b.label));
+  // Slots the garage can leave empty start with None (Default for engine audio).
+  if (slot.optional) options.unshift({ product: 0, label: slot.optional, colours: [], selected: slot.product === 0, empty: true,
+    choose: () => equip(null) });
+
+  const search = element("input", "form-control form-control-sm loadout-editor-search");
+  search.type = "search";
+  search.placeholder = labels.itemSearch + " (" + options.length + ")";
+  search.value = loadoutView.itemSearch;
+  search.setAttribute("aria-label", labels.itemSearch + " · " + slot.name);
+  const list = element("div", "loadout-editor-choices");
+  list.setAttribute("role", "listbox");
+  list.setAttribute("aria-label", slot.name);
+  const draw = () => {
+    const term = search.value.trim().toLowerCase();
+    const shown = options.filter(item => item.empty || item.label.toLowerCase().includes(term));
+    list.replaceChildren(...shown.map(item => {
+      const row = element("div", "loadout-editor-choice" + (item.selected ? " is-selected" : ""));
+      const pick = element("button", "loadout-editor-choice-main");
+      pick.type = "button";
+      pick.setAttribute("role", "option");
+      pick.setAttribute("aria-selected", String(item.selected));
+      const text = element("span", "loadout-editor-choice-text");
+      text.append(element("span", "loadout-editor-choice-name", item.label));
+      const detail = item.colours?.length ? item.colours.length + " colours" : item.paint || "";
+      if (detail) text.append(element("span", "loadout-editor-choice-detail", detail));
+      pick.append(loadoutThumb(item.image, item.product), text);
+      if (item.selected) pick.append(element("span", "loadout-editor-check", "✓"));
+      else pick.addEventListener("click", item.choose);
+      row.append(pick);
+      // The colours this account owns the item in, only for the picked item.
+      if (item.selected && item.colours?.length) {
+        const colours = element("div", "loadout-editor-paints");
+        colours.setAttribute("role", "group");
+        colours.setAttribute("aria-label", item.label + " colour");
+        for (const paint of item.colours) {
+          const chip = element("button", "loadout-editor-paint" + (paint.rgb ? "" : " is-unpainted"));
+          chip.type = "button";
+          chip.title = paint.label;
+          chip.setAttribute("aria-label", paint.label);
+          chip.setAttribute("aria-pressed", String(paint.selected));
+          if (paint.rgb) chip.style.setProperty("--paint", `rgb(${paint.rgb.join(",")})`);
+          if (!paint.selected) chip.addEventListener("click", () => equip(paint.option));
+          colours.append(chip);
+        }
+        const current = item.colours.find(paint => paint.selected);
+        colours.append(element("span", "loadout-editor-paint-name", current ? current.label : ""));
+        row.append(colours);
+      }
+      return row;
+    }));
+    if (!shown.some(item => !item.empty)) list.append(element("p", "small text-body-secondary m-2",
+      options.some(item => !item.empty) ? "No owned items match." : "You don't own anything for this slot."));
+  };
+  search.addEventListener("input", () => { loadoutView.itemSearch = search.value; draw(); });
+  const top = element("div", "loadout-editor-pane-head");
+  const searchRow = element("div", "loadout-editor-search-row");
+  searchRow.append(search);
+  if (slot.shared) top.append(searchRow, element("p", "small text-body-secondary mb-0 mt-1", "The car is the same for both teams."));
+  else {
+    const toggle = element("label", "form-check form-switch loadout-editor-both-toggle mb-0");
+    const input = element("input", "form-check-input");
+    input.type = "checkbox";
+    input.checked = loadoutView.bothTeams;
+    input.addEventListener("change", () => { loadoutView.bothTeams = input.checked; render(); });
+    toggle.append(input, element("span", "form-check-label", "Both teams"));
+    toggle.title = "Equip what you pick on the blue and orange team";
+    searchRow.append(toggle);
+    top.append(searchRow);
+  }
+  pane.append(top, list);
+  draw();
+}
+
+// A thumbnail that is drawn in the same frame when the app sends it again.
+function loadoutThumb(url, product) {
+  const image = loadoutPreview(url, product);
+  if (image.tagName === "IMG") { image.decoding = "sync"; image.loading = "eager"; }
+  return image;
 }
 
 function loadoutColourDialog(model, labels, select) {
   const key = loadoutView.palette;
   if (!key || !model.palette[key]) return;
+  // Already open: app updates leave it as it is.
+  if (loadoutView.colourEl?.isConnected) return;
   const dialog = element("dialog", "tracker-detail loadout-dialog loadout-colour-dialog");
+  loadoutView.colourEl = dialog;
   dialog.classList.toggle("secondary-palette", key === "secondary");
   dialog.style.setProperty("--palette-columns", key === "secondary" ? 15 : 10);
-  const close = () => dismissDialog(dialog, () => { loadoutView.palette = null; dialog.remove(); });
+  const close = () => dismissDialog(dialog, () => { loadoutView.palette = null; loadoutView.colourEl = null; dialog.remove(); });
   const header = element("div", "d-flex align-items-center justify-content-between gap-3 mb-3");
   header.append(element("h2", "h5 mb-0", labels[key]), button("×", close));
   const palette = element("div", "loadout-palette");
   model.palette[key].forEach(([r,g,b], index) => {
     const colour = icon("", labels[key] + " " + (index + 1), () => dismissDialog(dialog, () => {
-      loadoutView.palette = null; dialog.remove();
+      loadoutView.palette = null; loadoutView.colourEl = null; dialog.remove();
       if (select) select(key, index);
       else loadoutAction("colour", { team: model.team, primary: key === "primary", index });
     }));
@@ -1937,13 +2169,16 @@ function loadoutColourDialog(model, labels, select) {
   picker.value = "#" + current.map(value => value.toString(16).padStart(2, "0")).join("");
   picker.setAttribute("aria-label", "Custom " + labels[key]);
   custom.append(element("span", "", "Any colour"), picker, button("Use colour", () => dismissDialog(dialog, () => {
-    loadoutView.palette = null; dialog.remove();
+    loadoutView.palette = null; loadoutView.colourEl = null; dialog.remove();
     const rgb = picker.value.slice(1).match(/.{2}/g).map(value => parseInt(value, 16));
     loadoutAction("custom_colour", { team: model.team, primary: key === "primary", rgb });
   }), !state.closed, "primary"));
   const note = element("p", "small text-body-secondary mt-2", "A custom colour is added to your garage palette, so Rocket League must be closed. Restart it to see the colour. For rainbow or live colours, use the Colours page.");
   dialog.append(header, palette, custom, note, button("Close", close));
-  openLoadoutModal(dialog, close);
+  // Outside the page body, which every app update rebuilds.
+  dialog.addEventListener("cancel", event => { event.preventDefault(); close(); });
+  document.body.append(dialog);
+  dialog.showModal();
 }
 
 const creatorView = { step: 0, name: "", search: "", copy: false, pending: null, replacement: "", requested: "", initialized: false, itemPage: 0 };
@@ -1960,16 +2195,18 @@ function presetCreator() {
     else if (state.message && state.message !== "Loadout Created") start.append(element("p", "text-warning", state.message));
     const begin = copy => { view.step = 0; view.name = ""; view.initialized = false; view.pending = null; view.search = ""; creatorAction("begin", { copy }); };
     const options = element("div", "preset-creator-start-actions");
-    options.append(button("Create New Preset", () => begin(null), !state.rows.length || !state.closed, "primary"),
-      button("Copy Existing Loadout", () => { view.copy = true; render(); }, !state.rows.length || !state.closed));
+    const ready = state.closed || state.live;
+    options.append(button("Create New Preset", () => begin(null), !state.rows.length || !ready, "primary"),
+      button("Copy Existing Loadout", () => { view.copy = true; render(); }, !state.rows.length || !ready));
     start.append(options);
-    if (!state.closed) start.append(element("p","small text-warning mt-2 mb-0","Rocket League must be closed."));
+    if (!ready) start.append(element("p","small text-warning mt-2 mb-0","Close Rocket League, or install Live Cosmetics to create presets in game."));
+    else if (!state.closed) start.append(element("p","small text-body-secondary mt-2 mb-0","Rocket League is running: the preset is created in game. Go to the main menu first."));
     if (state.loading) start.append(element("p", "small text-body-secondary", "Loading loadouts…"));
     else if (!state.rows.length) start.append(element("p", "small text-body-secondary", "Select an account with a Rocket League loadout from quick settings first."));
     if (view.copy && state.rows.length) {
       const choose = loadoutSelect("Loadout to copy", state.rows.map(row => [row.position, row.name]), state.rows[0].position, () => {});
       const copy = element("div", "d-flex align-items-center justify-content-center gap-2 mt-3");
-      copy.append(choose, button("Continue", () => { view.copy = false; begin(Number(choose.value)); }, !state.closed, "primary"), button("Cancel", () => { view.copy = false; render(); })); start.append(copy);
+      copy.append(choose, button("Continue", () => { view.copy = false; begin(Number(choose.value)); }, !ready, "primary"), button("Cancel", () => { view.copy = false; render(); })); start.append(copy);
     }
     root.append(start); rows.append(root); return;
   }
@@ -2057,12 +2294,13 @@ function presetCreator() {
   if(view.step+1<steps.length)footer.append(button("Next →",()=>navigate(view.step+1),false,"primary"));
   else {
     const missing = draft.missing_required;
-    footer.append(button("Create Preset",()=>{view.creating=true;view.attempt=state.creatorAttempt;render();requestAnimationFrame(()=>requestAnimationFrame(()=>creatorAction("finish",{name:view.name})));},!state.closed || missing.length > 0,"primary"));
+    footer.append(button("Create Preset",()=>{view.creating=true;view.attempt=state.creatorAttempt;render();requestAnimationFrame(()=>requestAnimationFrame(()=>creatorAction("finish",{name:view.name})));},!(state.closed || state.live) || missing.length > 0,"primary"));
     if (missing.length) footer.append(element("span", "text-warning small", "Required: " + missing.join(", ")));
   }
-  if(!state.closed)footer.append(element("span","text-warning small","Close Rocket League before creating the preset."));
+  if(!state.closed && !state.live)footer.append(element("span","text-warning small","Close Rocket League, or install Live Cosmetics to create the preset in game."));
+  else if(!state.closed)footer.append(element("span","text-body-secondary small","Created in Rocket League. Items you don't own need the game closed."));
   content.append(footer);root.append(rail,content);rows.append(root);
-  if(view.creating){root.inert=true;const busy=element("div","creator-busy");busy.setAttribute("role","status");busy.setAttribute("aria-live","polite");busy.append(element("span","spinner-border text-primary"),element("strong","","Creating loadout…"),element("span","small text-body-secondary","Applying item swaps and saving your loadout."));rows.append(busy);}
+  if(view.creating){root.inert=true;const busy=element("div","creator-busy");busy.setAttribute("role","status");busy.setAttribute("aria-live","polite");busy.append(element("span","spinner-border text-primary"),element("strong","","Creating loadout…"),element("span","small text-body-secondary",state.closed?"Applying item swaps and saving your loadout.":"Saving it in Rocket League, one item at a time."));rows.append(busy);}
   if(view.pending)creatorReplacement(draft);
 }
 function creatorReplacement(draft){
@@ -2112,7 +2350,15 @@ function loadouts() {
   search.value = loadoutView.search;
   search.placeholder = labels.search;
   search.setAttribute("aria-label", labels.search);
-  heading.append(element("h2", "h6 mb-0", labels.list), search,
+  const title = element("h2", "h6 mb-0 d-flex align-items-center gap-2", labels.list);
+  // A live change shows here, so the list itself doesn't move while it saves.
+  if (state.saving) {
+    const saving = element("span", "small text-body-secondary fw-normal d-inline-flex align-items-center gap-1");
+    saving.setAttribute("role", "status");
+    saving.append(element("span", "spinner-border spinner-border-sm"), "Saving in Rocket League…");
+    title.append(saving);
+  }
+  heading.append(title, search,
     pluginAction("zip", "Import", () => { loadoutView.importOpen = true; render(); }));
   const grid = element("div", "loadout-grid");
   const paging = element("nav", "d-flex gap-2 justify-content-center align-items-center mt-3");
@@ -2121,7 +2367,13 @@ function loadouts() {
     const matching = state.rows.filter(row => (loadoutView.car === null || row.body === loadoutView.car) && row.name.toLowerCase().includes(term));
     const columns = Math.max(1, Math.floor((grid.clientWidth + 10) / 195));
     grid.style.setProperty("--loadout-columns", columns);
-    const pageSize = columns * 3;
+    // As many rows as the window has room for, like the other tile pages.
+    const rem = parseFloat(getComputedStyle(document.documentElement).fontSize) || 16;
+    // Room for the page buttons is always kept, so showing them never changes the row count.
+    const free = innerHeight - grid.getBoundingClientRect().top - 6 * rem;
+    const rowCount = Math.max(1, Math.floor((free + 0.6 * rem) / (7.5 * rem + 0.6 * rem)));
+    grid.style.setProperty("--loadout-rows", rowCount);
+    const pageSize = columns * rowCount;
     const pages = Math.max(1, Math.ceil(matching.length / pageSize));
     loadoutView.page = Math.min(pages - 1, loadoutView.page);
     grid.replaceChildren();
@@ -2144,12 +2396,14 @@ function loadouts() {
       copy.append(summary, menu);
       const actions = element("div", "d-flex gap-1");
       actions.append(copy);
+      // Edit and delete also work in a running game through Live Cosmetics.
+      const liveOk = !state.saving && (state.closed || state.live);
       for (const [kind, symbol] of [["edit", "✎"], ["move", "↕"]]) {
         actions.append(icon(symbol, labels[kind], () => loadoutAction("open", { position: row.position, kind }),
-          !state.closed));
+          kind === "move" ? !state.closed || state.saving : !liveOk));
       }
       const remove = icon("×", labels.delete, () => loadoutAction("open", { position: row.position, kind: "delete" }),
-        !state.closed, "outline-danger");
+        !liveOk, "outline-danger");
       remove.classList.add("loadout-delete");
       const info = element("div", "loadout-tile-info");
       info.append(element("strong", "", row.name), element("small", "text-body-secondary", row.car), actions);
@@ -2178,6 +2432,10 @@ function loadouts() {
   loadoutView.resize?.disconnect();
   loadoutView.resize = new ResizeObserver(update);
   loadoutView.resize.observe(grid);
+  // The grid's width alone doesn't change when the window only gets taller.
+  if (loadoutView.windowResize) removeEventListener("resize", loadoutView.windowResize);
+  loadoutView.windowResize = () => { if (grid.isConnected) update(); else removeEventListener("resize", loadoutView.windowResize); };
+  addEventListener("resize", loadoutView.windowResize);
   loadoutView.carResize?.disconnect();
   loadoutView.carResize = new ResizeObserver(() => { filters.style.height = content.offsetHeight + "px"; });
   loadoutView.carResize.observe(content);
@@ -3101,6 +3359,280 @@ function liveGoalExplosion(live = state.live) {
   return section;
 }
 
+// Which custom rainbow editor is open, and its selected stop, kept across renders.
+const gradientView = { key: "", selected: 0, dragging: false };
+// Clicking anywhere outside the open custom rainbow editor closes it, like the
+// colour picker. Its swatch toggles it, and the stop colour picker is part of it.
+document.addEventListener("mousedown", event => {
+  if (!gradientView.key || gradientView.dragging) return;
+  const target = event.target;
+  if (!(target instanceof Element)) return;
+  if (target.closest(".live-gradient-editor, .live-gradient-swatch")) return;
+  const open = document.querySelector(".live-gradient-editor:not([hidden])");
+  gradientView.key = "";
+  if (!open) return;
+  open.hidden = true;
+  open.replaceChildren();
+  for (const swatch of document.querySelectorAll(".live-gradient-swatch")) swatch.setAttribute("aria-expanded", "false");
+});
+const hexColour = rgb => "#" + rgb.map(b => b.toString(16).padStart(2, "0")).join("");
+const rgbColour = value => value.slice(1).match(/../g).map(b => parseInt(b, 16));
+const defaultGradient = () => [[0, [255, 0, 0]], [1 / 6, [255, 255, 0]], [2 / 6, [0, 255, 0]], [3 / 6, [0, 255, 255]],
+  [4 / 6, [0, 0, 255]], [5 / 6, [255, 0, 255]], [1, [255, 0, 0]]].map(([at, rgb]) => ({ at, rgb }));
+const sortedStops = stops => [...stops].sort((a, b) => a.at - b.at);
+const gradientCss = stops => "linear-gradient(to right, " +
+  sortedStops(stops).map(stop => hexColour(stop.rgb) + " " + (stop.at * 100).toFixed(2) + "%").join(", ") + ")";
+const RAINBOW_CSS = gradientCss(defaultGradient());
+// Same sRGB interpolation the game samples from.
+function gradientAt(stops, at) {
+  const sorted = sortedStops(stops);
+  if (at <= sorted[0].at) return sorted[0].rgb.slice();
+  for (let i = 1; i < sorted.length; i++) {
+    const a = sorted[i - 1], b = sorted[i];
+    if (at <= b.at) {
+      const t = b.at > a.at ? (at - a.at) / (b.at - a.at) : 1;
+      return a.rgb.map((value, channel) => Math.round(value + (b.rgb[channel] - value) * t));
+    }
+  }
+  return sorted[sorted.length - 1].rgb.slice();
+}
+function paintMode(paint) {
+  if (!paint.enabled) return "default";
+  if (paint.rainbow) return paint.gradient?.length >= 2 ? "custom-rainbow" : "rainbow";
+  if (paint.preset && state.live.paints?.some(item => item.id === paint.preset)) return "paint-" + paint.preset;
+  return "custom";
+}
+
+function liveColourRow(key, label, settings, save) {
+  const paint = settings[key];
+  paint.gradient ||= [];
+  const rainbow = (state.live.rainbow_keys || []).includes(key);
+  if (!rainbow) paint.rainbow = false;
+  const wrapper = element("div", "live-colour-item mb-3");
+  const row = element("div", "live-colour-row");
+  const name = element("label", "", label);
+  const select = element("select", "form-select form-select-sm");
+  select.id = "live-colour-" + key;
+  name.htmlFor = select.id;
+  const option = (value, text, disabled = false) => {
+    const node = element("option", "", text);
+    node.value = value;
+    node.disabled = disabled;
+    select.append(node);
+  };
+  option("default", "Default");
+  for (const item of [...(state.live.paints || [])].sort((a, b) => a.name.localeCompare(b.name))) option("paint-" + item.id, item.name);
+  option("", "──────────", true);
+  option("custom", "Custom");
+  if (rainbow) { option("rainbow", "Rainbow"); option("custom-rainbow", "Custom Rainbow"); }
+  const control = element("div", "live-colour-control");
+  const editor = element("div", "live-gradient-editor");
+  row.append(name, select, control);
+  wrapper.append(row, editor);
+
+  const saveGradient = () => {
+    settings.last_gradient = structuredClone(paint.gradient);
+    save();
+  };
+  const draw = () => {
+    const mode = paintMode(paint);
+    select.value = mode;
+    control.replaceChildren();
+    if (mode === "custom") {
+      const input = element("input", "form-control form-control-color");
+      input.type = "color";
+      input.value = hexColour(paint.rgb);
+      input.setAttribute("aria-label", label + " colour");
+      input.addEventListener("input", () => { paint.rgb = rgbColour(input.value); save(); });
+      control.append(input);
+    } else if (mode.startsWith("paint-")) {
+      const swatch = element("span", "live-colour-swatch");
+      swatch.style.background = hexColour(paint.rgb);
+      control.append(swatch);
+    } else if (mode === "rainbow") {
+      const swatch = element("span", "live-colour-swatch");
+      swatch.style.background = RAINBOW_CSS;
+      control.append(swatch);
+    } else if (mode === "custom-rainbow") {
+      const swatch = element("button", "live-colour-swatch live-gradient-swatch");
+      swatch.type = "button";
+      swatch.style.background = gradientCss(paint.gradient);
+      swatch.title = "Edit custom rainbow";
+      swatch.setAttribute("aria-label", "Edit " + label + " custom rainbow");
+      swatch.setAttribute("aria-expanded", String(gradientView.key === key));
+      swatch.addEventListener("click", () => {
+        gradientView.key = gradientView.key === key ? "" : key;
+        gradientView.selected = 0;
+        draw();
+      });
+      control.append(swatch);
+    }
+    if (mode !== "custom-rainbow" && gradientView.key === key) gradientView.key = "";
+    drawEditor();
+  };
+
+  function drawEditor() {
+    editor.replaceChildren();
+    editor.hidden = gradientView.key !== key;
+    if (editor.hidden) return;
+    // One custom rainbow editor is open at a time.
+    for (const other of document.querySelectorAll(".live-gradient-editor")) {
+      if (other === editor) continue;
+      other.hidden = true;
+      other.replaceChildren();
+    }
+    for (const other of document.querySelectorAll(".live-gradient-swatch")) {
+      if (!control.contains(other)) other.setAttribute("aria-expanded", "false");
+    }
+    const stops = paint.gradient;
+    gradientView.selected = Math.min(gradientView.selected, stops.length - 1);
+    const bar = element("div", "live-gradient-bar");
+    const track = element("div", "live-gradient-stops");
+    const colour = element("input", "form-control form-control-color");
+    colour.type = "color";
+    colour.setAttribute("aria-label", "Stop colour");
+    const location = element("input", "form-control form-control-sm live-gradient-location");
+    location.type = "number"; location.min = "0"; location.max = "100"; location.step = "1";
+    location.setAttribute("aria-label", "Stop location in percent");
+    const remove = icon("🗑", "Remove stop", () => removeStop(gradientView.selected));
+    const swatch = control.querySelector(".live-gradient-swatch");
+    const markers = [];
+    const refresh = () => {
+      const css = gradientCss(stops);
+      bar.style.background = css;
+      if (swatch) swatch.style.background = css;
+      markers.forEach((marker, index) => {
+        marker.style.left = (stops[index].at * 100) + "%";
+        marker.style.setProperty("--stop-colour", hexColour(stops[index].rgb));
+        marker.classList.toggle("selected", index === gradientView.selected);
+        marker.setAttribute("aria-pressed", String(index === gradientView.selected));
+      });
+      const stop = stops[gradientView.selected];
+      colour.value = hexColour(stop.rgb);
+      location.value = String(Math.round(stop.at * 100));
+      remove.disabled = stops.length <= 2;
+    };
+    const selectStop = index => { gradientView.selected = index; refresh(); markers[index]?.focus(); };
+    function removeStop(index) {
+      if (stops.length <= 2) return;
+      stops.splice(index, 1);
+      gradientView.selected = Math.max(0, Math.min(index, stops.length - 1));
+      saveGradient();
+      drawEditor();
+    }
+    const position = event => {
+      const bounds = bar.getBoundingClientRect();
+      return Math.max(0, Math.min(1, (event.clientX - bounds.left) / bounds.width));
+    };
+    bar.addEventListener("pointerdown", event => {
+      if (event.button !== 0 || stops.length >= (state.live.max_gradient_stops || 16)) return;
+      const at = position(event);
+      stops.push({ at, rgb: gradientAt(stops, at) });
+      gradientView.selected = stops.length - 1;
+      saveGradient();
+      drawEditor();
+    });
+    bar.title = "Click to add a stop";
+    stops.forEach((stop, index) => {
+      const marker = element("button", "live-gradient-stop");
+      marker.type = "button";
+      marker.setAttribute("aria-label", "Gradient stop " + (index + 1));
+      marker.addEventListener("pointerdown", event => {
+        if (event.button !== 0) return;
+        event.preventDefault();
+        marker.setPointerCapture(event.pointerId);
+        gradientView.dragging = true;
+        selectStop(index);
+      });
+      marker.addEventListener("pointermove", event => {
+        if (!marker.hasPointerCapture(event.pointerId)) return;
+        stop.at = position(event);
+        // Dragging well below the bar removes the stop, as in image editors.
+        const away = event.clientY - track.getBoundingClientRect().bottom > 32 && stops.length > 2;
+        marker.classList.toggle("removing", away);
+        refresh();
+        save();
+      });
+      const release = event => {
+        if (!marker.hasPointerCapture(event.pointerId)) return;
+        marker.releasePointerCapture(event.pointerId);
+        gradientView.dragging = false;
+        if (marker.classList.contains("removing")) removeStop(index); else saveGradient();
+      };
+      marker.addEventListener("pointerup", release);
+      marker.addEventListener("pointercancel", release);
+      marker.addEventListener("keydown", event => {
+        const step = event.shiftKey ? 0.1 : 0.01;
+        if (event.key === "ArrowLeft" || event.key === "ArrowRight") {
+          event.preventDefault();
+          stop.at = Math.max(0, Math.min(1, stop.at + (event.key === "ArrowLeft" ? -step : step)));
+          refresh();
+          saveGradient();
+        } else if (event.key === "Delete" || event.key === "Backspace") {
+          event.preventDefault();
+          removeStop(index);
+        }
+      });
+      markers.push(marker);
+      track.append(marker);
+    });
+    colour.addEventListener("input", () => { stops[gradientView.selected].rgb = rgbColour(colour.value); refresh(); saveGradient(); });
+    location.addEventListener("input", () => {
+      const value = Number(location.value);
+      if (location.value === "" || !Number.isFinite(value)) return;
+      stops[gradientView.selected].at = Math.max(0, Math.min(100, value)) / 100;
+      refresh();
+      saveGradient();
+    });
+    const controls = element("div", "live-gradient-controls");
+    const where = element("label", "live-gradient-field small");
+    where.append("Location", location, "%");
+    const reset = button("Reset", () => {
+      paint.gradient = defaultGradient();
+      gradientView.selected = 0;
+      saveGradient();
+      draw();
+    });
+    controls.append(colour, where, remove, reset);
+    editor.append(bar, track, controls,
+      element("p", "small text-body-secondary mb-0", "Click the bar to add a stop. Drag a stop to move it, or drag it down to remove it."));
+    refresh();
+  }
+
+  select.addEventListener("change", () => {
+    const mode = select.value;
+    paint.enabled = mode !== "default";
+    if (mode === "default") {
+      // Fully off, so no hook keeps treating the item as live or animated.
+      paint.rainbow = false;
+      paint.preset = 0;
+      paint.gradient = [];
+      draw();
+      save();
+      return;
+    }
+    paint.rainbow = mode === "rainbow" || mode === "custom-rainbow";
+    paint.preset = 0;
+    if (mode.startsWith("paint-")) {
+      const item = state.live.paints.find(item => "paint-" + item.id === mode);
+      paint.preset = item.id;
+      paint.rgb = item.rgb.slice();
+    }
+    if (mode === "custom-rainbow") {
+      // A new custom rainbow starts from the last one chosen or edited.
+      paint.gradient = structuredClone(settings.last_gradient?.length >= 2 ? settings.last_gradient : defaultGradient());
+      settings.last_gradient = structuredClone(paint.gradient);
+      // The editor opens only when its swatch is clicked.
+      gradientView.key = "";
+      gradientView.selected = 0;
+    } else paint.gradient = [];
+    draw();
+    save();
+  });
+  draw();
+  return wrapper;
+}
+
 function liveCosmeticEditor(kind, settings = structuredClone(state.live.settings), scheduleSave) {
   const section = panel();
   section.classList.add("live-cosmetics");
@@ -3142,24 +3674,32 @@ function liveCosmeticEditor(kind, settings = structuredClone(state.live.settings
       if (key === "primary") section.append(element("h3", "h6 mt-3 mb-3", "Car Colours"));
       if (key === "boost") section.append(element("hr", "my-4"), element("h3", "h6 mb-3", "Effects"));
       if (key === "banner") section.append(element("hr", "my-4"), element("h3", "h6 mb-3", "Player Colours"));
-      const row = element("div", "live-colour-row mb-3");
-      const input = element("input", "form-control form-control-color");
-      input.type = "color";
-      input.value = "#" + settings[key].rgb.map(b => b.toString(16).padStart(2, "0")).join("");
-      input.setAttribute("aria-label", label);
-      if (["goal_explosion", "boost", "trail", "flip_reset"].includes(key)) settings[key].rainbow = false;
-      input.disabled = !!settings[key].rainbow;
-      input.addEventListener("input", () => { settings[key].rgb = input.value.slice(1).match(/../g).map(b => parseInt(b, 16)); save(); });
-      row.append(toggle(label, settings[key].enabled, on => { settings[key].enabled = on; save(); }), input);
-      // Rainbow goal explosions rebuild FX state and are disabled.
-      // Rainbow goal explosions rebuild FX state; Boost and Trail rainbow are disabled.
-      if (!["goal_explosion", "boost", "trail", "flip_reset"].includes(key)) row.append(toggle("Rainbow", !!settings[key].rainbow, on => { settings[key].rainbow = on; input.disabled = on; save(); }));
+      const row = liveColourRow(key, label, settings, save);
       section.append(row);
       if (key === "goal_explosion") {
         row.classList.remove("mb-3");
         section.append(element("p", "small text-body-secondary mt-1 mb-3", "Only in game"));
       }
     }
+    // One speed for every Rainbow and Custom Rainbow paint; 5 is the original speed.
+    section.append(element("hr", "my-4"), element("h3", "h6 mb-3", "Rainbow"));
+    const line = element("div", "live-colour-row mb-3");
+    const name = element("label", "", "Rainbow speed");
+    const controls = element("div", "live-alignment-controls live-rainbow-speed");
+    const slider = element("input", "form-range");
+    slider.type = "range"; slider.min = "1"; slider.max = "20"; slider.step = "1";
+    slider.id = "live-rainbow-speed-" + kind;
+    name.htmlFor = slider.id;
+    slider.value = String(settings.rainbow_speed || state.live.default_rainbow_speed || 5);
+    const output = element("output", "small text-nowrap", slider.value);
+    slider.addEventListener("input", () => {
+      settings.rainbow_speed = Math.round(Number(slider.value));
+      output.textContent = String(settings.rainbow_speed);
+      save();
+    });
+    controls.append(slider, output);
+    line.append(name, controls);
+    section.append(line);
   }
   return section;
 }
@@ -3420,6 +3960,72 @@ function goalExplosion() {
   });
 }
 
+function startupMusic() {
+  const content = studioPage();
+  const action = (key, value = null) => send({ type: "startup_music", key, value });
+  const card = panel();
+  card.append(element("h2", "h6", state.title), element("p", "text-body-secondary", state.description));
+  const search = element("input", "form-control form-control-sm mb-2");
+  search.type = "search";
+  search.placeholder = state.labels.search;
+  search.setAttribute("aria-label", state.labels.search);
+  search.value = state.filter;
+  search.addEventListener("input", () => action("filter", search.value));
+  card.append(search);
+  if (state.loading) card.append(element("p", "small text-body-secondary", state.labels.loading));
+  const list = element("div", "d-flex flex-wrap gap-2 mb-2");
+  list.style.maxHeight = "460px";
+  list.style.overflowY = "auto";
+  for (const song of state.songs) {
+    const tile = element("button", "btn btn-sm d-flex flex-column align-items-center text-break " + (song.cue === state.selected ? "btn-primary" : "btn-outline-secondary"));
+    tile.type = "button";
+    tile.style.width = "120px";
+    tile.disabled = state.busy;
+    tile.title = song.title;
+    if (song.image) {
+      const cover = element("img", "object-fit-contain mb-1");
+      cover.src = song.image;
+      cover.alt = "";
+      cover.width = 100;
+      cover.height = 100;
+      cover.loading = "lazy";
+      tile.append(cover);
+    }
+    tile.append(element("span", "small", song.title));
+    tile.addEventListener("click", () => action("select", song.cue));
+    list.append(tile);
+  }
+  card.append(list);
+  if (!state.total && !state.loading) card.append(element("p", "small text-body-secondary", state.labels.none));
+  if (state.total > state.shown) card.append(element("p", "small text-body-secondary", state.labels.more));
+  if (state.error) card.append(element("p", "small text-danger", state.error));
+  const timing = element("div", "d-flex flex-wrap align-items-center gap-2 mb-2");
+  for (const [key, min, max, step] of [["start", 0, state.startMax, 0.5], ["logo", 0, state.logoMax, 0.05]]) {
+    const input = element("input", "form-control form-control-sm w-auto");
+    input.type = "number";
+    input.min = String(min);
+    input.max = String(max);
+    input.step = String(step);
+    input.value = String(state[key]);
+    input.disabled = state.busy;
+    input.title = state.labels[key + "Hint"];
+    input.setAttribute("aria-label", state.labels[key]);
+    input.addEventListener("change", () => {
+      let value = Math.max(min, Math.min(max, Number(input.value) || 0));
+      if (key === "logo" && value && value < state.logoMin) value = state.logoMin;
+      action(key, value);
+    });
+    const label = element("span", "small", state.labels[key]);
+    label.title = state.labels[key + "Hint"];
+    timing.append(label, input, element("span", "small text-body-secondary", "s"));
+  }
+  card.append(timing);
+  card.append(button(state.labels.apply, () => action("apply"), state.busy || !state.selected, "primary"), " ",
+    button(state.labels.restore, () => action("restore"), state.busy || !state.active));
+  if (state.status || state.busy) card.append(element("p", "small mt-2 mb-0", state.status || "Working…"));
+  content.append(card);
+}
+
 function speedPatch() {
   const labels = state.labels;
   const section = studioPage();
@@ -3677,6 +4283,16 @@ function systemSettings() {
     options.append(toggle(item.label, item.enabled, enabled => send({ type: "system_toggle", key: item.key, enabled })));
     if (item.note) options.append(element("p", "small text-body-secondary", item.note));
   }
+  const edition = state.edition;
+  const editionCard = panel();
+  editionCard.append(element("h2", "h6", edition.label));
+  const editionChoices = element("div", "d-flex gap-2 flex-wrap");
+  for (const option of edition.options) {
+    const current = option.key === edition.current;
+    editionChoices.append(button(option.label, () => { if (!current) command("edition_" + option.key); }, false, current ? "primary" : "outline-secondary"));
+  }
+  editionCard.append(editionChoices);
+  editionCard.append(element("p", "small text-body-secondary mt-2 mb-0", edition.options.find(option => option.key === edition.current).note));
   const maintenanceActions = element("div", "d-flex gap-2 flex-wrap align-items-center mt-3");
   maintenanceActions.append(button(state.repair, () => command("repair"), state.repairBusy),
     button("Clear Thumbnail Cache", () => command("clear_thumbnail_cache")),
@@ -3709,7 +4325,8 @@ function systemSettings() {
   proxy.append(element("p", "mt-2 mb-0", certificate.proxyLabel + " " + certificate.proxy));
   options.append(maintenanceActions);
   window.patchProgress(options, !!state.repairBusy, null, state.repair);
-  rows.append(options, proxy);
+  rows.append(options, editionCard);
+  if (edition.current !== "lite") rows.append(proxy);
   if (backups.error) rows.append(card);
   if (backups.confirming) {
     const dialog = element("dialog", "tracker-detail loadout-dialog");
@@ -4007,6 +4624,9 @@ function render() {
 function renderContent() {
   document.body.classList.toggle("decal-studio-page", state.page === "studio-asset" && state.kind === "decal");
   const scroll = rows.querySelector(".loadout-dialog")?.scrollTop;
+  // The loadout dialogs live outside `rows`; close them when their page goes.
+  if (state.page !== "loadouts" || loadoutView.importOpen) { loadoutView.dialogEl?.remove(); loadoutView.dialogEl = null; }
+  if (state.page !== "loadouts" && state.page !== "preset-creator") { loadoutView.colourEl?.remove(); loadoutView.colourEl = null; }
   document.body.classList.toggle("preset-creator-page", state.page === "preset-creator");
   document.body.classList.toggle("active-spawned-page", state.page === "active-spawned");
   controls.replaceChildren();
@@ -4052,6 +4672,7 @@ function renderContent() {
   if (state.page === "studio-active") return studioActive();
   if (state.page === "studio-asset") return studioAsset();
   if (state.page === "menu-textures") return menuTextures();
+  if (state.page === "startup-music") return startupMusic();
   if (state.page === "maintenance") return maintenance();
   if (state.page === "controller-menu") return controllerMenu();
   if (state.page === "plugin-window") return floatingPlugin();
@@ -4153,8 +4774,10 @@ window.showManager = data => {
   }
   const editingName = state?.page === "player-name" && data.page === state.page &&
     rows.contains(document.activeElement) && document.activeElement.matches("input[type=text]");
-  const editingLive = state?.page === data.page && document.activeElement?.closest(".live-cosmetics") &&
-    document.activeElement.matches("input");
+  // A custom rainbow keeps its stop drag and colour picker through status updates.
+  const editingLive = state?.page === data.page && (gradientView.dragging ||
+    (document.activeElement?.closest(".live-cosmetics") && document.activeElement.matches("input,select,.live-gradient-stop")) ||
+    !!window.hebnixColourPicker?.input()?.closest(".live-gradient-editor"));
   const editingTheme = state?.page === data.page && state?.themePage === data.themePage && state?.theme === data.theme &&
     document.activeElement?.closest(".theme-editor") && document.activeElement.matches("input,select");
   const editingPluginColour = state?.page === data.page && state?.selected === data.selected &&

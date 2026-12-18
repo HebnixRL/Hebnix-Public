@@ -1,15 +1,15 @@
-<#
+﻿<#
 build release + assemble a clean dist/ with only what ships. nothing from
 target/ (no deps/, build/, .ilk, .d...).
 
-dist/ has 4 variant folders, all from the same 2 exes:
-  hebnix / hebnix-lite                     standard, data in %AppData%\Hebnix
-  hebnix-portable / hebnix-lite-portable   portable, data in the exe folder
+dist/ has 2 variant folders, both from the same single exe:
+  hebnix            standard, data in %AppData%\Hebnix
+  hebnix-portable   portable, data in the exe folder
 
 portable drops a portable.txt next to the exe, which flips the app's base dir
 to the exe folder (the pre 2.1.8 layout). standard has no marker.
 
-The four folders contain the application executable and optional portable
+The two folders contain the application executable and optional portable
 marker/PDB. Other bundled assets are extracted by the app when needed.
 
 pdb (target/release/hebnix.pdb, big) is not shipped by default. keep it
@@ -36,11 +36,6 @@ try {
     $code = $LASTEXITCODE
     $ErrorActionPreference = $prev
     if ($code -ne 0) { throw "cargo build failed ($code)" }
-    $ErrorActionPreference = 'Continue'
-    cargo build --locked --release --bin hebnix-lite --features lite
-    $code = $LASTEXITCODE
-    $ErrorActionPreference = $prev
-    if ($code -ne 0) { throw "lite build failed ($code)" }
 } finally {
     Pop-Location
 }
@@ -51,9 +46,7 @@ New-Item -ItemType Directory -Path $distDir | Out-Null
 
 $variants = @(
     @{ Name = 'hebnix';               Exe = 'hebnix.exe';      Portable = $false; Pdb = $true  },
-    @{ Name = 'hebnix-lite';          Exe = 'hebnix-lite.exe'; Portable = $false; Pdb = $false },
-    @{ Name = 'hebnix-portable';      Exe = 'hebnix.exe';      Portable = $true;  Pdb = $true  },
-    @{ Name = 'hebnix-lite-portable'; Exe = 'hebnix-lite.exe'; Portable = $true;  Pdb = $false }
+    @{ Name = 'hebnix-portable';      Exe = 'hebnix.exe';      Portable = $true;  Pdb = $true  }
 )
 
 foreach ($v in $variants) {
@@ -65,7 +58,7 @@ foreach ($v in $variants) {
 
     foreach ($f in $files) {
         if (-not (Test-Path $f)) { throw "build output missing: $f" }
-        $destination = if ($v.Exe -eq 'hebnix-lite.exe') { Join-Path $outDir 'Hebnix Lite.exe' } else { $outDir }
+        $destination = $outDir
         Copy-Item -LiteralPath $f -Destination $destination
     }
     if ($v.Portable) {

@@ -238,7 +238,7 @@ fn ring_variant(
 }
 
 pub(super) const BOOST_HUD: &str = "GFX_Hud_SF.upk";
-pub(super) static UI_PATCH_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+pub(super) static UI_PATCH_LOCK: &super::patch_queue::PatchQueue = &super::patch_queue::PATCHES;
 
 pub(super) fn toggle_boost_ring(cooked: &Path) -> Result<bool, String> {
     let _guard = UI_PATCH_LOCK

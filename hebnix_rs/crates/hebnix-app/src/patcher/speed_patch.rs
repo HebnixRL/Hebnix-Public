@@ -525,6 +525,9 @@ fn run_job(
         }
         Job::Restore => {
             crate::patcher::backup_guard::check_install(cooked_pc, backups_dir)?;
+            if !backup.is_file() && crate::patcher::backup_guard::was_retired(backups_dir, Path::new(&format!("{name}.bak"))) {
+                return Ok(t_args("speed-patch-restored", &[("file", name.into())]));
+            }
             if !backup.is_file() {
                 return Err(t_args("speed-patch-no-backup", &[("file", name.into())]));
             }

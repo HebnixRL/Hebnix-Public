@@ -8,7 +8,7 @@
 //! Backups/GoalExplosion and puts it back to restore. The avatar and Workshop
 //! patches only touch their own exports and carry this one along; Colours
 //! rebuilds TAGame.upk from a pristine copy and calls `reapply`.
-use super::script_patch::{Script, replace_script};
+use super::script_patch::{Script, replace_script, same_function};
 use super::upk_package::UpkPackage;
 use super::{backup_guard, game_path};
 use serde::{Deserialize, Serialize};
@@ -130,14 +130,14 @@ fn install(cooked: &Path, live: &Path, upk: &UpkPackage, patched: bool) -> Resul
 /// Turn the patch on, or change its scale.
 pub fn enable(cooked: &Path, backups: &Path, scale: f32) -> Result<(), String> {
     ensure_closed()?;
-    backup_guard::check_install(cooked, backups)?;
+    backup_guard::claim_if_empty(cooked, backups)?;
     let live = game_path::resolve(cooked, PACKAGE);
     let mut upk = UpkPackage::load(&live)?;
     let index = function_index(&upk)?;
     let build = backup_guard::build_id(cooked)?;
     let original = if is_patched(&upk, index)? {
         let saved = read_saved(backups)
-            .filter(|saved| saved.build == build)
+            .filter(|saved| same_function(&payload(&upk, index), &saved.original))
             .ok_or("The goal explosion patch has no matching backup. Verify the game files.")?;
         upk.replace_export_payload(index, &saved.original)?;
         saved.original
@@ -163,8 +163,8 @@ pub fn restore(cooked: &Path, backups: &Path) -> Result<(), String> {
     let mut upk = UpkPackage::load(&live)?;
     let index = function_index(&upk)?;
     if is_patched(&upk, index)? {
-        if saved.build != backup_guard::build_id(cooked)? {
-            return Err("The goal explosion backup belongs to another game build. Verify the game files.".into());
+        if !same_function(&payload(&upk, index), &saved.original) {
+            return Err("The saved copy of the goal explosion function doesn't fit this game version. Verify the game files.".into());
         }
         upk.replace_export_payload(index, &saved.original)?;
         install(cooked, &live, &upk, false)?;
@@ -197,8 +197,8 @@ pub(super) fn recover_after_update(cooked: &Path, archive: &Path, scale: f32) ->
         return enable(cooked, &backups, scale);
     }
     let saved = read_saved(archive).ok_or("Goal explosion restore state is missing")?;
-    if saved.build != backup_guard::build_id(cooked)? {
-        return Err("Goal explosion still contains a patch from an older build. Verify the game files and retry repatch.".into());
+    if !same_function(&payload(&package, function_index(&package)?), &saved.original) {
+        return Err("Goal explosion still contains a patch from an older game version. Verify the game files and retry repatch.".into());
     }
     let path = saved_path(&backups);
     std::fs::create_dir_all(path.parent().unwrap()).map_err(|error| error.to_string())?;

@@ -34,7 +34,7 @@ impl HebnixApp {
     }
 
     /// The web dialog drawn as an egui modal: title, lines, error, progress, toggle, buttons.
-    fn show_egui_dialog(&mut self, ctx: &egui::Context, data: &Value) {
+    pub(super) fn show_egui_dialog(&mut self, ctx: &egui::Context, data: &Value) {
         let id = data["id"].as_str().unwrap_or_default().to_owned();
         let buttons: Vec<(String, String)> = data["buttons"]
             .as_array()
@@ -155,6 +155,9 @@ impl HebnixApp {
                     }));
             }
             return Some(model);
+        }
+        if let Some(dialog) = self.edition_dialog() {
+            return Some(dialog);
         }
         if self.maintenance_running {
             return Some(prompt(
@@ -355,6 +358,7 @@ impl HebnixApp {
                 (!line.is_empty()).then(|| {
                     for (tag, label) in [
                         ("[Added]", "changelog-added"),
+                        ("[Changed]", "changelog-changed"),
                         ("[Fixed]", "changelog-fixed"),
                         ("[Removed]", "changelog-removed"),
                     ] {
@@ -435,6 +439,10 @@ impl HebnixApp {
             .global_dialog()
             .is_some_and(|dialog| dialog["id"].as_str() == Some(id))
         {
+            return;
+        }
+        if id.starts_with("edition") {
+            self.handle_edition_dialog(id, key, ctx);
             return;
         }
         match (id, key) {

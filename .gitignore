@@ -54,3 +54,4 @@ hebnix_rs/crates/hebnix-app/src/_color_scanner.rs
 
 # graphify knowledge-graph output (local, regenerable)
 /graphify-out/
+/hebnix_rs/graphify-out

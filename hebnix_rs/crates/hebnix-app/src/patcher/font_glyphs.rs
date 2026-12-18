@@ -456,7 +456,8 @@ pub fn enable(cooked: &Path, backups: &Path) -> Result<(), String> {
     }
     let donors = DONORS.iter().map(|m| m.movie(&upk)).collect::<Result<Vec<_>, _>>()?;
     let swf = merged(&target, &donors, &system_faces())?;
-    backup_guard::prepare(cooked, backups, MARKER, |name| name == BACKUP)?;
+    backup_guard::check_install(cooked, backups)?;
+    fs::create_dir_all(backups).map_err(|e| e.to_string())?;
     let backup = backup_path(backups);
     fs::copy(&live, &backup).map_err(|e| format!("Could not back up {PACKAGE}: {e}"))?;
     let temp = cooked.join(format!("{PACKAGE}.font.tmp"));
@@ -480,7 +481,11 @@ pub fn restore(cooked: &Path, backups: &Path) -> Result<(), String> {
         return Ok(());
     }
     ensure_closed()?;
-    backup_guard::check(cooked, backups, MARKER, |name| name == BACKUP)?;
+    backup_guard::check_install(cooked, backups)?;
+    if !backup.is_file() {
+        let _ = fs::remove_file(backups.join(MARKER));
+        return Ok(());
+    }
     let live = game_path::resolve(cooked, PACKAGE);
     fs::copy(&backup, &live).map_err(|e| format!("Could not restore {PACKAGE}: {e}"))?;
     let _ = fs::remove_file(&backup);

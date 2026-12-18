@@ -14,6 +14,10 @@ static FORCE: AtomicBool = AtomicBool::new(false);
 #[path = "operation_recovery.rs"]
 mod operation_recovery;
 pub fn managed() -> bool { COOKED.get().is_some() && live_cosmetics_enabled() }
+/// Run an optional extra: a failure is recorded as a warning and never stops the install.
+fn optional<T>(step: &str, result: Result<T, String>) {
+    if let Err(error) = result { warn(step, error); }
+}
 /// several per-frame ticks ask this, and reading and parsing config.toml each
 /// time added disk work to every frame. the value is reread after any save,
 /// and at least every two seconds.
@@ -405,6 +409,7 @@ pub fn reconcile_async() {
             status("Preparing live features…");
             progress(0.02, "preparing");
         }
+        clear_warnings();
         let began = std::time::Instant::now();
         let mut attempt = 0;
         let mut backup_tried = false;
@@ -437,6 +442,8 @@ pub fn reconcile_async() {
             };
             match outcome {
                 Ok(()) => {
+                    // the extras below write too: take a turn for all of them
+                    let _turn = super::super::patch_queue::PATCHES.lock_as("Live Cosmetics");
                     FORCE.store(false, Ordering::Release);
                     let mut step_began = std::time::Instant::now();
                     // names a slow step in the console, so a long install says where it waited
@@ -445,54 +452,45 @@ pub fn reconcile_async() {
                         if seconds > 0.5 { crate::toast::console(format!("[Live Cosmetics] {name} took {seconds:.1}s")); }
                         step_began = std::time::Instant::now();
                     };
+                    // Everything below is an optional extra. The live hooks are already
+                    // installed, so an extra that fails is reported as "needs attention"
+                    // and the rest still run, instead of failing the whole install.
                     if installing { progress(0.90, "Workshop menu"); }
                     // Like the Game Mods, an enabled Workshop menu comes back after a verify.
-                    if let Err(error) = super::super::workshop_menu::reapply_if_missing(&cooked) {
-                        tracing::warn!("Workshop menu reapply: {error}");
-                        status(format!("Error: Workshop menu: {error}"));
-                        break;
-                    }
+                    optional("Workshop menu", super::super::workshop_menu::reapply_if_missing(&cooked));
                     took("Workshop menu");
-                    if let Err(error) = super::super::menu_access::reapply_if_missing(&cooked) {
-                        tracing::warn!("Menu access reapply: {error}");
-                    }
-                    if let Err(error) = super::super::sync_block::reapply_if_missing(&cooked) {
-                        tracing::warn!("Inventory sync block reapply: {error}");
-                    }
-                    if let Err(error) = super::super::goal_explosion::reapply_if_missing(&cooked, &cooked.join("Backups")) {
-                        tracing::warn!("Goal explosion reapply: {error}");
-                    }
+                    optional("Menu access", super::super::menu_access::reapply_if_missing(&cooked));
+                    optional("Inventory sync block", super::super::sync_block::reapply_if_missing(&cooked));
+                    optional("Goal explosion", super::super::goal_explosion::reapply_if_missing(&cooked, &cooked.join("Backups")));
                     if installing { progress(0.93, "Workshop host command"); }
                     // Lets a right-click host start the match once its LAN slot copy is made.
                     if super::super::workshop_menu::status(&cooked).unwrap_or(false) {
-                        if let Err(error) = super::super::workshop_host::enable(&cooked) {
-                            tracing::warn!("Workshop LAN host command: {error}");
-                        }
+                        optional("Workshop LAN host command", super::super::workshop_host::enable(&cooked));
                     }
                     took("Workshop host command");
                     if installing { progress(0.96, "Freeplay restart"); }
-                    if let Err(error) = super::super::workshop_host::reapply_freeplay(&cooked) {
-                        tracing::warn!("Freeplay restart reapply: {error}");
-                    }
+                    optional("Freeplay restart", super::super::workshop_host::reapply_freeplay(&cooked));
                     took("Freeplay restart");
-                    if let Err(error) = super::super::external_patch::reapply_all(&cooked) {
-                        tracing::warn!("External patches reapply: {error}");
-                    }
-                    if let Err(error) = super::super::freeplay_checkpoint::reapply(&cooked) {
-                        tracing::warn!("Freeplay checkpoint reapply: {error}");
-                    }
-                    if let Err(error) = super::super::hebnix_settings::reapply(&cooked) {
-                        tracing::warn!("Hebnix Settings in game reapply: {error}");
-                    }
+                    optional("External patches", super::super::external_patch::reapply_all(&cooked));
+                    optional("Freeplay checkpoint", super::super::freeplay_checkpoint::reapply(&cooked));
+                    optional("Goal block", super::super::goal_block::reapply(&cooked));
+                    optional("Startup music", super::super::startup_music::reapply(&cooked));
+                    optional("Hebnix Settings in game", super::super::hebnix_settings::reapply(&cooked));
                     if installing { progress(0.98, "chat features"); }
                     // Always in, switched by the chat-test live flag.
-                    if let Err(error) = super::super::chat_test::ensure(&cooked) {
-                        tracing::warn!("Chat Test blocks: {error}");
-                    }
+                    optional("Chat Test", super::super::chat_test::ensure(&cooked));
                     took("Chat features");
                     // Warm the host check so a right-click host doesn't wait on it.
                     let _ = super::super::workshop_host::ready(&cooked);
                     took("Host check");
+                    // Live working state left in the account saves by an earlier
+                    // session: it slows every saved-value read and every save write.
+                    match crate::item_cleanup::clear_hebnix_saved_values() {
+                        Ok(0) => {}
+                        Ok(count) => crate::toast::console(format!("[Live Cosmetics] Removed {count} leftover entries from the account saves (backed up beside them)")),
+                        Err(error) => warn("Save cleanup", error),
+                    }
+                    took("Save cleanup");
                     status("Live features ready");
                     progress_done();
                     crate::toast::console(format!("[Live Cosmetics] Finished in {:.1}s", began.elapsed().as_secs_f32()));
@@ -545,6 +543,9 @@ pub fn cleanup_after_exit(owner: u32) {
                 // a fresh game token and freshly installed hooks.
                 for name in ["heartbeat.ini", "ack.ini", "command.ini"] {
                     let _ = fs::remove_file(directory().join("inventory").join(name));
+                }
+                for name in ["ack.ini", "command.ini"] {
+                    let _ = fs::remove_file(directory().join("loadouts").join(name));
                 }
                 return;
             },
@@ -604,7 +605,7 @@ fn reconcile(cooked: &Path, install: bool, owner: u32) -> Result<(), String> {
     allowed(owner)?;
     let _process_lock = lock(install && crate::watchdog::parent_pid().is_none())?;
     let _movie_lock = super::super::title_patcher::UI_PATCH_LOCK.lock().map_err(|e| e.to_string())?;
-    let _package_lock = super::super::profile_pictures::PACKAGE_EDIT.lock().map_err(|e| e.to_string())?;
+    let _package_lock = super::super::patch_queue::PATCHES.lock_as("Live Cosmetics");
     allowed(owner)?;
     if install {
         runtime::verify_dependencies(cooked)?;
@@ -660,6 +661,24 @@ fn reconcile(cooked: &Path, install: bool, owner: u32) -> Result<(), String> {
         saved = None;
         upgrade = false;
         release = false;
+    }
+    // The same after an update, when uninstalling: there are no hooks left to take out.
+    if !install && !super::has_native_bridge(&package)
+        && saved.as_ref().is_some_and(|r| untouched(&package, r) || stale_names(&package, r))
+    {
+        let mut r = saved.unwrap();
+        // An update replaces the movies too. Restore only the ones still holding our export.
+        let cooked_root = r.cooked.clone();
+        r.attachments.retain(|a| {
+            UpkPackage::load(&super::super::game_path::resolve(&cooked_root, &a.file))
+                .and_then(|movie| payload(&movie, &a.path).map(|(_, bytes)| hash(bytes) == a.after))
+                .unwrap_or(false)
+        });
+        reconcile_movies(&mut r, false, owner)?;
+        ledger.release_owner(slot_ledger::LIVE_COSMETICS);
+        ledger.save(cooked)?;
+        // Kept for inspection, but no longer the live journal.
+        return fs::rename(receipt_path(), journal().join("transaction.old-build.json")).map_err(|e| e.to_string());
     }
     let previous_payloads: std::collections::HashMap<_, _> = runtime::TARGETS.iter().copied()
         .chain(super::game_mods::TARGETS.iter().copied())

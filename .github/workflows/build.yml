@@ -37,17 +37,12 @@ jobs:
         run: cargo build --locked --release --bin hebnix
         working-directory: hebnix_rs
 
-      - name: build hebnix-lite
-        run: cargo build --locked --release --bin hebnix-lite --features lite
-        working-directory: hebnix_rs
-
       - name: stage
         run: |
           $release = 'hebnix_rs\target\release'
-          New-Item -ItemType Directory -Force -Path stage\hebnix, stage\hebnix-lite | Out-Null
+          New-Item -ItemType Directory -Force -Path stage\hebnix | Out-Null
 
           Copy-Item "$release\hebnix.exe"      stage\hebnix\
-          Copy-Item "$release\hebnix-lite.exe" 'stage\hebnix-lite\Hebnix Lite.exe'
 
           Get-ChildItem -Recurse stage | Select-Object FullName, Length
         shell: pwsh
@@ -58,11 +53,6 @@ jobs:
           path: stage/hebnix/
           if-no-files-found: error
 
-      - uses: actions/upload-artifact@v4
-        with:
-          name: hebnix-lite-windows
-          path: stage/hebnix-lite/
-          if-no-files-found: error
 
   build-linux:
     runs-on: ubuntu-latest

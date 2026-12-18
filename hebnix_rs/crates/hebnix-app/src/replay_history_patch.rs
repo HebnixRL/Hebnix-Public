@@ -5,7 +5,6 @@ use crate::patcher::{
     upk_package::UpkPackage,
 };
 use eframe::egui;
-use sha2::{Digest, Sha256};
 use std::{
     fs,
     path::{Path, PathBuf},
@@ -15,8 +14,9 @@ use std::{
 const INIT: &str = "GFxData_MatchHistory_TA.Init";
 const COMMAND: &str = "MatchStatsExporter_TA.ProcessSocketCommand";
 const MANAGER: &str = "GFxData_MatchHistoryManager_TA";
-const INIT_HASH: &str = "f5f8cf5d0a77eee4adb1b8066cda8f2d8e54954307bc3c5ec164df1fdea9fcbe";
-const COMMAND_HASH: &str = "e57491b7743381e08cec1ee535fb7150a8b57ea5be77ce6b537e61e6e5f86429";
+/// ScriptMemorySize and ScriptSerialSize of each stock function.
+const INIT_STOCK: (u32, u32) = (1010, 646);
+const COMMAND_STOCK: (u32, u32) = (45, 29);
 
 #[derive(Default)]
 pub(crate) struct State {
@@ -207,19 +207,19 @@ fn inspect_recorded(package: &mut UpkPackage, target: Option<bool>, saved: &[Hoo
     let tail = detach_tail_blocks(package)?;
     let builder = Builder(package);
     let hooks = [
-        (INIT, builder.logger()?, true, INIT_HASH),
-        (COMMAND, builder.command()?, false, COMMAND_HASH),
+        (INIT, builder.logger()?, true, INIT_STOCK),
+        (COMMAND, builder.command()?, false, COMMAND_STOCK),
     ];
     let mut enabled = true;
     let mut changed = false;
     let mut receipts = Vec::new();
-    for (path, code, at_end, hash) in hooks {
+    for (path, code, at_end, stock) in hooks {
         let (index, actual) = payload(package, path)?;
-        // Restore an older hook only when installed bytes and its vanilla hash match.
+        // Restore an older hook only when it is what is installed and what it replaced was stock.
         let archived = saved.iter().find(|hook| hook.path == path && hook.after == actual
-            && hex::encode(Sha256::digest(&hook.before)) == hash);
+            && is_stock(&hook.before, stock));
         let vanilla = if let Some(hook) = archived { Some(hook.before.clone()) }
-            else { original(&actual, &code, at_end, hash)
+            else { original(&actual, &code, at_end, stock)
                 .map_err(|error| format!("{error} Auto Upload could not validate {path}."))? };
         enabled &= vanilla.is_some();
         let baseline = vanilla.as_deref().unwrap_or(&actual);
@@ -423,14 +423,14 @@ fn payload(package: &UpkPackage, path: &str) -> Result<(usize, Vec<u8>), String>
     ))
 }
 // The former installer emitted the same expressions. Undo only those
-// expressions and verify the recovered vanilla payload before saving.
+// expressions and verify the recovered function is stock before saving.
 fn original(
     before: &[u8],
     code: &Code,
     at_end: bool,
-    hash: &str,
+    stock: (u32, u32),
 ) -> Result<Option<Vec<u8>>, String> {
-    if hex::encode(Sha256::digest(before)) == hash {
+    if is_stock(before, stock) {
         return Ok(None);
     }
     let invalid = || "Unrecognized MatchHistory function in TAGame.upk.".to_owned();
@@ -453,10 +453,18 @@ fn original(
     vanilla.drain(at..at + code.bytes.len());
     vanilla[40..44].copy_from_slice(&memory.to_le_bytes());
     vanilla[44..48].copy_from_slice(&storage.to_le_bytes());
-    if hex::encode(Sha256::digest(&vanilla)) != hash {
+    if !is_stock(&vanilla, stock) {
         return Err(invalid());
     }
     Ok(Some(vanilla))
+}
+
+/// Whether a function has its stock size and ending, so none of our code is in it.
+/// A game update rebuilds the references inside it, so its bytes are not fixed.
+fn is_stock(payload: &[u8], (memory, storage): (u32, u32)) -> bool {
+    hook_offset(payload, true).is_some()
+        && word(payload, 40) == memory
+        && word(payload, 44) == storage
 }
 
 fn hook_offset(before: &[u8], at_end: bool) -> Option<usize> {

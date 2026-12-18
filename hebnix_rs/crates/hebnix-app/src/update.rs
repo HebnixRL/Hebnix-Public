@@ -142,13 +142,19 @@ pub fn render_changelog(ui: &mut eframe::egui::Ui, entry: &ChangelogEntry) {
                 .filter(|line| !line.trim().is_empty())
             {
                 let trimmed = line.trim();
-                // the [Added]/[Fixed]/[Removed] tags come from the server and stay as
+                // the [Added]/[Changed]/[Fixed]/[Removed] tags come from the server and stay as
                 // they are, only the label shown for them is translated
                 let (prefix, body, colour) = if let Some(body) = trimmed.strip_prefix("[Added]") {
                     (
                         crate::i18n::t("changelog-added"),
                         body.trim().trim_start_matches(':').trim(),
                         eframe::egui::Color32::from_rgb(46, 204, 113),
+                    )
+                } else if let Some(body) = trimmed.strip_prefix("[Changed]") {
+                    (
+                        crate::i18n::t("changelog-changed"),
+                        body.trim().trim_start_matches(':').trim(),
+                        eframe::egui::Color32::from_rgb(241, 196, 15),
                     )
                 } else if let Some(body) = trimmed.strip_prefix("[Fixed]") {
                     (

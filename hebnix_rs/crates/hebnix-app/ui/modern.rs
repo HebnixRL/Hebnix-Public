@@ -108,6 +108,11 @@ const fn default_action_width() -> u16 {
 const SCHEME: &str = "hebnix-ui";
 // pages are transparent in the egui shell so see-through themes reach them; the CSS supplies the opaque default
 static SEE_THROUGH_PAGES: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Whether egui draws the shell (the Wry layout is off); the flag doubles as page transparency.
+pub(crate) fn egui_shell_active() -> bool {
+    SEE_THROUGH_PAGES.load(std::sync::atomic::Ordering::Relaxed)
+}
 const PAGE: &str = "hebnix-ui://app/index.html";
 
 const ABOUT_PAGE: &str = "hebnix-ui://app/about.html";
@@ -118,6 +123,8 @@ const CONSOLE_PAGE: &str = "hebnix-ui://app/console.html";
 const CONSOLE_URL: &str = "https://hebnix-ui.app/console.html";
 const ABOUT_URL: &str = "https://hebnix-ui.app/about.html";
 const REPLAY_URL: &str = "https://hebnix-ui.app/replay-upload.html";
+const BOT_PAGE: &str = "hebnix-ui://app/bot-detection.html";
+const BOT_URL: &str = "https://hebnix-ui.app/bot-detection.html";
 
 const HEADER_PAGE: &str = "hebnix-ui://app/header.html";
 const DIALOG_PAGE: &str = "hebnix-ui://app/dialog.html";
@@ -184,6 +191,10 @@ enum NavigationMessage {
     ReplayUpload {
         action: ReplayUploadAction,
     },
+    BotDetectionReady,
+    BotDetection {
+        action: BotDetectionAction,
+    },
     Maintenance,
     Onboarding,
     AboutLink {
@@ -205,6 +216,7 @@ pub(crate) enum AboutLink {
     Rlyvision,
     Noxygalaxy,
     Foxynoxy,
+    Geo242,
     Neko,
     Oneko,
 }
@@ -219,6 +231,7 @@ impl AboutLink {
             Self::Rlyvision => "https://github.com/rlyvision",
             Self::Noxygalaxy => "https://github.com/noxygalaxy",
             Self::Foxynoxy => "https://github.com/F0xyN0xy",
+            Self::Geo242 => "https://github.com/geo242",
             Self::Neko => "https://en.wikipedia.org/wiki/Neko_(software)",
             Self::Oneko => "https://github.com/adryd325/oneko.js",
         }
@@ -243,7 +256,23 @@ pub(crate) enum Action {
     Swapper(SwapperAction),
     Console(ConsoleAction),
     ReplayUpload(ReplayUploadAction),
+    BotDetection(BotDetectionAction),
+    RocketCreate(RocketMessage),
 }
+
+/// What the Rocket Create page sends to Hebnix (see rocket-create.js).
+#[derive(serde::Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub(crate) enum RocketMessage {
+    Ready,
+    List,
+    /// A finished Hebnix ZIP, base64 encoded.
+    Save { name: String, data: String },
+    OpenInstalled { id: String },
+    OpenSystem,
+}
+
+pub(crate) const ROCKET_CREATE_URL: &str = "https://create.hebnix.com/";
 
 #[derive(serde::Serialize, PartialEq, Eq)]
 pub(crate) struct About {
@@ -315,6 +344,7 @@ pub(crate) enum ManageAction {
     SpawnedItems { key: String, id: Option<String>, #[serde(default)] scope: String },
     SpawnedPreviews { ids: Vec<String> },
     MenuTextures { key: String, value: serde_json::Value },
+    StartupMusic { key: String, value: serde_json::Value },
     UpkHistory { key: String, index: Option<usize>, value: serde_json::Value },
     Anthem { key: String, id: Option<String>, value: serde_json::Value },
     ItemArtwork { key: String, value: serde_json::Value },
@@ -364,6 +394,7 @@ pub(crate) enum ManageAction {
     FreeplayToggle { enabled: bool },
     FreeplayPick { index: usize, value: usize },
     FreeplayReset,
+    FreeplayGoalBlock { value: usize },
     PlayerName { name: String, commit: bool },
     PlayerNameEnabled { enabled: bool },
     FriendNamesEnabled { enabled: bool },
@@ -497,6 +528,19 @@ pub(crate) enum ReplayUploadAction {
     Open { guid: String },
 }
 
+#[derive(serde::Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub(crate) enum BotDetectionAction {
+    Enable { value: bool },
+    CaptureHotkey,
+    ClearHotkey,
+    OpenPicker,
+    ClosePicker,
+    Analyze { path: String },
+    Remove { id: String },
+    Retry { id: String },
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum ContentPage {
     About,
@@ -508,6 +552,7 @@ pub(crate) enum ContentPage {
     Swapper,
     Console,
     ReplayUpload,
+    BotDetection,
 }
 
 impl ContentPage {
@@ -522,6 +567,7 @@ impl ContentPage {
             Self::Swapper => SWAPPER_URL,
             Self::Console => CONSOLE_URL,
             Self::ReplayUpload => REPLAY_URL,
+            Self::BotDetection => BOT_URL,
         }
     }
 
@@ -536,6 +582,7 @@ impl ContentPage {
             Self::Swapper => "showSwapper",
             Self::Console => "showConsole",
             Self::ReplayUpload => "showReplayUpload",
+            Self::BotDetection => "showBotDetection",
         }
     }
 }
@@ -567,10 +614,34 @@ struct WebSurface {
     prepared_at: Option<std::time::Instant>,
 }
 
+/// Rocket Create (create.hebnix.com), shown over the workspace in place of a content page.
+#[cfg(windows)]
+struct RocketView {
+    webview: WebView,
+    shown: bool,
+    bounds: Option<Rect>,
+}
+
+#[cfg(windows)]
+impl RocketView {
+    fn hide(&mut self) {
+        if self.shown {
+            self.shown = false;
+            if let Err(error) = self.webview.set_visible(false) {
+                tracing::warn!(%error, "could not hide Rocket Create");
+            }
+        }
+    }
+}
+
 #[cfg(windows)]
 pub(crate) struct Navigation {
     // None when egui draws the sidebar and header
     webview: Option<WebView>,
+    rocket: Option<RocketView>,
+    rocket_tried: bool,
+    rocket_messages: crossbeam_channel::Receiver<String>,
+    rocket_sender: crossbeam_channel::Sender<String>,
     pub(crate) egui_shell: bool,
     messages: crossbeam_channel::Receiver<String>,
     shown: bool,
@@ -634,8 +705,13 @@ impl Navigation {
             let header = Self::optional_surface(cc, &ctx, HEADER_PAGE, sender.clone());
             (Some(webview), content, header)
         };
+        let (rocket_sender, rocket_messages) = crossbeam_channel::unbounded();
         Ok(Self {
             webview,
+            rocket: None,
+            rocket_tried: false,
+            rocket_messages,
+            rocket_sender,
             egui_shell,
             messages,
             shown: false,
@@ -667,6 +743,20 @@ impl Navigation {
     /// underlying WebView2 surface is created.
     pub(crate) fn set_egui_shell(&mut self, egui_shell: bool) -> wry::Result<()> {
         if self.egui_shell == egui_shell { return Ok(()); }
+        self.rebuild(egui_shell)
+    }
+
+    /// The sidebar's tabs differ by edition. They are baked into the sidebar page,
+    /// so a new edition rebuilds it. The egui shell reads its tabs live.
+    pub(crate) fn set_tabs(&mut self, tabs: &[TabLabels]) -> wry::Result<()> {
+        let labels = serde_json::to_string(tabs).expect("tab labels are serializable");
+        self.navigation_script =
+            include_str!("navigation.js").replace("/*TABS*/[]", &labels.replace('<', "\\u003c"));
+        if self.egui_shell { return Ok(()); }
+        self.rebuild(false)
+    }
+
+    fn rebuild(&mut self, egui_shell: bool) -> wry::Result<()> {
         self.hide();
         // Messages from discarded controllers must not mark the new pages ready.
         while self.messages.try_recv().is_ok() {}
@@ -795,6 +885,14 @@ impl Navigation {
                             "text/javascript; charset=utf-8",
                             Cow::Borrowed(include_bytes!("replay-upload.js")),
                         )),
+                        (&Method::GET, "/bot-detection.html") => Some((
+                            "text/html; charset=utf-8",
+                            Cow::Borrowed(include_bytes!("bot-detection.html")),
+                        )),
+                        (&Method::GET, "/bot-detection.js") => Some((
+                            "text/javascript; charset=utf-8",
+                            Cow::Borrowed(include_bytes!("bot-detection.js")),
+                        )),
                         (&Method::GET, "/console.html") => Some((
                             "text/html; charset=utf-8",
                             Cow::Borrowed(include_bytes!("console.html")),
@@ -908,6 +1006,8 @@ impl Navigation {
                             | ABOUT_URL
                             | REPLAY_PAGE
                             | REPLAY_URL
+                            | BOT_PAGE
+                            | BOT_URL
                             | CONSOLE_PAGE
                             | CONSOLE_URL
                             | SWAPPER_PAGE
@@ -931,8 +1031,74 @@ impl Navigation {
             .build_as_child(parent)
     }
 
+    fn build_rocket(
+        parent: &impl raw_window_handle::HasWindowHandle,
+        ctx: &egui::Context,
+        sender: crossbeam_channel::Sender<String>,
+    ) -> wry::Result<WebView> {
+        let ctx = ctx.clone();
+        let own_origin = |url: &str| url == "about:blank" || url.starts_with(ROCKET_CREATE_URL) || url.starts_with("blob:https://create.hebnix.com/");
+        WebViewBuilder::new()
+            .with_visible(false)
+            .with_background_color((16, 20, 29, 255))
+            .with_hotkeys_zoom(false)
+            .with_browser_accelerator_keys(false)
+            .with_initialization_script(include_str!("rocket-create.js"))
+            .with_https_scheme(true)
+            // the page can reach Hebnix through ipc, so it must stay on its own site
+            .with_navigation_handler(move |url| own_origin(&url))
+            .with_new_window_req_handler(|_, _| wry::NewWindowResponse::Deny)
+            .with_ipc_handler(move |message| {
+                if message.uri().host() == Some("create.hebnix.com") && sender.send(message.into_body()).is_ok() {
+                    ctx.request_repaint();
+                }
+            })
+            .with_url(ROCKET_CREATE_URL)
+            .build_as_child(parent)
+    }
+
+    /// Shows Rocket Create over the workspace. The view is built on first use and then kept,
+    /// so the editor keeps its state while the user visits other pages.
+    pub(crate) fn show_rocket_create(&mut self, ui: &egui::Ui) -> wry::Result<bool> {
+        for content in self.content.iter_mut().chain(self.cached_content.iter_mut()) { content.surface.hide(); }
+        if self.rocket.is_none() && !self.rocket_tried {
+            self.rocket_tried = true;
+            match Self::build_rocket(&self.parent, &self.ctx, self.rocket_sender.clone()) {
+                Ok(webview) => self.rocket = Some(RocketView { webview, shown: false, bounds: None }),
+                Err(error) => tracing::warn!(%error, "could not initialize Rocket Create"),
+            }
+        }
+        let Some(rocket) = &mut self.rocket else { return Ok(false) };
+        let rect = self.workspace.unwrap_or_else(|| ui.available_rect_before_wrap());
+        let scale = ui.ctx().pixels_per_point();
+        let bounds = Rect {
+            position: PhysicalPosition::new((rect.min.x * scale).round() as i32, (rect.min.y * scale).round() as i32).into(),
+            size: PhysicalSize::new((rect.width() * scale).round() as u32, (rect.height() * scale).round() as u32).into(),
+        };
+        if rocket.bounds != Some(bounds) {
+            rocket.webview.set_bounds(bounds)?;
+            rocket.bounds = Some(bounds);
+        }
+        if !rocket.shown {
+            rocket.webview.set_visible(true)?;
+            rocket.shown = true;
+        }
+        Ok(true)
+    }
+
+    pub(crate) fn rocket_eval(&self, script: &str) {
+        if let Some(rocket) = &self.rocket && let Err(error) = rocket.webview.evaluate_script(script) {
+            tracing::debug!(%error, "could not reach Rocket Create");
+        }
+    }
+
     pub(crate) fn take_actions(&mut self) -> Vec<Action> {
         let mut actions = Vec::new();
+        while let Ok(message) = self.rocket_messages.try_recv() {
+            if let Ok(message) = serde_json::from_str(&message) {
+                actions.push(Action::RocketCreate(message));
+            }
+        }
         while let Ok(message) = self.messages.try_recv() {
             match serde_json::from_str(&message) {
                 Ok(NavigationMessage::Nested { tab, child, leaf }) if self.shown => actions.push(Action::Nested { tab, child, leaf }),
@@ -1015,6 +1181,17 @@ impl Navigation {
                 Ok(NavigationMessage::AboutReady) => self.content_ready(ContentPage::About),
                 Ok(NavigationMessage::ReplayUploadReady) => {
                     self.content_ready(ContentPage::ReplayUpload)
+                }
+                Ok(NavigationMessage::BotDetectionReady) => {
+                    self.content_ready(ContentPage::BotDetection)
+                }
+                Ok(NavigationMessage::BotDetection { action })
+                    if self.content_visible(ContentPage::BotDetection) =>
+                {
+                    if let Some(content) = &mut self.content {
+                        content.surface.data = None;
+                    }
+                    actions.push(Action::BotDetection(action));
                 }
                 Ok(NavigationMessage::Select { tab, child }) if self.shown => {
                     actions.push(Action::Select { tab, child });
@@ -1103,6 +1280,9 @@ impl Navigation {
     }
 
     pub(crate) fn keep_content(&mut self, page: Option<ContentPage>) {
+        if page.is_none() {
+            if let Some(rocket) = &mut self.rocket { rocket.hide(); }
+        }
         if page.is_none() {
             for content in self.content.iter_mut().chain(self.cached_content.iter_mut()) { content.surface.hide(); }
         }
@@ -1281,6 +1461,7 @@ impl Navigation {
         page: ContentPage,
         data: &impl serde::Serialize,
     ) -> wry::Result<bool> {
+        if let Some(rocket) = &mut self.rocket { rocket.hide(); }
         if self.content.is_none() {
             // the egui shell starts without a page view
             if let Some(mut surface) = Self::optional_surface(&self.parent, &self.ctx, page.url(), self.sender.clone()) {
@@ -1525,6 +1706,8 @@ impl Navigation {
     }
 
     pub(crate) fn keep_content(&mut self, _page: Option<ContentPage>) {}
+    pub(crate) fn show_rocket_create(&mut self, _ui: &egui::Ui) -> Result<bool, std::convert::Infallible> { Ok(false) }
+    pub(crate) fn rocket_eval(&self, _script: &str) {}
     pub(crate) fn take_actions(&mut self) -> Vec<Action> { Vec::new() }
     pub(crate) fn set_theme(&mut self, _name: &str, _ctx: &egui::Context) {}
     pub(crate) fn set_workspace(&mut self, _rect: Option<egui::Rect>) {}
