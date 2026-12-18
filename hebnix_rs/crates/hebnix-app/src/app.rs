@@ -587,8 +587,8 @@ impl ItemsMode {
         Some(match self {
             Self::Swapper | Self::Recolour | Self::ItemsActive | Self::Presets => return None,
             Self::SpeedPatch => StudioSection::Appearance,
-            Self::Patching | Self::ItemNames => StudioSection::CustomAssets,
-            Self::WheelAlignment | Self::BallAppearance | Self::GameColours | Self::ArenaBackgrounds | Self::GoalExplosion | Self::MenuTextures | Self::StartupMusic | Self::RocketCreate => StudioSection::Appearance,
+            Self::Patching | Self::ItemNames | Self::RocketCreate => StudioSection::CustomAssets,
+            Self::WheelAlignment | Self::BallAppearance | Self::GameColours | Self::ArenaBackgrounds | Self::GoalExplosion | Self::MenuTextures | Self::StartupMusic => StudioSection::Appearance,
             Self::Manage => StudioSection::Active,
             Self::History => StudioSection::History,
         })

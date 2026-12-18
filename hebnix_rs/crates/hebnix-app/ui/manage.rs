@@ -32,23 +32,24 @@ pub(super) const STUDIO_APPEARANCE: &[(super::ItemsMode, &str)] = &[
         "nav-menu-textures-experimental",
     ),
     (super::ItemsMode::StartupMusic, "nav-startup-music"),
-    // Wry layout only: it is a web page shown over the workspace
-    (super::ItemsMode::RocketCreate, "nav-rocket-create"),
 ];
 
-/// Whether Visual Patches lists `mode`: Rocket Create needs the Wry layout.
-pub(super) fn appearance_page_available(mode: super::ItemsMode) -> bool {
+/// Whether a Cosmetics list shows `mode`: Rocket Create needs the Wry layout.
+pub(super) fn studio_page_available(mode: super::ItemsMode) -> bool {
     mode != super::ItemsMode::RocketCreate || (cfg!(windows) && !crate::modern_ui::egui_shell_active())
 }
 
-pub(super) const STUDIO_CUSTOM: &[(Option<super::PatcherSubTab>, &str)] = &[
-    (Some(super::PatcherSubTab::Car), "nav-car-models"),
-    (Some(super::PatcherSubTab::Decal), "nav-decals"),
-    (Some(super::PatcherSubTab::Anthem), "studio-player-anthems"),
-    (Some(super::PatcherSubTab::Ball), "nav-ball-textures"),
-    (Some(super::PatcherSubTab::BoostMeter), "nav-boost-meter"),
-    (Some(super::PatcherSubTab::Thumbnail), "nav-item-thumbnails"),
-    (None, "nav-item-names"),
+/// Custom Assets pages: the mode, its patcher tab if it is one, and the label.
+pub(super) const STUDIO_CUSTOM: &[(super::ItemsMode, Option<super::PatcherSubTab>, &str)] = &[
+    (super::ItemsMode::Patching, Some(super::PatcherSubTab::Car), "nav-car-models"),
+    (super::ItemsMode::Patching, Some(super::PatcherSubTab::Decal), "nav-decals"),
+    (super::ItemsMode::Patching, Some(super::PatcherSubTab::Anthem), "studio-player-anthems"),
+    (super::ItemsMode::Patching, Some(super::PatcherSubTab::Ball), "nav-ball-textures"),
+    (super::ItemsMode::Patching, Some(super::PatcherSubTab::BoostMeter), "nav-boost-meter"),
+    (super::ItemsMode::Patching, Some(super::PatcherSubTab::Thumbnail), "nav-item-thumbnails"),
+    (super::ItemsMode::ItemNames, None, "nav-item-names"),
+    // Wry layout only: it is a web page shown over the workspace
+    (super::ItemsMode::RocketCreate, None, "nav-rocket-create"),
 ];
 
 impl HebnixApp {
@@ -189,7 +190,6 @@ impl HebnixApp {
                 let mut pages: Vec<_> = STUDIO_APPEARANCE
                     .iter()
                     .enumerate()
-                    .filter(|(_, (mode, _))| appearance_page_available(*mode))
                     .map(|(index, (mode, label))| (index, t(label), *mode == self.items_mode))
                     .collect();
                 pages.sort_by_cached_key(|(_, label, _)| label.to_lowercase());
@@ -305,11 +305,12 @@ impl HebnixApp {
     }
 
     fn studio_custom_navigation(&self, model: &mut Value) {
-        let mut pages: Vec<_> = STUDIO_CUSTOM.iter().enumerate().map(|(index, (tab, label))| {
-            let active = if let Some(tab) = tab { self.items_mode == super::ItemsMode::Patching && self.patcher_subtab == *tab }
-                else { self.items_mode == super::ItemsMode::ItemNames };
-            (index, t(label), active)
-        }).collect();
+        let mut pages: Vec<_> = STUDIO_CUSTOM.iter().enumerate()
+            .filter(|(_, (mode, _, _))| studio_page_available(*mode))
+            .map(|(index, (mode, tab, label))| {
+                let active = self.items_mode == *mode && tab.is_none_or(|tab| self.patcher_subtab == tab);
+                (index, t(label), active)
+            }).collect();
         pages.sort_by_cached_key(|(_, label, _)| label.to_lowercase());
         model["pages"] = json!(pages);
         model["customPages"] = json!(true);
@@ -1619,13 +1620,9 @@ impl HebnixApp {
                 self.web_menu_texture_action(&key, value, ctx);
             }
             ManageAction::StudioCustomPage { index } if self.tab == Tab::Patcher => {
-                if let Some(&(tab, _)) = STUDIO_CUSTOM.get(index) {
-                    if let Some(tab) = tab {
-                        self.items_mode = super::ItemsMode::Patching;
-                        self.patcher_subtab = tab;
-                    } else {
-                        self.items_mode = super::ItemsMode::ItemNames;
-                    }
+                if let Some(&(mode, tab, _)) = STUDIO_CUSTOM.get(index) {
+                    self.items_mode = mode;
+                    if let Some(tab) = tab { self.patcher_subtab = tab; }
                 }
             }
             ManageAction::StudioAssetPreviews { ids } if self.on_studio_asset_page() => self.swapper_preview_ids = ids.into_iter().take(36).collect(),

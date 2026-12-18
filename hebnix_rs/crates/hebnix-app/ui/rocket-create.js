@@ -8,7 +8,7 @@
   const style = document.createElement("style");
   style.textContent = `
     .hebnix-btn { cursor: pointer; }
-    header button.export-button:not([data-hebnix]) { display: none !important; }
+    header button.export-button:not([data-hebnix]), [data-hebnix-hidden] { display: none !important; }
     .hebnix-menu { position: fixed; z-index: 2147483000; min-width: 260px; max-width: 380px; max-height: 60vh;
       overflow: auto; background: #10141d; color: #e6e9f0; border: 1px solid #2c3446; border-radius: 8px;
       box-shadow: 0 12px 32px rgba(0,0,0,.5); padding: 6px; font: 13px system-ui, sans-serif; }
@@ -105,25 +105,20 @@
     return nativeClick.call(this);
   };
 
-  function saveToHebnix() {
+  // The header button only opens the export dialog, so the skin can be named first.
+  function openImportDialog() {
     const exportButton = document.querySelector("header button.export-button:not([data-hebnix])");
     if (!exportButton || exportButton.disabled) return toast("Wait for the editor to finish loading.", false);
-    state.armed = true;
     exportButton.click();
-    let tries = 0;
-    const timer = setInterval(() => {
-      const download = [...document.querySelectorAll("button")].find(button => /Download Hebnix ZIP/i.test(button.textContent));
-      if (download && !download.disabled) {
-        clearInterval(timer);
-        download.click();
-        // the export is rendered asynchronously; give it time before giving up
-        setTimeout(() => { if (state.armed) { state.armed = false; toast("The export did not finish.", false); } }, 30000);
-      } else if (++tries > 40) {
-        clearInterval(timer);
-        state.armed = false;
-        toast("Could not open the export dialog.", false);
-      }
-    }, 150);
+  }
+
+  function importToHebnix(download) {
+    if (state.armed) return;
+    if (download.disabled) return toast("Wait for the editor to finish loading.", false);
+    state.armed = true;
+    download.click();
+    // the export is rendered asynchronously; give it time before giving up
+    setTimeout(() => { if (state.armed) { state.armed = false; toast("The export did not finish.", false); } }, 30000);
   }
 
   function button(label, title, handler) {
@@ -136,11 +131,25 @@
     return node;
   }
 
+  // In Hebnix the dialog's two downloads are replaced by a single Import to Hebnix.
+  function mountDialog() {
+    const buttons = [...document.querySelectorAll("button")];
+    const download = buttons.find(node => /Download Hebnix ZIP/i.test(node.textContent));
+    if (!download || download.dataset.hebnixHidden) return;
+    const png = buttons.find(node => /Download .*PNG only/i.test(node.textContent));
+    const add = button("Import to Hebnix", "Import into Hebnix under this name", () => importToHebnix(download));
+    add.className += " " + download.className;
+    add.dataset.hebnix = "import";
+    for (const node of [download, png]) if (node) node.dataset.hebnixHidden = "true";
+    download.before(add);
+  }
+
   function mount() {
+    mountDialog();
     const header = document.querySelector("header");
     const exportButton = header?.querySelector("button.export-button:not([data-hebnix])");
     if (!header || !exportButton || header.querySelector("[data-hebnix]")) return;
-    const save = button("Import to Hebnix", "Import this decal into Hebnix", saveToHebnix);
+    const save = button("Import to Hebnix", "Name this skin and import it into Hebnix", openImportDialog);
     save.className += " " + exportButton.className;
     save.dataset.hebnix = "save";
     exportButton.before(save);

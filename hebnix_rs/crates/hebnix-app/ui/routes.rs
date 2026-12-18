@@ -1146,10 +1146,10 @@ impl HebnixApp {
     fn modern_leaf_options(page: Subtab) -> Vec<(usize, String)> {
         use super::modern_manage::{STUDIO_APPEARANCE, STUDIO_CUSTOM};
         let mut rows: Vec<(usize, String)> = match page {
-            Subtab::Studio(StudioSection::CustomAssets) => STUDIO_CUSTOM.iter().enumerate().map(|(i, (_, key))| (i, t(key))).collect(),
-            Subtab::Studio(StudioSection::Appearance) => STUDIO_APPEARANCE.iter().enumerate()
-                .filter(|(_, (mode, _))| super::modern_manage::appearance_page_available(*mode))
-                .map(|(i, (_, key))| (i, t(key))).collect(),
+            Subtab::Studio(StudioSection::CustomAssets) => STUDIO_CUSTOM.iter().enumerate()
+                .filter(|(_, (mode, _, _))| super::modern_manage::studio_page_available(*mode))
+                .map(|(i, (_, _, key))| (i, t(key))).collect(),
+            Subtab::Studio(StudioSection::Appearance) => STUDIO_APPEARANCE.iter().enumerate().map(|(i, (_, key))| (i, t(key))).collect(),
             Subtab::Player(SpooferSubTab::Titles) => return vec![(0, "Title Editor".into()), (1, "Title Spawning".into())],
             Subtab::Settings(HebnixSettingsTab::Interface) => return vec![(0, "General".into()), (1, "Theme".into())],
             Subtab::Settings(HebnixSettingsTab::Active) => return super::ActiveSettingsPage::PAGES.iter()
@@ -1169,9 +1169,9 @@ impl HebnixApp {
         match page {
             Subtab::Player(SpooferSubTab::Titles) => self.title_editor.spawning = leaf == 1,
             Subtab::Studio(StudioSection::CustomAssets) => {
-                if let Some(&(tab, _)) = super::modern_manage::STUDIO_CUSTOM.get(leaf) {
-                    if let Some(tab) = tab { self.items_mode = super::ItemsMode::Patching; self.patcher_subtab = tab; }
-                    else { self.items_mode = super::ItemsMode::ItemNames; }
+                if let Some(&(mode, tab, _)) = super::modern_manage::STUDIO_CUSTOM.get(leaf) {
+                    self.items_mode = mode;
+                    if let Some(tab) = tab { self.patcher_subtab = tab; }
                 }
             },
             Subtab::Studio(StudioSection::Appearance) => {
