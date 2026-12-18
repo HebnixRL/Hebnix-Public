@@ -410,3 +410,24 @@ pub fn find_installed_game() -> Option<PathBuf> {
     }
     candidates.into_iter().find(|c| is_game_root(c))
 }
+
+/// Force-kills every RocketLeague.exe at once, with no polite quit first. The pids come from
+/// the same scan as `is_rocket_league_running`, so a game still starting up (EAC loading, no
+/// window yet) is closed too. Ok once the kill commands succeeded; the caller polls for exit.
+pub fn force_close_rocket_league() -> std::io::Result<()> {
+    use std::os::windows::process::CommandExt;
+    let mut failure = None;
+    for pid in rocket_league_pids() {
+        let output = std::process::Command::new("taskkill")
+            .args(["/F", "/PID", &pid.to_string()])
+            .creation_flags(0x0800_0000)
+            .output()?;
+        if !output.status.success() {
+            failure = Some(String::from_utf8_lossy(&output.stderr).trim().to_string());
+        }
+    }
+    match failure {
+        Some(error) => Err(std::io::Error::other(error)),
+        None => Ok(()),
+    }
+}

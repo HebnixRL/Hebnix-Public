@@ -20,7 +20,7 @@ pub mod x11;
 #[cfg(target_os = "windows")]
 pub use detector::{
     RlPlatform, RlProcessInfo, detect_platform, find_process, find_rocket_league,
-    get_save_data_path, is_rocket_league_running, find_installed_game, is_game_root,
+    get_save_data_path, is_rocket_league_running, find_installed_game, force_close_rocket_league, is_game_root,
 };
 #[cfg(target_os = "windows")]
 pub use window::{

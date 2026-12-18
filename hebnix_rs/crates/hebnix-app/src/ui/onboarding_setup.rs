@@ -15,7 +15,7 @@ const STATS_WEB_PORT: &str = "49124";
 #[derive(Clone)]
 enum Phase {
     Locate,
-    Close { asked: Option<Instant> },
+    Close { asked: Option<(Instant, Instant)> },
     Review,
 }
 
@@ -77,19 +77,26 @@ impl HebnixApp {
                     state.phase = Phase::Review;
                     ctx.request_repaint();
                 } else {
-                    let mut asked = asked;
-                    if asked.is_none() {
-                        if let Err(error) = crate::winutil::kill_rocket_league() {
-                            tracing::warn!("[Setup] could not close Rocket League: {error}");
-                            state.problems.push(format!("Could not close Rocket League: {error}"));
+                    // kill straight away, even while the anticheat is still starting, and
+                    // again every 2 s in case the launcher respawns the process
+                    let due = asked.is_none_or(|(_, tried)| tried.elapsed() > Duration::from_secs(2));
+                    let started = asked.map_or_else(Instant::now, |(started, _)| started);
+                    let mut tried = asked.map_or_else(Instant::now, |(_, tried)| tried);
+                    if due {
+                        tried = Instant::now();
+                        if let Err(error) = hebnix_sdk::process::force_close_rocket_league() {
+                            tracing::warn!("[Setup] force close failed: {error}");
+                            // probably denied: the shared helper offers an administrator retry
+                            if let Err(error) = crate::winutil::kill_rocket_league() {
+                                tracing::warn!("[Setup] could not close Rocket League: {error}");
+                            }
                         }
-                        asked = Some(Instant::now());
                     }
-                    if asked.is_some_and(|t| t.elapsed() > Duration::from_secs(30)) {
+                    if started.elapsed() > Duration::from_secs(30) {
                         state.problems.push("Rocket League did not close. Close it yourself, then install features from the Dashboard.".into());
                         state.phase = Phase::Review;
                     } else {
-                        state.phase = Phase::Close { asked };
+                        state.phase = Phase::Close { asked: Some((started, tried)) };
                     }
                     ctx.request_repaint_after(Duration::from_millis(500));
                 }
