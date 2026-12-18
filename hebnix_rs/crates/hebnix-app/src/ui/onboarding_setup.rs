@@ -56,11 +56,14 @@ impl HebnixApp {
 
         match state.phase.clone() {
             Phase::Locate => {
-                let saved = PathBuf::from(&self.config.settings.rl_path);
-                let found = Some(saved).filter(|p| hebnix_sdk::process::is_game_root(p))
-                    .or_else(|| hebnix_sdk::process::find_rocket_league().map(|i| i.root_dir).filter(|p| hebnix_sdk::process::is_game_root(p)))
-                    // HEBNIX_SETUP_NO_SCAN: test switch to see the "open the game" screen
-                    .or_else(|| std::env::var_os("HEBNIX_SETUP_NO_SCAN").is_none().then(hebnix_sdk::process::find_installed_game).flatten());
+                // wait for the game itself: the setup closes it, so it has to be running first
+                let running = hebnix_sdk::process::detector::rocket_league_running_checked().unwrap_or(false);
+                let found = running.then(|| {
+                    Some(PathBuf::from(&self.config.settings.rl_path)).filter(|p| hebnix_sdk::process::is_game_root(p))
+                        .or_else(|| hebnix_sdk::process::find_rocket_league().map(|i| i.root_dir).filter(|p| hebnix_sdk::process::is_game_root(p)))
+                        // HEBNIX_SETUP_NO_SCAN: test switch, skips the Epic and Steam folders
+                        .or_else(|| std::env::var_os("HEBNIX_SETUP_NO_SCAN").is_none().then(hebnix_sdk::process::find_installed_game).flatten())
+                }).flatten();
                 if let Some(root) = found {
                     log_paths(&root);
                     self.auto_resolve_paths(&root.to_string_lossy());
@@ -68,7 +71,7 @@ impl HebnixApp {
                     state.phase = Phase::Close { asked: None };
                     ctx.request_repaint();
                 } else {
-                                        ctx.request_repaint_after(Duration::from_secs(1));
+                    ctx.request_repaint_after(Duration::from_millis(500));
                 }
             }
             Phase::Close { asked } => {
@@ -78,20 +81,15 @@ impl HebnixApp {
                     state.phase = Phase::Review;
                     ctx.request_repaint();
                 } else {
-                    // kill straight away, even while the anticheat is still starting, and
-                    // again every 2 s in case the launcher respawns the process
-                    let due = asked.is_none_or(|(_, tried)| tried.elapsed() > Duration::from_secs(2));
                     let started = asked.map_or_else(Instant::now, |(started, _)| started);
-                    let mut tried = asked.map_or_else(Instant::now, |(_, tried)| tried);
-                    if due {
-                        tried = Instant::now();
-                        if let Err(error) = hebnix_sdk::process::force_close_rocket_league() {
-                            tracing::warn!("[Setup] force close failed: {error}");
-                            // probably denied: the shared helper offers an administrator retry
+                    let tried = asked.map_or_else(Instant::now, |(_, tried)| tried);
+                    if asked.is_none() {
+                        // the same call as the "Stop Rocket League" button
+                        std::thread::spawn(|| {
                             if let Err(error) = crate::winutil::kill_rocket_league() {
                                 tracing::warn!("[Setup] could not close Rocket League: {error}");
                             }
-                        }
+                        });
                     }
                     if started.elapsed() > Duration::from_secs(30) {
                         state.problems.push("Rocket League did not close. Close it yourself, then install features from the Dashboard.".into());
