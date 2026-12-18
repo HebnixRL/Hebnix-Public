@@ -2402,6 +2402,33 @@ dependencies = [
 ]
 
 [[package]]
+name = "gdkx11"
+version = "0.18.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "3caa00e14351bebbc8183b3c36690327eb77c49abc2268dd4bd36b856db3fbfe"
+dependencies = [
+ "gdk",
+ "gdkx11-sys",
+ "gio",
+ "glib",
+ "libc",
+ "x11",
+]
+
+[[package]]
+name = "gdkx11-sys"
+version = "0.18.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "6e2e7445fe01ac26f11601db260dd8608fe172514eb63b3b5e261ea6b0f4428d"
+dependencies = [
+ "gdk-sys",
+ "glib-sys",
+ "libc",
+ "system-deps 6.2.2",
+ "x11",
+]
+
+[[package]]
 name = "generic-array"
 version = "0.14.7"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2973,7 +3000,7 @@ dependencies = [
 
 [[package]]
 name = "hebnix-app"
-version = "2.4.11"
+version = "2.5.0"
 dependencies = [
  "ab_glyph",
  "aes 0.8.4",
@@ -3058,8 +3085,22 @@ dependencies = [
 ]
 
 [[package]]
+name = "hebnix-mapview"
+version = "0.1.0"
+dependencies = [
+ "aes 0.8.4",
+ "base64 0.21.7",
+ "flate2",
+ "rfd",
+ "serde",
+ "serde_json",
+ "winit",
+ "wry",
+]
+
+[[package]]
 name = "hebnix-sdk"
-version = "2.4.11"
+version = "2.5.0"
 dependencies = [
  "aes 0.8.4",
  "base64 0.21.7",
@@ -9212,7 +9253,10 @@ dependencies = [
  "dom_query",
  "dpi",
  "dunce",
+ "gdkx11",
+ "gtk",
  "http 1.5.0",
+ "javascriptcore-rs",
  "jni 0.21.1",
  "libc",
  "ndk 0.9.0",
@@ -9225,13 +9269,17 @@ dependencies = [
  "percent-encoding",
  "raw-window-handle",
  "sha2",
+ "soup3",
  "tao-macros",
  "thiserror 2.0.18",
  "url",
+ "webkit2gtk",
+ "webkit2gtk-sys",
  "webview2-com",
  "windows 0.62.2",
  "windows-core 0.62.2",
  "windows-version",
+ "x11-dl",
 ]
 
 [[package]]

@@ -177,7 +177,10 @@ pub fn run(parent_pid: u32) {
             let _ = CloseHandle(parent);
         }
     }
+    // Items the loadout editor showed in game but never saved go back as they were.
+    let preview = std::thread::spawn(move || crate::item_cleanup::delivery::live_loadout::revert_preview_until_done(|owner| owner == parent_pid, || replacement_is_running(parent_pid)));
     crate::spoofer::hold_proxy_until_game_exits(&crate::config::base_dir());
+    let _ = preview.join();
     if replacement_is_running(parent_pid) {
         return;
     }

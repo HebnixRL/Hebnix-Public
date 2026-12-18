@@ -20,6 +20,13 @@ pub enum AppMsg {
     RlApiCaptureReady(Result<(), String>),
     RlApiResponse(Result<Value, String>),
     ReplayUploadFinished(crate::auto_upload_replays::UploadResult),
+    BotDetectionFinished {
+        id: String,
+        result: Result<Value, String>,
+    },
+    // the bot detection tag key was pressed
+    BotTagPressed,
+    BotTagHotkeyCaptured(Option<String>),
     GameEvent(StatsEvent),
     // periodic RL monitor result. root_dir is the game install folder resolved
     // from the running process, used to auto-fill the configured paths.
@@ -180,6 +187,8 @@ pub enum AppMsg {
     },
     AppUpdateReady { staged: std::path::PathBuf },
     MaintenanceFinished { result: Result<(), String>, restored: Vec<crate::maintenance::PatchGroup>, quit: bool },
+    // Full -> Lite: the features (and, if asked, the swaps) were taken out of the game
+    EditionSwitched { result: Result<(), String>, restored: Vec<crate::maintenance::PatchGroup> },
     AppUpdateFailed {
         error: String,
     },

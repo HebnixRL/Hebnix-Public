@@ -1,5 +1,6 @@
 mod app;
 mod auto_upload_replays;
+mod bot_detection;
 mod replay_metadata;
 mod replay_scan;
 mod replay_timeline;
@@ -21,6 +22,7 @@ mod colours {
     pub use crate::patcher::colours::*;
 }
 mod config;
+mod edition;
 mod image_cache;
 mod cosmetic_thumbnail {
     pub use crate::patcher::cosmetic_thumbnail::*;

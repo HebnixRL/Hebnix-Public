@@ -370,6 +370,7 @@ fn apply(
     for (name, replacements) in banks {
         let live = cooked.join(file_name(&name, "bnk")?);
         let backup = backups.join(format!("{name}.bak"));
+        backup_guard::require_fitting(cooked, &backup, &live)?;
         let original =
             fs::read(if backup.is_file() { &backup } else { &live }).map_err(|e| e.to_string())?;
         let mut bank = Bank::parse(&original)?;

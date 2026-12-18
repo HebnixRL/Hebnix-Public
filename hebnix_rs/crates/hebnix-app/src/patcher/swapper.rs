@@ -1043,6 +1043,9 @@ impl SwapperState {
     ) -> Result<(), String> {
         let paint = self.resolve_black_infinium(paint, source, target)?;
         backup_guard::check_install(cooked_pc, backups_dir)?;
+        if let (Some(_), Some(bank)) = (&source.audio_bnk, &target.audio_bnk) {
+            backup_guard::require_fitting(cooked_pc, &backups_dir.join(format!("{bank}.bak")), &crate::patcher::game_path::resolve(&cooked_pc, bank))?;
+        }
         for file in [&source.upk, &target.upk] {
             super::upk_history::check_live_package(cooked_pc, &cooked_pc.join(file))?;
         }
@@ -1532,6 +1535,17 @@ impl SwapperState {
         backups_dir: &Path,
     ) -> Result<(), String> {
         backup_guard::check_install(cooked_pc, backups_dir)?;
+        if let Some(bank) = self.active.iter().find(|swap| swap.target_upk.eq_ignore_ascii_case(target_upk)).and_then(|swap| swap.target_bnk.as_deref()) {
+            backup_guard::require_fitting(cooked_pc, &backups_dir.join(format!("{bank}.bak")), &crate::patcher::game_path::resolve(&cooked_pc, bank))?;
+        }
+        // the game replaced the swapped file, so there is nothing left to undo
+        if let Some(active) = self.active.iter().find(|swap| swap.key().eq_ignore_ascii_case(target_upk)).cloned()
+            && !backups_dir.join(format!("{}.bak", active.target_upk)).is_file()
+            && backup_guard::was_retired(backups_dir, Path::new(&format!("{}.bak", active.target_upk)))
+        {
+            self.active.retain(|swap| swap.key() != active.key());
+            return self.save_active(backups_dir);
+        }
         if let Some(active) = self
             .active
             .iter()

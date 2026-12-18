@@ -81,6 +81,13 @@ pub(crate) enum ArenaAction {
     Edit { host: String },
     /// Picks the map a group comes from; none keeps the arena's own.
     EditPick { group: String, source: Option<String> },
+    /// Imported code only: the arena the mix is for.
+    EditHost { host: String },
+    /// Imported code only: "" keeps the arena's map, "-" removes its swap, else the map's id.
+    EditMap { map: String },
+    PresetLoad { name: String },
+    PresetSave { name: String },
+    PresetDelete { name: String },
     EditApply,
     EditRemove,
     EditClose,
@@ -172,7 +179,7 @@ impl BackgroundChangerState {
         let (Some(editor), Some(catalog)) = (&self.editor, &self.catalog) else {
             return Value::Null;
         };
-        let level = self.level_of(&editor.host);
+        let level = self.editor_level(editor);
         let (used, room) = self.editor_budget(editor);
         let problem = self.editor_problem(editor);
         let groups: Vec<Value> = Group::ALL
@@ -216,7 +223,24 @@ impl BackgroundChangerState {
             "problem": problem,
             "groups": groups,
             "has_background": current.is_some_and(|c| !c.background.is_empty()),
-            "dirty": current.map(|c| &c.background) != Some(&editor.plan) || current.is_some_and(|c| c.stale),
+            "dirty": editor.full || current.map(|c| &c.background) != Some(&editor.plan) || current.is_some_and(|c| c.stale),
+            "full": editor.full,
+            "note": editor.note,
+            "can_save": !editor.plan.is_empty(),
+            "arenas": if editor.full {
+                self.arenas().iter().map(|(id, name)| json!({ "id": id, "name": name })).collect::<Vec<_>>()
+            } else {
+                Vec::new()
+            },
+            "map": match &editor.map {
+                None => "",
+                Some(None) => "-",
+                Some(Some(id)) => id.as_str(),
+            },
+            "presets": self.presets.iter().map(|(name, plan)| json!({
+                "name": name,
+                "summary": plan.iter().map(|(g, s)| format!("{}: {}", g.label(), display_name(s))).collect::<Vec<_>>().join("\n"),
+            })).collect::<Vec<_>>(),
         })
     }
 
@@ -259,7 +283,7 @@ impl BackgroundChangerState {
             ArenaAction::EditPick { group, source } => {
                 let valid = source.as_ref().is_none_or(|s| {
                     let editor_host = self.editor.as_ref().map(|e| e.host.clone()).unwrap_or_default();
-                    let level = self.level_of(&editor_host);
+                    let level = self.editor.as_ref().map(|e| self.editor_level(e)).unwrap_or_default();
                     Group::from_id(&group).is_some_and(|g| {
                         self.catalog.as_ref().is_some_and(|c| c.sources(&level, &editor_host, g).contains(s))
                     })
@@ -271,12 +295,21 @@ impl BackgroundChangerState {
                     };
                 }
             }
+            ArenaAction::EditHost { host } => self.set_editor_host(&host),
+            ArenaAction::EditMap { map } => self.set_editor_map(match map.as_str() {
+                "" => None,
+                "-" => Some(None),
+                id => Some(Some(id.to_string())),
+            }),
+            ArenaAction::PresetLoad { name } => self.load_preset(&name),
+            ArenaAction::PresetSave { name } => self.save_preset(&name),
+            ArenaAction::PresetDelete { name } => self.delete_preset(&name),
             ArenaAction::EditClose => self.editor = None,
             ArenaAction::ImportOpen => self.import = Some(Import::default()),
             ArenaAction::ImportCode { code } if self.import.is_some() => self.set_import_code(code.chars().take(4096).collect()),
             ArenaAction::ImportClose => self.import = None,
             // the dialog has already closed, so report rather than ignore
-            ArenaAction::ImportApply => self.apply_import(tx, ctx),
+            ArenaAction::ImportApply => self.edit_import(),
             _ if locked => {}
             ArenaAction::EditApply => self.apply_editor(tx, ctx),
             ArenaAction::EditRemove => {

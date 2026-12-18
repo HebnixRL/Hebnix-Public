@@ -537,10 +537,33 @@ impl SaveData {
         }
     }
 
+    /// A per-profile object of the account's primary profile. Saves keep one
+    /// `TAGame.Profile_TA` per local player (split-screen "Player 2" has its
+    /// own camera, bindings and so on), and the primary one has no `LocalId`.
+    /// Falls back to the first object of that type when profiles are absent.
+    fn profile_object(&self, type_name: &str) -> Option<&Value> {
+        let profiles = get_objects(&self.objects, "TAGame.Profile_TA");
+        let primary = profiles
+            .iter()
+            .find(|profile| safe_i64(profile, "LocalId", 0) == 0)
+            .or_else(|| profiles.first());
+        primary
+            .and_then(|profile| profile.get("SaveObjects").and_then(|v| v.as_array()))
+            .and_then(|indexes| {
+                indexes
+                    .iter()
+                    .filter_map(|index| index.as_u64())
+                    .filter_map(|index| self.objects.get(index as usize))
+                    .find(|obj| obj.get("__type").and_then(|v| v.as_str()) == Some(type_name))
+            })
+            .or_else(|| get_object(&self.objects, type_name))
+    }
+
     // Player Stats
 
     pub fn stats(&self) -> Option<ProfileStats> {
-        get_object(&self.objects, "TAGame.ProfileStatsSave_TA").map(parse_profile_stats)
+        self.profile_object("TAGame.ProfileStatsSave_TA")
+            .map(parse_profile_stats)
     }
 
     pub fn xp(&self) -> Option<ClientXp> {
@@ -550,21 +573,24 @@ impl SaveData {
     // Camera & Controls
 
     pub fn camera(&self) -> Option<CameraSettings> {
-        get_object(&self.objects, "TAGame.ProfileCameraSave_TA").map(parse_camera_settings)
+        self.profile_object("TAGame.ProfileCameraSave_TA")
+            .map(parse_camera_settings)
     }
 
     /// keyboard/mouse bindings from ProfilePCSave_TA
     pub fn controls(&self) -> Option<ControlsSettings> {
-        get_object(&self.objects, "TAGame.ProfilePCSave_TA").map(parse_controls_settings)
+        self.profile_object("TAGame.ProfilePCSave_TA")
+            .map(parse_controls_settings)
     }
 
     pub fn gamepad_bindings(&self) -> Option<GamepadBindings> {
-        get_object(&self.objects, "TAGame.ProfileGamepadSave_TA").map(parse_gamepad_bindings)
+        self.profile_object("TAGame.ProfileGamepadSave_TA")
+            .map(parse_gamepad_bindings)
     }
 
     /// 0 = off
     pub fn force_feedback_scale(&self) -> Option<f64> {
-        get_object(&self.objects, "TAGame.ProfileControlsSave_TA")
+        self.profile_object("TAGame.ProfileControlsSave_TA")
             .map(|raw| safe_f64(raw, "ForceFeedbackScale", 0.0))
     }
 
@@ -727,7 +753,8 @@ impl SaveData {
 
     /// deadzones + sensitivities
     pub fn gameplay(&self) -> Option<GameplaySettings> {
-        get_object(&self.objects, "TAGame.ProfileGamepadSave_TA").map(parse_gameplay_settings)
+        self.profile_object("TAGame.ProfileGamepadSave_TA")
+            .map(parse_gameplay_settings)
     }
 
     /// fx + colour toggles
@@ -765,7 +792,7 @@ impl SaveData {
     // Quick Chat
 
     pub fn quick_chats(&self) -> Vec<QuickChatBinding> {
-        get_object(&self.objects, "TAGame.ProfileQuickChatSave_TA")
+        self.profile_object("TAGame.ProfileQuickChatSave_TA")
             .map(parse_quick_chats)
             .unwrap_or_default()
     }

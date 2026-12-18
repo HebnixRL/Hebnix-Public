@@ -20,7 +20,7 @@ mod native;
 pub(crate) mod scoreboard;
 #[path = "name_bridge.rs"]
 pub(crate) mod name_bridge;
-pub(crate) static PACKAGE_EDIT: std::sync::Mutex<()> = std::sync::Mutex::new(());
+pub(crate) static PACKAGE_EDIT: &super::patch_queue::PatchQueue = &super::patch_queue::PATCHES;
 
 // This patch changes payload locations and unused name slots, never object
 // identities. Build its symbol table once instead of walking all 135k exports

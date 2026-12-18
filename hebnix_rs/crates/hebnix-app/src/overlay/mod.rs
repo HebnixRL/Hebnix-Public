@@ -170,6 +170,19 @@ pub fn polygon(points: &[(f32, f32)], color: Rgba) {
     native::polygon(points, color);
 }
 
+/// one plugin's draw calls sit between these two, so its layout can be applied
+/// to just them. finish gives back where they landed before the layout moved them.
+pub fn layer_start() -> usize {
+    native::layer_start()
+}
+
+pub fn layer_finish(
+    start: usize,
+    layout: crate::plugins::layout::Layout,
+) -> Option<(f32, f32, f32, f32)> {
+    native::layer_finish(start, layout)
+}
+
 pub fn image(path: &str, x: f32, y: f32, w: f32, h: f32, opacity: f32, radius: f32) {
     native::image(path, x, y, w, h, opacity, radius);
 }

@@ -247,10 +247,24 @@ fn install(cooked: &Path, live: &Path, upk: &UpkPackage, patched: bool) -> Resul
     copied.map(|_| ()).map_err(|e| format!("Could not write {PACKAGE}: {e}"))
 }
 
+/// Whether every patched function has a saved original that still fits it.
+fn originals_fit(upk: &UpkPackage, saved: &Saved) -> Result<bool, String> {
+    for target in &TARGETS {
+        if !is_patched(upk, target)? {
+            continue;
+        }
+        let live = payload(upk, function_index(upk, target)?);
+        if !saved.original_of(target.function).is_some_and(|original| super::script_patch::same_function(&live, original)) {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
 /// Turn the export on.
 pub fn enable(cooked: &Path, backups: &Path) -> Result<(), String> {
     ensure_closed()?;
-    backup_guard::check_install(cooked, backups)?;
+    backup_guard::claim_if_empty(cooked, backups)?;
     let live = game_path::resolve(cooked, PACKAGE);
     let mut upk = UpkPackage::load(&live)?;
     if states(&upk)?.iter().all(|state| *state) {
@@ -259,7 +273,7 @@ pub fn enable(cooked: &Path, backups: &Path) -> Result<(), String> {
     }
     let build = backup_guard::build_id(cooked)?;
     // an install from before text chat was exported has AddChatMessage saved already
-    let mut saved = read_saved(backups).filter(|saved| saved.build == build).unwrap_or(Saved {
+    let mut saved = read_saved(backups).unwrap_or(Saved {
         build,
         original: Vec::new(),
         originals: Vec::new(),
@@ -288,8 +302,8 @@ pub(super) fn recover_after_update(cooked: &Path, archive: &Path) -> Result<(), 
     if !states(&package)?.iter().any(|state| *state) {
         return enable(cooked, &backups);
     }
-    if saved.build != backup_guard::build_id(cooked)? {
-        return Err("Chat Export still contains a patch from an older build. Verify the game files and retry repatch.".into());
+    if !originals_fit(&package, &saved)? {
+        return Err("Chat Export still contains a patch from an older game version. Verify the game files and retry repatch.".into());
     }
     let path = saved_path(&backups);
     std::fs::create_dir_all(path.parent().unwrap()).map_err(|error| error.to_string())?;
@@ -306,8 +320,8 @@ pub fn restore(cooked: &Path, backups: &Path) -> Result<(), String> {
     let live = game_path::resolve(cooked, PACKAGE);
     let mut upk = UpkPackage::load(&live)?;
     if states(&upk)?.iter().any(|state| *state) {
-        if saved.build != backup_guard::build_id(cooked)? {
-            return Err("The chat export backup belongs to another game build. Verify the game files.".into());
+        if !originals_fit(&upk, &saved)? {
+            return Err("The saved chat export functions don't fit this game version. Verify the game files.".into());
         }
         for target in &TARGETS {
             if is_patched(&upk, target)? {

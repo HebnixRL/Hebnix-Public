@@ -328,16 +328,7 @@ pub fn launch_uninstall(base: &Path, options: &UninstallUi) -> Result<(), String
 }
 
 fn shortcut_name() -> &'static str {
-    if cfg!(feature = "lite")
-        && std::env::current_exe().is_ok_and(|p| {
-            p.file_stem()
-                .is_some_and(|s| s.to_string_lossy().contains("lite"))
-        })
-    {
-        "Hebnix Lite.lnk"
-    } else {
-        "Hebnix.lnk"
-    }
+    "Hebnix.lnk"
 }
 
 /// One attempt per data directory; deleting a shortcut later is respected.

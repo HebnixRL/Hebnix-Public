@@ -88,17 +88,19 @@ pub(super) fn update(p: &UpkPackage, base: usize) -> R<Script> {
     let frame = dynamic(p, "ProductPaint_TA", at(int(0), array.clone()))?;
     let colours = field(p, frame, "ProductPaint_TA.Colors")?;
     let mut out = Script::new();
-    // All channels use the same gradient. Calculate three sines once per
-    // frame, then share this value across every active channel/material.
-    let rainbow = fixed_element(11, colours.clone());
-    out.append(&assign(rainbow.clone(), call(p, "Core.Object.MakeLinearColor", &[
-        rainbow_channel(p, 0)?, rainbow_channel(p, 1)?, rainbow_channel(p, 2)?, float(1.)])?));
     for (i, key) in CHANNELS.iter().enumerate() {
-        let active = choose(flag(p, &format!("{key}.enabled"))?, flag(p, &format!("{key}.rainbow"))?, raw(&[0x28]))?;
         let colour = fixed_element(i as i32, colours.clone());
         // A=0 is an inactive binding; read flags once per channel, not per MIC.
         out.append(&assign(member(p, "Core.Object.LinearColor", "A", colour.clone(), true)?, float(0.)));
-        out.append(&guard(start + out.mem_size(), active, assign(colour, rainbow.clone()))?);
+        // Boost and trail never animate.
+        if !super::super::RAINBOW_KEYS.contains(key) { continue; }
+        // Rainbow is written only for enabled paints; the gradient hook copies
+        // it here (one plain read, no settings parse) before this pass runs.
+        let active = native(0xcc, &[get(p, &format!("HbxGradOn.{key}"))?, text("1")]);
+        // Each paint has its own rainbow, which may be a custom gradient.
+        let rainbow = call(p, "Core.Object.MakeLinearColor", &[
+            rainbow_channel(p, key, 0)?, rainbow_channel(p, key, 1)?, rainbow_channel(p, key, 2)?, float(1.)])?;
+        out.append(&guard(start + out.mem_size(), active, assign(colour, rainbow))?);
     }
     let count = native(0x91, &[native(0x93, &[length(array.clone()), int(1)]), int(2)]);
     out.append(&boost::repeat(p, start + out.mem_size(), "HbxAnimationIndex", count, |base, index| {

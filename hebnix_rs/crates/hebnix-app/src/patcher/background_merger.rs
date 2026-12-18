@@ -14,7 +14,7 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::sync::{Mutex, MutexGuard};
+
 
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -35,7 +35,7 @@ pub const FULL_MAP_DONOR_PREFIX: &str = "full-map:";
 const SHARE_PREFIX: &str = "HBX1.";
 
 pub(super) type Patch = (usize, Vec<u8>);
-static BACKGROUND_EDIT: Mutex<()> = Mutex::new(());
+static BACKGROUND_EDIT: &super::patch_queue::PatchQueue = &super::patch_queue::PATCHES;
 
 /// Packages named like arenas that are parts of other maps or menus, never arenas themselves.
 fn excluded_package(name: &str) -> bool {
@@ -242,7 +242,7 @@ struct Session {
     state_dir: PathBuf,
     manifest: Manifest,
     notes: Vec<String>,
-    _lock: MutexGuard<'static, ()>,
+    _lock: super::patch_queue::Turn<'static>,
 }
 
 impl Session {
@@ -253,6 +253,9 @@ impl Session {
         }
         std::fs::create_dir_all(state_dir).map_err(|e| format!("Could not create the arena state folder: {e}"))?;
         ensure_game_closed(action)?;
+        // Every install below goes through the UPK history, which refuses while a repatch is
+        // pending. Refuse here too, before anything is built, written or marked stale.
+        super::backup_guard::check_install(cooked, &cooked.join("Backups"))?;
         let mut session = Self {
             cooked: cooked.to_path_buf(),
             state_dir: state_dir.to_path_buf(),
@@ -397,9 +400,13 @@ impl Session {
             self.save()?;
             return Ok(change);
         }
+        let live = map_path(&self.cooked, &key);
+        // the same check install_linked makes, before any package is written
+        if live.is_file() {
+            super::upk_history::check_live_package(&self.cooked, &live)?;
+        }
         let built = render(&self.cooked, &key, &change)?;
         ensure_game_closed("changing an arena")?;
-        let live = map_path(&self.cooked, &key);
         let backup = backup_path(&live);
         let new_backup = !backup.is_file();
         if new_backup {

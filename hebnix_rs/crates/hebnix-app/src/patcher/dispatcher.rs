@@ -17,7 +17,7 @@
 //! counted from its own start, memory form, and the position of each target
 //! word is passed to `install`. Those positions are kept in the saved state, and
 //! the targets are shifted by the block's place whenever the blocks are put together.
-use super::script_patch::{Script, function_payload};
+use super::script_patch::{Script, function_payload, same_function};
 use super::upk_package::UpkPackage;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -66,7 +66,7 @@ pub(super) fn retain_recovery_state(cooked: &Path, archive: &Path, upk: &UpkPack
         return Ok(());
     }
     let Some(saved) = read_saved(archive) else { return Ok(()) };
-    if saved.build != super::backup_guard::build_id(cooked)? {
+    if !same_function(&payload(upk, export(upk)?), &saved.original) {
         return Err("The installed Game Mods dispatcher still uses an older build. Verify the game files and retry repatch.".into());
     }
     std::fs::create_dir_all(path.parent().unwrap()).map_err(|error| error.to_string())?;
@@ -176,7 +176,8 @@ pub(super) fn normalize_for_live(upk: &mut UpkPackage, backups: &Path) -> Result
 /// positions in `body` of its own jump targets, counted from the body's start.
 pub fn install(upk: &mut UpkPackage, backups: &Path, build: &str, id: u8, body: &Script, jumps: &[usize]) -> Result<(), String> {
     let (index, old, mut blocks) = current(upk, &saved_jumps(backups))?;
-    if blocks.is_empty() && read_saved(backups).is_none() {
+    // the game's own function is the one to keep, whatever was saved before an update
+    if blocks.is_empty() {
         let path = saved_path(backups);
         std::fs::create_dir_all(path.parent().unwrap_or(backups)).map_err(|e| e.to_string())?;
         let saved = Saved { build: build.into(), original: old.clone(), jumps: BTreeMap::new() };
@@ -190,7 +191,7 @@ pub fn install(upk: &mut UpkPackage, backups: &Path, build: &str, id: u8, body: 
 }
 
 /// Take block `id` out. The last block puts the game's function back.
-pub fn remove(upk: &mut UpkPackage, backups: &Path, build: &str, id: u8) -> Result<(), String> {
+pub fn remove(upk: &mut UpkPackage, backups: &Path, id: u8) -> Result<(), String> {
     let (index, old, mut blocks) = current(upk, &saved_jumps(backups))?;
     if !blocks.iter().any(|b| b.id == id) {
         return Ok(());
@@ -198,8 +199,8 @@ pub fn remove(upk: &mut UpkPackage, backups: &Path, build: &str, id: u8) -> Resu
     blocks.retain(|b| b.id != id);
     if blocks.is_empty() {
         let saved = read_saved(backups).ok_or("The dispatcher backup is missing. Verify the game files.")?;
-        if saved.build != build {
-            return Err("The dispatcher backup belongs to another game build. Verify the game files.".into());
+        if !same_function(&old, &saved.original) {
+            return Err("The saved copy of the dispatcher function doesn't fit this game version. Verify the game files.".into());
         }
         upk.replace_export_payload(index, &saved.original)?;
         let _ = std::fs::remove_dir_all(backups.join("Dispatcher"));

@@ -71,6 +71,15 @@ impl PluginStore {
         self.save();
     }
 
+    /// several numbers, one disk write
+    pub fn set_numbers(&mut self, entries: &[(&str, f64)]) {
+        for (key, value) in entries {
+            self.values
+                .insert((*key).to_string(), toml::Value::Float(*value));
+        }
+        self.save();
+    }
+
     pub fn get_cvar(&self, name: &str) -> Option<CvarValue> {
         let value = self.values.get("cvars")?.as_table()?.get(name)?;
         match value {

@@ -23,6 +23,9 @@ pub(super) struct State {
     refreshed_catalogs: bool,
     clear_requested: bool,
     finishing: Option<std::sync::mpsc::Receiver<Result<(), String>>>,
+    /// The slow checks and baseline restore run on a worker so Hebnix stays responsive.
+    preparing: Option<std::sync::mpsc::Receiver<(Recovery, Result<(), String>)>>,
+    prepared_ok: bool,
 }
 
 #[derive(Clone)]
@@ -164,7 +167,7 @@ impl HebnixApp {
         ctx.request_repaint_after(Duration::from_millis(200));
         if let Some(job) = &self.game_update.finishing {
             match job.try_recv() {
-                Ok(Ok(())) => self.complete_game_update(),
+                Ok(Ok(())) => self.complete_game_update(ctx),
                 Ok(Err(error)) => {
                     self.game_update.finishing = None;
                     self.game_update_failed(error);
@@ -172,6 +175,24 @@ impl HebnixApp {
                 Err(std::sync::mpsc::TryRecvError::Disconnected) => {
                     self.game_update.finishing = None;
                     self.game_update_failed("The recovery worker stopped before finishing.".into());
+                }
+                Err(std::sync::mpsc::TryRecvError::Empty) => {}
+            }
+            return;
+        }
+        if let Some(job) = &self.game_update.preparing {
+            match job.try_recv() {
+                Ok((recovery, outcome)) => {
+                    self.game_update.preparing = None;
+                    self.game_update.recovery = Some(recovery);
+                    match outcome {
+                        Ok(()) => self.game_update.prepared_ok = true,
+                        Err(error) => self.game_update_failed(error),
+                    }
+                }
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    self.game_update.preparing = None;
+                    self.game_update_failed("The repatch worker stopped before finishing. Type repatch to retry.".into());
                 }
                 Err(std::sync::mpsc::TryRecvError::Empty) => {}
             }
@@ -261,6 +282,7 @@ impl HebnixApp {
             self.game_update.failed.clear();
             self.game_update.force_all = all;
             self.game_update.refreshed_catalogs = false;
+            self.game_update.prepared_ok = false;
             if all && !self.game_update.clear_requested && self.game_update.recovery.is_none()
                 && Recovery::load(&cooked)?.is_none()
                 && !backup_guard::update_required(&cooked)?
@@ -294,6 +316,7 @@ impl HebnixApp {
             self.game_update.recovery = Some(recovery);
         }
         let mut recovery = self.game_update.recovery.take().unwrap();
+        let mut start_prepare = false;
         let result = (|| {
             if patch
                 && !self.game_update.refreshed_catalogs
@@ -309,8 +332,10 @@ impl HebnixApp {
                 self.game_update.waiting_for_catalogs = true;
                 return Ok(());
             }
-            recovery.rebase_if_needed(cooked, patch)?;
-            recovery.prepare(cooked, patch)?;
+            if !self.game_update.prepared_ok {
+                start_prepare = true;
+                return Ok(());
+            }
             if recovery.reset_pending {
                 self.clear_game_update_items()?;
                 recovery.reset_pending = false;
@@ -378,6 +403,24 @@ impl HebnixApp {
             self.game_update.work = Some(work);
             Ok(())
         })();
+        if start_prepare && result.is_ok() {
+            // Checking and restoring baselines hashes many game files, so a worker does it.
+            let cooked = cooked.to_path_buf();
+            let (tx, rx) = std::sync::mpsc::channel();
+            std::thread::Builder::new()
+                .name("game-update-prepare".into())
+                .spawn(move || {
+                    let _turn = crate::patcher::patch_queue::PATCHES.lock_as("Repatch");
+                    let mut recovery = recovery;
+                    let outcome = recovery
+                        .rebase_if_needed(&cooked, patch)
+                        .and_then(|()| recovery.prepare(&cooked, patch));
+                    let _ = tx.send((recovery, outcome));
+                })
+                .map_err(|error| error.to_string())?;
+            self.game_update.preparing = Some(rx);
+            return Ok(());
+        }
         if self.game_update.pending {
             self.game_update.recovery = Some(recovery);
         }
@@ -427,7 +470,7 @@ impl HebnixApp {
         Ok(())
     }
 
-    fn complete_game_update(&mut self) {
+    fn complete_game_update(&mut self, ctx: &egui::Context) {
         self.colours.invalidate_active();
         self.console.write(if self.game_update.clear_requested {
             "[Recovery] Active item patches cleared."
@@ -435,6 +478,22 @@ impl HebnixApp {
             "[Recovery] Repatching completed."
         });
         self.game_update = State::default();
+        // an arena change that stopped for this repatch runs again now
+        if self.workshop.background_changer.run_retry(&self.tx, ctx) {
+            self.console.write("[Maps] Repeating the arena change that was waiting for the repatch.");
+        }
+    }
+
+    /// An arena change refused because Rocket League updated: repatch, then repeat it.
+    pub(super) fn repatch_for_arenas(&mut self, ctx: &egui::Context) {
+        if !self.workshop.background_changer.take_repatch_request() {
+            return;
+        }
+        self.console.write("[Maps] Rocket League updated, so Hebnix is repatching first.");
+        self.repatch_from_console(ctx, false);
+        if !self.game_update.pending {
+            self.workshop.background_changer.cancel_retry();
+        }
     }
 
     fn continue_game_update(&mut self, cooked: &Path, ctx: &egui::Context) -> Result<(), String> {

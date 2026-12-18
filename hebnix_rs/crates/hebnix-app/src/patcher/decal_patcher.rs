@@ -1869,6 +1869,7 @@ fn restore_decal_candidates(
                 continue;
             };
             if let Some(original_name) = name.strip_suffix(".tfc.bak") {
+                super::backup_guard::require_fitting(cooked_pc, path, &crate::patcher::game_path::resolve(&cooked_pc, format!("{original_name}.tfc")))?;
                 fs::copy(path, crate::patcher::game_path::resolve(&cooked_pc, format!("{original_name}.tfc")))
                     .map_err(|error| format!("Failed to restore {original_name}.tfc: {error}"))?;
             }
@@ -1910,6 +1911,10 @@ pub(crate) fn restore_uninstall_targets(
     base: &Path,
 ) -> Result<(), String> {
     for (name, asset) in targets {
+        let backup_name = format!("{name}.bak");
+        if !backups.join(&backup_name).is_file() && super::backup_guard::was_retired(backups, Path::new(&backup_name)) {
+            continue;
+        }
         if let Some(asset) = asset {
             super::decal_variant::restore_product(
                 &cooked.join(name), &backups.join(format!("{name}.bak")), asset,
@@ -1933,7 +1938,7 @@ pub(crate) fn restore_for_uninstall(cooked: &Path, backups: &Path) -> Result<(),
         has_regions |= name.ends_with("_tfc.bin") || name.ends_with("_APPENDLEN.txt");
     }
     if !targets.is_empty() { restore_all_decal_files(&targets, cooked, backups)?; }
-    else if has_regions { return Err("Texture recovery data has no matching package backup. Verify Rocket League files before uninstalling.".into()); }
+    else if has_regions && !super::backup_guard::any_retired(backups) { return Err("Texture recovery data has no matching package backup. Verify Rocket League files before uninstalling.".into()); }
     Ok(())
 }
 
@@ -2822,6 +2827,10 @@ impl DecalPatcherState {
                 super::backup_guard::check_install(&cooked, &backups)?;
                 for (key, name, skin) in targets {
                     let backup = backups.join(format!("{}.bak", skin.upk_path));
+                    if !backup.is_file() && super::backup_guard::was_retired(&backups, Path::new(&format!("{}.bak", skin.upk_path))) {
+                        restored.push((key, name));
+                        continue;
+                    }
                     let clean = UpkPackage::load(&backup)?;
                     let original = skin.asset_path.clone().or_else(|| {
                         let mut assets = clean.exports.iter().filter(|e| super::upk_package::strip(&clean.class_of(e)) == "ProductAsset_Skin_TA");
@@ -2899,6 +2908,9 @@ impl DecalPatcherState {
             super::job_progress::mute_this_thread();
             let result = super::backup_guard::check_install(&cooked_clone, &backups_clone).and_then(|()| target_candidates_clone.iter().try_for_each(|target| {
                 let backup = backups_clone.join(format!("{target}.bak"));
+                if !backup.is_file() && super::backup_guard::was_retired(&backups_clone, Path::new(&format!("{target}.bak"))) {
+                    return Ok(());
+                }
                 if !backup.is_file() {
                     return Err(format!("No decal package backup was found for {target}"));
                 }
@@ -3308,6 +3320,20 @@ impl DecalPatcherState {
                 "activeTab": "Active", "remove": "Remove", "confirmRemove": "Confirm removal",
             },
         })
+    }
+
+    /// Installs a Hebnix ZIP made in Rocket Create; saving the same name again replaces it.
+    pub(crate) fn import_rocket_create(&mut self, name: &str, bytes: &[u8], tx: &Sender<AppMsg>, config: &mut Config) -> Result<(), String> {
+        let staging = std::env::temp_dir().join(format!("hebnix-rocket-create-{}", std::process::id()));
+        fs::create_dir_all(&staging).map_err(|e| e.to_string())?;
+        let path = staging.join(format!("{name}.zip"));
+        let result = fs::write(&path, bytes).map_err(|e| e.to_string()).and_then(|()| self.import_zip(&path, tx));
+        let _ = fs::remove_file(&path);
+        result?;
+        self.source = PatchSource::Custom;
+        config.patcher.decal_source = self.source;
+        let _ = config.save(&self.base_dir);
+        Ok(())
     }
 
     fn web_import(&mut self, path: &Path, tx: &Sender<AppMsg>, config: &mut Config) {

@@ -110,20 +110,15 @@ impl PluginManager {
                 is_gui_open: true,
                 rl_connected: false,
                 in_match: false,
-                #[cfg(not(feature = "lite"))]
                 local_chat_enabled: false,
-                #[cfg(not(feature = "lite"))]
                 local_chat_socket: None,
                 app_version: app_version.to_string(),
                 platform: String::new(),
                 suppress_plugin_logs: false,
                 rl_config_dir: PathBuf::new(),
-                #[cfg(not(feature = "lite"))]
                 cooked_pc: PathBuf::new(),
                 cvars: CvarRegistry::default(),
-                #[cfg(not(feature = "lite"))]
                 ball_path_owner: None,
-                #[cfg(not(feature = "lite"))]
                 stats_socket_up: false,
                 overlay_messages: Vec::new(),
             })),
@@ -386,13 +381,10 @@ impl PluginManager {
     }
 
     fn update_rl_config_dir(&self, config: &Config) {
-        #[cfg(not(feature = "lite"))]
         {
             self.shared.borrow_mut().cooked_pc =
                 PathBuf::from(&config.settings.rl_path).join("TAGame").join("CookedPCConsole");
         }
-        #[cfg(feature = "lite")]
-        let _ = config;
         self.shared.borrow_mut().rl_config_dir =
             hebnix_sdk::utils::system_settings::find_system_settings()
                 .parent()
@@ -414,11 +406,14 @@ impl PluginManager {
             .filter_map(|p| std::path::Path::new(&p).canonicalize().ok())
             .collect::<Vec<_>>();
 
+        let store = PluginStore::load(&self.plugin_dir, &disc.slug);
+        let layout = super::layout::LayoutState::load(&store);
         let host = Rc::new(HostCtx {
             slug: disc.slug.clone(),
             display_name: RefCell::new(disc.manifest.name.clone()),
             tx: self.tx.clone(),
-            store: Rc::new(RefCell::new(PluginStore::load(&self.plugin_dir, &disc.slug))),
+            store: Rc::new(RefCell::new(store)),
+            layout: RefCell::new(layout),
             window: RefCell::new(WindowState::default()),
             shared: Rc::clone(&self.shared),
             text_bufs: RefCell::new(Default::default()),
@@ -485,7 +480,6 @@ impl PluginManager {
                 .borrow_mut()
                 .cvars
                 .unregister_owner(&plugin.slug);
-            #[cfg(not(feature = "lite"))]
             {
                 let mut shared = runtime.host.shared.borrow_mut();
                 if shared.ball_path_owner.as_deref() == Some(plugin.slug.as_str()) {
@@ -497,7 +491,6 @@ impl PluginManager {
 
     /// Take the drawn ball path off. The game keeps it in its saved values, so nothing else does
     /// once the plugin that turned it on is gone.
-    #[cfg(not(feature = "lite"))]
     pub fn hide_ball_path(shared: &mut HostShared) {
         shared.ball_path_owner = None;
         if let Some(socket) = &shared.local_chat_socket {
@@ -1110,7 +1103,73 @@ impl PluginManager {
             return Ok(());
         };
         let draw_tbl = lua_api::draw_table(&rt.lua).map_err(|e| e.to_string())?;
-        f.call::<()>((draw_tbl, w, h)).map_err(|e| e.to_string())
+        // its draw calls are recorded between these, so the user's move and
+        // resize only touch this plugin's
+        let layout = rt.host.layout.borrow().effective();
+        let start = crate::overlay::layer_start();
+        let called = f.call::<()>((draw_tbl, w, h)).map_err(|e| e.to_string());
+        rt.host.layout.borrow_mut().bounds = crate::overlay::layer_finish(start, layout);
+        called
+    }
+
+    /// what the overlay page needs to draw each plugin's move box: plugins that
+    /// are being moved, and any that were moved before (a page plugin's iframe
+    /// is positioned by the page itself)
+    pub fn layout_items(&self) -> Vec<serde_json::Value> {
+        self.plugins
+            .iter()
+            .filter(|p| p.enabled)
+            .filter_map(|p| {
+                let rt = p.runtime.as_ref()?;
+                let state = rt.host.layout.borrow();
+                if !state.active() && state.layout.is_default() {
+                    return None;
+                }
+                let page = rt
+                    .lua
+                    .registry_value::<Table>(&rt.plugin_table)
+                    .ok()
+                    .and_then(|table| table.get::<String>("overlay_page").ok())
+                    .is_some_and(|page| !page.trim().is_empty());
+                Some(serde_json::json!({
+                    "slug": p.slug,
+                    "page": page,
+                    "move": state.move_on,
+                    "resize": state.resize_on,
+                    "dx": state.layout.dx,
+                    "dy": state.layout.dy,
+                    "scale": state.effective().scale,
+                    "min_scale": state.min_scale,
+                    "max_scale": state.max_scale,
+                    // a box is only drawn while moving, an animation would
+                    // otherwise resend this every frame
+                    "bounds": state.bounds.filter(|_| state.active()).map(|(l, t, r, b)| [l, t, r, b]),
+                }))
+            })
+            .collect()
+    }
+
+    /// the user dragged a plugin's box. `done` is the mouse button coming up,
+    /// the only time it is worth a disk write.
+    pub fn set_layout(&self, slug: &str, layout: super::layout::Layout, done: bool) {
+        let Some(rt) = self
+            .plugins
+            .iter()
+            .find(|p| p.slug == slug)
+            .and_then(|p| p.runtime.as_ref())
+        else {
+            return;
+        };
+        let mut state = rt.host.layout.borrow_mut();
+        // a box can only be dragged while the plugin lets it
+        if !state.active() {
+            return;
+        }
+        state.layout = layout.sanitized();
+        state.layout = state.effective();
+        if done {
+            state.save(&mut rt.host.store.borrow_mut());
+        }
     }
 
     /// note where a plugin window ended up. not written back into the viewport

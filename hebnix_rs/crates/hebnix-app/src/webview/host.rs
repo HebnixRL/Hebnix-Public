@@ -49,8 +49,123 @@ const SHELL_HTML: &str = r#"<!doctype html>
     border:0; background:transparent; pointer-events:none;
   }
   #layers > iframe[data-clickable="true"] { pointer-events:auto; }
+  #layers > iframe { transform-origin:0 0; }
+  /* hebnix.draw.move: a box round everything a plugin draws. hit-testing is done
+     in script from the numbers, so nothing here takes the mouse. */
+  #boxes { position:absolute; inset:0; pointer-events:none; }
+  .hx-box { position:absolute; box-sizing:border-box; border:2px dashed #ffb020;
+    background:rgba(255,176,32,0.08); }
+  .hx-box.hx-resize { border-color:#22d3ee; border-style:dotted; }
+  .hx-box.hx-move.hx-resize { border-style:dashed; }
+  .hx-tag { position:absolute; left:-2px; bottom:100%; margin-bottom:2px; padding:1px 6px;
+    font:11px/16px Segoe UI,sans-serif; color:#111; background:#ffb020; white-space:nowrap;
+    border-radius:3px; }
+  .hx-resize .hx-tag { background:#22d3ee; }
+  .hx-handle { position:absolute; width:14px; height:14px; box-sizing:border-box;
+    background:#22d3ee; border:2px solid #04323a; border-radius:2px; }
 </style>
 <script>
+// hebnix.draw.move state: items by slug as the host sent them, the content bounds
+// each page reports, and the drag in the hand
+var hx = { items:{}, bounds:{}, drag:null, hit:false };
+var HANDLE = 7;
+// same limits as plugins/layout.rs. a box also stays at least MIN_BOX pixels on
+// its short side, and no bigger than the screen.
+var MIN_SCALE = 0.25, MAX_SCALE = 4, MIN_BOX = 48;
+// everything the plugin shows, before the layout moved it, then where that is now
+function rawBounds(item) {
+  if (item.page) return hx.bounds[item.slug] || null;
+  var b = item.bounds;
+  return b ? {left:b[0], top:b[1], right:b[2], bottom:b[3]} : null;
+}
+function boxRect(item) {
+  var raw = rawBounds(item);
+  if (!raw) return null;
+  var s = item.scale;
+  return {l:raw.left + item.dx, t:raw.top + item.dy,
+          w:Math.max(1, (raw.right - raw.left) * s), h:Math.max(1, (raw.bottom - raw.top) * s), raw:raw};
+}
+function corners(r) {
+  return [{name:'tl', x:r.l, y:r.t}, {name:'tr', x:r.l + r.w, y:r.t},
+          {name:'bl', x:r.l, y:r.t + r.h}, {name:'br', x:r.l + r.w, y:r.t + r.h}];
+}
+function hitTest(x, y) {
+  var slugs = Object.keys(hx.items).reverse();
+  for (var i = 0; i < slugs.length; i++) {
+    var item = hx.items[slugs[i]];
+    var r = (item.move || item.resize) && boxRect(item);
+    if (!r) continue;
+    if (item.resize) {
+      var cs = corners(r);
+      for (var j = 0; j < cs.length; j++) {
+        if (Math.abs(x - cs[j].x) <= HANDLE + 2 && Math.abs(y - cs[j].y) <= HANDLE + 2) {
+          return {slug:item.slug, mode:cs[j].name};
+        }
+      }
+    }
+    if (item.move && x >= r.l && x <= r.l + r.w && y >= r.t && y <= r.t + r.h) {
+      return {slug:item.slug, mode:'move'};
+    }
+  }
+  return null;
+}
+function sendLayout(item, done) {
+  window.chrome.webview.postMessage({kind:'layout-set', slug:item.slug,
+    dx:item.dx, dy:item.dy, scale:item.scale, done:done});
+}
+// the mouse is only forwarded here while a plugin is being moved. a click that
+// lands on a box is ours, everything else still reaches the game.
+function setHit(hit) {
+  if (hx.hit === hit) return;
+  hx.hit = hit;
+  window.chrome.webview.postMessage({kind:'pointer-hit', hit:hit});
+}
+document.addEventListener('mousemove', function (event) {
+  var d = hx.drag;
+  if (!d) { setHit(!!hitTest(event.clientX, event.clientY)); return; }
+  var item = hx.items[d.slug];
+  if (!item) { hx.drag = null; return; }
+  var x = event.clientX, y = event.clientY;
+  if (d.mode === 'move') {
+    item.dx = d.start.dx + (x - d.x);
+    item.dy = d.start.dy + (y - d.y);
+  } else {
+    var r = d.rect, raw = r.raw;
+    var rw = Math.max(1, raw.right - raw.left), rh = Math.max(1, raw.bottom - raw.top);
+    // the corner opposite the one in the hand stays where it is
+    var fx = d.mode[1] === 'r' ? r.l : r.l + r.w;
+    var fy = d.mode[0] === 'b' ? r.t : r.t + r.h;
+    var s = Math.max(Math.abs(x - fx) / rw, Math.abs(y - fy) / rh);
+    // the plugin's own limits, inside the global ones
+    var lo = Math.max(item.min_scale || MIN_SCALE, MIN_BOX / Math.min(rw, rh));
+    var hi = Math.min(item.max_scale || MAX_SCALE, window.innerWidth / rw, window.innerHeight / rh);
+    s = Math.min(Math.max(hi, lo), Math.max(lo, s));
+    var left = d.mode[1] === 'r' ? fx : fx - rw * s;
+    var top = d.mode[0] === 'b' ? fy : fy - rh * s;
+    item.scale = s;
+    item.dx = left - raw.left;
+    item.dy = top - raw.top;
+  }
+  window.__hebnix.render();
+  sendLayout(item, false);
+}, true);
+document.addEventListener('mousedown', function (event) {
+  if (event.button !== 0) return;
+  var hit = hitTest(event.clientX, event.clientY);
+  if (!hit) return;
+  var item = hx.items[hit.slug];
+  hx.drag = {slug:hit.slug, mode:hit.mode, x:event.clientX, y:event.clientY,
+    start:{dx:item.dx, dy:item.dy, scale:item.scale}, rect:boxRect(item)};
+  event.preventDefault();
+}, true);
+document.addEventListener('mouseup', function (event) {
+  var d = hx.drag;
+  if (!d) return;
+  hx.drag = null;
+  var item = hx.items[d.slug];
+  if (item) sendLayout(item, true);
+  setHit(!!hitTest(event.clientX, event.clientY));
+}, true);
 window.__hebnix = {
   setLayers: function (specs) {
     var host = document.getElementById('layers');
@@ -68,6 +183,69 @@ window.__hebnix = {
       }
       el.dataset.slug = spec.slug;
       host.appendChild(el);
+    });
+    // a page that is gone has no bounds, and the new iframes need their transform
+    var live = {};
+    specs.forEach(function (spec) { live[spec.slug] = true; });
+    Object.keys(hx.bounds).forEach(function (slug) { if (!live[slug]) delete hx.bounds[slug]; });
+    window.__hebnix.render();
+  },
+  // hebnix.draw.move. the host sends every plugin that is being moved or was
+  // moved before. a page plugin's iframe is moved with a transform, a draw
+  // plugin was already moved by the host and only needs its box.
+  layout: function (items) {
+    var next = {};
+    items.forEach(function (item) {
+      var old = hx.items[item.slug];
+      // while the box is in the hand, it is ahead of what the host last heard
+      if (hx.drag && hx.drag.slug === item.slug && old) {
+        item.dx = old.dx; item.dy = old.dy; item.scale = old.scale;
+      }
+      next[item.slug] = item;
+    });
+    hx.items = next;
+    window.__hebnix.render();
+  },
+  render: function () {
+    document.querySelectorAll('#layers > iframe').forEach(function (frame) {
+      var item = hx.items[frame.dataset.slug];
+      var rect = item && boxRect(item);
+      if (!item || (item.dx === 0 && item.dy === 0 && item.scale === 1)) {
+        frame.style.transform = '';
+      } else if (rect) {
+        var s = item.scale, raw = rect.raw;
+        frame.style.transform = 'translate(' + (item.dx + raw.left * (1 - s)) + 'px,' +
+          (item.dy + raw.top * (1 - s)) + 'px) scale(' + s + ')';
+      } else {
+        frame.style.transform = 'translate(' + item.dx + 'px,' + item.dy + 'px) scale(' + item.scale + ')';
+      }
+    });
+    var boxes = document.getElementById('boxes');
+    boxes.textContent = '';
+    Object.keys(hx.items).forEach(function (slug) {
+      var item = hx.items[slug];
+      if (!item.move && !item.resize) return;
+      var rect = boxRect(item);
+      if (!rect) return;
+      var box = document.createElement('div');
+      box.className = 'hx-box' + (item.move ? ' hx-move' : '') + (item.resize ? ' hx-resize' : '');
+      box.style.left = rect.l + 'px'; box.style.top = rect.t + 'px';
+      box.style.width = rect.w + 'px'; box.style.height = rect.h + 'px';
+      var tag = document.createElement('div');
+      tag.className = 'hx-tag';
+      tag.textContent = slug + (item.move && item.resize ? ' - move + resize' : (item.resize ? ' - resize' : ' - move'));
+      box.appendChild(tag);
+      if (item.resize) {
+        corners(rect).forEach(function (corner) {
+          var handle = document.createElement('div');
+          handle.className = 'hx-handle';
+          // children sit inside the 2px border
+          handle.style.left = (corner.x - rect.l - 2 - HANDLE) + 'px';
+          handle.style.top = (corner.y - rect.t - 2 - HANDLE) + 'px';
+          box.appendChild(handle);
+        });
+      }
+      boxes.appendChild(box);
     });
   },
   deliver: function (slug, data) {
@@ -140,20 +318,32 @@ window.__hebnix = {
 window.addEventListener('message', function (event) {
   var data = event.data;
   if (!data || data.__hebnixPointerHit !== true) return;
-  var frames = Array.from(document.querySelectorAll('#layers > iframe[data-clickable="true"]'));
+  var frames = Array.from(document.querySelectorAll('#layers > iframe'));
   var frame = frames.find(function (candidate) { return candidate.contentWindow === event.source; });
   if (!frame) return;
+  if ('bounds' in data) {
+    var b = data.bounds;
+    var old = hx.bounds[frame.dataset.slug];
+    var same = (!b && !old) || (b && old && b.left === old.left && b.top === old.top &&
+      b.right === old.right && b.bottom === old.bottom);
+    if (!same) {
+      if (b) hx.bounds[frame.dataset.slug] = b; else delete hx.bounds[frame.dataset.slug];
+      window.__hebnix.render();
+    }
+  }
+  if (frame.dataset.clickable !== 'true') return;
   window.chrome.webview.postMessage({kind:'pointer-hit', hit:data.hit === true, region:data.region || null});
 });
 window.chrome.webview.addEventListener('message', function (event) {
   var msg = event.data;
   if (!msg || !msg.kind) return;
   if (msg.kind === 'layers') window.__hebnix.setLayers(msg.layers);
+  else if (msg.kind === 'layout') window.__hebnix.layout(msg.items);
   else if (msg.kind === 'paint') window.__hebnix.paint(msg.batches, msg.w, msg.h);
   else if (msg.kind === 'deliver') window.__hebnix.deliver(msg.slug, msg.data);
 });
 </script></head>
-<body><div id="layers"></div></body></html>"#;
+<body><div id="layers"></div><div id="boxes"></div></body></html>"#;
 
 const POINTER_HIT_SCRIPT: &str = r#"
 (function () {
@@ -209,6 +399,8 @@ const POINTER_HIT_SCRIPT: &str = r#"
     layoutFrame = requestAnimationFrame(function () {
       layoutFrame = 0;
       var region = null;
+      // everything painted, for the box hebnix.draw.move shows round the page
+      var bounds = null;
       var elements = document.body ? document.body.querySelectorAll('*') : [];
       Array.prototype.forEach.call(elements, function (element) {
         if (!isPainted(element)) return;
@@ -221,11 +413,19 @@ const POINTER_HIT_SCRIPT: &str = r#"
         if (area > 0 && (!region || area > region.area)) {
           region = {left:left, top:top, right:right, bottom:bottom, area:area};
         }
+        if (area > 0) {
+          bounds = bounds
+            ? {left:Math.min(bounds.left, left), top:Math.min(bounds.top, top),
+               right:Math.max(bounds.right, right), bottom:Math.max(bounds.bottom, bottom)}
+            : {left:left, top:top, right:right, bottom:bottom};
+        }
       });
       window.parent.postMessage({
         __hebnixPointerHit:true,
         hit:false,
-        region:region ? {left:region.left, top:region.top, right:region.right, bottom:region.bottom} : null
+        region:region ? {left:region.left, top:region.top, right:region.right, bottom:region.bottom} : null,
+        bounds:bounds ? {left:Math.round(bounds.left), top:Math.round(bounds.top),
+          right:Math.round(bounds.right), bottom:Math.round(bounds.bottom)} : null
       }, '*');
     });
   }
@@ -307,6 +507,48 @@ static POINTER_REGION_LEFT: AtomicI32 = AtomicI32::new(0);
 static POINTER_REGION_TOP: AtomicI32 = AtomicI32::new(0);
 static POINTER_REGION_RIGHT: AtomicI32 = AtomicI32::new(0);
 static POINTER_REGION_BOTTOM: AtomicI32 = AtomicI32::new(0);
+
+/// a plugin box the user is dragging, newest per plugin, drained once a frame.
+/// `true` is the mouse button coming up.
+static LAYOUT_EVENTS: std::sync::Mutex<
+    Vec<(String, crate::plugins::layout::Layout, bool)>,
+> = std::sync::Mutex::new(Vec::new());
+
+pub fn take_layout_events() -> Vec<(String, crate::plugins::layout::Layout, bool)> {
+    LAYOUT_EVENTS
+        .lock()
+        .map(|mut events| std::mem::take(&mut *events))
+        .unwrap_or_default()
+}
+
+fn queue_layout_event(value: &serde_json::Value) {
+    let number = |name: &str| value.get(name).and_then(|v| v.as_f64()).map(|v| v as f32);
+    let (Some(slug), Some(dx), Some(dy), Some(scale)) = (
+        value.get("slug").and_then(|v| v.as_str()),
+        number("dx"),
+        number("dy"),
+        number("scale"),
+    ) else {
+        return;
+    };
+    let done = value.get("done").and_then(|v| v.as_bool()).unwrap_or(false);
+    let layout = crate::plugins::layout::Layout { dx, dy, scale }.sanitized();
+    let Ok(mut events) = LAYOUT_EVENTS.lock() else {
+        return;
+    };
+    // a drag fires on every mouse move, only the last of them matters. the
+    // release is never replaced by a later move.
+    if let Some(last) = events
+        .iter_mut()
+        .rev()
+        .find(|event| event.0 == slug && !event.2)
+    {
+        last.1 = layout;
+        last.2 = done;
+    } else {
+        events.push((slug.to_string(), layout, done));
+    }
+}
 
 thread_local! {
     static INPUT_CONTROLLER: RefCell<Option<ICoreWebView2CompositionController>> = const { RefCell::new(None) };
@@ -392,6 +634,11 @@ pub struct WebviewHost {
     shown: Option<(u32, u32)>,
     logged_ready: bool,
     pages: Vec<PageSpec>,
+    /// the layout items the page last got, to send only a change
+    layout_sent: Option<String>,
+    /// a plugin is being moved, so the page is up for its box even with no
+    /// page plugin
+    moving: bool,
 }
 
 impl WebviewHost {
@@ -431,6 +678,24 @@ impl WebviewHost {
             shown: None,
             logged_ready: false,
             pages: Vec::new(),
+            layout_sent: None,
+            moving: false,
+        }
+    }
+
+    /// `hebnix.draw.move`: tell the page where every moved plugin is, and which
+    /// of them the user can drag. Only a change is sent.
+    pub fn set_layout(&mut self, items: &[serde_json::Value]) {
+        self.moving = items.iter().any(|item| {
+            item["move"].as_bool().unwrap_or(false) || item["resize"].as_bool().unwrap_or(false)
+        });
+        let message = serde_json::json!({ "kind": "layout", "items": items }).to_string();
+        if self.layout_sent.as_deref() == Some(message.as_str()) {
+            return;
+        }
+        // not ready yet, it is tried again next frame
+        if self.post_json(&message).is_ok() {
+            self.layout_sent = Some(message);
         }
     }
 
@@ -450,13 +715,15 @@ impl WebviewHost {
     }
 
     pub fn wants_overlay(&self) -> bool {
-        self.pages.iter().any(|spec| spec.page.is_some()) && self.is_ready()
+        (self.moving || self.pages.iter().any(|spec| spec.page.is_some())) && self.is_ready()
     }
 
     pub fn wants_input(&self) -> bool {
-        self.pages
-            .iter()
-            .any(|spec| spec.page.is_some() && spec.clickable)
+        (self.moving
+            || self
+                .pages
+                .iter()
+                .any(|spec| spec.page.is_some() && spec.clickable))
             && self.is_ready()
     }
 
@@ -524,6 +791,8 @@ impl WebviewHost {
             tracing::warn!("pushing overlay layers failed: {error}");
         }
         tracing::info!("overlay layers: {}", layers.len());
+        // the new iframes have no layout yet
+        self.layout_sent = None;
         self.pages = wanted;
     }
 
@@ -764,6 +1033,10 @@ fn install_pointer_hit_test(webview: &ICoreWebView2) -> Result<(), String> {
             if unsafe { args.WebMessageAsJson(&mut raw) }.is_ok() {
                 let message = webview2_com::take_pwstr(raw);
                 if let Ok(value) = serde_json::from_str::<serde_json::Value>(&message)
+                    && value.get("kind").and_then(|kind| kind.as_str()) == Some("layout-set")
+                {
+                    queue_layout_event(&value);
+                } else if let Ok(value) = serde_json::from_str::<serde_json::Value>(&message)
                     && value.get("kind").and_then(|kind| kind.as_str()) == Some("pointer-hit")
                 {
                     POINTER_HIT.store(

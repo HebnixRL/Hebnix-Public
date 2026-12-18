@@ -1,12 +1,15 @@
 //! Independent Freeplay settings, applied through the Workshop travel patch.
 use super::lan_mutators;
-use crate::patcher::{workshop_host, workshop_menu};
+use crate::patcher::goal_block::{self, Block};
+use crate::patcher::patch_queue::PATCHES;
+use crate::patcher::{live_cosmetics, workshop_host, workshop_menu};
 use eframe::egui;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 const PRACTICE: &str =
     "?HbxSoloPractice?Playtest?NumPublicConnections=1?NumOpenPublicConnections=0?Lan?Listen";
+const FREEPLAY_TURN: &str = "the Freeplay patch";
 const HEATSEEKER: &str = "TAGame.GameInfo_GodBall_TA";
 
 #[derive(Default)]
@@ -158,9 +161,6 @@ impl State {
                     self.picks.fill(0);
                 }
             });
-            if !self.status.is_empty() {
-                ui.label(&self.status);
-            }
         });
         ui.add_space(8.0);
         ui.columns(2, |columns| {
@@ -171,6 +171,31 @@ impl State {
                     });
                 });
             });
+                if lan_mutators::heatseeker(&self.picks) {
+                    panel(&mut columns[0], "Block goal", |ui| {
+                        ui.add_enabled_ui(self.enabled, |ui| {
+                            let current = live_cosmetics::goal_block();
+                            let mut chosen = current;
+                            ui.horizontal(|ui| {
+                                ui.label("Goal");
+                                egui::ComboBox::from_id_salt("freeplay-goal-block")
+                                    .selected_text(current.label())
+                                    .show_ui(ui, |ui| {
+                                        for block in Block::ALL {
+                                            ui.selectable_value(&mut chosen, block, block.label());
+                                        }
+                                    });
+                            });
+                            ui.weak("A blocked goal acts like the backboard: the ball bounces out, then goes for the other net. Only applies when you host.");
+                            if !live_cosmetics::managed() {
+                                ui.weak("Turn on Live Cosmetics for goal blocking to work.");
+                            }
+                            if chosen != current {
+                                self.set_goal_block(rl_path, chosen);
+                            }
+                        });
+                    });
+                }
             let rules = &mut columns[1];
             egui::ScrollArea::vertical()
                 .id_salt("freeplay-rules-scroll")
@@ -208,6 +233,8 @@ impl State {
         self.patch_job = Some(rx);
         self.status = "Updating Freeplay patch…".into();
         std::thread::spawn(move || {
+            // One patch writes at a time: wait for any other job, then run this one start to finish.
+            let _turn = PATCHES.lock_as(FREEPLAY_TURN);
             let result =
                 workshop_host::set_freeplay_patch(&cooked, enabled).and_then(|()| {
                     workshop_menu::store_solo_preferences(
@@ -218,9 +245,25 @@ impl State {
                     )?;
                     Ok(enabled)
                 });
+            // The goal block rides along with the Freeplay patch. Its failure leaves Freeplay on.
+            if result.is_ok() {
+                let blocked = if enabled { goal_block::enable(&cooked) } else { goal_block::restore(&cooked) };
+                if let Err(error) = blocked {
+                    crate::toast::console(format!("[Freeplay] Goal block: {error}"));
+                }
+            }
             let _ = tx.send(result);
             ctx.request_repaint();
         });
+    }
+
+    /// Choose the goals Heatseeker can't score in. The game reads it live, so it also changes a running session.
+    pub(crate) fn set_goal_block(&mut self, rl_path: &str, block: Block) {
+        let cooked = Path::new(rl_path).join("TAGame").join("CookedPCConsole");
+        self.status = match live_cosmetics::set_goal_block(&cooked, block) {
+            Ok(()) => "Goal block saved.".into(),
+            Err(error) => error,
+        };
     }
 
     fn store_changes(&mut self, cooked: &Path, previous_picks: Vec<usize>) {
@@ -263,6 +306,11 @@ impl State {
                 && !hebnix_sdk::process::is_rocket_league_running() && !self.patch_busy(),
             "patchMissing": self.enabled && self.patch_ready == Some(false),
             "heatseeker": lan_mutators::heatseeker(&self.picks),
+            "goalBlock": {
+                "pick": live_cosmetics::goal_block().index(),
+                "options": Block::ALL.map(Block::label),
+            },
+            "goalBlockNeedsLive": !live_cosmetics::managed(),
             "lanSession": self.session_check.is_some_and(|(_, origin)| origin == SessionOrigin::WorkshopOrLan),
             "status": self.status,
         })
@@ -295,6 +343,14 @@ impl State {
     }
 
     pub(crate) fn poll_patch(&mut self, ctx: &egui::Context, rl_path: &str) {
+        if self.patch_job.is_some() {
+            // while the job waits its turn, say what it waits for
+            self.status = match PATCHES.running() {
+                Some((label, _)) if label != FREEPLAY_TURN => format!("Waiting for {label} to finish..."),
+                _ => "Updating Freeplay patch...".into(),
+            };
+            ctx.request_repaint_after(Duration::from_millis(500));
+        }
         if let Some(job) = &self.patch_job {
             match job.try_recv() {
                 Ok(result) => {

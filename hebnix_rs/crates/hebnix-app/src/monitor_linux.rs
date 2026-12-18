@@ -23,7 +23,6 @@ pub struct MonitorShared {
 }
 
 pub struct Monitor {
-    #[cfg(not(feature = "lite"))]
     shared: Arc<Mutex<MonitorShared>>,
     running: Arc<AtomicBool>,
 }
@@ -51,7 +50,6 @@ impl Monitor {
         }
 
         Self {
-            #[cfg(not(feature = "lite"))]
             shared,
             running,
         }
@@ -61,7 +59,6 @@ impl Monitor {
         self.running.store(false, Ordering::SeqCst);
     }
 
-    #[cfg(not(feature = "lite"))]
     pub fn update_shared(&self, shared: MonitorShared) {
         if let Ok(mut current) = self.shared.lock() {
             *current = shared;

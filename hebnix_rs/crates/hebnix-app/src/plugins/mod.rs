@@ -7,6 +7,7 @@
 
 pub mod cvar;
 pub mod gamepad_icons;
+pub mod layout;
 pub mod lua_api;
 pub mod manager;
 pub mod manifest;

@@ -237,7 +237,10 @@ pub(super) fn body(p: &UpkPackage, base: usize, directory: &std::path::Path) -> 
             // Accept the next reward as soon as this native task completes.
             let available = items::choose(nonnull(task), complete, raw(&[0x27]))?;
             let remove_at = at + code.mem_size();
-            let remove = removal::body(p, remove_at + 3 + available.mem_size(), directory, prefix.clone())?;
+            let mut remove = removal::body(p, remove_at + 3 + available.mem_size(), directory, prefix.clone())?;
+            // Live loadout edits run in the Contains hook, where there is room;
+            // the removal step above has just set the header they share.
+            remove.append(&run_contains(p, loadouts::RUN)?);
             code.append(&guard(remove_at, available.clone(), remove)?);
             let at = at + code.mem_size();
             let mut receive = Script::new();

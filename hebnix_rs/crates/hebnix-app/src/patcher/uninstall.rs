@@ -20,8 +20,8 @@ pub fn restore_group(
         return Err("The configured Rocket League folder could not be found. Correct it in Settings before restoring game changes.".into());
     }
     let backups = cooked.join("Backups");
-    if super::backup_guard::update_required(&cooked)? {
-        return Err("Rocket League changed since the backups were made. Run repatch in the Hebnix Console before uninstalling.".into());
+    if backups.is_dir() {
+        super::backup_guard::check_install(&cooked, &backups)?;
     }
     let heatseeker_backup = backups.join("Mutators_Balls_SF.upk.heatseeker-glow.bak");
     if patcher.active_ball.is_some()
@@ -85,6 +85,7 @@ pub fn restore_group(
             super::bots_freeplay::restore(&cooked, &backups)?;
             super::freeplay_checkpoint::restore(&cooked)?;
             super::startup_music::restore(&cooked, &backups)?;
+            super::goal_block::restore(&cooked)?;
             super::hebnix_settings::restore(&cooked)?;
             super::menu_access::restore(&cooked, &backups)?;
             super::font_glyphs::restore(&cooked, &backups)?;
@@ -143,6 +144,151 @@ pub fn restore_group(
         }
     }
     Ok(())
+}
+
+/// The removal for switching to Hebnix Lite. Unlike `restore_group` it never
+/// stops: each step is tried on its own and what can't be undone is skipped.
+/// Features come out of the game files. Swaps (unless `keep_swaps`) do too, and
+/// stop being listed as active even when their files couldn't be restored.
+/// Returns a line for every step that was skipped.
+pub fn remove_for_lite(
+    base: &Path,
+    game: &Path,
+    keep_swaps: bool,
+    decals: &[(String, Option<String>)],
+    patcher: &crate::config::PatcherCfg,
+) -> Vec<String> {
+    let cooked = game.join("TAGame/CookedPCConsole");
+    let backups = cooked.join("Backups");
+    let mut skipped = Vec::new();
+    let mut step = |name: &str, result: Result<(), String>| -> bool {
+        let done = result.is_ok();
+        if let Err(error) = result {
+            skipped.push(format!("{name}: {error}"));
+        }
+        done
+    };
+    if backups.is_dir() {
+        // backups of files the game has replaced are never copied back over them
+        step("Old backups", super::backup_guard::check_install(&cooked, &backups));
+    }
+
+    if crate::replay_history_patch::installed(game).unwrap_or(false) {
+        step("Replay saving", crate::replay_history_patch::set_enabled(game, false).map(drop));
+    }
+    if super::profile_pictures::scoreboard::installed(game)
+        .is_ok_and(|options| options.show_mmr || options.unanonymize)
+    {
+        step("Scoreboard options", super::profile_pictures::scoreboard::set_options(game, Default::default()).map(drop));
+    }
+    if super::profile_pictures::name_bridge::recorded(game) {
+        step("Name bridge", super::profile_pictures::name_bridge::set_enabled(game, false).map(drop));
+    }
+    if super::profile_pictures::status(game).is_ok_and(|(enabled, _)| enabled) {
+        step("Profile pictures", super::profile_pictures::set_enabled(game, false).map(drop));
+    }
+    step("Titles", super::title_patcher::restore_for_uninstall(base, &cooked).map(drop));
+    if backups.is_dir() {
+        step("Goal explosion", super::goal_explosion::restore(&cooked, &backups).map(drop));
+        step("Goal explosion volume", super::goal_explosion_volume::restore(&cooked, &backups).map(drop));
+        step("Forfeit command", super::forfeit_command::restore(&cooked, &backups).map(drop));
+        step("Celebration", super::celebration::restore(&cooked, &backups).map(drop));
+        step("Freeplay bots", super::bots_freeplay::restore(&cooked, &backups).map(drop));
+        step("Freeplay checkpoint", super::freeplay_checkpoint::restore(&cooked).map(drop));
+        step("Startup music", super::startup_music::restore(&cooked, &backups).map(drop));
+        step("Goal block", super::goal_block::restore(&cooked).map(drop));
+        step("Hebnix settings menu", super::hebnix_settings::restore(&cooked).map(drop));
+        step("Menu access", super::menu_access::restore(&cooked, &backups).map(drop));
+        step("Font glyphs", super::font_glyphs::restore(&cooked, &backups).map(drop));
+        let _ = super::celebration::unbind();
+        let _ = super::bots_freeplay::unbind();
+        let _ = super::forfeit_command::unbind();
+        step("Chat export", super::chat_export::restore(&cooked, &backups).map(drop));
+        step("Chat test", super::chat_test::restore(&cooked, &backups).map(drop));
+        step("LAN commands", super::lan_commands::restore(&cooked, &backups).map(drop));
+        step("Sync block", super::sync_block::disable(&cooked, &backups).map(drop));
+        step("Instant suite", super::instant_suite::restore(&cooked, &backups).map(drop));
+        // its backup is the ball package: putting it back would also undo a kept ball
+        if !(keep_swaps && patcher.active_ball.is_some()) {
+            step("Heatseeker glow", super::heatseeker::restore(&cooked, &backups).map(drop));
+        }
+        step("Chat paste", super::chat_paste::restore(&cooked, &backups).map(drop));
+    }
+    if super::workshop_host::freeplay_ready(&cooked) {
+        step("Workshop freeplay", super::workshop_host::set_freeplay_patch(&cooked, false).map(drop));
+    }
+    if super::workshop_host::ready(&cooked) {
+        step("Workshop host", super::workshop_host::restore(&cooked).map(drop));
+    }
+    if super::workshop_menu::status(&cooked).unwrap_or(false) {
+        step("Workshop menu", super::workshop_menu::restore(&cooked, &backups).map(drop));
+    }
+    if keep_swaps {
+        return skipped;
+    }
+
+    let background = base.join("state/background_changer");
+    if background.join("arena_changes.json").exists() || background.join("background_swaps.json").exists() {
+        step("Arena backgrounds", super::background_merger::run("reset", &cooked, &background, None, None).map(drop));
+    }
+    if super::menu_map::active(&cooked).ok().flatten().is_some() {
+        step("Menu map", super::menu_map::restore(&cooked).map(drop));
+    }
+    if !backups.is_dir() {
+        return skipped;
+    }
+    // A swap which can't be undone is forgotten, so it is no longer listed as active.
+    let forget = |record: std::path::PathBuf| {
+        let _ = fs::remove_file(record);
+    };
+    let (tx, _rx) = crossbeam_channel::unbounded();
+    if !step("Item swaps", super::swapper::SwapperState::new(base).restore_all_active(&cooked, &backups, &tx).map(drop)) {
+        forget(backups.join("swapper_swaps.json"));
+    }
+    step("Wheel alignment", super::wheel_alignment::restore_for_uninstall(&cooked).map(drop));
+    match super::ball_visual::active(&backups) {
+        Ok(swaps) => {
+            for swap in swaps.into_iter().rev() {
+                if !step("Ball visual swap", super::ball_visual::restore(&cooked, &backups, swap.source).map(drop)) {
+                    forget(backups.join("ball_visual_swaps/state.json"));
+                }
+            }
+        }
+        Err(error) => {
+            step("Ball visual swaps", Err(error));
+            forget(backups.join("ball_visual_swaps/state.json"));
+        }
+    }
+    for language in super::item_name::languages(&cooked) {
+        let result = super::item_name::load(&backups, &language).map_err(|e| e.to_string()).and_then(|saved| {
+            if saved.patches.is_empty() {
+                return Ok(());
+            }
+            super::item_name::rename(&cooked, &backups, &language, "", None).map(drop)
+        });
+        if !step("Item names", result) {
+            forget(backups.join("ItemName").join(&language).join("patches.json"));
+        }
+    }
+    step("Colours", super::colours::restore_for_uninstall(&cooked, &backups));
+    if !step("Thumbnails", super::thumbnail_patcher::restore_all(&cooked, &backups).map(drop)) {
+        forget(super::thumbnail_patcher::directory(&backups).join("patches.json"));
+    }
+    step("Decals", super::decal_patcher::restore_uninstall_targets(decals, &cooked, &backups, base).map(drop));
+    if patcher.active_ball.is_some() {
+        step("Ball textures", restore_ball_regions(&backups, &cooked));
+        step("Ball packages", restore_packages_matching(&backups, &cooked, super::patch_core::gameinfo::is_ball_upk));
+    }
+    if patcher.active_boost.is_some() {
+        step("Boost meter", super::boost_patcher::restore_for_uninstall(&cooked, &backups).map(drop));
+    }
+    if !patcher.active_cars.is_empty() {
+        step("Car swaps", restore_packages(&backups.join("CarPatcher"), &cooked));
+    }
+    if !patcher.active_anthems.is_empty() {
+        step("Anthems", restore_packages(&backups.join("Anthems"), &cooked));
+    }
+    skipped
 }
 
 fn restore_ball_regions(backups: &Path, cooked: &Path) -> Result<(), String> {
@@ -213,6 +359,9 @@ fn restore_packages_matching(
             return Err(format!(
                 "Cannot restore missing game file {live}; verify game files first."
             ));
+        }
+        if live.ends_with(".bnk") || live.ends_with(".tfc") {
+            super::backup_guard::require_fitting(cooked, &entry.path(), &target)?;
         }
         fs::copy(entry.path(), &target).map_err(|e| format!("Could not restore {live}: {e}"))?;
     }

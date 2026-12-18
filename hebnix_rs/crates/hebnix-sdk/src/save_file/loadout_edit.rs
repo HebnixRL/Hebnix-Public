@@ -26,6 +26,9 @@ pub enum Edit {
     AddMissing(Vec<(i32, u8)>),
 }
 
+/// Slots the garage can leave empty: decal, antenna, topper, both paint finishes, engine audio.
+const OPTIONAL_SLOTS: [usize; 6] = [1, 4, 5, 7, 12, 13];
+
 /// Instances added by `AddMissing` count up from here, well above anything the server issues.
 pub const ADDED_INSTANCE_BASE: u64 = 0x7E57_0000_0000;
 /// The save format caps objects at 100 000; stay clear of it.
@@ -142,7 +145,36 @@ pub fn owned_instances(raw: &[u8]) -> Result<Vec<(i32, u64, u64, i64)>, String> 
             items.push((id as i32, upper, lower, paint));
         }
     }
+    // Default items (the unpainted Octane, for one) are not inventory entries;
+    // the game equips them under the instance ID `0:product`.
+    for product in default_products(&doc)? {
+        items.push((product, 0, product as u64, 0));
+    }
     Ok(items)
+}
+
+/// Every account has the unpainted Octane, even when no preset equips it.
+const OCTANE: i32 = 23;
+
+/// Products the game equips as default items: instance ID `0:product`, which
+/// no real inventory item uses. Found in the presets, plus the Octane.
+fn default_products(doc: &Document) -> Result<std::collections::BTreeSet<i32>, String> {
+    let mut found = std::collections::BTreeSet::from([OCTANE]);
+    for set in set_refs(doc)? {
+        let Some(set) = doc.objects.get(set as usize) else { continue };
+        if set.kind != "TAGame.LoadoutSet_TA" { continue; }
+        for loadout in array_u32(&set.bytes, "Loadouts")? {
+            let Some(obj) = doc.objects.get(loadout as usize) else { continue };
+            if obj.kind != "TAGame.Loadout_TA" { continue; }
+            let products = array_u32(&obj.bytes, "Products")?;
+            for (product, (upper, lower)) in products.into_iter().zip(instance_array(&obj.bytes)?) {
+                if product > 0 && product <= i32::MAX as u32 && upper == 0 && lower == u64::from(product) {
+                    found.insert(product as i32);
+                }
+            }
+        }
+    }
+    Ok(found)
 }
 
 fn equip(doc: &mut Document, position: usize, changes: &[(usize, usize, u64, u64)]) -> Result<bool, String> {
@@ -153,12 +185,20 @@ fn equip(doc: &mut Document, position: usize, changes: &[(usize, usize, u64, u64
     let loadouts = array_u32(&set_obj.bytes, "Loadouts")?;
     if loadouts.len() != 2 { return Err("unsupported loadout set shape".into()); }
     let inventory = inventory_index(doc)?;
+    let defaults = default_products(doc)?;
     for &(team, slot, upper, lower) in changes {
         if team >= 2 || slot >= SLOTS { return Err("invalid team or slot".into()); }
         let key = format!("{upper:016x}{lower:016x}");
-        let index = *inventory.get(&key).ok_or("item is no longer owned by this account")?;
-        let product = scalar_or_zero(&doc.objects[index].bytes, "ProductID")?;
-        if product <= 0 || product > i32::MAX as i64 { return Err("invalid owned product".into()); }
+        // The empty instance unequips a slot the garage can leave empty.
+        let empty = upper == 0 && lower == 0;
+        if empty && !OPTIONAL_SLOTS.contains(&slot) { return Err("this slot cannot be empty".into()); }
+        let product = match inventory.get(&key) {
+            _ if empty => 0,
+            Some(&index) => scalar_or_zero(&doc.objects[index].bytes, "ProductID")?,
+            None if upper == 0 && i32::try_from(lower).is_ok_and(|id| defaults.contains(&id)) => lower as i64,
+            None => return Err("item is no longer owned by this account".into()),
+        };
+        if !empty && (product <= 0 || product > i32::MAX as i64) { return Err("invalid owned product".into()); }
         let obj = doc.objects.get_mut(loadouts[team] as usize).ok_or("invalid loadout reference")?;
         if obj.kind != "TAGame.Loadout_TA" { return Err("invalid loadout type".into()); }
         let mut products = array_u32(&obj.bytes, "Products")?;
@@ -949,8 +989,10 @@ fn item_from_product(doc: &Document, index: usize) -> Result<Item, String> {
     );
     let mut attributes = Vec::new();
     if span(&obj.bytes, "Attributes").is_ok() {
+        // Kinds share codes can't carry (TeamEdition, for one) are left out
+        // rather than making the whole preset unreadable.
         for a in array_u32(&obj.bytes, "Attributes")? {
-            attributes.push(attribute_pair(doc, a as usize)?);
+            if let Some(pair) = attribute_pair(doc, a as usize)? { attributes.push(pair); }
         }
     }
     Ok(Item {
@@ -965,16 +1007,21 @@ fn item_from_product(doc: &Document, index: usize) -> Result<Item, String> {
     })
 }
 
-fn attribute_pair(doc: &Document, index: usize) -> Result<(String, String), String> {
+fn attribute_pair(doc: &Document, index: usize) -> Result<Option<(String, String)>, String> {
     let obj = doc
         .objects
         .get(index)
         .ok_or("invalid attribute reference")?;
-    let (key, field_name) = ATTRS
+    if !obj.kind.starts_with("TAGame.ProductAttribute_") {
+        return Err(format!("unexpected product attribute {}", obj.kind));
+    }
+    let Some((key, field_name)) = ATTRS
         .iter()
         .find(|(_, suffix, _)| obj.kind == format!("TAGame.ProductAttribute_{suffix}_TA"))
         .map(|(k, _, f)| (*k, *f))
-        .ok_or_else(|| format!("unsupported product attribute {}", obj.kind))?;
+    else {
+        return Ok(None);
+    };
     let value = match field_name {
         "" => String::new(),
         name => match span(&obj.bytes, name)?.0.as_str() {
@@ -982,7 +1029,7 @@ fn attribute_pair(doc: &Document, index: usize) -> Result<(String, String), Stri
             _ => read_string(&obj.bytes, name)?,
         },
     };
-    Ok((key.to_string(), value))
+    Ok(Some((key.to_string(), value)))
 }
 
 

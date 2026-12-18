@@ -93,6 +93,16 @@ pub struct LoadoutsPanel {
     web_previews: Vec<usize>,
     creator: Option<creator::Creator>,
     creator_attempt: u64,
+    /// An edit being made in the running game; it waits on the game's answer.
+    live_job: Option<Receiver<Result<(), String>>>,
+    /// What the list shows once the change succeeds, so it updates without a reload.
+    live_after: Option<After>,
+    /// Items picked in the open editor, shown in the running game until it closes.
+    preview: Option<web::Preview>,
+    /// Whether a preview left by an earlier Hebnix has been put back.
+    preview_recovered: bool,
+    /// A preset the creator is making in the running game.
+    creator_job: Option<Receiver<Result<(), String>>>,
 }
 
 struct SaveSummary {
@@ -103,8 +113,18 @@ struct SaveSummary {
     message: String,
 }
 
+/// How the preset list changes after a successful change to one preset.
+enum After {
+    Update { position: usize, name: String, body: i64 },
+    Delete { position: usize },
+    Move { from: usize, to: usize },
+    Message(String),
+}
+
 enum LoadoutDialog {
-    Edit { name: String, preset: loadout_code::Preset, expected: loadout_code::Preset, owned: Vec<(i32, u64, u64, i64)>, team: usize, search: String, changes: Vec<(usize, usize, u64, u64)>, palettes: PaletteLoad },
+    Edit { name: String, preset: loadout_code::Preset, expected: loadout_code::Preset, owned: Vec<(i32, u64, u64, i64)>, team: usize, search: String, changes: Vec<(usize, usize, u64, u64)>, palettes: PaletteLoad,
+        /// The slot open in the web editor; only its choices are sent. `PAINT` is the colours.
+        active: u8 },
     Delete,
     Move(usize, Vec<u32>),
 }
@@ -134,6 +154,41 @@ impl LoadoutsPanel {
     fn finish(&mut self, result: Result<(), String>) {
         self.message = result.err().map(|error| if error.contains("Cannot delete the last loadout") { "Cannot delete the last loadout. Keep at least one preset.".into() } else { error }).unwrap_or_default();
         self.reload();
+    }
+
+    /// Ends a change to one preset: on success only that preset's row changes,
+    /// and the rest of the list stays as it is.
+    fn finish_one(&mut self, result: Result<(), String>, after: Option<After>, live: bool) {
+        let after = match (result, after) {
+            (Ok(()), Some(after)) => after,
+            // A live change that failed part-way is in the game but not yet on
+            // disk, so reading the save now would show older names.
+            (Err(error), _) if live => { self.message = error; return; }
+            (result, _) => return self.finish(result),
+        };
+        self.message.clear();
+        match after {
+            After::Update { position, name, body } if position < self.names.len() => {
+                self.names[position] = name;
+                self.bodies[position] = body;
+            }
+            After::Delete { position } if position < self.names.len() => {
+                self.names.remove(position);
+                self.bodies.remove(position);
+            }
+            After::Move { from, to } if from < self.names.len() && to < self.names.len() => {
+                let name = self.names.remove(from);
+                let body = self.bodies.remove(from);
+                self.names.insert(to, name);
+                self.bodies.insert(to, body);
+            }
+            After::Message(message) => self.message = message,
+            _ => self.reload(),
+        }
+        if self.body_filter.is_some_and(|body| !self.bodies.contains(&body)) {
+            self.body_filter = None;
+            self.page = 0;
+        }
     }
 
     fn refresh_accounts(&mut self) {
@@ -314,7 +369,7 @@ impl LoadoutsPanel {
             &[("count", code.blue.items.len().to_string().into())],
         );
         if code.blue.colors.is_some() {
-            summary.push_str(&format!(" · {}", t("loadouts-bakkes-colours")));
+            summary.push_str(&format!(" Â· {}", t("loadouts-bakkes-colours")));
         }
         ui.label(summary);
         if self.names.is_empty() {
@@ -603,7 +658,7 @@ impl LoadoutsPanel {
                                 });
                                 self.dialog = Some((position, LoadoutDialog::Edit {
                                     name: self.names[position].clone(), expected: preset.clone(), preset, owned, team: 0,
-                                    search: String::new(), changes: Vec::new(), palettes: PaletteLoad::Loading(receive),
+                                    search: String::new(), changes: Vec::new(), palettes: PaletteLoad::Loading(receive), active: 0,
                                 }));
                             }
                             (Err(error), _) | (_, Err(error)) => self.message = error,
@@ -658,7 +713,7 @@ impl LoadoutsPanel {
         let modal = egui::Modal::new(egui::Id::new("loadout-edit")).show(ctx, |ui| {
             ui.set_width(320.0);
             match &mut dialog {
-                LoadoutDialog::Edit { name, preset, expected, owned, team, search, changes, palettes } => {
+                LoadoutDialog::Edit { name, preset, expected, owned, team, search, changes, palettes, .. } => {
                     ui.set_width(480.0);
                     egui::ScrollArea::vertical()
                         .id_salt("loadout-editor-content")
@@ -733,9 +788,13 @@ impl LoadoutsPanel {
                                                         choices.sort_by(|a,b| a.0.cmp(&b.0).then(a.2.cmp(&b.2)).then(a.3.cmp(&b.3)));
                                                         for (label, id, upper, lower) in choices {
                                                             if ui.selectable_label(selected == Some((upper, lower)), label).clicked() {
-                                                                preset.teams[*team].products[slot as usize] = id;
-                                                                changes.retain(|(t,s,_,_)| *t != *team || *s != slot as usize);
-                                                                changes.push((*team, slot as usize, upper, lower));
+                                                                // The body goes on both teams, as the garage equips it.
+                                                                let teams = if web::SHARED_SLOTS.contains(&slot) { vec![0, 1] } else { vec![*team] };
+                                                                for team in teams {
+                                                                    preset.teams[team].products[slot as usize] = id;
+                                                                    changes.retain(|(t,s,_,_)| *t != team || *s != slot as usize);
+                                                                    changes.push((team, slot as usize, upper, lower));
+                                                                }
                                                             }
                                                         }
                                                     });
@@ -783,10 +842,10 @@ impl LoadoutsPanel {
                     ui.add_space(6.0);
                     ui.label(t("loadouts-move-position"));
                     egui::ComboBox::from_id_salt("loadout-move-position")
-                        .selected_text(format!("{} · {}", *destination, self.names[*destination - 1]))
+                        .selected_text(format!("{} Â· {}", *destination, self.names[*destination - 1]))
                         .show_ui(ui, |ui| {
                             for (index, name) in self.names.iter().enumerate() {
-                                ui.selectable_value(destination, index + 1, format!("{} · {}", index + 1, name));
+                                ui.selectable_value(destination, index + 1, format!("{} Â· {}", index + 1, name));
                             }
                         });
                     ui.weak(t_args("loadouts-move-total", &[("count", self.names.len().into())]));
@@ -1004,7 +1063,7 @@ fn build_plan(
 fn colour_picker(ui: &mut egui::Ui, label: &str, selected: &mut u8, colours: &[[u8; 3]]) {
     ui.push_id(label, |ui| {
         let colour = |[r, g, b]: [u8; 3]| egui::Color32::from_rgb(r, g, b);
-        let text = format!("{} ▾", t(label));
+        let text = format!("{} â–¾", t(label));
         let button = if let Some(rgb) = colours.get(usize::from(*selected)).copied() {
             egui::Button::image_and_text(
                 egui::Image::new(egui::include_image!("../../assets/navigation/colours.svg"))
@@ -1074,6 +1133,23 @@ pub(crate) const REPLACES_BASE: &str = "The import replaces this preset and keep
 /// Saves the garage copy of the base, then the swap preset with the same name.
 /// Both names and the preset cap are checked before the save is touched.
 fn save_plan(save: &Path, cooked_pc: &Path, plan: &Plan, presets: &mut PresetStore) -> Result<String, String> {
+    let existing = swap_preset_slot(plan, presets)?;
+    let copy = import_copy(save, cooked_pc, plan)?;
+    apply_loadout_edit(save, &Edit::Import(vec![copy]))?;
+    // The copy is appended, so the replaced preset keeps its position until it is removed.
+    if let Some(position) = plan.replace {
+        apply_loadout_edit(save, &Edit::Delete { position })?;
+        // then the copy moves back into the replaced preset's place
+        let order = loadout_order(save)?;
+        if let Some(last) = order.len().checked_sub(1).filter(|last| *last != position) {
+            apply_loadout_edit(save, &Edit::Move { from: last, to: position, expected: order })?;
+        }
+    }
+    save_swap_preset(plan, presets, existing)
+}
+
+/// The Hebnix preset an import replaces, once its name and the preset cap are checked.
+fn swap_preset_slot(plan: &Plan, presets: &PresetStore) -> Result<Option<crate::presets::Preset>, String> {
     let existing = presets.presets.iter().find(|p| p.name == plan.name).cloned();
     if plan.replace.is_none() && existing.is_some() {
         return Err(t("loadouts-bakkes-name-taken"));
@@ -1081,6 +1157,37 @@ fn save_plan(save: &Path, cooked_pc: &Path, plan: &Plan, presets: &mut PresetSto
     if existing.is_none() && presets.presets.len() >= 10 {
         return Err(t("loadouts-bakkes-preset-cap"));
     }
+    Ok(existing)
+}
+
+/// Imports a code while Rocket League runs. The base preset stays where it is,
+/// so only its colours change, in game; the swaps are saved as a Hebnix preset
+/// to apply once the game is closed. Runs `apply` off the UI thread.
+fn save_plan_live(save: &Path, cooked_pc: &Path, plan: &Plan, presets: &mut PresetStore)
+    -> Result<(String, Option<impl FnOnce() -> Result<(), String> + Send + 'static>), String> {
+    let position = plan.replace.filter(|position| *position == plan.base).ok_or_else(|| t("loadouts-close-game"))?;
+    let existing = swap_preset_slot(plan, presets)?;
+    let before = loadout_preset(save, position)?;
+    let copy = import_copy(save, cooked_pc, plan)?;
+    let colours = copy.teams.each_ref().map(|team| [team.team_color, team.custom_color]);
+    let message = save_swap_preset(plan, presets, existing)?;
+    let unchanged = (0..2).all(|team| colours[team] == [before.teams[team].team_color, before.teams[team].custom_color]);
+    if unchanged { return Ok((message, None)); }
+    let (save, cooked) = (save.to_owned(), cooked_pc.to_owned());
+    Ok((message, Some(move || {
+        // A colour the custom palette doesn't hold yet is added when the preset is
+        // applied, and the running game hasn't loaded it: only cells it has are equipped.
+        let palettes = crate::patcher::colours::loadout_palettes(&cooked)?;
+        if (0..2).any(|team| usize::from(colours[team][0]) >= palettes[team].len() || usize::from(colours[team][1]) >= palettes[2].len()) {
+            return Err("The preset was imported, but its colours are new to your palette. Close Rocket League and import it again to equip them.".into());
+        }
+        crate::item_cleanup::delivery::live_loadout::apply(&save, &Edit::Update { position, name: before.name.clone(), changes: Vec::new(), colours,
+            stock_engines: [None, None], expected: before })
+    })))
+}
+
+/// The base preset with the code's colours, as the import saves it.
+fn import_copy(save: &Path, cooked_pc: &Path, plan: &Plan) -> Result<loadout_code::Preset, String> {
     let mut copy = loadout_preset(save, plan.base)?;
     copy.name = plan.name.clone();
     // The colours are appended to the custom car colours (and so to the game
@@ -1102,16 +1209,11 @@ fn save_plan(save: &Path, cooked_pc: &Path, plan: &Plan, presets: &mut PresetSto
             if primary { copy.teams[team].team_color = index; } else { copy.teams[team].custom_color = index; }
         }
     }
-    apply_loadout_edit(save, &Edit::Import(vec![copy]))?;
-    // The copy is appended, so the replaced preset keeps its position until it is removed.
-    if let Some(position) = plan.replace {
-        apply_loadout_edit(save, &Edit::Delete { position })?;
-        // then the copy moves back into the replaced preset's place
-        let order = loadout_order(save)?;
-        if let Some(last) = order.len().checked_sub(1).filter(|last| *last != position) {
-            apply_loadout_edit(save, &Edit::Move { from: last, to: position, expected: order })?;
-        }
-    }
+    Ok(copy)
+}
+
+/// Saves the swaps and car colours as the Hebnix preset of the same name.
+fn save_swap_preset(plan: &Plan, presets: &mut PresetStore, existing: Option<crate::presets::Preset>) -> Result<String, String> {
     let has_cars = plan.cars != CarColours::default();
     let mut preset = existing.unwrap_or_default();
     preset.name = plan.name.clone();

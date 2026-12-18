@@ -29,7 +29,7 @@ const HANDLER_BYTE_AT: usize = 48;
 const LET: u8 = 0x0F;
 const RETURN: u8 = 0x04;
 
-static PATCH_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+static PATCH_LOCK: &super::patch_queue::PatchQueue = &super::patch_queue::PATCHES;
 
 struct Spots {
     default_export: usize,
@@ -129,7 +129,7 @@ fn install(cooked: &Path, live: &Path, before: &[u8], upk: &UpkPackage, on: bool
 pub fn enable(cooked: &Path, backups: &Path) -> Result<(), String> {
     let _guard = PATCH_LOCK.lock().map_err(|_| "Sync block lock unavailable")?;
     ensure_closed()?;
-    backup_guard::check_install(cooked, backups)?;
+    backup_guard::claim_if_empty(cooked, backups)?;
     let live = game_path::resolve(cooked, PACKAGE);
     let before = std::fs::read(&live).map_err(|e| e.to_string())?;
     let mut upk = UpkPackage::from_bytes(before.clone())?;

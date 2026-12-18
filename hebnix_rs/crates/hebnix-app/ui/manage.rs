@@ -32,7 +32,14 @@ pub(super) const STUDIO_APPEARANCE: &[(super::ItemsMode, &str)] = &[
         "nav-menu-textures-experimental",
     ),
     (super::ItemsMode::StartupMusic, "nav-startup-music"),
+    // Wry layout only: it is a web page shown over the workspace
+    (super::ItemsMode::RocketCreate, "nav-rocket-create"),
 ];
+
+/// Whether Visual Patches lists `mode`: Rocket Create needs the Wry layout.
+pub(super) fn appearance_page_available(mode: super::ItemsMode) -> bool {
+    mode != super::ItemsMode::RocketCreate || (cfg!(windows) && !crate::modern_ui::egui_shell_active())
+}
 
 pub(super) const STUDIO_CUSTOM: &[(Option<super::PatcherSubTab>, &str)] = &[
     (Some(super::PatcherSubTab::Car), "nav-car-models"),
@@ -96,7 +103,7 @@ impl HebnixApp {
             Tab::Patcher => matches!(
                 self.items_mode,
                 super::ItemsMode::SpeedPatch | super::ItemsMode::GoalExplosion | super::ItemsMode::Manage | super::ItemsMode::WheelAlignment
-                    | super::ItemsMode::GameColours | super::ItemsMode::BallAppearance | super::ItemsMode::MenuTextures | super::ItemsMode::StartupMusic | super::ItemsMode::History
+                    | super::ItemsMode::GameColours | super::ItemsMode::BallAppearance | super::ItemsMode::MenuTextures | super::ItemsMode::StartupMusic | super::ItemsMode::RocketCreate | super::ItemsMode::History
             ) || self.on_studio_asset_page(),
             Tab::Workshop => matches!(self.workshop.view, crate::ui::workshop::WorkshopView::InGameMenu | crate::ui::workshop::WorkshopView::Import | crate::ui::workshop::WorkshopView::Multiplayer | crate::ui::workshop::WorkshopView::MenuMap),
             Tab::Items => matches!(
@@ -114,6 +121,9 @@ impl HebnixApp {
         }
         if !self.has_modern_manager() {
             return false;
+        }
+        if self.tab == Tab::Patcher && self.items_mode == super::ItemsMode::RocketCreate && !self.egui_shell() {
+            return self.show_rocket_create(ui);
         }
         self.config.patcher.decal_only_owned = self.config.settings.owned_items_only;
         let mut data = match self.tab {
@@ -179,6 +189,7 @@ impl HebnixApp {
                 let mut pages: Vec<_> = STUDIO_APPEARANCE
                     .iter()
                     .enumerate()
+                    .filter(|(_, (mode, _))| appearance_page_available(*mode))
                     .map(|(index, (mode, label))| (index, t(label), *mode == self.items_mode))
                     .collect();
                 pages.sort_by_cached_key(|(_, label, _)| label.to_lowercase());
@@ -813,7 +824,7 @@ impl HebnixApp {
             "language": cfg.language, "languages": languages, "opacity": cfg.window_opacity,
             "toast": cfg.toast_position.label(),
             "toasts": crate::toast::ToastPos::ALL.map(|choice| choice.label()),
-            "defaultTab": cfg.default_tab, "tabs": Tab::ALL.map(|tab| (tab.config_key(), tab.label())),
+            "defaultTab": cfg.default_tab, "tabs": Tab::visible().iter().map(|tab| (tab.config_key(), tab.label())).collect::<Vec<_>>(),
         });
         let panel = json!({
             "enabled": cfg.panel_enabled, "left": cfg.panel_left, "width": cfg.panel_width,
@@ -915,6 +926,11 @@ impl HebnixApp {
                 "feature_ranks" => self.update_rank_display(cooked, !enabled, ctx),
                 _ => {}
             }
+            return;
+        }
+        if key == "dismiss_close_game_notice" {
+            self.config.settings.dismissed_close_game_notice = true;
+            self.save_config();
             return;
         }
         if key == "remove_on_close" {
@@ -1049,7 +1065,7 @@ impl HebnixApp {
                     super::theme::apply_theme(ctx, &self.themes_dir, &self.fonts_dir, &cfg.theme);
                 super::theme::apply_window_opacity(ctx, cfg.window_opacity);
             }
-            "default_tab" if Tab::ALL.iter().any(|tab| tab.config_key() == text) => {
+            "default_tab" if Tab::visible().iter().any(|tab| tab.config_key() == text) => {
                 cfg.default_tab = text.to_owned()
             }
             "toast" => {
@@ -1111,8 +1127,17 @@ impl HebnixApp {
             "action": t(if self.spoofer_cert_installed { "spoofer-remove" } else { "spoofer-install-certificate" }),
             "refresh": t("spoofer-refresh-status"),
         });
+        let lite = crate::edition::is_lite();
+        let edition = json!({
+            "label": "Edition",
+            "current": if lite { "lite" } else { "full" },
+            "options": [
+                { "key": "full", "label": "Hebnix", "note": "The full suite: item spawning, game patches, swapping and plugins." },
+                { "key": "lite", "label": "Hebnix Lite", "note": "Plugins only. Never patches Rocket League; features are removed when you switch." },
+            ],
+        });
         json!({
-            "page": "system-settings", "rows": rows, "fps": cfg.overlay_refresh_fps,
+            "page": "system-settings", "rows": rows, "fps": cfg.overlay_refresh_fps, "edition": edition,
             "repair": t("action-fix-epic-connection"), "repairBusy": self.epic_repair.running,
             "backups": self.delete_backups.web_snapshot(), "certificate": certificate,
         })
@@ -1702,7 +1727,7 @@ impl HebnixApp {
             }
             ManageAction::Appearance { key, value }
                 if (self.tab == Tab::Settings && self.hebnix_settings_tab == HebnixSettingsTab::Interface)
-                    || (self.tab == Tab::Home && matches!(key.as_str(), "live_cosmetics" | "remove_on_close" | "feature_profile" | "feature_workshop" | "feature_replays" | "feature_ranks")) =>
+                    || (self.tab == Tab::Home && matches!(key.as_str(), "live_cosmetics" | "remove_on_close" | "dismiss_close_game_notice" | "feature_profile" | "feature_workshop" | "feature_replays" | "feature_ranks")) =>
             {
                 self.web_appearance_action(&key, value, ctx);
             }
@@ -1743,6 +1768,8 @@ impl HebnixApp {
                         });
                     }
                     "uninstall" => self.maintenance.tab = true,
+                    "edition_full" => self.request_edition(crate::edition::Edition::Full, ctx),
+                    "edition_lite" => self.request_edition(crate::edition::Edition::Lite, ctx),
                 "repair" if !self.epic_repair.running => {
                         self.epic_repair.begin(ctx);
                         if self.epic_repair.running {
@@ -1915,6 +1942,12 @@ impl HebnixApp {
             }
             ManageAction::FreeplayReset if self.tab == Tab::Freeplay => {
                 self.freeplay.web_pick(&self.config.settings.rl_path, None);
+            }
+            ManageAction::FreeplayGoalBlock { value } if self.tab == Tab::Freeplay => {
+                self.freeplay.set_goal_block(
+                    &self.config.settings.rl_path,
+                    crate::patcher::goal_block::Block::from_index(value as u8),
+                );
             }
             ManageAction::PlayerName { name, commit }
                 if self.tab == Tab::Spoofer && self.spoofer_subtab == SpooferSubTab::Username =>
@@ -2509,7 +2542,7 @@ impl HebnixApp {
     /// Cosmetics > Visual Patches > Game Colours, picked the way the sidebar picks it.
     fn open_game_colours(&mut self) {
         use super::modern_routes::{Subtab, subtabs};
-        let tab = Tab::ALL.iter().position(|tab| *tab == Tab::Patcher);
+        let tab = Tab::visible().iter().position(|tab| *tab == Tab::Patcher);
         let child = subtabs(Tab::Patcher).iter().position(|(page, _)| *page == Subtab::Studio(super::StudioSection::Appearance));
         let leaf = STUDIO_APPEARANCE.iter().position(|(mode, _)| *mode == super::ItemsMode::GameColours);
         if let (Some(tab), Some(child), Some(leaf)) = (tab, child, leaf) {
@@ -3486,6 +3519,36 @@ impl HebnixApp {
                             Self::egui_freeplay_row(ui, setting, enabled, actions);
                         }
                     });
+                    if group == "ball" && data["heatseeker"].as_bool().unwrap_or(false) {
+                        ui.add_space(12.0);
+                        web_card(ui, |ui| {
+                            ui.set_width(column - 34.0);
+                            web_heading(ui, "Block goal");
+                            ui.add_space(4.0);
+                            let block = &data["goalBlock"];
+                            let options: Vec<(String, String)> = block["options"]
+                                .as_array()
+                                .into_iter()
+                                .flatten()
+                                .enumerate()
+                                .map(|(index, name)| (index.to_string(), val_str(name)))
+                                .collect();
+                            ui.horizontal(|ui| {
+                                ui.label("Goal");
+                                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                    if let Some(value) = web_select(ui, "freeplay-goal-block", &val_str(&block["pick"]), &options, enabled) {
+                                        if let Ok(value) = value.parse::<u64>() {
+                                            actions.push(json!({ "type": "freeplay_goal_block", "value": value }));
+                                        }
+                                    }
+                                });
+                            });
+                            web_muted(ui, "A blocked goal acts like the backboard: the ball bounces out, then goes for the other net. Only applies when you host.");
+                            if data["goalBlockNeedsLive"].as_bool().unwrap_or(false) {
+                                web_muted(ui, "Turn on Live Cosmetics for goal blocking to work.");
+                            }
+                        });
+                    }
                 });
             }
         });
@@ -4588,6 +4651,27 @@ impl HebnixApp {
         if let Some(error) = backups["error"].as_str().filter(|text| !text.is_empty()) {
             ui.colored_label(ui.visuals().warn_fg_color, error);
         }
+        let edition = &data["edition"];
+        web_card(ui, |ui| {
+            web_heading(ui, edition["label"].as_str().unwrap_or("Edition"));
+            let current = edition["current"].as_str().unwrap_or("full");
+            ui.horizontal_wrapped(|ui| {
+                for option in edition["options"].as_array().into_iter().flatten() {
+                    let key = option["key"].as_str().unwrap_or_default();
+                    let label = option["label"].as_str().unwrap_or_default();
+                    if ui.selectable_label(key == current, label).clicked() && key != current {
+                        actions.push(command(&format!("edition_{key}")));
+                    }
+                }
+            });
+            if let Some(note) = edition["options"].as_array().into_iter().flatten()
+                .find(|option| option["key"].as_str() == Some(current))
+                .and_then(|option| option["note"].as_str())
+            {
+                web_muted(ui, note);
+            }
+        });
+        ui.add_space(12.0);
         web_card(ui, |ui| {
             for item in data["rows"].as_array().into_iter().flatten() {
                 if let Some(enabled) = web_toggle(ui, item["label"].as_str().unwrap_or_default(), item["enabled"].as_bool().unwrap_or(false), true) {
@@ -4618,7 +4702,7 @@ impl HebnixApp {
             web_progress(ui, busy, &Value::Null);
         });
         ui.add_space(12.0);
-        web_card(ui, |ui| {
+        if edition["current"].as_str() != Some("lite") { web_card(ui, |ui| {
             web_heading(ui, "Account HTTPS proxy certificate");
             web_muted(ui, "Name and Friends use the account HTTPS proxy while Rocket League is running. It routes only api.epicgames.dev and leaves Windows proxy settings unchanged.");
             ui.horizontal_wrapped(|ui| {
@@ -4634,7 +4718,7 @@ impl HebnixApp {
                 web_muted(ui, "Restart as Administrator to install or remove the certificate.");
             }
             ui.label(format!("{} {}", val_str(&certificate["proxyLabel"]), val_str(&certificate["proxy"])));
-        });
+        }); }
         if backups["confirming"].as_bool().unwrap_or(false) {
             web_modal(ui.ctx(), "system_backups", 440.0, |ui| {
                 web_heading(ui, backups["label"].as_str().unwrap_or_default());

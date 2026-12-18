@@ -7,6 +7,8 @@ use std::{collections::{BTreeMap, BTreeSet}, fs, path::{Path, PathBuf}, sync::{M
 const MAGIC: &str = "HBXI2";
 #[path = "live_removal.rs"]
 mod removal;
+#[path = "live_loadout.rs"]
+pub(crate) mod live_loadout;
 pub(super) fn cancel_removal(base: &Path) -> Result<(), String> { removal::cancel(base) }
 const MAX_FRAME: usize = 8192;
 // The game-thread poll pauses during loading and synchronization. Keep the

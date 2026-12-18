@@ -88,14 +88,22 @@ pub fn action() -> String {
 fn undo_legacy(upk: &mut UpkPackage, saved: &Saved) -> Result<(), String> {
     if let Some(index) = upk.find_object(LEGACY_COMMAND) {
         let index = index as usize - 1;
-        upk.replace_export_payload(index, &saved.original)?;
+        restore_original(upk, index, &saved.original)?;
         rename(upk, index, saved.name_index, saved.instance)?;
     }
     if legacy_donor_rewritten(upk) {
         let donor = object(upk, LEGACY_DONOR)? as usize - 1;
-        upk.replace_export_payload(donor, &saved.original)?;
+        restore_original(upk, donor, &saved.original)?;
     }
     Ok(())
+}
+
+fn restore_original(upk: &mut UpkPackage, index: usize, original: &[u8]) -> Result<(), String> {
+    let export = &upk.exports[index];
+    if !super::script_patch::same_function(&upk.image[export.serial_offset..export.serial_offset + export.serial_size], original) {
+        return Err("The saved copy of the forfeit function doesn't fit this game version. Verify the game files.".into());
+    }
+    upk.replace_export_payload(index, original)
 }
 
 fn rename(upk: &mut UpkPackage, export: usize, name_index: usize, instance: i32) -> Result<(), String> {
@@ -160,7 +168,7 @@ fn install(cooked: &Path, live: &Path, upk: &UpkPackage, patched: bool) -> Resul
 /// Turn the command on.
 pub fn enable(cooked: &Path, backups: &Path) -> Result<(), String> {
     ensure_closed()?;
-    backup_guard::check_install(cooked, backups)?;
+    backup_guard::claim_if_empty(cooked, backups)?;
     let live = game_path::resolve(cooked, PACKAGE);
     let mut upk = UpkPackage::load(&live)?;
     if let Some(old) = read_saved(backups) {
@@ -191,13 +199,9 @@ pub fn restore(cooked: &Path, backups: &Path) -> Result<(), String> {
         || actions::has(&upk, SLOT)
         || dispatcher::has(&upk, SLOT as u8);
     if touched {
-        let build = backup_guard::build_id(cooked)?;
-        if saved.build != build {
-            return Err("The forfeit backup belongs to another game build. Verify the game files.".into());
-        }
         undo_legacy(&mut upk, &saved)?;
         actions::remove(&mut upk, SLOT)?;
-        dispatcher::remove(&mut upk, backups, &build, SLOT as u8)?;
+        dispatcher::remove(&mut upk, backups, SLOT as u8)?;
         install(cooked, &live, &upk, false)?;
     }
     let _ = std::fs::remove_dir_all(backups.join("ForfeitCommand"));

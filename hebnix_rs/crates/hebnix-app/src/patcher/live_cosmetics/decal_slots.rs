@@ -3,7 +3,7 @@ use super::*;
 use std::collections::BTreeSet;
 use std::io::{Read, Write};
 const COUNT: usize = 128;
-static LOCK: Mutex<()> = Mutex::new(());
+static LOCK: &super::super::patch_queue::PatchQueue = &super::super::patch_queue::PATCHES;
 #[derive(Default, Serialize, Deserialize)]
 struct Pool { owned: BTreeSet<String>, used: BTreeSet<String> }
 fn name(index: usize) -> String { format!("hbx_decal{index:03}") }

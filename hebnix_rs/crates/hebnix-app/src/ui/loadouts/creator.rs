@@ -1,6 +1,10 @@
 use super::*;
-use super::web::{SLOTS, category};
+use super::web::category;
+use crate::item_cleanup::delivery::live_loadout;
 use std::collections::{BTreeMap, HashSet};
+
+/// The creator's steps: finishes are not among them.
+const SLOTS: &[u8] = &[0, 1, 2, 3, 4, 5, 13, 14, 15];
 
 const REQUIRED_SLOTS: &[u8] = &[0, 2, 3, 14, 15];
 
@@ -143,8 +147,11 @@ impl LoadoutsPanel {
             match action {
                 Action::Cancel => self.creator = None,
                 Action::Begin { copy } => {
-                    if hebnix_sdk::process::is_rocket_league_running() { return Err("Rocket League must be closed.".into()); }
                     let save = self.save.as_deref().ok_or("Select a Rocket League save in quick settings first.")?;
+                    // While the game runs, Live Cosmetics creates the preset in game.
+                    if hebnix_sdk::process::is_rocket_league_running() && !live_loadout::available(save) {
+                        return Err("Close Rocket League, or install Live Cosmetics to create presets in game.".into());
+                    }
                     let mut preset = loadout_preset(save, copy.unwrap_or(0))?;
                     if copy.is_none() {
                         preset.name.clear();
@@ -250,9 +257,33 @@ impl LoadoutsPanel {
                     draft.preset.items=compact;
                 }
                 Action::Finish { name } => {
-                    if hebnix_sdk::process::is_rocket_league_running() { return Err("Close Rocket League before creating a preset".into()) }
                     let save=self.save.as_deref().ok_or("Select a Rocket League save first")?;
+                    let running = hebnix_sdk::process::is_rocket_league_running();
+                    if running && !live_loadout::available(save) { return Err("Close Rocket League, or install Live Cosmetics to create presets in game.".into()) }
+                    if self.creator_job.is_some() { return Err("A preset is already being created.".into()) }
                     let draft=self.creator.as_mut().ok_or("Start a preset first")?;
+                    if running {
+                        // Item swaps patch game files, which needs the game closed.
+                        if !draft.swaps.is_empty() { return Err("Items you don't own need item swaps, which need Rocket League closed. Close the game, or pick items you own.".into()) }
+                        let missing = draft.missing_required();
+                        if !missing.is_empty() {
+                            let names = missing.into_iter().map(slot_name).collect::<Vec<_>>();
+                            return Err(format!("Select the required items: {}", names.join(", ")));
+                        }
+                        let name=name.trim();
+                        if name.is_empty() || name.chars().count()>64 { return Err("Enter a name between 1 and 64 characters".into()) }
+                        if self.names.iter().any(|n| n.eq_ignore_ascii_case(name)) { return Err("That preset name already exists".into()) }
+                        refresh_inventory(draft, loadout_owned_instances(save)?)?;
+                        let mut copy=draft.preset.clone(); copy.name=name.into();
+                        // Each item is one command to the game, so this takes some seconds: wait off the UI thread.
+                        // The creating overlay ends when the attempt changes, which is once the game has answered.
+                        self.creator_attempt = self.creator_attempt.wrapping_sub(1);
+                        let (send, receive) = mpsc::channel();
+                        let (save, ctx) = (save.to_owned(), ctx.clone());
+                        std::thread::spawn(move || { let _ = send.send(live_loadout::apply(&save, &Edit::Import(vec![copy]))); ctx.request_repaint(); });
+                        self.creator_job = Some(receive);
+                        return Ok(None);
+                    }
                     let missing = draft.missing_required();
                     if !missing.is_empty() {
                         let names = missing.into_iter().map(slot_name).collect::<Vec<_>>();

@@ -22,6 +22,98 @@ const FEATURES: &[(&str, &str, &str, bool)] = &[
 /// Group title and the index of its first feature.
 const GROUPS: &[(&str, usize)] = &[("Core", 0), ("Plugins", 3), ("Quality of life", 6)];
 const STAGE: &str = "onboarding_stage";
+const EDITION: &str = "onboarding_edition";
+/// Set when the intro was reopened, not shown on a first start.
+const REPLAY: &str = "onboarding_replay";
+
+/// What each edition is, in the words of the first screen.
+const EDITIONS: [(&str, &str, &[&str]); 2] = [
+    ("Hebnix", "The full suite", &[
+        "Item spawning",
+        "Game patches",
+        "Swapping: items, balls, decals and boost meters",
+        "Workshop maps and the in-game menus",
+        "Replay saving and freeplay tools",
+        "Plugins",
+    ]),
+    ("Hebnix Lite", "Purely just plugins", &[
+        "Plugins and their overlays",
+        "Live match data",
+        "No patching: Rocket League's files are never changed",
+        "Switch to the full suite any time in Settings > System",
+    ]),
+];
+
+/// First screen: Hebnix or Hebnix Lite. Returns true on Next.
+fn render_onboarding_edition(ui: &mut egui::Ui, lite: &mut bool) -> bool {
+    let mut next = false;
+    egui::CentralPanel::default().show(ui, |ui| {
+        egui::ScrollArea::vertical().auto_shrink(false).show(ui, |ui| {
+            let available = ui.available_width();
+            let width = (available - 32.0).min(980.0).max(280.0).min(available);
+            ui.add_space(28.0);
+            ui.horizontal(|ui| {
+                ui.add_space(((available - width) / 2.0).max(0.0));
+                ui.vertical(|ui| {
+                    ui.set_width(width);
+                    ui.vertical_centered(|ui| {
+                        ui.heading(egui::RichText::new("Pick an edition").size(26.0).strong());
+                        ui.label(egui::RichText::new("You can switch later in Settings > System.").weak());
+                    });
+                    ui.add_space(20.0);
+                    let card = |ui: &mut egui::Ui, selected: bool, (title, tagline, points): (&str, &str, &[&str])| -> bool {
+                        let visuals = ui.visuals();
+                        let stroke = if selected {
+                            egui::Stroke::new(2.0, visuals.selection.bg_fill)
+                        } else {
+                            egui::Stroke::new(1.0, visuals.widgets.noninteractive.bg_stroke.color)
+                        };
+                        let inner = (ui.available_width() - 28.0).max(1.0);
+                        egui::Frame::new()
+                            .fill(visuals.faint_bg_color)
+                            .stroke(stroke)
+                            .corner_radius(10)
+                            .inner_margin(14)
+                            .show(ui, |ui| {
+                                ui.set_width(inner);
+                                ui.set_min_height(190.0);
+                                ui.add(egui::RadioButton::new(selected, egui::RichText::new(title).size(20.0).strong()));
+                                ui.label(egui::RichText::new(tagline).strong());
+                                ui.add_space(8.0);
+                                for point in points {
+                                    ui.add(egui::Label::new(format!("•  {point}")).wrap());
+                                }
+                            })
+                            .response
+                            .interact(egui::Sense::click())
+                            .on_hover_cursor(egui::CursorIcon::PointingHand)
+                            .clicked()
+                    };
+                    let stacked = width < 700.0;
+                    if stacked {
+                        if card(ui, !*lite, EDITIONS[0]) { *lite = false; }
+                        ui.add_space(14.0);
+                        if card(ui, *lite, EDITIONS[1]) { *lite = true; }
+                    } else {
+                        ui.columns(2, |columns| {
+                            if card(&mut columns[0], !*lite, EDITIONS[0]) { *lite = false; }
+                            if card(&mut columns[1], *lite, EDITIONS[1]) { *lite = true; }
+                        });
+                    }
+                    ui.add_space(22.0);
+                    ui.vertical_centered(|ui| {
+                        let button = egui::Button::new(egui::RichText::new("Next").size(16.0))
+                            .fill(ui.visuals().selection.bg_fill)
+                            .min_size(egui::vec2(160.0, 36.0));
+                        next = ui.add(button).clicked();
+                    });
+                    ui.add_space(28.0);
+                });
+            });
+        });
+    });
+    next
+}
 const PICKS: &str = "onboarding_picks";
 const UPLOAD: &str = "onboarding_upload";
 
@@ -34,17 +126,25 @@ fn standalone(id: &str) -> bool {
 impl HebnixApp {
     /// Fills the window with the intro. Returns false once it has been answered.
     pub(super) fn render_onboarding(&mut self, ui: &mut egui::Ui) -> bool {
-        if self.config.settings.onboarded {
+        if self.config.settings.onboarded && self.config.settings.edition_chosen {
             return false;
         }
+        // an install set up before there were editions is only asked for the edition
+        let edition_only = self.config.settings.onboarded;
         let ctx = ui.ctx().clone();
         let horizontal_id = egui::Id::new("onboarding_horizontal");
         let mut horizontal = ctx.data_mut(|d| d.get_temp::<u8>(horizontal_id).unwrap_or(0));
         let stage_id = egui::Id::new(STAGE);
         let mut stage = ctx.data_mut(|d| d.get_temp::<u8>(stage_id).unwrap_or(0));
+        let edition_id = egui::Id::new(EDITION);
+        let mut lite = ctx.data_mut(|d| d.get_temp::<bool>(edition_id).unwrap_or(false));
         let mut done = false;
         let mut next = false;
-        if stage == 1 {
+        let mut back = false;
+        if stage == 0 {
+            next = render_onboarding_edition(ui, &mut lite);
+            ctx.data_mut(|d| d.insert_temp(edition_id, lite));
+        } else if stage >= 2 {
             done = self.render_onboarding_features(ui, &mut stage);
             ctx.data_mut(|d| d.insert_temp(stage_id, stage));
         } else {
@@ -130,10 +230,16 @@ impl HebnixApp {
                                 ui.add_space(10.0);
                                 ui.checkbox(&mut self.config.settings.cat_follows_mouse, "Cat follows mouse (real)");
                                 ui.add_space(18.0);
-                                let button = egui::Button::new(egui::RichText::new("Next").size(16.0))
-                                    .fill(ui.visuals().selection.bg_fill)
-                                    .min_size(egui::vec2(160.0, 36.0));
-                                next = ui.add(button).clicked();
+                                ui.horizontal(|ui| {
+                                    if ui.add(egui::Button::new("Back").min_size(egui::vec2(100.0, 36.0))).clicked() {
+                                        back = true;
+                                    }
+                                    let label = if lite { "Finish" } else { "Next" };
+                                    let button = egui::Button::new(egui::RichText::new(label).size(16.0))
+                                        .fill(ui.visuals().selection.bg_fill)
+                                        .min_size(egui::vec2(160.0, 36.0));
+                                    next = ui.add(button).clicked();
+                                });
                             });
                             ui.add_space(28.0);
                         });
@@ -142,22 +248,53 @@ impl HebnixApp {
             });
         }
         ctx.data_mut(|d| d.insert_temp(horizontal_id, horizontal));
-        if next {
-            ctx.data_mut(|d| d.insert_temp(stage_id, 1u8));
+        if back && stage == 1 {
+            ctx.data_mut(|d| d.insert_temp(stage_id, 0u8));
             ctx.request_repaint();
         }
-        if done {
-            #[cfg(windows)]
-            self.switch_interface(horizontal == 2, horizontal == 0);
-            #[cfg(not(windows))]
-            {
-                self.config.settings.legacy_ui = horizontal == 2;
+        if next {
+            // Lite has no features to pick, so the layout screen is its last
+            if edition_only || (stage == 1 && lite) {
+                done = true;
+            } else {
+                ctx.data_mut(|d| d.insert_temp(stage_id, stage + 1));
+                ctx.request_repaint();
             }
+        }
+        if done {
+            if !edition_only {
+                #[cfg(windows)]
+                self.switch_interface(horizontal == 2, horizontal == 0);
+                #[cfg(not(windows))]
+                {
+                    self.config.settings.legacy_ui = horizontal == 2;
+                }
+            }
+            self.config.settings.edition_chosen = true;
             self.config.settings.onboarded = true;
             self.config.settings.interface_choice_version = 1;
-            self.queue_onboarding_features(&ctx);
+            if lite {
+                self.onboarding_queue.clear();
+                self.onboarding_picked.clear();
+                // a replayed intro can leave features in the game: take them out first
+                let replay = ctx.data_mut(|d| d.get_temp::<bool>(egui::Id::new(REPLAY)).unwrap_or(false));
+                if crate::edition::is_lite() || (!replay && !edition_only) {
+                    self.apply_edition(crate::edition::Edition::Lite, &ctx);
+                } else {
+                    self.request_edition(crate::edition::Edition::Lite, &ctx);
+                }
+            } else {
+                self.apply_edition(crate::edition::Edition::Full, &ctx);
+                if !edition_only {
+                    self.queue_onboarding_features(&ctx);
+                }
+            }
             self.save_config();
-            ctx.data_mut(|d| d.insert_temp(stage_id, 0u8));
+            ctx.data_mut(|d| {
+                d.insert_temp(stage_id, 0u8);
+                d.remove::<bool>(edition_id);
+                d.remove::<bool>(egui::Id::new(REPLAY));
+            });
             ctx.request_repaint();
         }
         true
@@ -230,7 +367,7 @@ impl HebnixApp {
                     ui.add_space(12.0);
                     ui.horizontal(|ui| {
                         if ui.add(egui::Button::new("Back").min_size(egui::vec2(100.0, 36.0))).clicked() {
-                            *stage = 0;
+                            *stage = 1;
                         }
                         let button = egui::Button::new(egui::RichText::new("Continue").size(16.0))
                             .fill(ui.visuals().selection.bg_fill)
@@ -285,6 +422,8 @@ impl HebnixApp {
         let current = if self.config.settings.legacy_ui { 2u8 } else if wry { 0 } else { 1 };
         ctx.data_mut(|d| {
             d.insert_temp(egui::Id::new("onboarding_horizontal"), current);
+            d.insert_temp(egui::Id::new(EDITION), crate::edition::is_lite());
+            d.insert_temp(egui::Id::new(REPLAY), true);
             d.insert_temp(egui::Id::new(STAGE), 0u8);
             d.remove::<Vec<bool>>(egui::Id::new(PICKS));
         });

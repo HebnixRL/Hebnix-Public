@@ -643,6 +643,11 @@ pub mod host {
     use super::{PageLayer, WebviewOverlay};
     use std::path::PathBuf;
 
+    /// nothing is ever dragged on Linux, see `WebviewHost::set_layout`
+    pub fn take_layout_events() -> Vec<(String, crate::plugins::layout::Layout, bool)> {
+        Vec::new()
+    }
+
     pub struct WebviewHost {
         overlay: WebviewOverlay,
     }
@@ -684,6 +689,9 @@ pub mod host {
                 "webkit2gtk overlay not created".to_string()
             }
         }
+
+        /// moving a plugin's overlay (`hebnix.draw.move`) is Windows only for now
+        pub fn set_layout(&mut self, _items: &[serde_json::Value]) {}
 
         /// plugin pages are click-through HUDs
         pub fn wants_input(&self) -> bool {

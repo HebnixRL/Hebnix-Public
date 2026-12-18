@@ -455,6 +455,19 @@ pub fn text(
     });
 }
 
+/// moving and resizing a plugin's overlay is Windows only for now: the box is
+/// drawn by the webview overlay, which Linux does not run the same way
+pub fn layer_start() -> usize {
+    0
+}
+
+pub fn layer_finish(
+    _start: usize,
+    _layout: crate::plugins::layout::Layout,
+) -> Option<(f32, f32, f32, f32)> {
+    None
+}
+
 pub fn polygon(points: &[(f32, f32)], color: Rgba) {
     if points.len() < 3 {
         return;

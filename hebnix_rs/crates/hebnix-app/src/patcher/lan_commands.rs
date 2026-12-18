@@ -27,7 +27,7 @@ const FUNCTION: &str = "TextChatActor_TA.ServerSendMessageToPlayers";
 const END: [u8; 3] = [0x04, 0x0b, 0x4c];
 /// A string only the patch adds to the function.
 const MARKER: &str = "servertravel ";
-static PATCH_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+static PATCH_LOCK: &super::patch_queue::PatchQueue = &super::patch_queue::PATCHES;
 /// What the game's own LAN host travels with, so a new map keeps the LAN match.
 const OPTIONS: &str = "?game=TAGame.GameInfo_Soccar_TA?Lan?listen";
 /// The reason the kicked player sees.
@@ -320,7 +320,7 @@ fn install(cooked: &Path, live: &Path, before: &[u8], upk: &UpkPackage, patched:
 pub fn enable(cooked: &Path, backups: &Path) -> Result<(), String> {
     let _guard = PATCH_LOCK.lock().map_err(|_| "LAN command patch lock unavailable")?;
     ensure_closed()?;
-    backup_guard::check_install(cooked, backups)?;
+    backup_guard::claim_if_empty(cooked, backups)?;
     let live = game_path::resolve(cooked, PACKAGE);
     let before = std::fs::read(&live).map_err(|e| e.to_string())?;
     let mut upk = UpkPackage::from_bytes(before.clone())?;

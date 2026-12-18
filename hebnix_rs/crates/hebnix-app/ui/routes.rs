@@ -3,8 +3,8 @@ use super::{
     SpooferSubTab, StudioSection, Tab, home::HomeTab, t,
 };
 use crate::modern_ui::{
-    ConsoleAction, ContentPage, HeaderAction, HeaderPanel, ReplayUploadAction, SwapperAction,
-    TrackerAction,
+    BotDetectionAction, ConsoleAction, ContentPage, HeaderAction, HeaderPanel, ReplayUploadAction,
+    SwapperAction, TrackerAction,
 };
 use crate::swapper::SwapCategory;
 use crate::ui::workshop::WorkshopView;
@@ -78,11 +78,29 @@ pub(super) fn subtabs(tab: Tab) -> &'static [(Subtab, &'static str)] {
         Tab::Replays => &[
             (Replays(ReplaysSubTab::AutoUploadReplays), "nav-auto-upload"),
             (Replays(ReplaysSubTab::ReplayTimeline), "nav-replay-library"),
+            (Replays(ReplaysSubTab::BotDetection), "nav-bot-detection"),
         ],
         Tab::Plugins => &[
             (Plugins(PluginsSubTab::Installed), "nav-installed"),
             (Plugins(PluginsSubTab::Browse), "nav-browse"),
             (Plugins(PluginsSubTab::Settings), "settings-subtab-plugin"),
+        ],
+        // Hebnix Lite has no Active page: it never applies swaps or patches
+        Tab::Settings if crate::edition::is_lite() => &[
+            (
+                Settings(HebnixSettingsTab::Interface),
+                "nav-settings-appearance",
+            ),
+            (
+                Settings(HebnixSettingsTab::Directories),
+                "nav-files-folders",
+            ),
+            (Settings(HebnixSettingsTab::System), "settings-nav-system"),
+            (Settings(HebnixSettingsTab::Discord), "settings-nav-discord"),
+            (
+                Settings(HebnixSettingsTab::ActionButton),
+                "settings-nav-action-button",
+            ),
         ],
         Tab::Settings => &[
             (
@@ -179,6 +197,7 @@ impl HebnixApp {
             Some(ContentPage::Swapper) => { self.render_modern_swapper(ui); }
             Some(ContentPage::Console) => { self.render_modern_console(ui); }
             Some(ContentPage::ReplayUpload) => { self.render_modern_replay_upload(ui); }
+            Some(ContentPage::BotDetection) => { self.render_modern_bot_detection(ui); }
             None => {
                 tracing::error!(tab = %self.tab.label(), "No Wry route for selected page");
             }
@@ -309,7 +328,7 @@ impl HebnixApp {
                     .auto_shrink([false, true])
                     .show(ui, |ui| {
                     ui.spacing_mut().item_spacing.y = 4.0;
-                    for (index, tab) in Tab::ALL.iter().enumerate() {
+                    for (index, tab) in Tab::visible().iter().enumerate() {
                         let pages = subtabs(*tab);
                         let open = expanded == Some(index) && !pages.is_empty();
                         // quick and front-loaded, close to the Wry sidebar's 150 ms fade at full height
@@ -647,6 +666,9 @@ impl HebnixApp {
             }
             Tab::Replays if self.replays_subtab == ReplaysSubTab::AutoUploadReplays => {
                 Some(ContentPage::ReplayUpload)
+            }
+            Tab::Replays if self.replays_subtab == ReplaysSubTab::BotDetection => {
+                Some(ContentPage::BotDetection)
             }
             _ => None,
         }
@@ -992,17 +1014,88 @@ impl HebnixApp {
         self.replay_upload_settings_changed();
     }
 
-    pub(super) fn modern_tab_labels() -> [crate::modern_ui::TabLabels; Tab::ALL.len()] {
-        Tab::ALL.map(|tab| crate::modern_ui::TabLabels {
+    pub(super) fn render_modern_bot_detection(&mut self, ui: &egui::Ui) -> bool {
+        if self.egui_ported_page() {
+            return false;
+        }
+        let available = self.replay_options_enabled();
+        let mut data = self.bot_detection.web_state();
+        data["can_enable"] = serde_json::json!(available);
+        data["enabled"] = serde_json::json!(self.config.bot_detection.enabled && available);
+        data["hotkey"] = serde_json::json!(self.config.bot_detection.hotkey.to_uppercase());
+        let Some(navigation) = self.modern_navigation.as_mut() else {
+            return false;
+        };
+        match navigation.show_content(ui, ContentPage::BotDetection, &data) {
+            Ok(shown) => shown,
+            Err(error) => {
+                tracing::warn!(%error, "could not show Bot Detection");
+                navigation.keep_content(None);
+                false
+            }
+        }
+    }
+
+    pub(super) fn handle_modern_bot_detection(
+        &mut self,
+        action: BotDetectionAction,
+        ctx: &egui::Context,
+    ) {
+        use BotDetectionAction::*;
+        match action {
+            Enable { value } => {
+                if value && !self.replay_options_enabled() {
+                    self.bot_toast("Turn on Automatic Replays first.");
+                    return;
+                }
+                self.config.bot_detection.enabled = value;
+                self.sync_bot_hotkey();
+                self.save_config();
+            }
+            CaptureHotkey => self.start_bot_hotkey_capture(ctx),
+            ClearHotkey => {
+                self.config.bot_detection.hotkey.clear();
+                self.sync_bot_hotkey();
+                self.save_config();
+            }
+            OpenPicker => {
+                let configured = crate::auto_upload_replays::configured_replay_directory(
+                    &self.config.replay_upload,
+                    std::path::Path::new(&self.config.settings.rl_path),
+                    &self.config.rl_launch,
+                )
+                .ok();
+                self.bot_detection
+                    .open_picker(&crate::bot_detection::replay_folders(configured));
+            }
+            ClosePicker => self.bot_detection.close_picker(),
+            Analyze { path } => {
+                // only replays from the list can be sent
+                if let Some(path) = self.bot_detection.picked(&path) {
+                    self.bot_detection.close_picker();
+                    self.start_bot_detection(&path, "manual", ctx);
+                }
+            }
+            Remove { id } => self.bot_detection.remove(&id),
+            Retry { id } => {
+                if let Some((path, source)) = self.bot_detection.retry_target(&id) {
+                    self.start_bot_detection(&path, &source, ctx);
+                }
+            }
+        }
+    }
+
+    pub(super) fn modern_tab_labels() -> Vec<crate::modern_ui::TabLabels> {
+        Tab::visible().iter().map(|&tab| crate::modern_ui::TabLabels {
             key: tab.config_key(),
             label: tab.label(),
             children: subtabs(tab).iter().map(|(_, key)| t(key)).collect(),
             descendants: subtabs(tab).iter().map(|(page, _)| Self::modern_leaf_options(*page)).collect(),
-        })
+        }).collect()
     }
 
     pub(super) fn select_modern_tab(&mut self, tab: usize, child: Option<usize>) {
-        let Some(&tab) = Tab::ALL.get(tab) else {
+        let Some(&tab) = Tab::visible().get(tab) else {
             return;
         };
         let children = subtabs(tab);
@@ -1054,7 +1147,9 @@ impl HebnixApp {
         use super::modern_manage::{STUDIO_APPEARANCE, STUDIO_CUSTOM};
         let mut rows: Vec<(usize, String)> = match page {
             Subtab::Studio(StudioSection::CustomAssets) => STUDIO_CUSTOM.iter().enumerate().map(|(i, (_, key))| (i, t(key))).collect(),
-            Subtab::Studio(StudioSection::Appearance) => STUDIO_APPEARANCE.iter().enumerate().map(|(i, (_, key))| (i, t(key))).collect(),
+            Subtab::Studio(StudioSection::Appearance) => STUDIO_APPEARANCE.iter().enumerate()
+                .filter(|(_, (mode, _))| super::modern_manage::appearance_page_available(*mode))
+                .map(|(i, (_, key))| (i, t(key))).collect(),
             Subtab::Player(SpooferSubTab::Titles) => return vec![(0, "Title Editor".into()), (1, "Title Spawning".into())],
             Subtab::Settings(HebnixSettingsTab::Interface) => return vec![(0, "General".into()), (1, "Theme".into())],
             Subtab::Settings(HebnixSettingsTab::Active) => return super::ActiveSettingsPage::PAGES.iter()
@@ -1097,7 +1192,7 @@ impl HebnixApp {
     }
 
     pub(super) fn modern_tab_selection(&self) -> (usize, Option<usize>) {
-        let tab = Tab::ALL
+        let tab = Tab::visible()
             .iter()
             .position(|tab| *tab == self.tab)
             .unwrap_or_default();

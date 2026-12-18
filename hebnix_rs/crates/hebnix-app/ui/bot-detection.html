@@ -1,0 +1,55 @@
+<!doctype html>
+<html lang="en" data-bs-theme="dark">
+<head>
+  <meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'self'; script-src 'self'; img-src 'self' data:">
+  <title>Bot Detection</title>
+  <link rel="stylesheet" href="/bootstrap.min.css"><link rel="stylesheet" href="/styles.css">
+</head>
+<body class="tracker-body">
+<main class="container-fluid tracker-page" id="bot-page">
+  <section class="tracker-detail p-3 mb-3">
+    <div class="bot-bar">
+      <div class="form-check form-switch mb-0"><input class="form-check-input" type="checkbox" id="enabled"><label class="form-check-label fw-semibold" for="enabled">Bot Detection</label></div>
+      <div class="d-flex align-items-center gap-2">
+        <label class="small text-body-secondary" for="hotkey">Tag match key</label>
+        <button class="btn btn-sm btn-outline-secondary bot-key" id="hotkey" type="button"></button>
+        <button class="btn btn-sm btn-link text-decoration-none" id="clear_hotkey" type="button">Clear</button>
+      </div>
+      <div class="bot-bar-end"><button class="btn btn-sm btn-primary" id="upload" type="button">Upload a replay</button></div>
+    </div>
+    <p class="small text-warning mt-2 mb-0" id="needs-replays" hidden>Turn on Automatic Replays (Auto Save &amp; Upload) to use Bot Detection.</p>
+    <p class="small text-body-secondary mt-2 mb-0">While in a match, press the key to save its replay and check it for bots when the match is over. Replays are sent to whosbotting.com.</p>
+  </section>
+  <section class="tracker-detail p-3">
+    <div class="d-flex flex-wrap justify-content-between align-items-center gap-2 mb-2">
+      <h2 class="h5 mb-0">Results</h2>
+      <input class="form-control form-control-sm w-auto" id="search" type="search" placeholder="Search replays and players" autocomplete="off" spellcheck="false">
+    </div>
+    <p class="text-body-secondary" id="empty">No replays have been checked yet.</p>
+    <div class="bot-results" id="results"></div>
+  </section>
+</main>
+<div class="bot-modal" id="modal" hidden role="dialog" aria-modal="true" aria-labelledby="modal-title">
+  <div class="bot-modal-card">
+    <div class="d-flex justify-content-between align-items-center gap-2">
+      <h2 class="h5 mb-0" id="modal-title">Choose a replay</h2>
+      <button class="btn btn-sm btn-outline-secondary" id="modal-close" type="button">Cancel</button>
+    </div>
+    <input class="form-control form-control-sm" id="pick-search" type="search" placeholder="Search replays" autocomplete="off" spellcheck="false">
+    <div class="bot-modal-list" id="pick-list"></div>
+  </div>
+</div>
+<div class="bot-modal" id="confirm" hidden role="alertdialog" aria-modal="true" aria-labelledby="confirm-title">
+  <div class="bot-modal-card bot-confirm">
+    <h2 class="h5 mb-0" id="confirm-title">Delete this result?</h2>
+    <p class="mb-0 text-body-secondary">The result for <strong class="text-break" id="confirm-name"></strong> will be removed from this list. The replay file is not deleted.</p>
+    <div class="d-flex justify-content-end gap-2">
+      <button class="btn btn-sm btn-outline-secondary" id="confirm-cancel" type="button">Cancel</button>
+      <button class="btn btn-sm btn-danger" id="confirm-delete" type="button">Delete</button>
+    </div>
+  </div>
+</div>
+<script src="/bot-detection.js"></script>
+</body>
+</html>

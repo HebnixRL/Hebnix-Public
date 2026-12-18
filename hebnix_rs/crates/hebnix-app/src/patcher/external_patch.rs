@@ -621,7 +621,7 @@ fn install_checked(cooked: &Path, id: &str, source: &str, files: &[(&str, &[u8])
     let _lock = super::profile_pictures::PACKAGE_EDIT.lock().map_err(|e| e.to_string())?;
     ensure_closed()?;
     if check_build {
-        backup_guard::check_install(cooked, &cooked.join("Backups"))?;
+        backup_guard::claim_if_empty(cooked, &cooked.join("Backups"))?;
     }
     let live = game_path::resolve(cooked, PACKAGE);
     let before = std::fs::read(&live).map_err(|e| e.to_string())?;

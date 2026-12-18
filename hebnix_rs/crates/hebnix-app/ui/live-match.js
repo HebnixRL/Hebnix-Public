@@ -41,6 +41,10 @@ function teamCard(team, columns) {
 const runDashboardAction = action => window.ipc.postMessage(JSON.stringify({type: "header", action: {type: "run", action}}));
 const featureAction = (key, value) => window.ipc.postMessage(JSON.stringify({type: "manage", action: {type: "appearance", key, value}}));
 field("remove-on-close").onchange = event => featureAction("remove_on_close", event.target.checked);
+field("features-notice-close").onclick = () => {
+  field("features-notice").hidden = true;
+  featureAction("dismiss_close_game_notice", true);
+};
 let dashboardRunning = false;
 field("dashboard-start").addEventListener("click", () => runDashboardAction(dashboardRunning ? "close_rocket_league" : "start_rocket_league"));
 field("dashboard-without-eac").addEventListener("change", event => window.ipc.postMessage(JSON.stringify({type:"header", action:{type:"launch_without_eac", enabled:event.target.checked}})));
@@ -48,9 +52,9 @@ window.showLiveMatch = (state) => {
   document.querySelector(".live-summary").hidden = !state.dashboard;
   document.querySelector(".live-columns").hidden = !!state.dashboard;
   field("dashboard-actions").hidden = !state.dashboard;
-  field("installed-features").hidden = !state.dashboard;
+  field("installed-features").hidden = !state.dashboard || !!state.lite;
   field("remove-on-close").checked = state.remove_on_close;
-  field("features-notice").hidden = !state.running;
+  field("features-notice").hidden = !state.running || !!state.notice_dismissed;
   const features = field("feature-rows");
   const signature = JSON.stringify([state.features, state.running, state.features_busy, state.live_cosmetics]);
   if (features.dataset.signature !== signature) {

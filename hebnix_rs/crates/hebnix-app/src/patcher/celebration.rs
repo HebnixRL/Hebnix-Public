@@ -265,7 +265,7 @@ fn install(cooked: &Path, live: &Path, upk: &UpkPackage, patched: bool) -> Resul
 
 pub fn enable(cooked: &Path, backups: &Path) -> Result<(), String> {
     ensure_closed()?;
-    backup_guard::check_install(cooked, backups)?;
+    backup_guard::claim_if_empty(cooked, backups)?;
     let live = game_path::resolve(cooked, PACKAGE);
     let mut upk = UpkPackage::load(&live)?;
     let build = backup_guard::build_id(cooked)?;
@@ -279,19 +279,15 @@ pub fn enable(cooked: &Path, backups: &Path) -> Result<(), String> {
 }
 
 pub fn restore(cooked: &Path, backups: &Path) -> Result<(), String> {
-    let Some(saved) = read_saved(backups) else {
+    if read_saved(backups).is_none() {
         return Ok(());
-    };
+    }
     ensure_closed()?;
     let live = game_path::resolve(cooked, PACKAGE);
     let mut upk = UpkPackage::load(&live)?;
     if actions::has(&upk, SLOT) || dispatcher::has(&upk, SLOT as u8) {
-        let build = backup_guard::build_id(cooked)?;
-        if saved.build != build {
-            return Err("The celebration backup belongs to another game build. Verify the game files.".into());
-        }
         actions::remove(&mut upk, SLOT)?;
-        dispatcher::remove(&mut upk, backups, &build, SLOT as u8)?;
+        dispatcher::remove(&mut upk, backups, SLOT as u8)?;
         install(cooked, &live, &upk, false)?;
     }
     let _ = std::fs::remove_dir_all(backups.join("Celebration"));

@@ -103,7 +103,7 @@ pub fn discover_plugins(plugin_dir: &Path) -> Vec<DiscoveredPlugin> {
                 let entry_path = path.join(&manifest.entry);
                 if entry_path.is_file() {
                     // Lite has no game patches, so a plugin needing them can't be turned on
-                    let error = (cfg!(feature = "lite") && needs_extended(&manifest, &path))
+                    let error = (crate::edition::is_lite() && needs_extended(&manifest, &path))
                         .then(|| EXTENDED_IN_LITE.to_string());
                     found.push(DiscoveredPlugin {
                         slug: name,
@@ -159,7 +159,7 @@ pub const EXTENDED_IN_LITE: &str =
     "Extended Plugin API is not available in Hebnix Lite. Use the full Hebnix to run this plugin.";
 
 /// The Extended Plugin API: the calls only the full Hebnix has, because they
-/// drive Rocket League through its patches (lua_api.rs, `not(feature = "lite")`).
+/// drive Rocket League through its patches (lua_api.rs, not available in Hebnix Lite).
 const EXTENDED_CALLS: [&str; 10] = [
     "hebnix.queue", "hebnix.party", "hebnix.settings", "hebnix.game",
     "hebnix.chat.msg", "hebnix.chat.say", "hebnix.chat.history",
