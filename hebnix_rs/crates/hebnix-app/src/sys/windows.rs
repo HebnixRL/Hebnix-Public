@@ -25,9 +25,10 @@ use windows::Win32::UI::Shell::{DefSubclassProc, SetWindowSubclass};
 
 #[cfg(target_os = "windows")]
 use windows::Win32::UI::WindowsAndMessaging::{
-    FindWindowW, GetForegroundWindow, GetWindowThreadProcessId, HWND_NOTOPMOST, HWND_TOPMOST,
-    IsIconic, IsWindow, IsWindowVisible, SW_RESTORE, SW_SHOW, SWP_NOACTIVATE, SWP_NOMOVE,
-    SWP_NOSIZE, SetForegroundWindow, SetWindowPos, ShowWindow, SwitchToThisWindow,
+    ASFW_ANY, AllowSetForegroundWindow, FindWindowW, GetForegroundWindow, GetWindowThreadProcessId,
+    HWND_NOTOPMOST, HWND_TOPMOST, IsIconic, IsWindow, IsWindowVisible, PostMessageW,
+    RegisterWindowMessageW, SW_RESTORE, SW_SHOW, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
+    SetForegroundWindow, SetWindowPos, ShowWindow, SwitchToThisWindow,
 };
 #[cfg(target_os = "windows")]
 use windows::core::PCWSTR;
@@ -90,12 +91,32 @@ pub fn focus_existing_instance() {
     unsafe {
         let name = wide("Hebnix");
         if let Ok(hwnd) = FindWindowW(None, PCWSTR(name.as_ptr())) {
-            if !IsWindowVisible(hwnd).as_bool() {
-                let _ = ShowWindow(hwnd, SW_SHOW);
+            // Let the running instance take the foreground, then ask it to show
+            // itself through its own unhide path (tray state, visibility, focus).
+            let _ = AllowSetForegroundWindow(ASFW_ANY);
+            if PostMessageW(Some(hwnd), show_message(), WPARAM(0), LPARAM(0)).is_err() {
+                if !IsWindowVisible(hwnd).as_bool() {
+                    let _ = ShowWindow(hwnd, SW_SHOW);
+                }
+                let _ = SetForegroundWindow(hwnd);
             }
-            let _ = SetForegroundWindow(hwnd);
         }
     }
+}
+
+/// Registered message a second launch posts to the running instance's main window.
+fn show_message() -> u32 {
+    static MSG: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+    *MSG.get_or_init(|| {
+        let name = wide("Hebnix_ShowMainWindow_v1");
+        unsafe { RegisterWindowMessageW(PCWSTR(name.as_ptr())) }
+    })
+}
+
+static SHOW_REQUESTED: AtomicBool = AtomicBool::new(false);
+
+pub fn take_show_request() -> bool {
+    SHOW_REQUESTED.swap(false, Ordering::Relaxed)
 }
 
 // focus handoff
@@ -257,6 +278,11 @@ unsafe extern "system" fn minimize_proc(
         // low 4 bits are reserved
         if msg == WM_SYSCOMMAND && (wparam.0 & 0xFFF0) == SC_MINIMIZE {
             MINIMIZE_REQUESTED.store(true, Ordering::Relaxed);
+            wake_ui();
+            return LRESULT(0);
+        }
+        if msg == show_message() {
+            SHOW_REQUESTED.store(true, Ordering::Relaxed);
             wake_ui();
             return LRESULT(0);
         }

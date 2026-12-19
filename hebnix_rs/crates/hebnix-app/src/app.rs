@@ -9588,6 +9588,12 @@ impl eframe::App for HebnixApp {
         if winutil::take_minimize_request() && !self.hidden {
             self.set_hidden(ctx, true);
         }
+        if winutil::take_show_request() {
+            if self.hidden {
+                self.set_hidden(ctx, false);
+            }
+            winutil::focus_main_window();
+        }
         #[cfg(target_os = "linux")]
         self.track_window_geometry();
         self.run_plugins_and_overlay(ctx);
@@ -9930,6 +9936,12 @@ impl HebnixApp {
         self.deliver_overlay_messages();
         if winutil::take_minimize_request() && !self.hidden {
             self.set_hidden(ctx, true);
+        }
+        if winutil::take_show_request() {
+            if self.hidden {
+                self.set_hidden(ctx, false);
+            }
+            winutil::focus_main_window();
         }
         #[cfg(target_os = "linux")]
         self.track_window_geometry();
