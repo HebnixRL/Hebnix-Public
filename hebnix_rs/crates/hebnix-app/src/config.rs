@@ -621,6 +621,26 @@ impl Default for ScoreboardCfg {
     }
 }
 
+/// Where a plugin's overlay shows: over the game, in the OBS browser source, or both.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum OverlayTarget {
+    #[default]
+    Game,
+    Obs,
+    Both,
+}
+
+impl OverlayTarget {
+    pub fn in_game(self) -> bool {
+        self != Self::Obs
+    }
+
+    pub fn in_obs(self) -> bool {
+        self != Self::Game
+    }
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Config {
@@ -640,6 +660,11 @@ pub struct Config {
     pub plugins: BTreeMap<String, bool>,
     /// overlay stacking, bottom first. slugs not listed go on top in load order.
     pub overlay_order: Vec<String>,
+    /// where each plugin's overlay shows, by slug. unlisted ones show in game.
+    pub overlay_targets: BTreeMap<String, OverlayTarget>,
+    /// where the user put each plugin in the OBS browser source, on top of where it
+    /// draws itself
+    pub obs_layouts: BTreeMap<String, crate::plugins::layout::Layout>,
 }
 
 static SAVE_GENERATION: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);

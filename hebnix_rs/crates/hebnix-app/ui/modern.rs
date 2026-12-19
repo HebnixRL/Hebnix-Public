@@ -406,6 +406,7 @@ pub(crate) enum ManageAction {
     ActionButtonMove { running: bool, from: usize, to: usize },
     PluginPreviews { ids: Vec<String> },
     OverlayMove { id: String, step: i8 },
+    OverlayTarget { id: String, target: crate::config::OverlayTarget },
     PluginToggle {
         id: String,
         enabled: bool,

@@ -413,26 +413,35 @@ fn upload_to(endpoint: &str, account: &str, jpeg: Vec<u8>) -> Result<String, Str
     if !valid_upload_id(account) {
         return Err("Invalid platform account.".into());
     }
-    let part = reqwest::blocking::multipart::Part::bytes(jpeg)
-        .file_name("avatar.jpg")
-        .mime_str("image/jpeg")
-        .map_err(|e| e.to_string())?;
-    let form = reqwest::blocking::multipart::Form::new()
-        .text("platform_id", account.to_owned())
-        .part("image", part);
     let client = Client::builder()
         .redirect(Policy::none())
         .user_agent(AVATAR_USER_AGENT)
         .timeout(Duration::from_secs(30))
         .build()
         .map_err(|e| e.to_string())?;
-    let response = client
-        .post(endpoint)
-        .multipart(form)
-        .send()
-        .map_err(|e| e.to_string())?;
+    let send = || {
+        let part = reqwest::blocking::multipart::Part::bytes(jpeg.clone())
+            .file_name("avatar.jpg")
+            .mime_str("image/jpeg")
+            .map_err(|e| e.to_string())?;
+        let form = reqwest::blocking::multipart::Form::new()
+            .text("platform_id", account.to_owned())
+            .part("image", part);
+        client.post(endpoint).multipart(form).send().map_err(|e| e.to_string())
+    };
+    // the server answers 429 and closes before the body is sent, which reqwest reports as
+    // "channel closed" instead of the status: retry once, then explain the likely cause
+    let response = match send().or_else(|_| send()) {
+        Ok(response) => response,
+        Err(error) => return Err(format!("{error}. The server may have refused the upload because the upload limit was reached. Try again later.")),
+    };
+    let status = response.status();
     let body: Value =
         serde_json::from_slice(&limited(response, MAX_PROFILE)?).map_err(|e| e.to_string())?;
+    if status == reqwest::StatusCode::TOO_MANY_REQUESTS {
+        let reason = body.get("error").and_then(Value::as_str).unwrap_or("Too many uploads");
+        return Err(format!("{reason}. Try again later."));
+    }
     body.get("image")
         .and_then(Value::as_str)
         .filter(|s| !s.is_empty())

@@ -857,6 +857,11 @@ pub struct HebnixApp {
     overlay_unavailable_said: bool,
     overlay_rect: Option<(i32, i32, i32, i32)>,
     overlay_rect_checked: Option<std::time::Instant>,
+    /// the game window's size for the OBS page, and when it was last read
+    #[cfg(windows)]
+    obs_size: Option<(std::time::Instant, (u32, u32))>,
+    #[cfg(windows)]
+    obs_unavailable_said: bool,
     plugin_monitor_size: (f32, f32),
     plugin_monitor_checked: Option<std::time::Instant>,
     update_info: Option<crate::update::UpdateInfo>,
@@ -1541,6 +1546,10 @@ impl HebnixApp {
             overlay_unavailable_said: false,
             overlay_rect: None,
             overlay_rect_checked: None,
+            #[cfg(windows)]
+            obs_size: None,
+            #[cfg(windows)]
+            obs_unavailable_said: false,
             plugin_monitor_size: (1920.0, 1080.0),
             plugin_monitor_checked: None,
             update_info: None,
@@ -4161,8 +4170,146 @@ impl HebnixApp {
         }
     }
 
+    /// Linux has no OBS page, so everything stays on screen there.
+    fn overlay_target(&self, slug: &str) -> crate::config::OverlayTarget {
+        if cfg!(windows) {
+            self.config.overlay_targets.get(slug).copied().unwrap_or_default()
+        } else {
+            Default::default()
+        }
+    }
+
+    fn set_overlay_target(&mut self, slug: &str, target: crate::config::OverlayTarget) {
+        if target == Default::default() {
+            self.config.overlay_targets.remove(slug);
+        } else {
+            self.config.overlay_targets.insert(slug.to_owned(), target);
+        }
+        self.save_config();
+    }
+
+    /// `hebnix.draw.obs`: save what plugins asked for, then tell them where they are
+    #[cfg(windows)]
+    fn sync_obs_requests(&mut self) {
+        use crate::config::OverlayTarget;
+        let requests = std::mem::take(&mut self.plugin_mgr.shared.borrow_mut().obs_requests);
+        for (slug, on) in requests {
+            self.set_overlay_target(&slug, if on { OverlayTarget::Obs } else { OverlayTarget::Game });
+        }
+        let obs_only = self
+            .config
+            .overlay_targets
+            .iter()
+            .filter(|(_, target)| **target == OverlayTarget::Obs)
+            .map(|(slug, _)| slug.clone())
+            .collect();
+        self.plugin_mgr.shared.borrow_mut().obs_only = obs_only;
+    }
+
+    /// Feed the OBS browser source. Gives back what the plugins shown in both places
+    /// drew, so the game overlay reuses it instead of running them twice a frame.
+    #[cfg(windows)]
+    fn render_obs_overlay(&mut self) -> std::collections::HashMap<String, Vec<crate::overlay::native::Cmd>> {
+        use crate::overlay::native;
+        let mut shared = std::collections::HashMap::new();
+        let layers = self.plugin_mgr.overlay_layers(&self.config.overlay_order);
+        let wanted = layers.iter().any(|layer| self.overlay_target(&layer.0).in_obs());
+        // with nothing set to OBS, only clear a source that is still showing something
+        if !wanted && !crate::obs::connected() {
+            return shared;
+        }
+        if let Err(error) = crate::obs::start() {
+            if !self.obs_unavailable_said {
+                self.obs_unavailable_said = true;
+                self.console.write(format!(
+                    "[Core] OBS overlay could not start on port {}: {error}",
+                    crate::obs::PORT
+                ));
+            }
+            return shared;
+        }
+
+        let now = std::time::Instant::now();
+        let size = match self.obs_size {
+            Some((read, size)) if now.duration_since(read).as_millis() < 500 => size,
+            previous => {
+                let size = hebnix_sdk::process::get_rocket_league_window_rect()
+                    .map(|(l, t, r, b)| ((r - l).max(1) as u32, (b - t).max(1) as u32))
+                    // game closed or minimised: keep the last size, or a 1080p canvas
+                    .filter(|(w, h)| *w > 200 && *h > 200)
+                    .or(previous.map(|(_, size)| size))
+                    .unwrap_or((1920, 1080));
+                self.obs_size = Some((now, size));
+                size
+            }
+        };
+
+        let draws = self.plugin_mgr.overlay_plugins();
+        let shown: Vec<_> = layers
+            .into_iter()
+            .filter(|layer| self.overlay_target(&layer.0).in_obs())
+            .map(|(slug, page, assets, _)| {
+                let draws = draws.contains(&slug);
+                (slug, page, assets, draws)
+            })
+            .collect();
+        crate::obs::set_layers(&shown, size);
+        let mut items = self.plugin_mgr.layout_items();
+        items.retain(|item| item["slug"].as_str().is_some_and(|slug| self.overlay_target(slug).in_obs()));
+        crate::obs::set_layout(&items);
+        // what the user arranged in the browser source
+        let moved = crate::obs::take_moved();
+        if !moved.is_empty() {
+            for (slug, place) in moved {
+                if !shown.iter().any(|layer| layer.0 == slug) {
+                    continue;
+                }
+                if place.is_default() {
+                    self.config.obs_layouts.remove(&slug);
+                } else {
+                    self.config.obs_layouts.insert(slug, place);
+                }
+            }
+            self.save_config();
+        }
+        crate::obs::set_places(&self.config.obs_layouts);
+
+        // no one watching, no need to run the plugins
+        if !crate::obs::connected() {
+            return shared;
+        }
+        let for_game = self.last_rl_open && self.game_drawn();
+        let mut batches = Vec::new();
+        for (slug, _, _, draws) in &shown {
+            if !*draws {
+                continue;
+            }
+            let both = self.overlay_target(slug).in_game();
+            let mut error = None;
+            let cmds = native::record_layer(size, both && for_game, |width, height| {
+                error = self.plugin_mgr.render_overlay_gdi(slug, width, height).err();
+            });
+            if let Some(error) = error {
+                self.console.write(format!("[Core] Overlay error in '{slug}': {error}"));
+            }
+            batches.push((slug.clone(), native::obs_ops(&cmds), native::bounds(&cmds)));
+            if both {
+                shared.insert(slug.clone(), cmds);
+            }
+        }
+        crate::obs::paint(batches);
+        shared
+    }
+
     fn deliver_overlay_messages(&self) {
         for (slug, data) in self.plugin_mgr.take_overlay_messages() {
+            #[cfg(windows)]
+            if self.overlay_target(&slug).in_obs() {
+                crate::obs::deliver(&slug, &data);
+            }
+            if !self.overlay_target(&slug).in_game() {
+                continue;
+            }
             if let Some(webview) = &self.webview {
                 if let Err(error) = webview.deliver(&slug, data) {
                     tracing::debug!("overlay.send from '{slug}' dropped: {error}");
@@ -5474,7 +5621,7 @@ impl HebnixApp {
     /// topmost first. hidden with fewer than two layers.
     fn render_overlay_order(&mut self, ui: &mut egui::Ui) {
         let layers = self.plugin_mgr.overlay_layers(&self.config.overlay_order);
-        if layers.len() < 2 {
+        if layers.is_empty() || (!cfg!(windows) && layers.len() < 2) {
             return;
         }
         let draws = self.plugin_mgr.overlay_plugins();
@@ -5501,6 +5648,7 @@ impl HebnixApp {
             .collect();
 
         let mut moved: Option<(usize, usize)> = None;
+        let mut retargeted: Option<(String, crate::config::OverlayTarget)> = None;
         egui::CollapsingHeader::new(t_args(
             "overlay-order-overlay-order-rows-layers",
             &[("rows", (rows.len()).to_string().into())],
@@ -5508,6 +5656,14 @@ impl HebnixApp {
         .id_salt("overlay_order")
         .show(ui, |ui| {
             ui.label(t("overlay-order-drag-to-reorder-renders-based-on"));
+            #[cfg(windows)]
+            ui.horizontal_wrapped(|ui| {
+                ui.label(t("overlay-obs-hint"));
+                ui.monospace(crate::obs::URL);
+                if ui.button(t("overlay-obs-copy")).clicked() {
+                    ui.ctx().copy_text(crate::obs::URL.to_owned());
+                }
+            });
             ui.add_space(4.0);
             for (index, (slug, name, kind)) in rows.iter().enumerate() {
                 let row_id = egui::Id::new(("overlay_layer", slug));
@@ -5522,6 +5678,27 @@ impl HebnixApp {
                                 ui.weak(format!("({kind})"));
                             });
                         });
+                        #[cfg(windows)]
+                        {
+                            use crate::config::OverlayTarget;
+                            let label = |target| match target {
+                                OverlayTarget::Game => t("overlay-target-game"),
+                                OverlayTarget::Obs => t("overlay-target-obs"),
+                                OverlayTarget::Both => t("overlay-target-both"),
+                            };
+                            let current = self.overlay_target(slug);
+                            let mut target = current;
+                            egui::ComboBox::from_id_salt(("overlay_target", slug))
+                                .selected_text(label(current))
+                                .show_ui(ui, |ui| {
+                                    for option in [OverlayTarget::Game, OverlayTarget::Obs, OverlayTarget::Both] {
+                                        ui.selectable_value(&mut target, option, label(option));
+                                    }
+                                });
+                            if target != current {
+                                retargeted = Some((slug.clone(), target));
+                            }
+                        }
                     },
                 );
                 if let Some(from) = dropped {
@@ -5529,6 +5706,10 @@ impl HebnixApp {
                 }
             }
         });
+
+        if let Some((slug, target)) = retargeted {
+            self.set_overlay_target(&slug, target);
+        }
 
         if let Some((from, to)) = moved
             && from != to
@@ -8885,6 +9066,11 @@ impl HebnixApp {
     }
 
     fn render_game_overlay(&mut self) {
+        // first, and whether or not the game is open or focused: viewers only see OBS
+        #[cfg(windows)]
+        self.sync_obs_requests();
+        #[cfg(windows)]
+        let mut shared = self.render_obs_overlay();
         if !self.last_rl_open {
             self.toasts.update(false);
             crate::overlay::set_webview_clickable(false);
@@ -8905,7 +9091,7 @@ impl HebnixApp {
         let layers = self.plugin_mgr.overlay_layers(&self.config.overlay_order);
         let html_layers = layers
             .iter()
-            .filter(|(_, page, _, _)| page.is_some() && !game_drawn)
+            .filter(|(slug, page, _, _)| page.is_some() && !game_drawn && self.overlay_target(slug).in_game())
             .cloned()
             .collect::<Vec<_>>();
         // hebnix.draw.move: what the user dragged since last frame, then what the
@@ -8935,7 +9121,7 @@ impl HebnixApp {
         let slugs = layers
             .iter()
             .map(|(slug, _, _, _)| slug.clone())
-            .filter(|slug| draws.contains(slug))
+            .filter(|slug| draws.contains(slug) && self.overlay_target(slug).in_game())
             .collect::<Vec<_>>();
         let webview_wants = !game_drawn
             && self
@@ -9013,6 +9199,12 @@ impl HebnixApp {
             let toast_pos = self.config.settings.toast_position;
             let draw = |width, height| {
                 for slug in &slugs {
+                    // already run for OBS this frame
+                    #[cfg(windows)]
+                    if let Some(cmds) = shared.remove(slug) {
+                        crate::overlay::native::replay(cmds);
+                        continue;
+                    }
                     if let Err(error) = plugin_manager.render_overlay_gdi(slug, width, height) {
                         errors.push(format!("[Core] Overlay error in '{slug}': {error}"));
                     }
@@ -9396,6 +9588,12 @@ impl eframe::App for HebnixApp {
         if winutil::take_minimize_request() && !self.hidden {
             self.set_hidden(ctx, true);
         }
+        if winutil::take_show_request() {
+            if self.hidden {
+                self.set_hidden(ctx, false);
+            }
+            winutil::focus_main_window();
+        }
         #[cfg(target_os = "linux")]
         self.track_window_geometry();
         self.run_plugins_and_overlay(ctx);
@@ -9739,6 +9937,12 @@ impl HebnixApp {
         if winutil::take_minimize_request() && !self.hidden {
             self.set_hidden(ctx, true);
         }
+        if winutil::take_show_request() {
+            if self.hidden {
+                self.set_hidden(ctx, false);
+            }
+            winutil::focus_main_window();
+        }
         #[cfg(target_os = "linux")]
         self.track_window_geometry();
         self.run_plugins_and_overlay(ctx);
@@ -9756,7 +9960,12 @@ impl HebnixApp {
             return;
         }
         let fast_ms = 1000 / u64::from(self.config.settings.overlay_refresh_fps.clamp(20, 60));
-        let plugin_tick_interval = if self.last_rl_open {
+        // a stream overlay is watched whether or not the game is open
+        #[cfg(windows)]
+        let on_stream = crate::obs::connected();
+        #[cfg(not(windows))]
+        let on_stream = false;
+        let plugin_tick_interval = if self.last_rl_open || on_stream {
             Duration::from_millis(fast_ms)
         } else {
             Duration::from_millis(500)
@@ -9776,10 +9985,15 @@ impl HebnixApp {
         self.render_game_overlay();
         self.send_game_drawn_overlay();
 
-        let fast = self.last_rl_open
-            && (self.plugin_mgr.has_tick_plugins()
-                || !self.plugin_mgr.overlay_plugins().is_empty()
-                || self.toasts.has_work());
+        #[cfg(windows)]
+        let streaming = crate::obs::connected();
+        #[cfg(not(windows))]
+        let streaming = false;
+        let fast = streaming
+            || self.last_rl_open
+                && (self.plugin_mgr.has_tick_plugins()
+                    || !self.plugin_mgr.overlay_plugins().is_empty()
+                    || self.toasts.has_work());
         let heartbeat = if self.toasts.showing() {
             Duration::from_millis(16)
         } else if fast {

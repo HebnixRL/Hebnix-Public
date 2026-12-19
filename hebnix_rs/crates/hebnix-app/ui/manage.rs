@@ -870,6 +870,9 @@ impl HebnixApp {
         if self.dashboard_feature_operation.as_ref().is_some_and(|(key, _)| !self.dashboard_feature_busy(key)) {
             self.dashboard_feature_operation = None;
         }
+        // the game mods only collect their finished jobs while their snapshot is built, which the
+        // Wry UI does only with the Game Mods page open: poll here or the last job never ends
+        let _ = self.web_game_mods(ctx);
         let busy = self.any_patch_busy() || crate::patcher::live_cosmetics::busy() || self.dashboard_feature_operation.is_some();
         if self.onboarding_queue.is_empty() {
             if busy { ctx.request_repaint_after(std::time::Duration::from_millis(500)); return; }
@@ -1470,6 +1473,13 @@ impl HebnixApp {
             })).collect();
             return json!({
                 "page": "installed", "rows": rows, "overlay": self.web_overlay_order(),
+                "obs": cfg!(windows).then(|| json!({
+                    "url": "http://127.0.0.1:47854/",
+                    "hint": t("overlay-obs-hint"),
+                    "copy": t("overlay-obs-copy"),
+                    "options": [["game", t("overlay-target-game")], ["obs", t("overlay-target-obs")], ["both", t("overlay-target-both")]],
+                    "targets": self.config.overlay_targets,
+                })),
                 "game_drawn_always": self.config.settings.game_drawn_always,
                 "game_drawn_always_label": t("plugins-game-drawn-always"),
                 "game_drawn_always_hover": t("plugins-game-drawn-always-hover"),
@@ -2069,6 +2079,13 @@ impl HebnixApp {
                 rows.swap(index, target);
                 self.config.overlay_order = rows.into_iter().rev().map(|(slug, _)| slug).collect();
                 self.save_config();
+            }
+            ManageAction::OverlayTarget { id, target }
+                if self.plugins_subtab == PluginsSubTab::Installed =>
+            {
+                if self.plugin_mgr.plugins.iter().any(|plugin| plugin.slug == id) {
+                    self.set_overlay_target(&id, target);
+                }
             }
             ManageAction::PluginToggle { id, enabled } => {
                 if self

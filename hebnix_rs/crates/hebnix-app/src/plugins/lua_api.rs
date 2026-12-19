@@ -29,6 +29,10 @@ use rodio::{Decoder, OutputStream, Sink};
 /// app-wide state visible to plugins (set each frame)
 #[derive(Clone)]
 pub struct HostShared {
+    /// plugins set to show in OBS only, for `hebnix.draw.obs`
+    pub obs_only: std::collections::HashSet<String>,
+    /// `hebnix.draw.obs = ...` writes, for the app to save
+    pub obs_requests: Vec<(String, bool)>,
     pub is_gui_open: bool,
     pub rl_connected: bool,
     pub in_match: bool,
@@ -4377,6 +4381,17 @@ fn install_move(lua: &Lua, draw: &Table, host: Rc<HostCtx>) -> mlua::Result<()> 
             lua.create_function(move |_, (table, key, value): (Table, LuaValue, LuaValue)| {
                 if matches!(&key, LuaValue::String(s) if s.as_bytes() == b"move") {
                     host.layout.borrow_mut().move_on = truthy(&value);
+                } else if matches!(&key, LuaValue::String(s) if s.as_bytes() == b"obs") {
+                    if cfg!(windows) {
+                        let on = truthy(&value);
+                        let mut shared = host.shared.borrow_mut();
+                        if on {
+                            shared.obs_only.insert(host.slug.clone());
+                        } else {
+                            shared.obs_only.remove(&host.slug);
+                        }
+                        shared.obs_requests.push((host.slug.clone(), on));
+                    }
                 } else {
                     table.raw_set(key, value)?;
                 }
@@ -4389,6 +4404,10 @@ fn install_move(lua: &Lua, draw: &Table, host: Rc<HostCtx>) -> mlua::Result<()> 
         lua.create_function(move |_, (_, key): (Table, LuaValue)| {
             Ok(match &key {
                 LuaValue::String(s) if s.as_bytes() == b"move" => LuaValue::Table(proxy.clone()),
+                // nil where there is no OBS page, so a plugin can hide its checkbox
+                LuaValue::String(s) if s.as_bytes() == b"obs" && cfg!(windows) => {
+                    LuaValue::Boolean(host.shared.borrow().obs_only.contains(&host.slug))
+                }
                 _ => LuaValue::Nil,
             })
         })?,

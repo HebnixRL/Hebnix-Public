@@ -44,6 +44,8 @@ mod dpi_fix;
 mod epic_connection;
 mod panel;
 mod preview_server;
+#[cfg(target_os = "windows")]
+mod obs;
 mod ingame_menu;
 #[cfg(target_os = "windows")]
 mod hotkey;
