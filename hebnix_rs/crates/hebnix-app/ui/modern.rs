@@ -395,6 +395,8 @@ pub(crate) enum ManageAction {
     FreeplayPick { index: usize, value: usize },
     FreeplayReset,
     FreeplayGoalBlock { value: usize },
+    FreeplayGoalMarker { value: bool },
+    FreeplayTraining { action: crate::ui::workshop::freeplay::TrainingAction },
     PlayerName { name: String, commit: bool },
     PlayerNameEnabled { enabled: bool },
     FriendNamesEnabled { enabled: bool },

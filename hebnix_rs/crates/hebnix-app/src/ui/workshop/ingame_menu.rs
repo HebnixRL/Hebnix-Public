@@ -4,6 +4,9 @@ use super::lan_mutators::{self, SETTINGS};
 use super::local_import::parse_workshop_vdf;
 use super::steam_download::fetch_details;
 use crate::messages::AppMsg;
+use crate::patcher::goal_block::{self, Block};
+use crate::patcher::live_cosmetics;
+use crate::patcher::patch_queue::PATCHES;
 use crate::patcher::workshop_menu::{self, WorkshopMap};
 use crossbeam_channel::Sender;
 use eframe::egui;
@@ -37,6 +40,8 @@ pub(crate) enum WebMenuAction {
     Bots { value: usize },
     Access { custom: bool, name: String, password: String },
     Mutator { index: usize, value: usize },
+    GoalBlock { value: u8 },
+    GoalMarker { value: bool },
     Reset,
 }
 
@@ -126,10 +131,11 @@ impl LanHost {
         format!("{}{LISTEN}", tags.join(","))
     }
 
-    /// Save the settings read by the in-game Host LAN launch path.
+    /// Save the settings read by the in-game Host LAN launch path. Heatseeker only exists
+    /// in a hosted match, so while it is selected a normal pick of a map hosts as well.
     fn sync(&self, cooked: &Path) -> Result<bool, String> {
         let heatseeker = lan_mutators::heatseeker(&self.picks);
-        workshop_menu::store_host(cooked, &self.file_text(), false, heatseeker)
+        workshop_menu::store_host(cooked, &self.file_text(), heatseeker, heatseeker)
     }
 }
 
@@ -143,8 +149,13 @@ pub fn sync_lan(cooked: &Path, _connected: bool) {
     lan.load(cooked);
     // the map list tells the menu whether a plain pick hosts
     if let Ok(true) = lan.sync(cooked) {
-        let _ = refresh(cooked);
+        refresh_in_background(cooked);
     }
+}
+
+fn refresh_in_background(cooked: &Path) {
+    let cooked = cooked.to_owned();
+    std::thread::spawn(move || drop(refresh(&cooked)));
 }
 
 /// Follow the game's Launch.log for the LAN browser's sync requests.
@@ -554,6 +565,10 @@ impl InGameMenuState {
             "count": self.maps.len(), "team": self.lan.team_size, "bots": self.lan.bots,
             "botChoices": BOTS.map(|label| label.trim_start_matches("Bots")),
             "custom": self.lan.override_credentials, "name": self.lan.name, "password": self.lan.password,
+            "heatseeker": lan_mutators::heatseeker(&self.lan.picks),
+            "goalBlock": { "pick": live_cosmetics::goal_block().index(), "options": Block::ALL.map(Block::label) },
+            "goalMarker": live_cosmetics::goal_marker(),
+            "goalBlockNeedsLive": !live_cosmetics::managed(),
             "extra": self.lan.extra, "offers": crate::patcher::workshop_lan_trial::offer_status(cooked),
             "freeplay": super::freeplay::current_session_origin() == super::freeplay::SessionOrigin::Freeplay,
         })
@@ -592,6 +607,10 @@ impl InGameMenuState {
                 self.lan.picks[index] = value;
                 self.sync_web_lan(cooked);
             }
+            WebMenuAction::GoalBlock { value } if usize::from(value) < Block::ALL.len() => {
+                self.set_goal_block(ctx, cooked, Block::from_index(value));
+            }
+            WebMenuAction::GoalMarker { value } => self.set_goal_marker(cooked, value),
             WebMenuAction::Reset => {
                 self.lan.picks.fill(0);
                 self.lan.extra.clear();
@@ -604,10 +623,39 @@ impl InGameMenuState {
     fn sync_web_lan(&mut self, cooked: &Path) {
         match self.lan.sync(cooked) {
             Err(error) => self.status = error,
-            Ok(true) => drop(refresh(cooked)),
+            Ok(true) => refresh_in_background(cooked),
             Ok(false) => {}
         }
     }
+
+    /// Choose the goals Heatseeker can't score in, and install the patch that does it if needed.
+    fn set_goal_block(&mut self, ctx: &egui::Context, cooked: &Path, block: Block) {
+        if let Err(error) = live_cosmetics::set_goal_block(cooked, block) {
+            self.status = error;
+            return;
+        }
+        self.status = "Goal block saved.".into();
+        if block == Block::None || goal_block::enabled(cooked) || self.busy() {
+            return;
+        }
+        if hebnix_sdk::process::is_rocket_league_running() {
+            self.status = "Goal block saved. Close Rocket League, then press Update Workshop patch to install it.".into();
+            return;
+        }
+        let cooked = cooked.to_owned();
+        self.spawn(ctx, move || {
+            let _turn = PATCHES.lock_as("Goal block");
+            Job::Done(goal_block::enable(&cooked).map(|()| "Goal block installed.".into()))
+        });
+    }
+
+    fn set_goal_marker(&mut self, cooked: &Path, on: bool) {
+        self.status = match live_cosmetics::set_goal_marker(cooked, on) {
+            Ok(()) => "Goal block saved.".into(),
+            Err(error) => error,
+        };
+    }
+
     fn spawn(&mut self, ctx: &egui::Context, job: impl FnOnce() -> Job + Send + 'static) {
         let (tx, rx) = channel();
         let ctx = ctx.clone();
@@ -693,11 +741,26 @@ impl InGameMenuState {
             self.spawn(ctx, move || {
                 from_steam(&mut maps, &cooked);
                 slot_for_lan(&cooked, &maps);
-                Job::Done(workshop_menu::apply(&cooked, &backups, &folder, &maps))
+                let applied = workshop_menu::apply(&cooked, &backups, &folder, &maps);
+                // Goal blocking comes with the menu. Its failure leaves the menu on.
+                if applied.is_ok() {
+                    let _turn = PATCHES.lock_as("Goal block");
+                    if let Err(error) = goal_block::enable(&cooked) {
+                        crate::toast::console(format!("[Workshop Menu] Goal block: {error}"));
+                    }
+                }
+                Job::Done(applied)
             });
         } else {
             self.spawn(ctx, move || {
-                Job::Done(workshop_menu::restore_from_dashboard(&cooked, &backups))
+                let restored = workshop_menu::restore_from_dashboard(&cooked, &backups);
+                if restored.is_ok() {
+                    let _turn = PATCHES.lock_as("Goal block");
+                    if let Err(error) = goal_block::release(&cooked) {
+                        crate::toast::console(format!("[Workshop Menu] Goal block: {error}"));
+                    }
+                }
+                Job::Done(restored)
             });
         }
     }
@@ -728,6 +791,8 @@ impl InGameMenuState {
             ui.weak("The active practice session uses the Freeplay tab. LAN settings below apply to Workshop and LAN matches.");
         }
         let mut changed = false;
+        let mut chosen_block = None;
+        let mut chosen_marker = None;
         ui.columns(2, |columns| {
             let [left, right] = columns else { unreachable!() };
             egui::ScrollArea::vertical().id_salt("workshop_menu_controls").show(left, |ui| {
@@ -835,14 +900,47 @@ impl InGameMenuState {
                     lan.extra.clear();
                     changed = true;
                 }
+                if lan_mutators::heatseeker(&lan.picks) {
+                    ui.separator();
+                    ui.weak("While Heatseeker is selected, a normal pick of a map hosts it as a LAN match too.");
+                    let current = live_cosmetics::goal_block();
+                    let mut chosen = current;
+                    ui.horizontal(|ui| {
+                        ui.label("Block goal");
+                        egui::ComboBox::from_id_salt("workshop-goal-block")
+                            .selected_text(current.label())
+                            .show_ui(ui, |ui| {
+                                for block in Block::ALL {
+                                    ui.selectable_value(&mut chosen, block, block.label());
+                                }
+                            });
+                    });
+                    ui.weak("A blocked goal acts like the backboard: the ball bounces out, then goes for the other net. Only applies when you host.");
+                    if !live_cosmetics::managed() {
+                        ui.weak("Turn on Live Cosmetics for goal blocking to work.");
+                    }
+                    if chosen != current {
+                        chosen_block = Some(chosen);
+                    }
+                    let mut marker = live_cosmetics::goal_marker();
+                    if ui.checkbox(&mut marker, goal_block::MARKER_LABEL).changed() {
+                        chosen_marker = Some(marker);
+                    }
+                }
                 });
             });
         });
+        if let Some(on) = chosen_marker {
+            self.set_goal_marker(&cooked, on);
+        }
+        if let Some(block) = chosen_block {
+            self.set_goal_block(&ctx, &cooked, block);
+        }
         let lan = &mut self.lan;
         if changed {
             match lan.sync(&cooked) {
                 Err(e) => self.status = e,
-                Ok(true) => drop(refresh(&cooked)),
+                Ok(true) => refresh_in_background(&cooked),
                 Ok(false) => {}
             }
         }

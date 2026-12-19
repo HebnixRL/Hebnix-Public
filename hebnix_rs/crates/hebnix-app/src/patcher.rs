@@ -47,6 +47,7 @@ pub mod celebration;
 pub mod bots_freeplay;
 pub mod freeplay_checkpoint;
 pub mod goal_block;
+pub mod training_patch;
 pub mod patch_queue;
 pub mod hebnix_settings;
 pub mod menu_access;

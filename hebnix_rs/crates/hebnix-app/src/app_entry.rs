@@ -22,6 +22,7 @@ mod colours {
     pub use crate::patcher::colours::*;
 }
 mod config;
+mod training_shots;
 mod edition;
 mod image_cache;
 mod cosmetic_thumbnail {

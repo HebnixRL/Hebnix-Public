@@ -35,13 +35,13 @@ pub(super) fn subtabs(tab: Tab) -> &'static [(Subtab, &'static str)] {
         ],
         Tab::Workshop => &[
             (Workshop(WorkshopView::Browse), "render-browse-maps"),
+            (Workshop(WorkshopView::InGameMenu), "studio-ingame-menu"),
             (Workshop(WorkshopView::Import), "nav-add-maps"),
             (
                 Workshop(WorkshopView::ArenaBackgrounds),
                 "nav-arena-backgrounds",
             ),
             (Workshop(WorkshopView::MapSwapper), "nav-map-swapper"),
-            (Workshop(WorkshopView::InGameMenu), "studio-ingame-menu"),
             (Workshop(WorkshopView::MenuMap), "menu-map-title"),
             (Workshop(WorkshopView::Multiplayer), "render-multiplayer"),
         ],

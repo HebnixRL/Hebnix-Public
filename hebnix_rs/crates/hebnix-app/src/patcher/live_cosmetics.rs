@@ -148,6 +148,8 @@ pub struct Settings {
     pub scoreboard_names: bool,
     /// Which goals Heatseeker can't score in, as `goal_block::Block::index`.
     pub goal_block: u8,
+    /// Ring a blocked goal where the ball would have scored.
+    pub goal_marker: bool,
     pub stadium: TeamColours,
     pub hud: TeamColours,
     pub hud_matches_stadium: bool,
@@ -293,6 +295,7 @@ impl Settings {
         text.push_str(&format!("HbxLive.instant.mode={}\nHbxLive.instant.private={}\nHbxLive.instant.tournaments={}\n", self.instant_mode.min(4), u8::from(self.instant_private), u8::from(self.instant_tournaments)));
         let block = super::goal_block::Block::from_index(self.goal_block);
         text.push_str(&format!("HbxLive.goal-block.blue={}\nHbxLive.goal-block.orange={}\n", u8::from(block.blue()), u8::from(block.orange())));
+        text.push_str(&format!("HbxLive.goal-block.marker={}\n", u8::from(self.goal_marker)));
         text.push_str(&format!("HbxLive.scoreboard.mmr={}\nHbxLive.scoreboard.names={}\nHbxLive.end=1\n", u8::from(self.scoreboard_mmr), u8::from(self.scoreboard_names)));
         if text.len() > 8192 { return Err("Live cosmetic settings exceed the runtime file limit".into()); }
         Ok(text)
@@ -531,6 +534,17 @@ pub fn goal_block() -> super::goal_block::Block {
 pub fn set_goal_block(cooked: &Path, block: super::goal_block::Block) -> Result<(), String> {
     let mut settings = values();
     settings.goal_block = block.index();
+    update(cooked, settings)
+}
+pub fn goal_marker() -> bool {
+    match SETTINGS.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
+        Some(settings) => settings.goal_marker,
+        None => values().goal_marker,
+    }
+}
+pub fn set_goal_marker(cooked: &Path, on: bool) -> Result<(), String> {
+    let mut settings = values();
+    settings.goal_marker = on;
     update(cooked, settings)
 }
 pub fn scoreboard_options() -> (bool, bool) { let s = values(); (s.scoreboard_mmr, s.scoreboard_names) }

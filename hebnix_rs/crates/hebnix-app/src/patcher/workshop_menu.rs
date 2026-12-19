@@ -238,7 +238,7 @@ const IMPORT_JSON_BUILDS: [(&str, &str); 2] = [(r"..\..\TAGame\HebnixWorkshop.js
 const NAMES: [(&str, &str); 2] = [("TransformedLeftX", "LoadFileToString"), ("TargetFind", "ImportJSON")];
 
 pub(super) fn rename_names(upk: &mut UpkPackage, on: bool) -> Result<(), String> {
-    let keep_loader = super::instant_suite::has_native_bridge(upk) || super::workshop_host::has_freeplay_restart(upk) || super::live_cosmetics::has_native_bridge(upk);
+    let keep_loader = super::instant_suite::has_native_bridge(upk) || super::workshop_host::has_freeplay_restart(upk) || super::live_cosmetics::has_native_bridge(upk) || super::training_patch::has_native_bridge(upk);
     for (vanilla, patched) in NAMES {
         let index = upk.names.iter().position(|n| n == vanilla || n == patched)
             .ok_or_else(|| format!("{vanilla} is missing from {PACKAGE}"))?;
@@ -249,7 +249,7 @@ pub(super) fn rename_names(upk: &mut UpkPackage, on: bool) -> Result<(), String>
 
 /// The unused names, renamed while the menu is enabled.
 fn names(upk: &UpkPackage, on: bool) -> Result<Vec<(usize, Vec<u8>)>, String> {
-    let keep_loader = super::instant_suite::has_native_bridge(upk) || super::workshop_host::has_freeplay_restart(upk) || super::live_cosmetics::has_native_bridge(upk);
+    let keep_loader = super::instant_suite::has_native_bridge(upk) || super::workshop_host::has_freeplay_restart(upk) || super::live_cosmetics::has_native_bridge(upk) || super::training_patch::has_native_bridge(upk);
     NAMES
         .iter()
         .map(|(vanilla, patched)| {
@@ -1307,7 +1307,13 @@ pub fn upgrade_movie(cooked: &Path) -> Result<(), String> {
     }
     super::backup_guard::check_install(cooked, &backups)?;
     set_live(cooked, PACKAGE, tagame_values, true)?;
-    super::workshop_menu_ui::apply(cooked, &backups)
+    super::workshop_menu_ui::apply(cooked, &backups)?;
+    // installs the Heatseeker goal patch, or moves it to this build's. A failure leaves the update done.
+    let _turn = super::patch_queue::PATCHES.lock_as("Goal block");
+    if let Err(error) = super::goal_block::reapply(cooked) {
+        crate::toast::console(format!("[Workshop Menu] Goal block: {error}"));
+    }
+    Ok(())
 }
 
 pub(super) fn migrate_solo_preferences(cooked: &Path) -> Result<(), String> {

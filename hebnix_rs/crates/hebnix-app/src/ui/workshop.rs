@@ -33,6 +33,7 @@ pub(crate) mod ingame_menu;
 mod lan_mutators;
 mod menu_map;
 mod local_import;
+mod training;
 mod steam_catalog;
 mod steam_cdn;
 mod steam_download;
@@ -1027,10 +1028,10 @@ impl WorkshopState {
     pub fn step_view(&mut self, step: i32) {
         let views: Vec<WorkshopView> = [
             WorkshopView::Browse,
+            WorkshopView::InGameMenu,
             WorkshopView::Import,
             WorkshopView::ArenaBackgrounds,
             WorkshopView::MapSwapper,
-            WorkshopView::InGameMenu,
             WorkshopView::MenuMap,
             WorkshopView::Multiplayer,
         ]
@@ -1608,14 +1609,14 @@ impl WorkshopState {
                     WorkshopView::Browse,
                     t("render-browse-maps"),
                 );
-                ui.selectable_value(&mut self.view, WorkshopView::Import, t("nav-add-maps"));
-                ui.selectable_value(&mut self.view, WorkshopView::ArenaBackgrounds, t("nav-arena-backgrounds"));
-                ui.selectable_value(&mut self.view, WorkshopView::MapSwapper, t("nav-map-swapper"));
                 ui.selectable_value(
                     &mut self.view,
                     WorkshopView::InGameMenu,
-                    if self.panel_mode { "LAN settings" } else { "In-game menu" },
+                    if self.panel_mode { "LAN settings" } else { "Workshop Mutators" },
                 );
+                ui.selectable_value(&mut self.view, WorkshopView::Import, t("nav-add-maps"));
+                ui.selectable_value(&mut self.view, WorkshopView::ArenaBackgrounds, t("nav-arena-backgrounds"));
+                ui.selectable_value(&mut self.view, WorkshopView::MapSwapper, t("nav-map-swapper"));
                 if !self.panel_mode {
                     ui.selectable_value(&mut self.view, WorkshopView::MenuMap, t("menu-map-title"));
                 }
@@ -2110,7 +2111,7 @@ impl WorkshopState {
             crate::toast::report("slot-sync", &self.multiplayer.status, None, false);
         } else {
             self.multiplayer.status =
-                "Enable the in-game Workshop menu first (Maps > In-game menu).".into();
+                "Enable the in-game Workshop menu first (Maps > Workshop Mutators).".into();
             crate::toast::report_failed("slot-sync", &self.multiplayer.status);
         }
         ctx.request_repaint();

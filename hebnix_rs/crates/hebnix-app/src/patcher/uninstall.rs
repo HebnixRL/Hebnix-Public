@@ -86,6 +86,7 @@ pub fn restore_group(
             super::freeplay_checkpoint::restore(&cooked)?;
             super::startup_music::restore(&cooked, &backups)?;
             super::goal_block::restore(&cooked)?;
+            super::training_patch::restore(&cooked)?;
             super::hebnix_settings::restore(&cooked)?;
             super::menu_access::restore(&cooked, &backups)?;
             super::font_glyphs::restore(&cooked, &backups)?;
@@ -197,6 +198,7 @@ pub fn remove_for_lite(
         step("Freeplay checkpoint", super::freeplay_checkpoint::restore(&cooked).map(drop));
         step("Startup music", super::startup_music::restore(&cooked, &backups).map(drop));
         step("Goal block", super::goal_block::restore(&cooked).map(drop));
+        step("Training", super::training_patch::restore(&cooked).map(drop));
         step("Hebnix settings menu", super::hebnix_settings::restore(&cooked).map(drop));
         step("Menu access", super::menu_access::restore(&cooked, &backups).map(drop));
         step("Font glyphs", super::font_glyphs::restore(&cooked, &backups).map(drop));

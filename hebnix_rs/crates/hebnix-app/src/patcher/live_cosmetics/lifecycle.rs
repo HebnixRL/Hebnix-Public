@@ -474,6 +474,7 @@ pub fn reconcile_async() {
                     optional("External patches", super::super::external_patch::reapply_all(&cooked));
                     optional("Freeplay checkpoint", super::super::freeplay_checkpoint::reapply(&cooked));
                     optional("Goal block", super::super::goal_block::reapply(&cooked));
+                    optional("Training", super::super::training_patch::reapply(&cooked));
                     optional("Startup music", super::super::startup_music::reapply(&cooked));
                     optional("Hebnix Settings in game", super::super::hebnix_settings::reapply(&cooked));
                     if installing { progress(0.98, "chat features"); }

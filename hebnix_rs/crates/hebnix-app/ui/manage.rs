@@ -1957,11 +1957,17 @@ impl HebnixApp {
             ManageAction::FreeplayReset if self.tab == Tab::Freeplay => {
                 self.freeplay.web_pick(&self.config.settings.rl_path, None);
             }
+            ManageAction::FreeplayGoalMarker { value } if self.tab == Tab::Freeplay => {
+                self.freeplay.set_goal_marker(&self.config.settings.rl_path, value);
+            }
             ManageAction::FreeplayGoalBlock { value } if self.tab == Tab::Freeplay => {
                 self.freeplay.set_goal_block(
                     &self.config.settings.rl_path,
                     crate::patcher::goal_block::Block::from_index(value as u8),
                 );
+            }
+            ManageAction::FreeplayTraining { action } if self.tab == Tab::Freeplay => {
+                self.freeplay.training.act(action, &self.config.settings.rl_path, ctx);
             }
             ManageAction::PlayerName { name, commit }
                 if self.tab == Tab::Spoofer && self.spoofer_subtab == SpooferSubTab::Username =>
@@ -2485,7 +2491,11 @@ impl HebnixApp {
                 "player-scoreboard" => Self::egui_scoreboard(ui, data, &mut actions),
                 "action-button" => Self::egui_action_buttons(ui, data, &mut actions),
                 "game-mods" => Self::egui_game_mods(ui, data, &mut actions),
-                "freeplay" => Self::egui_freeplay(ui, data, &mut actions),
+                "freeplay" => {
+                    Self::egui_freeplay(ui, data, &mut actions);
+                    ui.add_space(12.0);
+                    self.freeplay.training.render(ui, &self.config.settings.rl_path);
+                }
                 "add-maps" => Self::egui_add_maps(ui, data, &mut actions),
                 "workshop-menu" => Self::egui_workshop_menu(ui, data, &mut actions),
                 "multiplayer" => Self::egui_multiplayer(ui, data, &mut actions),
@@ -3503,11 +3513,11 @@ impl HebnixApp {
         let mut settings: Vec<&Value> = data["rows"].as_array().into_iter().flatten().collect();
         settings.sort_by_key(|setting| setting["label"].as_str().unwrap_or_default().to_lowercase());
         web_card(ui, |ui| {
-            if let Some(checked) = web_toggle(ui, "Enable Freeplay Mutators", data["checked"].as_bool().unwrap_or(false), data["canToggle"].as_bool().unwrap_or(false)) {
+            if let Some(checked) = web_toggle(ui, "Enable Training", data["checked"].as_bool().unwrap_or(false), data["canToggle"].as_bool().unwrap_or(false)) {
                 actions.push(json!({ "type": "freeplay_toggle", "enabled": checked }));
             }
             if data["patchMissing"].as_bool().unwrap_or(false) {
-                ui.colored_label(ui.visuals().warn_fg_color, "TAGame.upk no longer contains the current Freeplay patch. Close Rocket League and enable Freeplay Mutators again.");
+                ui.colored_label(ui.visuals().warn_fg_color, "TAGame.upk no longer contains the current Freeplay patch. Close Rocket League and enable Training again.");
             }
             for setting in settings.iter().filter(|setting| setting["group"] == "mode") {
                 Self::egui_freeplay_row(ui, setting, enabled, actions);
@@ -3516,7 +3526,7 @@ impl HebnixApp {
                 web_muted(ui, "Use a Soccar arena and pick a team when the Heatseeker practice lobby opens.");
             }
             if data["lanSession"].as_bool().unwrap_or(false) {
-                web_muted(ui, "This session uses Maps > In-game menu controls.");
+                web_muted(ui, "This session uses Maps > Workshop Mutators controls.");
             }
             if ui.add_enabled(enabled, egui::Button::new("Reset to defaults")).clicked() {
                 actions.push(json!({ "type": "freeplay_reset" }));
@@ -3564,6 +3574,9 @@ impl HebnixApp {
                                     }
                                 });
                             });
+                            if let Some(value) = web_toggle(ui, crate::patcher::goal_block::MARKER_LABEL, data["goalMarker"].as_bool().unwrap_or(false), enabled) {
+                                actions.push(json!({ "type": "freeplay_goal_marker", "value": value }));
+                            }
                             web_muted(ui, "A blocked goal acts like the backboard: the ball bounces out, then goes for the other net. Only applies when you host.");
                             if data["goalBlockNeedsLive"].as_bool().unwrap_or(false) {
                                 web_muted(ui, "Turn on Live Cosmetics for goal blocking to work.");
@@ -3849,6 +3862,24 @@ impl HebnixApp {
                     }
                     if ui.button("Reset to defaults").clicked() {
                         actions.push(send("reset", Value::Null));
+                    }
+                    if data["heatseeker"].as_bool().unwrap_or(false) {
+                        ui.separator();
+                        web_muted(ui, "While Heatseeker is selected, a normal pick of a map hosts it as a LAN match too.");
+                        let block = &data["goalBlock"];
+                        let options: Vec<(String, String)> = block["options"].as_array().into_iter().flatten().enumerate().map(|(index, name)| (index.to_string(), val_str(name))).collect();
+                        web_row(ui, "Block goal", |ui| {
+                            if let Some(value) = web_select(ui, "workshop_goal_block", &val_str(&block["pick"]), &options, true).and_then(|value| value.parse::<u64>().ok()) {
+                                actions.push(send("goal_block", json!({ "value": value })));
+                            }
+                        });
+                        if let Some(value) = web_toggle(ui, crate::patcher::goal_block::MARKER_LABEL, data["goalMarker"].as_bool().unwrap_or(false), true) {
+                            actions.push(send("goal_marker", json!({ "value": value })));
+                        }
+                        web_muted(ui, "A blocked goal acts like the backboard: the ball bounces out, then goes for the other net. Only applies when you host.");
+                        if data["goalBlockNeedsLive"].as_bool().unwrap_or(false) {
+                            web_muted(ui, "Turn on Live Cosmetics for goal blocking to work.");
+                        }
                     }
                 });
             });
