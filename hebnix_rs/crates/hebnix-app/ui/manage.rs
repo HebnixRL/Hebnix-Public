@@ -1473,6 +1473,13 @@ impl HebnixApp {
             })).collect();
             return json!({
                 "page": "installed", "rows": rows, "overlay": self.web_overlay_order(),
+                "obs": cfg!(windows).then(|| json!({
+                    "url": "http://127.0.0.1:47854/",
+                    "hint": t("overlay-obs-hint"),
+                    "copy": t("overlay-obs-copy"),
+                    "options": [["game", t("overlay-target-game")], ["obs", t("overlay-target-obs")], ["both", t("overlay-target-both")]],
+                    "targets": self.config.overlay_targets,
+                })),
                 "game_drawn_always": self.config.settings.game_drawn_always,
                 "game_drawn_always_label": t("plugins-game-drawn-always"),
                 "game_drawn_always_hover": t("plugins-game-drawn-always-hover"),
@@ -2072,6 +2079,13 @@ impl HebnixApp {
                 rows.swap(index, target);
                 self.config.overlay_order = rows.into_iter().rev().map(|(slug, _)| slug).collect();
                 self.save_config();
+            }
+            ManageAction::OverlayTarget { id, target }
+                if self.plugins_subtab == PluginsSubTab::Installed =>
+            {
+                if self.plugin_mgr.plugins.iter().any(|plugin| plugin.slug == id) {
+                    self.set_overlay_target(&id, target);
+                }
             }
             ManageAction::PluginToggle { id, enabled } => {
                 if self

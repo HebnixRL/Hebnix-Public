@@ -18,7 +18,8 @@ pub const MAX_SCALE: f32 = 4.0;
 
 /// how far the plugin's overlay is moved and how much it is scaled. the scale
 /// is about the top left of everything the plugin draws.
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
 pub struct Layout {
     pub dx: f32,
     pub dy: f32,

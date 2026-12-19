@@ -3,7 +3,7 @@
 (() => {
   if (location.origin !== "https://create.hebnix.com" || window.__hebnix) return;
   const post = message => window.ipc.postMessage(JSON.stringify(message));
-  const state = { installed: [], armed: false, menu: null };
+  const state = { installed: [], armed: false, menu: null, theme: undefined };
 
   const style = document.createElement("style");
   style.textContent = `
@@ -145,6 +145,7 @@
   }
 
   function mount() {
+    keepTheme();
     mountDialog();
     const header = document.querySelector("header");
     const exportButton = header?.querySelector("button.export-button:not([data-hebnix])");
@@ -170,6 +171,7 @@
     if (!document.documentElement) return false;
     attachStyle();
     new MutationObserver(mount).observe(document.documentElement, { childList: true, subtree: true });
+    new MutationObserver(keepTheme).observe(document.documentElement, { attributes: true, attributeFilter: ["data-hebnix", "style"] });
     return true;
   };
   if (!start()) {
@@ -237,7 +239,20 @@
   }
 
   function setTheme(theme) {
-    const values = theme || dark;
+    state.theme = theme;
+    applyTheme();
+  }
+
+  // The site is still starting up when the theme first arrives, and hydrating can strip what was
+  // added to <html> and <head>, so put it back whenever it goes missing.
+  function keepTheme() {
+    if (state.theme === undefined) return;
+    const root = document.documentElement;
+    if (!themeStyle.isConnected || !root.dataset.hebnix || !root.style.getPropertyValue("--h-accent")) applyTheme();
+  }
+
+  function applyTheme() {
+    const values = state.theme || dark;
     const root = document.documentElement;
     if (!themeStyle.isConnected) document.head.append(themeStyle);
     root.dataset.hebnix = "theme";

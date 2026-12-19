@@ -107,6 +107,8 @@ impl PluginManager {
             plugins: Vec::new(),
             tx,
             shared: Rc::new(RefCell::new(HostShared {
+                obs_only: Default::default(),
+                obs_requests: Vec::new(),
                 is_gui_open: true,
                 rl_connected: false,
                 in_match: false,

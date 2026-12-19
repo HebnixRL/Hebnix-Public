@@ -724,3 +724,8 @@ app-speed-patch = Velocità animazione
 
 nav-scoreboard = Tabellone
 scoreboard-show-mmr = Mostra MMR
+overlay-obs-hint = OBS: aggiungi una sorgente browser con questo indirizzo, alla dimensione del gioco. Per spostare o ridimensionare, clic destro sulla sorgente, scegli Interagisci e fai doppio clic.
+overlay-obs-copy = Copia
+overlay-target-game = In gioco
+overlay-target-obs = Solo OBS
+overlay-target-both = Gioco e OBS

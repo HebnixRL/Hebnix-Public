@@ -874,3 +874,8 @@ spoofer-websocket-proxy = WebSocket-Proxy
 
 nav-scoreboard = Anzeigetafel
 scoreboard-show-mmr = MMR anzeigen
+overlay-obs-hint = OBS: Füge eine Browserquelle mit dieser Adresse in der Größe deines Spiels hinzu. Zum Verschieben oder Skalieren: Rechtsklick auf die Quelle, „Interagieren“ wählen und doppelklicken.
+overlay-obs-copy = Kopieren
+overlay-target-game = Im Spiel
+overlay-target-obs = Nur OBS
+overlay-target-both = Spiel und OBS

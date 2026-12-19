@@ -289,15 +289,35 @@ function floatingPlugin() {
   rows.append(header, body);
 }
 
-function overlayOrder(list) {
+function overlayOrder(list, obs) {
   const section = element("details", "tracker-detail p-3");
   section.open = overlayOpen;
   section.addEventListener("toggle", () => { overlayOpen = section.open; });
   section.append(element("summary", "", "Overlay order"));
+  if (obs) {
+    const link = element("input", "form-control form-control-sm mt-1");
+    link.readOnly = true;
+    link.value = obs.url;
+    link.title = obs.copy;
+    link.addEventListener("click", () => link.select());
+    section.append(element("p", "small mt-2 mb-0", obs.hint), link);
+  }
   list.forEach(([id, name], index) => {
     const row = element("div", "d-flex gap-2 align-items-center mt-2");
     const move = step => send({ type: "overlay_move", id, step });
-    row.append(element("span", "flex-grow-1", name),
+    row.append(element("span", "flex-grow-1", name));
+    if (obs) {
+      const target = element("select", "form-select form-select-sm w-auto");
+      obs.options.forEach(([value, label]) => {
+        const option = element("option", "", label);
+        option.value = value;
+        target.append(option);
+      });
+      target.value = obs.targets[id] || "game";
+      target.addEventListener("change", () => send({ type: "overlay_target", id, target: target.value }));
+      row.append(target);
+    }
+    row.append(
       icon("↑", "Move " + name + " up", () => move(-1), index === 0),
       icon("↓", "Move " + name + " down", () => move(1), index === list.length - 1));
     section.append(row);
@@ -4709,7 +4729,7 @@ function renderContent() {
     const tools = [...controls.children];
     controls.replaceChildren();
     field("plugin-refresh").append(...tools);
-    if (state.overlay.length) rows.append(overlayOrder(state.overlay));
+    if (state.overlay.length) rows.append(overlayOrder(state.overlay, state.obs));
     rows.append(...list.map(installedRow));
     return;
   }

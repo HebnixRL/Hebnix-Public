@@ -318,6 +318,12 @@ function settingsTab(data) {
       seg.append(choice);
     });
     body.append(seg);
+    const row = element("label", "net-switch", "Show me to everyone online");
+    const input = element("input", "form-check-input");
+    input.type = "checkbox"; input.checked = data.presence === "everyone"; input.setAttribute("role", "switch");
+    input.disabled = !data.enabled || data.presence === "offline";
+    input.addEventListener("change", () => network({ type: "presence", value: input.checked ? "everyone" : "friends" }));
+    row.append(input); body.append(row);
   } else if (data.signed_in) body.append(button(data.busy ? "Loading settings…" : "Load Network settings", () => network({ type: "load_settings" }), !data.enabled));
   else body.append(element("p", "net-muted", "Sign in to control who sees you online."));
   body.append(element("h6", "net-group mt-4", "Notifications"));
@@ -329,6 +335,19 @@ function settingsTab(data) {
     row.append(input); body.append(row);
   });
   if (data.signed_in) {
+    body.append(element("h6", "net-group mt-4", "Linked Rocket League accounts"));
+    if (!data.links) body.append(button(data.busy ? "Loading accountsâ€¦" : "Show linked accounts", () => network({ type: "load_settings" }), !data.enabled));
+    else if (!data.links.length) body.append(element("p", "net-muted", "No accounts are linked."));
+    (data.links || []).forEach(link => {
+      const row = element("div", "net-switch", link.name + " Â· " + link.platform);
+      row.append(button("Unlink", () => network({ type: "unlink", platform: link.platform, platform_id: link.platformId }), !data.enabled, "btn btn-sm btn-outline-danger"));
+      body.append(row);
+    });
+    (data.unlinked || []).forEach(key => {
+      const row = element("div", "net-switch net-muted", "Unlinked: " + key);
+      row.append(button("Link again", () => network({ type: "relink", key }), !data.enabled, "btn btn-sm btn-outline-secondary"));
+      body.append(row);
+    });
     body.append(element("h6", "net-group mt-4", "Account"));
     body.append(button("Log out of Discord", () => network({ type: "sign_out" }), false, "btn btn-sm btn-outline-danger w-100"));
   }
@@ -364,7 +383,13 @@ function networkPanel() {
   }
   if (networkTab === "add") return addTab(data);
   (data.warnings || []).forEach(warning => body.append(element("p", "net-error", warning)));
-  if (networkTab === "pending") requestsTab(data); else friendsTab(data);
+  if (networkTab === "pending") return requestsTab(data);
+  friendsTab(data);
+  if (data.online_count != null) {
+    body.append(element("h6", "net-group mt-4", "Online now Â· " + data.online_count));
+    if (!data.community.length) body.append(element("p", "net-muted", "Only players who choose to be shown to everyone are listed."));
+    data.community.forEach(name => body.append(element("div", "net-switch", name)));
+  }
 }
 
 function renderPanel() {

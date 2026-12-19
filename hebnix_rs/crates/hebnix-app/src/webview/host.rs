@@ -345,7 +345,7 @@ window.chrome.webview.addEventListener('message', function (event) {
 </script></head>
 <body><div id="layers"></div><div id="boxes"></div></body></html>"#;
 
-const POINTER_HIT_SCRIPT: &str = r#"
+pub(crate) const POINTER_HIT_SCRIPT: &str = r#"
 (function () {
   if (window === window.top || window.__hebnixPointerHitInstalled) return;
   window.__hebnixPointerHitInstalled = true;
