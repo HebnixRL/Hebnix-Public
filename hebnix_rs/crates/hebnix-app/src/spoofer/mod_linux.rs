@@ -494,6 +494,9 @@ impl SpooferManager {
     pub fn spawn_native_item(&self, save: &std::path::Path, product: i32, paint: u8, label: &str, finish: bool) -> Result<String, String> {
         self.item_cleanup.spawn_native_item(save, product, paint, label, finish)
     }
+    pub fn spawn_quiet_item(&self, save: &std::path::Path, product: i32, paint: u8, label: &str, finish: bool) -> Result<String, String> {
+        self.item_cleanup.spawn_quiet_item(save, product, paint, label, finish)
+    }
     pub fn prepare_spawned_inventory_startup(&self) -> Result<bool, String> {
         self.item_cleanup.prepare_startup()
     }

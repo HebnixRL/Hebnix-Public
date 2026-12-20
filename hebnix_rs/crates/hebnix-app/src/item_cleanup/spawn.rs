@@ -17,18 +17,22 @@ fn staging_instances(save: &Path, live: bool) -> Result<Vec<(i32, u64, u64, i64)
 
 impl Cleaner {
     pub fn spawn_saved_item(&self, save: &Path, product: i32, paint: u8, label: &str) -> Result<String, String> {
-        self.stage_product(save, product, paint, label, false, false, None)
+        self.stage_product(save, product, paint, label, false, false, false, None)
     }
     pub fn spawn_native_item(&self, save: &Path, product: i32, paint: u8, label: &str, finish: bool) -> Result<String, String> {
-        self.stage_product(save, product, paint, label, true, finish, None)
+        self.stage_product(save, product, paint, label, true, finish, false, None)
+    }
+    /// A native spawn delivered without the game's new-item popup, for preset imports.
+    pub fn spawn_quiet_item(&self, save: &Path, product: i32, paint: u8, label: &str, finish: bool) -> Result<String, String> {
+        self.stage_product(save, product, paint, label, true, finish, true, None)
     }
     pub fn spawn_native_title(&self, save: &Path, title: &str, label: &str, color: Option<&str>, glow: Option<&str>) -> Result<String, String> {
         if title.is_empty() || title.len() > 256 || title.chars().any(char::is_control) {
             return Err("Invalid title ID".into());
         }
-        self.stage_product(save, TITLE_PRODUCT_ID, 0, label, true, false, Some((title, color, glow)))
+        self.stage_product(save, TITLE_PRODUCT_ID, 0, label, true, false, false, Some((title, color, glow)))
     }
-    fn stage_product(&self, save: &Path, product: i32, paint: u8, label: &str, live: bool, finish: bool, title: Option<(&str, Option<&str>, Option<&str>)>) -> Result<String, String> {
+    fn stage_product(&self, save: &Path, product: i32, paint: u8, label: &str, live: bool, finish: bool, quiet: bool, title: Option<(&str, Option<&str>, Option<&str>)>) -> Result<String, String> {
         if product <= 0 || paint > 18 { return Err("Invalid item or paint".into()); }
         if !live && hebnix_sdk::process::detector::rocket_league_running_checked()? {
             return Err("Close Rocket League before adding an item to its save".into());
@@ -79,7 +83,7 @@ impl Cleaner {
                 product: json!({"InstanceID": id, "ProductID": product, "SeriesID": 0,
                     "Attributes": attributes, "AddedTimestamp": now as i64, "UpdatedTimestamp": now as i64,
                     "TradeHold": 0, "HebnixLabel": label,
-                    "HebnixTitle": title.map(|(id, color, glow)| json!({"id": id, "text": label, "color": color.unwrap_or("E8E8E8"), "glow": glow})), "HebnixPaintFinish": finish, "DeliveryPending": true}),
+                    "HebnixTitle": title.map(|(id, color, glow)| json!({"id": id, "text": label, "color": color.unwrap_or("E8E8E8"), "glow": glow})), "HebnixPaintFinish": finish, "HebnixQuiet": quiet, "DeliveryPending": true}),
             });
             registry.generation = registry.generation.checked_add(1).ok_or("Inventory generation exhausted")?;
             // Journal before mutating the save. A failed/interrupted edit can

@@ -1259,6 +1259,15 @@ impl HebnixApp {
         let startup_enabled = winutil::is_startup_enabled();
 
         let spoofer_mgr = Arc::new(SpooferManager::new(base_dir.clone(), tx.clone()));
+        {
+            // Login delivery waits on the inventory poll: run it off the UI thread,
+            // so a hidden or idle window doesn't slow it down.
+            let spoofer = spoofer_mgr.clone();
+            std::thread::spawn(move || loop {
+                let _ = spoofer.native_inventory_status();
+                std::thread::sleep(Duration::from_millis(100));
+            });
+        }
 
         let mut spoofer_username_enabled = false;
         let mut spoofer_username = "Hebnix".to_string();
@@ -9508,6 +9517,10 @@ impl eframe::App for HebnixApp {
         crate::item_cleanup::delivery::set_enabled(self.config.settings.live_cosmetics_enabled);
         crate::item_cleanup::delivery::set_in_match(self.in_match && self.last_api_open);
         let _ = self.spoofer_mgr.native_inventory_status();
+        self.loadouts.resume_queued_import(&self.spoofer_mgr, ctx);
+        if self.config.settings.live_cosmetics_enabled && self.last_rl_open {
+            crate::patcher::live_cosmetics::sync_preset_colours(&PathBuf::from(&self.config.settings.rl_path).join("TAGame").join("CookedPCConsole"));
+        }
         if self.owned_inventory.in_header && let Some(id) = self.owned_inventory.selected_account_id() {
             self.profile_pictures.select_save_account(id);
         }

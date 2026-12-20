@@ -1,5 +1,6 @@
 //! Account-scoped local inventory records and recoverable save edits.
 mod reequip;
+pub use reequip::{forget_preset, rename_preset};
 mod save_cleanup;
 mod spawn;
 pub(crate) mod delivery;

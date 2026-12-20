@@ -552,6 +552,90 @@ pub fn set_scoreboard(game: &Path, mmr: bool, names: bool) -> Result<(), String>
     let mut s = values(); s.scoreboard_mmr = mmr; s.scoreboard_names = names;
     update(&game.join("TAGame/CookedPCConsole"), s)
 }
+/// Live car colours that belong to presets, from BakkesMod imports. `applied` is
+/// the preset whose colours are on now; other presets leave the colours off.
+#[derive(Default, Serialize, Deserialize)]
+struct PresetColours { presets: std::collections::BTreeMap<String, [[u8; 3]; 2]>, applied: Option<String> }
+/// The import worker and the frame loop both rewrite the preset colours.
+static PRESET_COLOURS: Mutex<()> = Mutex::new(());
+fn preset_colours_path() -> PathBuf { crate::config::base_dir().join("state/live-cosmetics/preset-colours.json") }
+fn read_preset_colours() -> PresetColours {
+    fs::read(preset_colours_path()).ok().and_then(|bytes| serde_json::from_slice(&bytes).ok()).unwrap_or_default()
+}
+/// Paints the car's primary and secondary colours live, as the Colours page does, or turns them off.
+fn set_car_paints(cooked: &Path, colours: Option<[[u8; 3]; 2]>) -> Result<(), String> {
+    let mut settings = values();
+    for (index, paint) in [&mut settings.primary, &mut settings.secondary].into_iter().enumerate() {
+        *paint = match colours {
+            Some(colours) => Paint { enabled: true, rgb: colours[index], gradient: std::mem::take(&mut paint.gradient), ..Paint::default() },
+            None => Paint { enabled: false, ..std::mem::take(paint) },
+        };
+    }
+    update(cooked, settings)
+}
+/// Shows the live colours of the equipped preset: on for one with its own colours,
+/// off when the last ones on belonged to another preset. Returns whether it changed them.
+fn show_preset_colours(cooked: &Path, store: &mut PresetColours, equipped: &str) -> Result<bool, String> {
+    let colours = store.presets.get(equipped).copied();
+    if colours.is_none() && store.applied.is_none() || colours.is_some() && store.applied.as_deref() == Some(equipped) { return Ok(false); }
+    set_car_paints(cooked, colours)?;
+    store.applied = colours.map(|_| equipped.to_owned());
+    Ok(true)
+}
+fn write_preset_colours(store: &PresetColours) -> Result<(), String> {
+    let path = preset_colours_path();
+    fs::create_dir_all(path.parent().ok_or("Invalid preset colours path")?).map_err(|e| e.to_string())?;
+    super::upk_history::replace(&path, &serde_json::to_vec_pretty(store).map_err(|e| e.to_string())?)
+}
+/// Gives an imported, now equipped preset its live colours, or none.
+pub fn set_preset_colours(cooked: &Path, name: &str, colours: Option<([u8; 3], [u8; 3])>) -> Result<(), String> {
+    let _lock = PRESET_COLOURS.lock().unwrap_or_else(|e| e.into_inner());
+    let mut store = read_preset_colours();
+    match colours {
+        Some((primary, secondary)) => { store.presets.insert(name.to_owned(), [primary, secondary]); }
+        None => { store.presets.remove(name); }
+    }
+    // A colour change on the same name, e.g. an import over a deleted preset, applies again.
+    if store.applied.as_deref() == Some(name) { store.applied = None; set_car_paints(cooked, None)?; }
+    show_preset_colours(cooked, &mut store, name)?;
+    write_preset_colours(&store)
+}
+/// Drops a deleted preset's colours. They stay on until the next preset is equipped.
+pub fn forget_preset_colours(name: &str) -> Result<(), String> {
+    let _lock = PRESET_COLOURS.lock().unwrap_or_else(|e| e.into_inner());
+    let mut store = read_preset_colours();
+    if store.presets.remove(name).is_none() { return Ok(()); }
+    write_preset_colours(&store)
+}
+/// Moves a renamed preset's colours to its new name.
+pub fn rename_preset_colours(old: &str, new: &str) -> Result<(), String> {
+    let _lock = PRESET_COLOURS.lock().unwrap_or_else(|e| e.into_inner());
+    let mut store = read_preset_colours();
+    let Some(colours) = store.presets.remove(old) else { return Ok(()) };
+    store.presets.insert(new.to_owned(), colours);
+    if store.applied.as_deref() == Some(old) { store.applied = Some(new.to_owned()); }
+    write_preset_colours(&store)
+}
+/// Follows the preset equipped in game. Called every frame; checks once a second.
+pub fn sync_preset_colours(cooked: &Path) {
+    static CHECKED: Mutex<Option<(std::time::Instant, String)>> = Mutex::new(None);
+    let Ok(mut checked) = CHECKED.lock() else { return };
+    if checked.as_ref().is_some_and(|(at, _)| at.elapsed() < std::time::Duration::from_secs(1)) { return; }
+    let Some(equipped) = crate::item_cleanup::delivery::live_loadout::equipped_preset() else {
+        *checked = Some((std::time::Instant::now(), String::new()));
+        return;
+    };
+    let changed = checked.as_ref().is_none_or(|(_, last)| *last != equipped);
+    *checked = Some((std::time::Instant::now(), equipped.clone()));
+    if !changed { return; }
+    let _lock = PRESET_COLOURS.lock().unwrap_or_else(|e| e.into_inner());
+    let mut store = read_preset_colours();
+    match show_preset_colours(cooked, &mut store, &equipped) {
+        Ok(true) => if let Err(error) = write_preset_colours(&store) { warn("Preset colours", error); },
+        Ok(false) => {},
+        Err(error) => warn("Preset colours", error),
+    }
+}
 pub fn set_player_name(game: &Path, name: &str) -> Result<(), String> {
     let mut settings = values();
     let name: String = name.chars().take(crate::spoofer::MAX_NAME_LENGTH).collect();

@@ -6,6 +6,7 @@
 //! Command (each field on its own line, all six always present):
 //! `HBXL1`, inventory token, scope, request ID (32 hex), operation, a, b, c, d.
 //! - `RENAME index name`, `DELETE index`, `CREATE name`, `SELECT index`
+//!   (CREATE and SELECT equip the preset and open it in the garage, as the garage does)
 //! - `EQUIP index team slot instance` (instance as 32 hex digits; a body is
 //!   equipped on both teams; paint finishes are slots 7 and 12)
 //! - `PAINT index team field value` (`TeamColorID` or `CustomColorID`)
@@ -17,12 +18,17 @@
 //! would not equip it), `MATCH` (not in the main menu) or `ERROR` (invalid or
 //! not applicable), then the index of the preset CREATE made, or `-`.
 //! `EQUIP` with 32 zeros empties an optional slot, as the garage does.
+//!
+//! Each menu poll also writes `loadouts/equipped.ini` (the header, then the
+//! equipped preset's name) when the equipped preset changes.
 use super::*;
 
 pub(super) const RUN: &str = "HbxLoadout.run";
 pub(crate) const MAGIC: &str = "HBXL1";
 /// Saved value: the index of the preset CREATE made, or "-".
 const CREATED: &str = "HbxLoadout.created";
+/// Saved value: the header and name last written to equipped.ini.
+const EQUIPPED: &str = "HbxLoadout.equipped";
 /// Saved value: "1" while the poll runs from the main menu's PlayerTick.
 pub(super) const MENU: &str = "HbxLoadout.menu";
 const MAX_COMMAND: i32 = 2048;
@@ -135,15 +141,21 @@ fn create(p: &UpkPackage, base: usize) -> R<Script> {
         let mut named = on_presets(p, "RenamePreset", &[native(0x93, &[count()?, int(1)]), arg(p, 2)?], false)?;
         // The app equips the new preset's items by this index.
         named.append(&set_self(p, CREATED, cast(INT_TO_STRING, native(0x93, &[count()?, int(1)])))?);
+        named.append(&edit_preset(p, native(0x93, &[count()?, int(1)]))?);
         named.append(&result(p, "OK")?);
         code.append(&guard(at + code.mem_size(), grew, named)?);
         Ok(code)
     })
 }
+/// Opens the preset at `index` in the garage, as the garage's EquipPreset does.
+fn edit_preset(p: &UpkPackage, index: Script) -> R<Script> {
+    context(p, profile(p)?, call(p, "Profile_TA.SetEditingLoadoutSet", &[index])?, None)
+}
 fn select(p: &UpkPackage, base: usize) -> R<Script> {
     guarded(base, vec![operation(p, "SELECT")?, preset_index(p)?], |_| {
         let set = on_presets(p, "GetLoadoutSet", &[number(p, 2)?], true)?;
         let mut code = on_presets(p, "EquipLoadoutSet", &[set], false)?;
+        code.append(&edit_preset(p, number(p, 2)?)?);
         code.append(&result(p, "OK")?);
         Ok(code)
     })
@@ -179,12 +191,22 @@ fn equip(p: &UpkPackage, base: usize) -> R<Script> {
         native(0x9a, &[native(0xef, &[arg(p, 5)?]), int(32)]), nonnull(save_data(p)?)];
     // As the garage checks: the product may go in this slot (an accent finish
     // is a paint finish in slot 12).
-    let database = default_value(p, "GameData_TA", "GameData_TA.Products")?;
-    let item = context(p, database, call(p, "ProductDatabase_TA.GetProduct", &[product.clone()])?, Some("ProductDatabase_TA.GetProduct.ReturnValue"))?;
-    let slot_object = at(number(p, 4)?, default_value(p, "GameData_TA", "GameData_TA.ProductSlots")?);
-    let fits = static_call(p, "GameData_TA", call(p, "GameData_TA.CanProductBeInSlot", &[item.clone(), slot_object])?,
-        Some("GameData_TA.CanProductBeInSlot.ReturnValue"))?;
-    let owned = and(valid, and(exact, and(native(0x97, &[product, int(0)]), and(nonnull(item), fits)?)?)?)?;
+    let fitting = |product: Script| -> R<Script> {
+        let database = default_value(p, "GameData_TA", "GameData_TA.Products")?;
+        let item = context(p, database, call(p, "ProductDatabase_TA.GetProduct", &[product.clone()])?, Some("ProductDatabase_TA.GetProduct.ReturnValue"))?;
+        let slot_object = at(number(p, 4)?, default_value(p, "GameData_TA", "GameData_TA.ProductSlots")?);
+        let fits = static_call(p, "GameData_TA", call(p, "GameData_TA.CanProductBeInSlot", &[item.clone(), slot_object])?,
+            Some("GameData_TA.CanProductBeInSlot.ReturnValue"))?;
+        and(native(0x97, &[product, int(0)]), and(nonnull(item), fits)?)
+    };
+    let owned = and(valid, and(exact, fitting(product)?)?)?;
+    // A default ID (`0:product`, as the garage equips stock items) is not an online
+    // instance: check its product, which validation may move to an owned copy.
+    // Legacy items also have no upper half, so only a product-sized ID is a default one.
+    let stock = || -> R<Script> { Ok(native(0xcc, &[virtual_call(p, "Left", &[arg(p, 5)?, int(28)])?, text(&"0".repeat(28))])) };
+    let stock_product = || static_call(p, "InstanceIDUtils_TA", call(p, "InstanceIDUtils_TA.ToInt", &[instance(p)?])?,
+        Some("InstanceIDUtils_TA.ToInt.ReturnValue"));
+    let owned = items::choose(stock()?, fitting(stock_product()?)?, owned)?;
     // The garage empties a slot by equipping the empty ID: only optional slots
     // (decal, antenna, topper, finishes, engine audio).
     let optional = [1, 4, 5, 7, 12, 13].into_iter().try_fold(raw(&[0x28]), |any, slot| {
@@ -193,7 +215,7 @@ fn equip(p: &UpkPackage, base: usize) -> R<Script> {
     let empty = and(native(0xcc, &[arg(p, 5)?, text(&"0".repeat(32))]), optional)?;
     guarded(base, conditions, |at| {
         let mut code = result(p, "REJECTED")?;
-        let checks = vec![items::choose(empty, raw(&[0x27]), owned)?];
+        let checks = vec![items::choose(empty.clone(), raw(&[0x27]), owned)?];
         code.append(&guarded(at + code.mem_size(), checks, |at| {
             // The stock garage route (GFxData_Garage_TA.EquipProduct). EquipProduct
             // sets the slot, runs the stock validation through SetData, fires the
@@ -206,6 +228,10 @@ fn equip(p: &UpkPackage, base: usize) -> R<Script> {
             code.append(&guard(at + code.mem_size(), body, other)?);
             // Only report success when the slot now holds exactly this instance.
             let same = native(0xcc, &[hex(p, at_slot(p, equipped()?)?)?, virtual_call(p, "Caps", &[arg(p, 5)?])?]);
+            let product = native(0x9a, &[at_slot(p, field(p, loadout(p)?, "Loadout_TA.Products")?)?, stock_product()?]);
+            let same = items::choose(same, raw(&[0x27]), and(stock()?, product)?)?;
+            // Emptying a paint finish slot leaves its default finish, as in the garage.
+            let same = items::choose(same, raw(&[0x27]), empty)?;
             code.append(&guard(at + code.mem_size(), same, result(p, "OK")?)?);
             Ok(code)
         })?);
@@ -268,6 +294,20 @@ fn persist(p: &UpkPackage) -> R<Script> {
     Ok(code)
 }
 
+/// Writes equipped.ini when the equipped preset, or the session, changed since the last write.
+fn report_equipped(p: &UpkPackage, base: usize, header: Script, directory: &std::path::Path) -> R<Script> {
+    let equipped = || field(p, presets(p)?, "ProfileLoadoutSave_TA.EquippedLoadoutSet");
+    let report = || -> R<Script> { Ok(native(0xf8, &[native(0xf8, &[header.clone(), field(p, equipped()?, "LoadoutSet_TA.LoadoutSetName")?]), text("\n")])) };
+    let conditions = vec![nonnull(player(p)?), nonnull(profile(p)?), nonnull(presets(p)?), nonnull(equipped()?),
+        native(0xc0, &[report()?, value(p, EQUIPPED)?])];
+    guarded(base, conditions, |_| {
+        let mut code = set_self(p, EQUIPPED, report()?)?;
+        code.append(&discard(p, "Core.FileSystem.SaveStringToFile.ReturnValue", static_call(p, "Core.FileSystem",
+            call(p, "Core.FileSystem.SaveStringToFile", &[path_text(&directory.join("equipped.ini")), value(p, EQUIPPED)?])?, None)?)?);
+        Ok(code)
+    })
+}
+
 /// Contains prefix for `HbxLoadout.run`. `directory` holds command.ini and ack.ini.
 pub(super) fn dispatch(p: &UpkPackage, base: usize, directory: &std::path::Path) -> R<Script> {
     let key = cast(0x57, var(p, 0x2b, "UISavedValues_TA.Contains.Key")?);
@@ -283,7 +323,8 @@ pub(super) fn dispatch(p: &UpkPackage, base: usize, directory: &std::path::Path)
     let header = value(p, "HbxLoadout.header")?;
     let at = start + body.mem_size();
     body.append(&guarded(at, vec![nonnull(holder(p)?), native(0x97, &[native(0xef, &[removal]), int(6)])], |at| {
-        let mut code = assign(buffer(p)?, text(""));
+        let mut code = report_equipped(p, at, header.clone(), directory)?;
+        code.append(&assign(buffer(p)?, text("")));
         code.append(&static_call(p, "Core.FileSystem", virtual_call(p, "LoadFileToString", &[path_text(&directory.join("command.ini")), buffer(p)?])?, None)?);
         let size = native(0xef, &[buffer(p)?]);
         let conditions = vec![

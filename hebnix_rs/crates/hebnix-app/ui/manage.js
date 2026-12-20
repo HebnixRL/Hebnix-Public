@@ -1918,9 +1918,13 @@ function loadoutImport(card, labels) {
   }
   const options = state.rows.map(row => [row.position, row.name]);
   const update = change => {
-    const { base, target, replace, name } = plan;
-    loadoutAction("plan", { base, target, replace, name, ...change });
+    const { base, target, replace, name, swap } = plan;
+    loadoutAction("plan", { base, target, replace, name, swap, ...change });
   };
+  const method = element("div", "d-flex align-items-center gap-2 mb-2");
+  method.append(button(labels.spawn, () => update({ swap: false }), false, plan.swap ? "outline-secondary" : "primary"),
+    button(labels.swap, () => update({ swap: true }), false, plan.swap ? "primary" : "outline-secondary"));
+  card.append(method);
   const base = element("label", "d-flex align-items-center gap-2 mb-2");
   base.append(labels.base, loadoutSelect(labels.base, options, plan.base, value => update({ base: Number(value) })));
   const mode = element("div", "d-flex align-items-center gap-2 mb-2");
@@ -1936,12 +1940,12 @@ function loadoutImport(card, labels) {
     name.addEventListener("change", () => update({ name: name.value }));
     target.append(labels.name, name);
   }
-  card.append(base, element("p", "small text-body-secondary", labels.baseHint), mode, target);
+  if (plan.swap) card.append(base, element("p", "small text-body-secondary", labels.baseHint), mode, target);
   if (plan.preview?.rows) {
     const table = element("table", "table table-sm");
     const head = element("thead", "");
     const heading = element("tr", "");
-    heading.append(...labels.plan.map(label => element("th", "", label)));
+    heading.append(...(plan.preview.columns || labels.plan).map(label => element("th", "", label)));
     head.append(heading);
     const body = element("tbody", "");
     for (const cells of plan.preview.rows) {
@@ -1960,8 +1964,9 @@ function loadoutImport(card, labels) {
     loadoutView.importSubmitted = true;
     loadoutAction("save_import", { apply });
   };
-  // Applying swaps patches game files, which needs the game closed.
-  actions.append(button(labels.apply, () => save(true), blocked || !state.closed, "primary"),
+  // Applying swaps patches game files, which needs the game closed. Spawning works either way.
+  if (!plan.swap) actions.append(button(labels.importEquip, () => save(true), blocked, "primary"));
+  else actions.append(button(labels.apply, () => save(true), blocked || !state.closed, "primary"),
     button(labels.importOnly, () => save(false), blocked, state.closed ? undefined : "primary"));
   card.append(actions);
 }
@@ -2481,11 +2486,14 @@ function loadouts() {
     button("Reload catalogs", () => send({ type: "loadouts_reload_catalogs" })));
   const save = panel();
 
-  if (!state.accounts.length) save.append(element("p", "small text-body-secondary mt-2 mb-0", labels.noSave));
+  if (!state.accounts.length && !state.loading) save.append(element("p", "small text-body-secondary mt-2 mb-0", labels.noSave));
   if (!loadoutView.importOpen && state.message) {
     const warning=element("div","d-flex justify-content-between align-items-start gap-3");
     warning.setAttribute("role","status");
-    warning.append(element("p","small mb-0",state.message),icon("×","Dismiss warning",()=>loadoutAction("dismiss_message")));
+    // While an import waits for the game, × cancels it.
+    warning.append(element("p","small mb-0",state.message),state.queued
+      ? icon("×","Cancel import",()=>loadoutAction("cancel_queued_import"))
+      : icon("×","Dismiss warning",()=>loadoutAction("dismiss_message")));
     save.append(warning);
   }
   const layout = element("div", "loadout-layout");

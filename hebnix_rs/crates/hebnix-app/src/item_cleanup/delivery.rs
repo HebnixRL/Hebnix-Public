@@ -14,6 +14,8 @@ const MAX_FRAME: usize = 8192;
 // The game-thread poll pauses during loading and synchronization. Keep the
 // PID/session/account checks, but tolerate brief stalls in its half-second poll.
 const HEARTBEAT_TIMEOUT: Duration = Duration::from_secs(15);
+/// How often the inbox is checked. The game's menu poll runs every 250 ms and each item takes two of them.
+const POLL: Duration = Duration::from_millis(125);
 static STATE: Mutex<Option<Session>> = Mutex::new(None);
 static ENABLED: AtomicBool = AtomicBool::new(false);
 static IN_MATCH: AtomicBool = AtomicBool::new(false);
@@ -72,6 +74,12 @@ struct Session {
     ruled: BTreeSet<i64>, rules_idle: Option<Instant>,
     checked: Instant, connected: Instant, status: Status,
     reassert_todo: Vec<String>,
+    /// Whether this session's presets got their spawned items back after delivery.
+    reequipped: bool,
+    /// Whether every spawned item has been delivered this session.
+    delivered_all: bool,
+    /// Spawned instances the presets need back, delivered first (lowercase IDs).
+    needed: Option<BTreeSet<String>>,
 }
 
 pub fn folder(base: &Path) -> PathBuf { base.join("state/live-cosmetics/inventory") }
@@ -88,6 +96,36 @@ fn reequip(base: &Path) {
             Err(error) => tracing::warn!("items: re-equip check failed: {error}"),
         }
         RUNNING.store(false, Ordering::Release);
+    });
+}
+
+/// Set when the live re-equip failed (say, a match started), so the next idle poll tries again.
+static REEQUIP_FAILED: AtomicBool = AtomicBool::new(false);
+
+/// Whether the running game for `scope` has every spawned item this session, so a
+/// preset can equip them. Set once delivery has nothing left after login.
+pub(crate) fn session_has_items(scope: &str) -> bool {
+    STATE.lock().ok().and_then(|state| state.as_ref().map(|session| session.scope == scope && session.delivered_all && session.reequipped
+        && !RUNNING_REEQUIP.load(Ordering::Acquire))).unwrap_or(false)
+}
+
+static RUNNING_REEQUIP: AtomicBool = AtomicBool::new(false);
+
+/// Equips remembered spawned items again in the running game, off the heartbeat thread.
+fn reequip_live(base: &Path, scope: &str) {
+    if RUNNING_REEQUIP.swap(true, Ordering::AcqRel) { return; }
+    let (base, scope) = (base.to_owned(), scope.to_owned());
+    std::thread::spawn(move || {
+        match super::reequip::run_live(&base, &scope) {
+            Ok(0) => {},
+            Ok(count) => tracing::info!(count, "items: spawned items equipped again in game after login"),
+            Err(error) => {
+                tracing::warn!("items: live re-equip failed: {error}");
+                crate::toast::console(format!("[Items] Couldn't put spawned items back on your presets: {error}"));
+                REEQUIP_FAILED.store(true, Ordering::Release);
+            }
+        }
+        RUNNING_REEQUIP.store(false, Ordering::Release);
     });
 }
 
@@ -186,6 +224,13 @@ fn notification_body(product: &Value, empty: bool) -> Result<String, String> {
     for key in ["InstanceID", "ProductID", "SeriesID", "Attributes", "AddedTimestamp", "UpdatedTimestamp", "TradeHold"] {
         let value = product.get(key).ok_or_else(|| format!("Tracked product is missing {key}"))?;
         clean.insert(key.into(), value.clone());
+    }
+    // NoNotify makes the game add the item without the new-item popup: kept for an item's
+    // first delivery from a manual spawn, left out of import spawns and every later launch.
+    let quiet = product["DeliveryPending"] != true || product["HebnixQuiet"] == true;
+    if quiet && let Some(attributes) = clean.get_mut("Attributes").and_then(Value::as_array_mut)
+        && !attributes.iter().any(|attribute| attribute["Key"] == "NoNotify") {
+        attributes.push(json!({"Key": "NoNotify", "Value": ""}));
     }
     let products = if empty || product["ProductID"] == 0 { vec![] } else { vec![Value::Object(clean)] };
     serde_json::to_string(&json!({"ProductData": products, "RewardDrops": [], "ChallengeRewards": [],
@@ -309,7 +354,7 @@ impl Cleaner {
         }
         let Some(base) = self.bases.first() else { return Status::unavailable("No inventory store configured"); };
         if let Ok(state) = STATE.lock() {
-            if let Some(session) = state.as_ref().filter(|s| s.base == *base && s.checked.elapsed() < Duration::from_millis(250)) {
+            if let Some(session) = state.as_ref().filter(|s| s.base == *base && s.checked.elapsed() < POLL) {
                 return session.status.clone();
             }
         }
@@ -323,7 +368,7 @@ impl Cleaner {
                 *state = Some(Session { base: base.clone(), pid: 0, observed: SystemTime::now(), token: String::new(),
                     scope: String::new(), delivered: BTreeSet::new(), failed: BTreeSet::new(), late: BTreeMap::new(), pending: None, error: None, probed: false, ruled: BTreeSet::new(), rules_idle: None,
                     checked: Instant::now(), connected: Instant::now(), status: status.clone(),
-                    reassert_todo: Vec::new() });
+                    reassert_todo: Vec::new(), reequipped: false, delivered_all: false, needed: None });
             }
             return status;
         };
@@ -333,10 +378,10 @@ impl Cleaner {
                 token: String::new(), scope: String::new(), delivered: BTreeSet::new(), failed: BTreeSet::new(), late: BTreeMap::new(), pending: None,
                 error: None, probed: false, ruled: BTreeSet::new(), rules_idle: None, checked: Instant::now() - Duration::from_secs(1), connected: Instant::now(),
                 status: Status::unavailable("Waiting for the game's inventory inbox"),
-                reassert_todo: Vec::new() });
+                reassert_todo: Vec::new(), reequipped: false, delivered_all: false, needed: None });
         }
         let session = state.as_mut().unwrap();
-        if session.checked.elapsed() < Duration::from_millis(250) { return session.status.clone(); }
+        if session.checked.elapsed() < POLL { return session.status.clone(); }
         session.checked = Instant::now();
         let result = self.poll_inventory(base, session);
         session.status = match result {
@@ -380,6 +425,10 @@ impl Cleaner {
             session.probed = resync && session.probed;
             session.ruled.clear(); session.rules_idle = None;
             session.reassert_todo.clear();
+            // Once per login: a sync in the same launch keeps what the player changed since.
+            if !resync { session.reequipped = false; }
+            session.delivered_all = false;
+            session.needed = None;
         }
         if session.connected.elapsed() < Duration::from_secs(2) {
             // The game guards equipped spawned items with retained.ini. A cloud-save
@@ -480,8 +529,18 @@ impl Cleaner {
             session.pending = Some(pending);
             return Ok(());
         }
-        if let Some((id, item)) = registry.active.iter().find(|(id, item)|
-            item.scope == session.scope && !registry.tombstones.contains(*id) && !session.delivered.contains(*id) && !session.failed.contains(*id)) {
+        // Presets lose spawned items at login: deliver the ones they need first, then
+        // put them back while the rest arrive.
+        let needed = session.needed.get_or_insert_with(|| super::reequip::needed(base, &session.scope));
+        let waiting = |id: &String, item: &store::SyntheticItem| item.scope == session.scope && !registry.tombstones.contains(id)
+            && !session.delivered.contains(id) && !session.failed.contains(id);
+        if !session.reequipped && !IN_MATCH.load(Ordering::Acquire)
+            && !registry.active.iter().any(|(id, item)| waiting(id, item) && needed.contains(&id.to_ascii_lowercase())) {
+            session.reequipped = true;
+            reequip_live(base, &session.scope);
+        }
+        if let Some((id, item)) = registry.active.iter().filter(|(id, item)| waiting(id, item))
+            .min_by_key(|(id, _)| !needed.contains(&id.to_ascii_lowercase())) {
             if item.product["ProductID"] == 303 && item.product["Attributes"].as_array().into_iter().flatten().any(|a| a["Key"] == "TitleId") {
                 let id = id.clone();
                 registry.active.get_mut(&id).unwrap().product["DeliveryError"] = json!("Old title spawn used a decal product. Remove it and spawn the title again.");
@@ -498,8 +557,15 @@ impl Cleaner {
         }
         // Nothing left to deliver. Both passes below wait for the match to end:
         // each command rebuilds the loadout and saves the profile on the game thread.
+        session.delivered_all = true;
         if IN_MATCH.load(Ordering::Acquire) {
             return Ok(());
+        }
+        // A re-equip that failed (say, a match started) runs again.
+        if REEQUIP_FAILED.swap(false, Ordering::AcqRel) { session.reequipped = false; }
+        if !session.reequipped {
+            session.reequipped = true;
+            reequip_live(base, &session.scope);
         }
         // Display rules for save-file items the game session does not have yet.
         if session.rules_idle.is_none_or(|idle| idle.elapsed() >= Duration::from_secs(5)) {

@@ -2,7 +2,7 @@
 use super::super::{script_patch::{Script, function_payload}, upk_package::UpkPackage};
 use super::super::slot_ledger::{LIVE_COSMETICS, Ledger, is_hebnix_name, referenced_names};
 // Bump whenever generated hooks or their Game Mods/scoreboard dependencies change.
-pub const REVISION: u32 = 112;
+pub const REVISION: u32 = 117;
 #[path = "inventory.rs"]
 mod inventory;
 #[path = "loadouts.rs"]
@@ -962,13 +962,14 @@ fn fits(body: &mut Script, section: R<Script>, name: &str) -> R<()> {
 fn tick_ready(p: &UpkPackage, base: usize, menu: bool, _report: &std::path::Path) -> R<Script> {
     let time = field(p, var(p, 0x01, "Engine.Actor.WorldInfo")?, "Engine.WorldInfo.RealTimeSeconds")?;
     // File IO runs synchronously on the game thread. Keep it independent of
-    // animation and shared across local players: two polls per second.
+    // animation and shared across local players: two polls per second in a
+    // match, four in the menus, where login delivery and loadout edits wait on it.
     let next = cast(STRING_TO_FLOAT, get(p, "HbxLiveNextRead")?);
     let reset = context(p, saved(p)?, set_self(p, "HbxLiveNextRead", text("0"))?, None)?;
     let mut body = guard(base, native(0xb0, &[time.clone(), native(0xaf, &[next.clone(), float(1.)])]), reset)?;
     let section = (|| -> R<Script> {
     let condition = native(0xb1, &[time.clone(), next]);
-    let mut poll = context(p, saved(p)?, set_self(p, "HbxLiveNextRead", cast(FLOAT_TO_STRING, native(0xae, &[time, float(0.5)])))?, None)?;
+    let mut poll = context(p, saved(p)?, set_self(p, "HbxLiveNextRead", cast(FLOAT_TO_STRING, native(0xae, &[time, float(if menu { 0.25 } else { 0.5 })])))?, None)?;
     let mut refresh = raw(&[0x0e]); refresh.object(obj(p, "UISavedValues_TA.Get.ReturnValue")?).append(&get(p, "HbxLive.refresh")?);
     poll.append(&refresh);
     let quit = native(0xcc, &[get(p, "HbxControl.quit")?, text("1")]);

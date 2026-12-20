@@ -66,6 +66,30 @@ fn write_memory(base: &Path, memory: &Memory) -> Result<(), String> {
     result
 }
 
+/// Forgets the spawned items remembered for a preset name on the save's account:
+/// the preset was deleted, or a new preset takes its name.
+pub fn forget_preset(save: &Path, name: &str) -> Result<(), String> {
+    let Some(account) = account(save) else { return Ok(()) };
+    let base = crate::config::base_dir();
+    let mut memory = read_memory(&base);
+    let slots = memory.accounts.get_mut(&account).map(|slots| { let before = slots.len(); slots.retain(|slot| slot.preset != name); before != slots.len() });
+    let finishes = memory.finishes.get_mut(&account).map(|finishes| { let before = finishes.len(); finishes.retain(|finish| finish.preset != name); before != finishes.len() });
+    if slots != Some(true) && finishes != Some(true) { return Ok(()); }
+    write_memory(&base, &memory)
+}
+
+/// Moves the spawned items remembered for a preset to its new name.
+pub fn rename_preset(save: &Path, old: &str, new: &str) -> Result<(), String> {
+    let Some(account) = account(save) else { return Ok(()) };
+    let base = crate::config::base_dir();
+    let mut memory = read_memory(&base);
+    let mut changed = false;
+    for slot in memory.accounts.get_mut(&account).into_iter().flatten().filter(|slot| slot.preset == old) { slot.preset = new.to_owned(); changed = true; }
+    for finish in memory.finishes.get_mut(&account).into_iter().flatten().filter(|finish| finish.preset == old) { finish.preset = new.to_owned(); changed = true; }
+    if !changed { return Ok(()); }
+    write_memory(&base, &memory)
+}
+
 fn account(path: &Path) -> Option<String> {
     let stem = path.file_stem()?.to_str()?;
     Some(stem.split('_').next()?.to_ascii_lowercase())
@@ -183,6 +207,69 @@ fn stripped(save: &Save, remembered: &[Slot], finishes: &[Finish]) -> BTreeMap<u
         }
     }
     changes
+}
+
+/// The spawned instances the account's presets need back after login (equipped
+/// items and paint finishes), so delivery can send them first.
+pub(super) fn needed(base: &Path, scope: &str) -> BTreeSet<String> {
+    let Some(account) = scope.split('|').nth(1).map(str::to_ascii_lowercase) else { return BTreeSet::new() };
+    let mut memory = read_memory(base);
+    let mut needed: BTreeSet<String> = memory.accounts.remove(&account).unwrap_or_default().into_iter().map(|slot| slot.instance).collect();
+    let finishes: BTreeSet<i32> = memory.finishes.remove(&account).unwrap_or_default().into_iter().map(|finish| finish.product).collect();
+    if !finishes.is_empty() && let Ok(registry) = store::load(base) {
+        needed.extend(registry.active.iter()
+            .filter(|(_, item)| item.scope.eq_ignore_ascii_case(scope) && item.product["HebnixPaintFinish"] == true
+                && item.product["ProductID"].as_i64().and_then(|id| i32::try_from(id).ok()).is_some_and(|id| finishes.contains(&id)))
+            .map(|(id, _)| id.to_ascii_lowercase()));
+    }
+    needed
+}
+
+/// Run once a game session has all its spawned items. The login check strips them from
+/// presets before they arrive, so equip the remembered ones, and spawned paint finishes,
+/// again in game. Returns the slot count.
+pub(super) fn run_live(base: &Path, scope: &str) -> Result<usize, String> {
+    let account = scope.split('|').nth(1).ok_or("Invalid account scope")?.to_ascii_lowercase();
+    let registry = store::load(base)?;
+    let spawned: BTreeSet<String> = registry.active.iter()
+        .filter(|(id, item)| item.scope.eq_ignore_ascii_case(scope) && !registry.tombstones.contains(*id) && item.product.get("DeliveryError").is_none())
+        .map(|(id, _)| id.to_ascii_lowercase()).collect();
+    // Spawned paint finishes by product: the save keeps a preset's finish as a product
+    // ID, but the game equips it by instance in slot 7 (primary) or 12 (accent).
+    let mut finish_instances: BTreeMap<i32, String> = BTreeMap::new();
+    for (id, item) in &registry.active {
+        if spawned.contains(&id.to_ascii_lowercase()) && item.product["HebnixPaintFinish"] == true
+            && let Some(product) = item.product["ProductID"].as_i64().and_then(|id| i32::try_from(id).ok()) {
+            finish_instances.entry(product).or_insert_with(|| id.to_ascii_lowercase());
+        }
+    }
+    let mut memory = read_memory(base);
+    let remembered: Vec<Slot> = memory.accounts.remove(&account).unwrap_or_default()
+        .into_iter().filter(|slot| spawned.contains(&slot.instance)).collect();
+    let remembered_finishes: Vec<Finish> = memory.finishes.remove(&account).unwrap_or_default()
+        .into_iter().filter(|finish| finish_instances.contains_key(&finish.product)).collect();
+    if remembered.is_empty() && remembered_finishes.is_empty() { return Ok(0); }
+    // The save from the last close names the presets; the game doesn't reorder them at login.
+    let mut paths: Vec<PathBuf> = save_cleanup::save_files()?.into_iter().filter(|path| self::account(path).as_ref() == Some(&account)).collect();
+    paths.sort_by_key(|path| std::fs::metadata(path).and_then(|meta| meta.modified()).ok());
+    let save = paths.last().ok_or("No save file for the connected account")?;
+    let presets = read_save(save)?.presets;
+    let mut changes: BTreeMap<usize, Vec<(usize, usize, u64, u64)>> = BTreeMap::new();
+    for slot in &remembered {
+        let (Some(position), Some((upper, lower))) = (locate(&presets, &slot.preset, slot.position), split(&slot.instance)) else { continue };
+        changes.entry(position).or_default().push((slot.team, slot.slot, upper, lower));
+    }
+    for finish in &remembered_finishes {
+        let (Some(position), Some((upper, lower))) = (locate(&presets, &finish.preset, finish.position),
+            finish_instances.get(&finish.product).and_then(|id| split(id))) else { continue };
+        changes.entry(position).or_default().push((finish.team, if finish.accent { 12 } else { 7 }, upper, lower));
+    }
+    let mut count = 0;
+    for (position, changes) in changes {
+        count += changes.len();
+        super::delivery::live_loadout::apply(save, &Edit::Equip { position, changes })?;
+    }
+    Ok(count)
 }
 
 /// Run while Rocket League is closed. Returns how many slots were re-equipped.

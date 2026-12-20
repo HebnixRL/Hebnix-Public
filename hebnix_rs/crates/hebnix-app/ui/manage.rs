@@ -1934,7 +1934,8 @@ impl HebnixApp {
                 let cooked = self.swapper_cooked_path();
                 if let Some(name) =
                     self.loadouts
-                        .web_action(action, &mut self.swapper, &cooked, &mut self.presets, ctx)
+                        .web_action(action, &mut self.swapper, &cooked, &mut self.presets, &self.spoofer_mgr,
+                            self.config.settings.live_cosmetics_enabled, ctx)
                     && let Some(index) = self
                         .presets
                         .presets
@@ -7046,8 +7047,9 @@ impl HebnixApp {
                 }
             });
         }
-        let accounts_empty = data["accounts"].as_array().is_none_or(Vec::is_empty);
+        let accounts_empty = data["accounts"].as_array().is_none_or(Vec::is_empty) && data["loading"].as_bool() != Some(true);
         let message = data["message"].as_str().filter(|text| !text.is_empty());
+        let queued = data["queued"].is_string();
         if accounts_empty || (!view.import_open && message.is_some()) {
             web_card(ui, |ui| {
                 if accounts_empty {
@@ -7056,8 +7058,9 @@ impl HebnixApp {
                 if let (false, Some(message)) = (view.import_open, message) {
                     ui.horizontal(|ui| {
                         ui.label(egui::RichText::new(message).small());
-                        if ui.small_button("×").on_hover_text("Dismiss warning").clicked() {
-                            actions.push(send("dismiss_message", Value::Null));
+                        // While an import waits for the game, × cancels it.
+                        if ui.small_button("×").on_hover_text(if queued { "Cancel import" } else { "Dismiss warning" }).clicked() {
+                            actions.push(send(if queued { "cancel_queued_import" } else { "dismiss_message" }, Value::Null));
                         }
                     });
                 }
@@ -7186,6 +7189,8 @@ impl HebnixApp {
         let closed = data["closed"].as_bool().unwrap_or(false);
         let plan = &data["import"];
         let mut close = false;
+        // A spawn import carries on in the background; its status shows on the page.
+        let mut submitted = false;
         web_modal(ctx, "loadout_import", 560.0, |ui| {
             ui.horizontal(|ui| {
                 web_heading(ui, &label("import"));
@@ -7206,7 +7211,7 @@ impl HebnixApp {
                 let mut draft = view.import_draft.clone().unwrap_or_else(|| val_str(&data["input"]));
                 ui.horizontal(|ui| {
                     ui.add(egui::TextEdit::singleline(&mut draft).hint_text("Paste a code here").desired_width(ui.available_width() - 80.0));
-                    if web_primary(ui, "Import", closed && !data["account"].is_null()) {
+                    if web_primary(ui, "Import", (closed || data["live"].as_bool() == Some(true)) && !data["account"].is_null()) {
                         actions.push(send("import", json!({ "code": draft })));
                         view.import_draft = None;
                         return;
@@ -7220,8 +7225,9 @@ impl HebnixApp {
                     web_muted(ui, &label("empty"));
                 } else {
                     let options: Vec<(String, String)> = rows.iter().map(|row| (val_str(&row["position"]), val_str(&row["name"]))).collect();
+                    let swap = plan["swap"].as_bool().unwrap_or(false);
                     let update = |change: Value| {
-                        let mut value = json!({ "base": plan["base"], "target": plan["target"], "replace": plan["replace"], "name": plan["name"] });
+                        let mut value = json!({ "base": plan["base"], "target": plan["target"], "replace": plan["replace"], "name": plan["name"], "swap": swap });
                         if let (Some(target), Some(extra)) = (value.as_object_mut(), change.as_object()) {
                             for (key, item) in extra {
                                 target.insert(key.clone(), item.clone());
@@ -7230,18 +7236,26 @@ impl HebnixApp {
                         send("plan", value)
                     };
                     ui.horizontal(|ui| {
-                        ui.label(label("base"));
-                        if let Some(value) = web_select(ui, "import_base", &val_str(&plan["base"]), &options, true).and_then(|value| value.parse::<u64>().ok()) {
-                            actions.push(update(json!({ "base": value })));
-                        }
+                        if ui.selectable_label(!swap, label("spawn")).clicked() { actions.push(update(json!({ "swap": false }))); }
+                        if ui.selectable_label(swap, label("swap")).clicked() { actions.push(update(json!({ "swap": true }))); }
                     });
-                    web_muted(ui, &label("baseHint"));
-                    web_muted(ui, crate::ui::loadouts::REPLACES_BASE);
+                    // Spawning makes a preset from the equipped one in game, so only swaps take a base.
+                    if swap {
+                        ui.horizontal(|ui| {
+                            ui.label(label("base"));
+                            if let Some(value) = web_select(ui, "import_base", &val_str(&plan["base"]), &options, true).and_then(|value| value.parse::<u64>().ok()) {
+                                actions.push(update(json!({ "base": value })));
+                            }
+                        });
+                        web_muted(ui, &label("baseHint"));
+                        web_muted(ui, crate::ui::loadouts::REPLACES_BASE);
+                    }
                     if let Some(preview_rows) = plan["preview"]["rows"].as_array() {
                         ui.label(egui::RichText::new(val_str(&plan["preview"]["name"])).strong());
                         // long "Also changes" lists wrap instead of widening the modal off screen
                         egui::Grid::new("import_plan").striped(true).max_col_width(ui.available_width() * 0.4).show(ui, |ui| {
-                            for heading in labels["plan"].as_array().into_iter().flatten() {
+                            let columns = if plan["preview"]["columns"].is_array() { &plan["preview"]["columns"] } else { &labels["plan"] };
+                            for heading in columns.as_array().into_iter().flatten() {
                                 ui.label(egui::RichText::new(val_str(heading)).strong());
                             }
                             ui.end_row();
@@ -7256,8 +7270,17 @@ impl HebnixApp {
                     } else if let Some(error) = plan["preview"]["error"].as_str() {
                         ui.colored_label(ui.visuals().warn_fg_color, error);
                     }
-                    let blocked = !closed || !plan["preview"]["rows"].is_array();
+                    let blocked = !plan["preview"]["rows"].is_array() || data["saving"].as_bool() == Some(true);
                     ui.horizontal(|ui| {
+                        // Spawning works in a running game through Live Cosmetics; swaps need it closed.
+                        if !swap {
+                            if web_primary(ui, &label("importEquip"), !blocked && (closed || data["live"].as_bool() == Some(true))) {
+                                actions.push(send("save_import", json!({ "apply": true })));
+                                submitted = true;
+                            }
+                            return;
+                        }
+                        let blocked = blocked || !closed;
                         if web_primary(ui, &label("apply"), !blocked) {
                             actions.push(send("save_import", json!({ "apply": true })));
                         }
@@ -7271,10 +7294,10 @@ impl HebnixApp {
                 ui.label(egui::RichText::new(message).small());
             }
         });
-        if close {
+        if close || submitted {
             view.import_open = false;
             view.import_draft = None;
-            if plan.is_object() {
+            if close && plan.is_object() {
                 actions.push(send("cancel_import", Value::Null));
             }
         }

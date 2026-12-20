@@ -158,8 +158,22 @@ fn fill(position: usize, preset: &Preset) -> Result<Vec<LiveEdit>, String> {
     Ok(out)
 }
 
+/// The preset equipped in the running game, as the hook last reported it this session.
+pub(crate) fn equipped_preset() -> Option<String> {
+    let base = crate::config::base_dir();
+    let (token, scope) = session(&base)?;
+    let frame = read_frame(&directory(&base).join("equipped.ini")).ok()?;
+    let name = frame.strip_prefix(&format!("{MAGIC}\n{token}\n{scope}\n"))?;
+    Some(name.strip_suffix('\n').unwrap_or(name).to_owned())
+}
+
+const REJECTED: &str = "Rocket League wouldn't equip that item. It may not be usable in this slot or on this car.";
+
 /// Runs one command and waits for the game's answer: for CREATE, the new preset's index.
 fn run(base: &Path, token: &str, scope: &str, edit: &LiveEdit) -> Result<Option<usize>, String> {
+    // One command channel: an import and the login re-equip can run at once.
+    static CHANNEL: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let _channel = CHANNEL.lock().unwrap_or_else(|e| e.into_inner());
     let [operation, a, b, c, d] = fields(edit)?;
     let request = format!("{:032x}", rand::random::<u128>());
     let header = format!("{MAGIC}\n{token}\n{scope}\n");
@@ -190,7 +204,7 @@ fn run(base: &Path, token: &str, scope: &str, edit: &LiveEdit) -> Result<Option<
     let created = lines.next().and_then(|line| line.parse().ok());
     match result {
         "OK" => Ok(created),
-        "REJECTED" => Err("Rocket League wouldn't equip that item. It may not be usable in this slot or on this car.".into()),
+        "REJECTED" => Err(REJECTED.into()),
         "MATCH" => Err("Go back to Rocket League's main menu to change loadouts while the game is running.".into()),
         _ => Err("Rocket League couldn't make that change. Reopen the editor and try again.".into()),
     }
@@ -297,6 +311,42 @@ pub(crate) fn revert_preview_until_done(owner: impl Fn(u32) -> bool, stop: impl 
     }
 }
 
+/// Each new preset is made by the game, then filled in slot by slot. Returns its index.
+/// Without `paint` it keeps the colours it copied from the equipped preset.
+fn create(base: &Path, token: &str, scope: &str, preset: &Preset, paint: bool) -> Result<usize, String> {
+    let created = run(base, token, scope, &LiveEdit::Create { name: preset.name.clone() })?
+        .ok_or("Reinstall Live Cosmetics to create presets while Rocket League is running.")?;
+    for step in fill(created, preset)?.into_iter().filter(|step| paint || !matches!(step, LiveEdit::Paint { .. })) {
+        run(base, token, scope, &step)?;
+    }
+    Ok(created)
+}
+
+/// Makes `preset` in the running game, keeping the copied colours, and equips it.
+/// An item the game rejects is left out: returns the (team, slot) of each one.
+pub(crate) fn import_and_select(save: &Path, preset: &Preset) -> Result<Vec<(usize, usize)>, String> {
+    let base = crate::config::base_dir();
+    let (token, scope) = session(&base).ok_or_else(|| crate::i18n::t("loadouts-close-game"))?;
+    if !same_account(save, &scope) {
+        return Err("Rocket League is signed in to a different account than this save.".into());
+    }
+    let position = run(&base, &token, &scope, &LiveEdit::Create { name: preset.name.clone() })?
+        .ok_or("Reinstall Live Cosmetics to create presets while Rocket League is running.")?;
+    let mut skipped = Vec::new();
+    for step in fill(position, preset)?.into_iter().filter(|step| !matches!(step, LiveEdit::Paint { .. })) {
+        match (run(&base, &token, &scope, &step), &step) {
+            (Err(error), LiveEdit::Equip { team, slot, upper, lower, .. }) if error == REJECTED => {
+                tracing::warn!(preset = %preset.name, team, slot, instance = %format!("{upper:016x}{lower:016x}"),
+                    "loadouts: import left out an item the game rejected");
+                skipped.push((*team, *slot));
+            }
+            (result, _) => { result?; }
+        }
+    }
+    run(&base, &token, &scope, &LiveEdit::Select { position })?;
+    Ok(skipped)
+}
+
 /// Makes `edit` in the running game, one command at a time. Commands already
 /// made stay made if a later one fails, as they would in the garage.
 pub(crate) fn apply(save: &Path, edit: &Edit) -> Result<(), String> {
@@ -306,13 +356,8 @@ pub(crate) fn apply(save: &Path, edit: &Edit) -> Result<(), String> {
         return Err("Rocket League is signed in to a different account than this save.".into());
     }
     if let Edit::Import(presets) = edit {
-        // Each new preset is made by the game, then filled in slot by slot.
         for preset in presets {
-            let created = run(&base, &token, &scope, &LiveEdit::Create { name: preset.name.clone() })?
-                .ok_or("Reinstall Live Cosmetics to create presets while Rocket League is running.")?;
-            for step in fill(created, preset)? {
-                run(&base, &token, &scope, &step)?;
-            }
+            create(&base, &token, &scope, preset, true)?;
         }
         return Ok(());
     }
