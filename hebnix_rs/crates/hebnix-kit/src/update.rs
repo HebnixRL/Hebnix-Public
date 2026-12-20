@@ -1,4 +1,5 @@
 use serde_json::Value;
+use std::io::Read;
 use std::path::Path;
 use std::time::Duration;
 
@@ -171,7 +172,11 @@ pub fn render_changelog(ui: &mut eframe::egui::Ui, entry: &ChangelogEntry) {
                 } else {
                     (String::new(), trimmed, ui.visuals().text_color())
                 };
+                let (author, body) = split_author(body);
                 ui.horizontal_wrapped(|ui| {
+                    if let Some(login) = author {
+                        avatar(ui, login);
+                    }
                     if !prefix.is_empty() {
                         ui.label(eframe::egui::RichText::new(&prefix).strong().color(colour));
                     }
@@ -179,6 +184,74 @@ pub fn render_changelog(ui: &mut eframe::egui::Ui, entry: &ChangelogEntry) {
                 });
             }
         });
+}
+
+/// A changelog line can name its author as `@login`, e.g. `[Fixed] @login: text`.
+/// Returns the login (if any) and the text after it.
+pub fn split_author(body: &str) -> (Option<&str>, &str) {
+    let Some(rest) = body.strip_prefix('@') else { return (None, body) };
+    // GitHub logins: letters, digits and hyphens, at most 39
+    let len = rest.bytes().take_while(|b| b.is_ascii_alphanumeric() || *b == b'-').count();
+    if len == 0 || len > 39 {
+        return (None, body);
+    }
+    (Some(&rest[..len]), rest[len..].trim_start_matches(':').trim())
+}
+
+/// The author's GitHub avatar, 20 px, opening their profile on click. The image is fetched once
+/// in the background and handed to egui, so a placeholder takes its place until it arrives.
+fn avatar(ui: &mut eframe::egui::Ui, login: &str) {
+    use eframe::egui::{self, Sense, load::BytesPoll};
+    let uri = format!("bytes://github-avatar/{login}.png");
+    let ctx = ui.ctx().clone();
+    let ready = matches!(ctx.try_load_bytes(&uri), Ok(BytesPoll::Ready { .. }));
+    let requested = ctx.data(|d| d.get_temp::<bool>(egui::Id::new(&uri)).is_some());
+    if !ready && !requested {
+        ctx.data_mut(|d| d.insert_temp(egui::Id::new(&uri), true));
+        let (fetch_ctx, fetch_uri, fetch_login) = (ctx.clone(), uri.clone(), login.to_owned());
+        std::thread::spawn(move || {
+            if let Some(bytes) = fetch_avatar(&fetch_login) {
+                fetch_ctx.include_bytes(fetch_uri, bytes);
+            }
+            fetch_ctx.request_repaint();
+        });
+    }
+    let size = egui::vec2(20.0, 20.0);
+    let response = if ready {
+        ui.add(egui::Image::from_uri(uri).fit_to_exact_size(size).sense(Sense::click()))
+    } else {
+        ui.allocate_exact_size(size, Sense::click()).1
+    };
+    if response.clicked() {
+        ctx.open_url(egui::OpenUrl::new_tab(format!("https://github.com/{login}")));
+    }
+    response.on_hover_text(format!("@{login}"));
+}
+
+fn fetch_avatar(login: &str) -> Option<Vec<u8>> {
+    let agent = ureq::AgentBuilder::new().try_proxy_from_env(false).build();
+    let resp = agent
+        .get(&format!("https://github.com/{login}.png?size=40"))
+        .timeout(Duration::from_secs(10))
+        .call()
+        .ok()?;
+    let mut bytes = Vec::new();
+    // an avatar is a few KB; anything bigger is not one
+    resp.into_reader().take(512 * 1024).read_to_end(&mut bytes).ok()?;
+    Some(bytes)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::split_author;
+
+    #[test]
+    fn author_tag() {
+        assert_eq!(split_author("@some-one: fixed the thing"), (Some("some-one"), "fixed the thing"));
+        assert_eq!(split_author("@someone fixed it"), (Some("someone"), "fixed it"));
+        assert_eq!(split_author("no tag here"), (None, "no tag here"));
+        assert_eq!(split_author("@: empty login"), (None, "@: empty login"));
+    }
 }
 
 /// Shared with the popup; the worker never blocks the UI thread.
