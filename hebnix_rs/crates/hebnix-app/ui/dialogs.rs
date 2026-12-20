@@ -366,11 +366,11 @@ impl HebnixApp {
                             return format!(
                                 "{} {}",
                                 t(label),
-                                body.trim().trim_start_matches(':').trim()
+                                crate::update::split_author(body.trim().trim_start_matches(':').trim()).1
                             );
                         }
                     }
-                    line.to_owned()
+                    crate::update::split_author(line).1.to_owned()
                 })
             }));
             return Some(prompt("changelog", t("changelog-title"), lines, &[close()]));

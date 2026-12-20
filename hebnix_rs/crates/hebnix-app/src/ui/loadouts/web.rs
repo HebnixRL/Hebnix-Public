@@ -5,6 +5,7 @@ use crate::item_cleanup::delivery::live_loadout;
 #[serde(tag = "type", rename_all = "snake_case")]
 pub(crate) enum WebAction {
     DismissMessage,
+    CancelQueuedImport,
     StockEngine { team: usize, product: i32, #[serde(default)] both: bool },
     Creator { action: super::creator::Action },
     Previews {
@@ -21,6 +22,8 @@ pub(crate) enum WebAction {
         target: usize,
         replace: bool,
         name: String,
+        #[serde(default)]
+        swap: bool,
     },
     SaveImport {
         apply: bool,
@@ -302,6 +305,20 @@ impl LoadoutsPanel {
                 Err(TryRecvError::Empty) => ctx.request_repaint_after(std::time::Duration::from_millis(200)),
             }
         }
+        // The save list loads off the UI thread: show it as soon as it's in.
+        if self.summary_job.is_some() { ctx.request_repaint_after(std::time::Duration::from_millis(100)); }
+        if let Some(job) = &self.spawn_job {
+            let result = match job.result.try_recv() {
+                Ok(result) => Some(result),
+                Err(TryRecvError::Disconnected) => Some(Err("The import stopped unexpectedly.".into())),
+                Err(TryRecvError::Empty) => { ctx.request_repaint_after(std::time::Duration::from_millis(if job.waiting() { 1000 } else { 200 })); None }
+            };
+            if let Some(result) = result {
+                self.spawn_job = None;
+                self.reload();
+                self.message = result.unwrap_or_else(|error| error);
+            }
+        }
         let closed = !hebnix_sdk::process::is_rocket_league_running();
         let live = !closed && self.save.as_deref().is_some_and(live_loadout::available);
         // Rocket League alternates <id>.save and <id>_2.save, so match the account id.
@@ -320,7 +337,11 @@ impl LoadoutsPanel {
             } else { None };
             json!({ "position": position, "name": name, "body": body, "car": car, "image": image })
         }).collect();
-        let plan = self.plan.as_ref().map(|(_, plan)| match plan {
+        let spawn_plan = self.spawn_plan.as_ref().filter(|_| !self.swap).map(|(_, plan)| match plan {
+            Ok(plan) => plan.preview(),
+            Err(error) => json!({ "error": error }),
+        });
+        let plan = self.plan.as_ref().filter(|_| self.swap).map(|(_, plan)| match plan {
             Ok(plan) => {
                 let rows: Vec<_> = plan.rows.iter().map(|row| {
                     let you = row.skipped.as_ref().map_or_else(|| row.you.clone(), |reason| format!("{} ({reason})", row.you));
@@ -367,6 +388,9 @@ impl LoadoutsPanel {
             ("replace", "loadouts-bakkes-mode-replace"),
             ("apply", "loadouts-import-apply"),
             ("importOnly", "loadouts-import-only"),
+            ("spawn", "loadouts-bakkes-method-spawn"),
+            ("swap", "loadouts-bakkes-method-swap"),
+            ("importEquip", "loadouts-bakkes-import-equip"),
             ("empty", "loadouts-empty"),
         ]
         .into_iter()
@@ -390,7 +414,8 @@ impl LoadoutsPanel {
             "page": "loadouts", "rows": rows, "account": account, "loading": self.summary_job.is_some(),
             "preview_positions": self.web_previews, "creatorAttempt": self.creator_attempt,
             "accounts": self.accounts.iter().map(|account| &account.display_name).collect::<Vec<_>>(),
-            "closed": closed, "live": live, "saving": self.live_job.is_some(),
+            "closed": closed, "live": live, "saving": self.live_job.is_some() || self.spawn_job.as_ref().is_some_and(|job| !job.waiting()),
+            "queued": self.spawn_job.as_ref().filter(|job| job.waiting()).map(|job| &job.name),
             "input": self.input, "message": self.message, "dialog": dialog,
             "import": self.code.as_ref().map(|code| {
                 let mut summary = t_args("loadouts-bakkes-summary", &[("count", code.blue.items.len().to_string().into())]);
@@ -398,7 +423,7 @@ impl LoadoutsPanel {
                     summary.push_str(&format!(" · {}", t("loadouts-bakkes-colours")));
                 }
                 json!({ "base": self.base, "target": self.target, "replace": self.mode == SaveMode::Replace,
-                    "name": self.name, "summary": summary, "preview": plan })
+                    "name": self.name, "summary": summary, "swap": self.swap, "preview": spawn_plan.or(plan) })
             }),
             "labels": labels,
         })
@@ -413,9 +438,18 @@ impl LoadoutsPanel {
             // the save is reloading (an import just wrote it): a plan for the old list
             // would point past the empty one
             self.plan = None;
+            self.spawn_plan = None;
             return;
         };
         self.base = self.base.min(last);
+        if !self.swap {
+            let key = self.name.clone();
+            if self.spawn_plan.as_ref().is_none_or(|(built, _)| *built != key) {
+                let plan = spawn_import::build_spawn_plan(save, code, swapper, &self.names, key.clone());
+                self.spawn_plan = Some((key, plan));
+            }
+            return;
+        }
         // the import replaces the base preset itself
         self.mode = SaveMode::Replace;
         self.target = self.base;
@@ -548,13 +582,21 @@ impl LoadoutsPanel {
         swapper: &mut SwapperState,
         cooked: &Path,
         presets: &mut PresetStore,
+        spoofer: &std::sync::Arc<crate::spoofer::SpooferManager>,
+        live_cosmetics: bool,
         ctx: &egui::Context,
     ) -> Option<String> {
+        // One import at a time. Presets can change while it waits for the game, not while it makes the preset.
+        if let Some(job) = &self.spawn_job && (matches!(action, WebAction::Import { .. } | WebAction::SaveImport { .. })
+            || !job.waiting() && matches!(action, WebAction::Open { .. } | WebAction::Confirm { .. })) {
+            return None;
+        }
         let closed = !hebnix_sdk::process::is_rocket_league_running();
         // Editing, renaming and deleting presets also work in a running game through Live Cosmetics.
         let live = !closed && self.live_job.is_none() && self.save.as_deref().is_some_and(live_loadout::available);
         match action {
             WebAction::DismissMessage => self.message.clear(),
+            WebAction::CancelQueuedImport => if let Some(job) = self.spawn_job.as_ref().filter(|job| job.waiting()) { job.cancel(); },
             WebAction::StockEngine { team, product, both } if team < 2 && swapper.owned_engine_audio_ids().contains(&(product as i64)) => {
                 if let Some((_, LoadoutDialog::Edit { preset, changes, .. })) = &mut self.dialog {
                     for team in if both { vec![0, 1] } else { vec![team] } {
@@ -594,7 +636,9 @@ impl LoadoutsPanel {
                 target,
                 replace,
                 name,
+                swap,
             } => {
+                self.swap = swap;
                 self.base = base;
                 self.target = target;
                 self.mode = if replace {
@@ -603,6 +647,21 @@ impl LoadoutsPanel {
                     SaveMode::New
                 };
                 self.name = name;
+            }
+            WebAction::SaveImport { .. } if !self.swap && (closed || live) => {
+                if !live_cosmetics {
+                    self.message = t("loadouts-bakkes-need-live-cosmetics");
+                    return None;
+                }
+                self.web_plan(swapper);
+                let save = self.save.clone()?;
+                let (_, Ok(plan)) = self.spawn_plan.take()? else { return None };
+                let job = spawn_import::start(save, cooked.to_owned(), plan, spoofer.clone(), ctx.clone());
+                // The preset is made in game, so with the game closed the import waits for it.
+                self.message = if closed { t_args("loadouts-bakkes-waiting-game", &[("name", job.name.as_str().into())]) } else { String::new() };
+                self.spawn_job = Some(job);
+                self.code = None;
+                self.input.clear();
             }
             WebAction::SaveImport { .. } if live => {
                 self.web_plan(swapper);
@@ -652,6 +711,7 @@ impl LoadoutsPanel {
             WebAction::CancelImport => {
                 self.code = None;
                 self.plan = None;
+                self.spawn_plan = None;
             }
             WebAction::Copy { position, bakkes } if position < self.names.len() => {
                 self.copy_code(ctx, position, bakkes)

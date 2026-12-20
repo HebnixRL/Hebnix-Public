@@ -56,7 +56,7 @@ pub(crate) fn bind_local(what: &str, ports: &[u16]) -> Result<std::net::TcpListe
         last_error.map_or_else(|| "no ports to try".to_string(), |e| e.to_string())
     ))
 }
-pub const MAX_NAME_LENGTH: usize = 32;
+pub use crate::config::MAX_NAME_LENGTH;
 pub const WEBSOCKET_UNAVAILABLE: &str = "WebSocket proxy features are unavailable.";
 
 pub fn is_admin() -> bool {
@@ -493,6 +493,9 @@ impl SpooferManager {
     }
     pub fn spawn_native_item(&self, save: &std::path::Path, product: i32, paint: u8, label: &str, finish: bool) -> Result<String, String> {
         self.item_cleanup.spawn_native_item(save, product, paint, label, finish)
+    }
+    pub fn spawn_quiet_item(&self, save: &std::path::Path, product: i32, paint: u8, label: &str, finish: bool) -> Result<String, String> {
+        self.item_cleanup.spawn_quiet_item(save, product, paint, label, finish)
     }
     pub fn prepare_spawned_inventory_startup(&self) -> Result<bool, String> {
         self.item_cleanup.prepare_startup()

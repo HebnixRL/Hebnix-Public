@@ -35,12 +35,18 @@ const UPK_MAGIC: [u8; 4] = [0xC1, 0x83, 0x2A, 0x9E];
 
 const REQUEST: &str = "HEBNIX-MAPS 1";
 const GET_REQUEST: &str = "HEBNIX-GET 1 ";
+const META_REQUEST: &str = "HEBNIX-META 1 ";
 const MAX_REQUEST_LINE: usize = 96;
 const MAX_HEADER_LINE: usize = 256;
 const MAX_REPLY_BYTES: u64 = 16 * 1024;
 const MAX_MAPS_PER_PEER: usize = 8;
 const MAX_NAME_CHARS: usize = 64;
 const MAX_DESCRIPTION_CHARS: usize = 500;
+/// steam's own description limit, for the one-map meta request
+const MAX_FULL_DESCRIPTION_CHARS: usize = 8000;
+const MAX_URL_CHARS: usize = 512;
+/// same cap as an imported banner
+pub const MAX_BANNER_BYTES: u64 = 8 * 1024 * 1024;
 const MAX_CONNECTIONS: usize = 16;
 const MAX_TRANSFERS: usize = 2;
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(2);
@@ -92,6 +98,17 @@ pub struct SlotMap {
     pub author: String,
     #[serde(default)]
     pub description: String,
+    /// the map's banner on the web (https only), empty when the host has none
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub preview_url: String,
+}
+
+/// what a peer sends about one map on request: the whole description and,
+/// when the banner only exists on their disk, the image itself
+#[derive(Clone, Debug, Default)]
+pub struct MapMeta {
+    pub description: String,
+    pub banner: Vec<u8>,
 }
 
 /// what one online peer says about itself
@@ -255,6 +272,25 @@ pub type MapProvider = Arc<dyn Fn() -> LocalInfo + Send + Sync>;
 /// looks up the cached file for a map id, None if we don't have it
 pub type MapFileProvider = Arc<dyn Fn(&str) -> Option<PathBuf> + Send + Sync>;
 
+/// where imported banners sit, relative to the map cache (see local_import)
+pub const LOCAL_BANNER_DIR: &str = "files/maps/local";
+
+/// the newest banner image stored for a map, `<id>_<tag>.<ext>` in the
+/// banner folder (a re-import with a new picture leaves the old one behind)
+pub fn local_banner_file(cache_dir: &Path, id: &str) -> Option<PathBuf> {
+    let prefix = format!("{id}_");
+    std::fs::read_dir(cache_dir.join(LOCAL_BANNER_DIR))
+        .ok()?
+        .flatten()
+        .filter(|entry| {
+            let name = entry.file_name().to_string_lossy().to_ascii_lowercase();
+            name.starts_with(&prefix.to_ascii_lowercase())
+                && [".png", ".jpg", ".webp", ".bmp"].iter().any(|ext| name.ends_with(ext))
+        })
+        .max_by_key(|entry| entry.metadata().and_then(|m| m.modified()).ok())
+        .map(|entry| entry.path())
+}
+
 /// live progress of a download from a peer, polled by the ui
 #[derive(Default)]
 pub struct TransferProgress {
@@ -284,15 +320,26 @@ pub fn local_map_id(sha256_hex: &str) -> String {
 }
 
 pub fn hash_file(path: &Path) -> std::io::Result<String> {
+    hash_file_with(path, |_| ())
+}
+
+/// hash_file, telling `progress` how much is done (0 to 1) every 16 MB
+pub fn hash_file_with(path: &Path, mut progress: impl FnMut(f32)) -> std::io::Result<String> {
     let mut file = std::fs::File::open(path)?;
+    let total = file.metadata()?.len().max(1);
     let mut hasher = Sha256::new();
     let mut buffer = [0u8; 65536];
+    let mut done = 0u64;
     loop {
         let count = file.read(&mut buffer)?;
         if count == 0 {
             break;
         }
         hasher.update(&buffer[..count]);
+        done += count as u64;
+        if done % (16 << 20) < count as u64 {
+            progress(done as f32 / total as f32);
+        }
     }
     Ok(hex::encode(hasher.finalize()))
 }
@@ -306,6 +353,24 @@ fn clean_text(text: &str, max_chars: usize) -> String {
 
 fn clean_name(name: &str) -> String {
     clean_text(name, MAX_NAME_CHARS)
+}
+
+/// a banner address is handed to the game and an http client, so only plain https
+pub fn clean_preview_url(url: &str) -> String {
+    let ok = url.starts_with("https://")
+        && url.len() <= MAX_URL_CHARS
+        && !url.chars().any(|c| c.is_control() || c.is_whitespace() || c == '"');
+    if ok { url.to_string() } else { String::new() }
+}
+
+/// only images an imported banner may be: png, jpeg, webp or bmp that decodes
+pub fn valid_banner(bytes: &[u8]) -> bool {
+    bytes.len() as u64 <= MAX_BANNER_BYTES
+        && matches!(
+            image::guess_format(bytes),
+            Ok(image::ImageFormat::Png | image::ImageFormat::Jpeg | image::ImageFormat::WebP | image::ImageFormat::Bmp)
+        )
+        && image::load_from_memory(bytes).is_ok()
 }
 
 /// the map sync server only listens on loopback, where the sidecar delivers
@@ -545,6 +610,10 @@ fn serve(
     if request == REQUEST {
         let mut info = provider();
         info.maps.truncate(MAX_MAPS_PER_PEER);
+        // a long description must not push the reply past what peers read
+        for map in &mut info.maps {
+            map.description = clean_text(&map.description, MAX_DESCRIPTION_CHARS);
+        }
         let body = serde_json::to_vec(&Reply {
             player_name: info.player_name,
             maps: info.maps,
@@ -555,7 +624,78 @@ fn serve(
     if let Some(id) = request.strip_prefix(GET_REQUEST) {
         return serve_file(&mut stream, peer, id, files, transfers, limits);
     }
+    if let Some(id) = request.strip_prefix(META_REQUEST) {
+        return serve_meta(&mut stream, peer, id, provider, files, limits);
+    }
     Ok(())
+}
+
+/// one map's whole description and its on-disk banner: a json header line
+/// ({"description", "banner": byte count}) followed by the image bytes
+fn serve_meta(
+    stream: &mut TcpStream,
+    peer: IpAddr,
+    id: &str,
+    provider: &MapProvider,
+    files: &MapFileProvider,
+    limits: &PeerLimits,
+) -> std::io::Result<()> {
+    if !valid_map_id(id) {
+        return Ok(());
+    }
+    let description = provider()
+        .maps
+        .into_iter()
+        .find(|map| map.id == id)
+        .map(|map| clean_text(&map.description, MAX_FULL_DESCRIPTION_CHARS))
+        .unwrap_or_default();
+    // only shared when the map file itself is (P2P sharing can be off)
+    let banner = files(id)
+        .and_then(|path| local_banner_file(path.parent()?, id))
+        .and_then(|path| std::fs::read(path).ok())
+        .filter(|bytes| valid_banner(bytes))
+        .unwrap_or_default();
+    // an image counts against the same per-player download budget as a map;
+    // over budget the description still goes, without the picture
+    if banner.is_empty() || !limits.try_start_transfer(peer) {
+        let header = serde_json::json!({ "description": description, "banner": 0 });
+        return stream.write_all(format!("{header}\n").as_bytes());
+    }
+    let header = serde_json::json!({ "description": description, "banner": banner.len() });
+    let result = stream
+        .write_all(format!("{header}\n").as_bytes())
+        .and_then(|()| stream.write_all(&banner));
+    limits.end_transfer(peer);
+    result
+}
+
+/// asks a peer for one map's whole description and banner image. anything
+/// odd (too long, not an image) comes back empty rather than as an error.
+pub fn fetch_map_meta(peer: IpAddr, port: u16, id: &str) -> Result<MapMeta, String> {
+    if !valid_map_id(id) {
+        return Err("not a valid map id".to_string());
+    }
+    let mut stream = connect(peer, port, TRANSFER_TIMEOUT)?;
+    stream
+        .write_all(format!("{META_REQUEST}{id}\n").as_bytes())
+        .map_err(|error| error.to_string())?;
+    // the header holds up to MAX_FULL_DESCRIPTION_CHARS, escaped
+    let header = read_line(&mut stream, 64 * 1024, Instant::now() + TRANSFER_TIMEOUT)
+        .map_err(|error| error.to_string())?;
+    let header: serde_json::Value = serde_json::from_str(&header).map_err(|error| error.to_string())?;
+    let description = clean_text(header["description"].as_str().unwrap_or_default(), MAX_FULL_DESCRIPTION_CHARS);
+    let size = header["banner"].as_u64().unwrap_or(0);
+    let mut banner = Vec::new();
+    if size > 0 && size <= MAX_BANNER_BYTES {
+        stream
+            .take(size)
+            .read_to_end(&mut banner)
+            .map_err(|error| error.to_string())?;
+        if banner.len() as u64 != size || !valid_banner(&banner) {
+            banner.clear();
+        }
+    }
+    Ok(MapMeta { description, banner })
 }
 
 fn serve_file(
@@ -652,6 +792,7 @@ pub fn fetch_peer_info(peer: IpAddr, port: u16) -> Result<PeerInfoReply, String>
                 name: clean_name(&map.name),
                 author: clean_name(&map.author),
                 description: clean_text(&map.description, MAX_DESCRIPTION_CHARS),
+                preview_url: clean_preview_url(&map.preview_url),
                 ..map
             })
             .collect(),
@@ -773,4 +914,47 @@ fn download(
         return Err("received file does not match its map id".to_string());
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn meta_round_trip_sends_description_and_local_banner() {
+        let id = "local_0123456789abcdef01234567";
+        let dir = std::env::temp_dir().join(format!("hebnix-meta-test-{}", std::process::id()));
+        let banners = dir.join(LOCAL_BANNER_DIR);
+        std::fs::create_dir_all(&banners).unwrap();
+        std::fs::write(dir.join(format!("{id}.upk")), UPK_MAGIC).unwrap();
+        let mut png = Vec::new();
+        image::DynamicImage::new_rgb8(4, 4)
+            .write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png)
+            .unwrap();
+        std::fs::write(banners.join(format!("{id}_abcd.png")), &png).unwrap();
+        let long = "x".repeat(MAX_DESCRIPTION_CHARS * 3);
+        let map = SlotMap { id: id.into(), description: long.clone(), ..Default::default() };
+        let provider: MapProvider = Arc::new(move || LocalInfo { player_name: String::new(), maps: vec![map.clone()] });
+        let cache = dir.clone();
+        let files: MapFileProvider = Arc::new(move |id| Some(cache.join(format!("{id}.upk"))));
+        let (sync, port) = MapSync::start_server(SERVER_IP, 0, provider, files).unwrap();
+
+        let meta = fetch_map_meta(SERVER_IP, port, id).unwrap();
+        assert_eq!(meta.description, long);
+        assert_eq!(meta.banner, png);
+        // the poll still trims, so a long description can't overflow its reply
+        let info = fetch_peer_info(SERVER_IP, port).unwrap();
+        assert_eq!(info.maps[0].description.chars().count(), MAX_DESCRIPTION_CHARS);
+
+        drop(sync);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn preview_urls_must_be_plain_https() {
+        assert_eq!(clean_preview_url("https://hebnix.com/a.jpg?v=1"), "https://hebnix.com/a.jpg?v=1");
+        assert!(clean_preview_url("http://127.0.0.1:47853/p/1.png").is_empty());
+        assert!(clean_preview_url("https://x/a b").is_empty());
+        assert!(clean_preview_url("file:///C:/x.png").is_empty());
+    }
 }

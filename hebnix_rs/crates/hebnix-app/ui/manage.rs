@@ -870,6 +870,9 @@ impl HebnixApp {
         if self.dashboard_feature_operation.as_ref().is_some_and(|(key, _)| !self.dashboard_feature_busy(key)) {
             self.dashboard_feature_operation = None;
         }
+        // the game mods only collect their finished jobs while their snapshot is built, which the
+        // Wry UI does only with the Game Mods page open: poll here or the last job never ends
+        let _ = self.web_game_mods(ctx);
         let busy = self.any_patch_busy() || crate::patcher::live_cosmetics::busy() || self.dashboard_feature_operation.is_some();
         if self.onboarding_queue.is_empty() {
             if busy { ctx.request_repaint_after(std::time::Duration::from_millis(500)); return; }
@@ -1470,6 +1473,13 @@ impl HebnixApp {
             })).collect();
             return json!({
                 "page": "installed", "rows": rows, "overlay": self.web_overlay_order(),
+                "obs": cfg!(windows).then(|| json!({
+                    "url": "http://127.0.0.1:47854/",
+                    "hint": t("overlay-obs-hint"),
+                    "copy": t("overlay-obs-copy"),
+                    "options": [["game", t("overlay-target-game")], ["obs", t("overlay-target-obs")], ["both", t("overlay-target-both")]],
+                    "targets": self.config.overlay_targets,
+                })),
                 "game_drawn_always": self.config.settings.game_drawn_always,
                 "game_drawn_always_label": t("plugins-game-drawn-always"),
                 "game_drawn_always_hover": t("plugins-game-drawn-always-hover"),
@@ -1924,7 +1934,8 @@ impl HebnixApp {
                 let cooked = self.swapper_cooked_path();
                 if let Some(name) =
                     self.loadouts
-                        .web_action(action, &mut self.swapper, &cooked, &mut self.presets, ctx)
+                        .web_action(action, &mut self.swapper, &cooked, &mut self.presets, &self.spoofer_mgr,
+                            self.config.settings.live_cosmetics_enabled, ctx)
                     && let Some(index) = self
                         .presets
                         .presets
@@ -1947,11 +1958,17 @@ impl HebnixApp {
             ManageAction::FreeplayReset if self.tab == Tab::Freeplay => {
                 self.freeplay.web_pick(&self.config.settings.rl_path, None);
             }
+            ManageAction::FreeplayGoalMarker { value } if self.tab == Tab::Freeplay => {
+                self.freeplay.set_goal_marker(&self.config.settings.rl_path, value);
+            }
             ManageAction::FreeplayGoalBlock { value } if self.tab == Tab::Freeplay => {
                 self.freeplay.set_goal_block(
                     &self.config.settings.rl_path,
                     crate::patcher::goal_block::Block::from_index(value as u8),
                 );
+            }
+            ManageAction::FreeplayTraining { action } if self.tab == Tab::Freeplay => {
+                self.freeplay.training.act(action, &self.config.settings.rl_path, ctx);
             }
             ManageAction::PlayerName { name, commit }
                 if self.tab == Tab::Spoofer && self.spoofer_subtab == SpooferSubTab::Username =>
@@ -2069,6 +2086,13 @@ impl HebnixApp {
                 rows.swap(index, target);
                 self.config.overlay_order = rows.into_iter().rev().map(|(slug, _)| slug).collect();
                 self.save_config();
+            }
+            ManageAction::OverlayTarget { id, target }
+                if self.plugins_subtab == PluginsSubTab::Installed =>
+            {
+                if self.plugin_mgr.plugins.iter().any(|plugin| plugin.slug == id) {
+                    self.set_overlay_target(&id, target);
+                }
             }
             ManageAction::PluginToggle { id, enabled } => {
                 if self
@@ -2468,7 +2492,11 @@ impl HebnixApp {
                 "player-scoreboard" => Self::egui_scoreboard(ui, data, &mut actions),
                 "action-button" => Self::egui_action_buttons(ui, data, &mut actions),
                 "game-mods" => Self::egui_game_mods(ui, data, &mut actions),
-                "freeplay" => Self::egui_freeplay(ui, data, &mut actions),
+                "freeplay" => {
+                    Self::egui_freeplay(ui, data, &mut actions);
+                    ui.add_space(12.0);
+                    self.freeplay.training.render(ui, &self.config.settings.rl_path);
+                }
                 "add-maps" => Self::egui_add_maps(ui, data, &mut actions),
                 "workshop-menu" => Self::egui_workshop_menu(ui, data, &mut actions),
                 "multiplayer" => Self::egui_multiplayer(ui, data, &mut actions),
@@ -3486,11 +3514,11 @@ impl HebnixApp {
         let mut settings: Vec<&Value> = data["rows"].as_array().into_iter().flatten().collect();
         settings.sort_by_key(|setting| setting["label"].as_str().unwrap_or_default().to_lowercase());
         web_card(ui, |ui| {
-            if let Some(checked) = web_toggle(ui, "Enable Freeplay Mutators", data["checked"].as_bool().unwrap_or(false), data["canToggle"].as_bool().unwrap_or(false)) {
+            if let Some(checked) = web_toggle(ui, "Enable Training", data["checked"].as_bool().unwrap_or(false), data["canToggle"].as_bool().unwrap_or(false)) {
                 actions.push(json!({ "type": "freeplay_toggle", "enabled": checked }));
             }
             if data["patchMissing"].as_bool().unwrap_or(false) {
-                ui.colored_label(ui.visuals().warn_fg_color, "TAGame.upk no longer contains the current Freeplay patch. Close Rocket League and enable Freeplay Mutators again.");
+                ui.colored_label(ui.visuals().warn_fg_color, "TAGame.upk no longer contains the current Freeplay patch. Close Rocket League and enable Training again.");
             }
             for setting in settings.iter().filter(|setting| setting["group"] == "mode") {
                 Self::egui_freeplay_row(ui, setting, enabled, actions);
@@ -3499,7 +3527,7 @@ impl HebnixApp {
                 web_muted(ui, "Use a Soccar arena and pick a team when the Heatseeker practice lobby opens.");
             }
             if data["lanSession"].as_bool().unwrap_or(false) {
-                web_muted(ui, "This session uses Maps > In-game menu controls.");
+                web_muted(ui, "This session uses Maps > Workshop Mutators controls.");
             }
             if ui.add_enabled(enabled, egui::Button::new("Reset to defaults")).clicked() {
                 actions.push(json!({ "type": "freeplay_reset" }));
@@ -3547,6 +3575,9 @@ impl HebnixApp {
                                     }
                                 });
                             });
+                            if let Some(value) = web_toggle(ui, crate::patcher::goal_block::MARKER_LABEL, data["goalMarker"].as_bool().unwrap_or(false), enabled) {
+                                actions.push(json!({ "type": "freeplay_goal_marker", "value": value }));
+                            }
                             web_muted(ui, "A blocked goal acts like the backboard: the ball bounces out, then goes for the other net. Only applies when you host.");
                             if data["goalBlockNeedsLive"].as_bool().unwrap_or(false) {
                                 web_muted(ui, "Turn on Live Cosmetics for goal blocking to work.");
@@ -3832,6 +3863,24 @@ impl HebnixApp {
                     }
                     if ui.button("Reset to defaults").clicked() {
                         actions.push(send("reset", Value::Null));
+                    }
+                    if data["heatseeker"].as_bool().unwrap_or(false) {
+                        ui.separator();
+                        web_muted(ui, "While Heatseeker is selected, a normal pick of a map hosts it as a LAN match too.");
+                        let block = &data["goalBlock"];
+                        let options: Vec<(String, String)> = block["options"].as_array().into_iter().flatten().enumerate().map(|(index, name)| (index.to_string(), val_str(name))).collect();
+                        web_row(ui, "Block goal", |ui| {
+                            if let Some(value) = web_select(ui, "workshop_goal_block", &val_str(&block["pick"]), &options, true).and_then(|value| value.parse::<u64>().ok()) {
+                                actions.push(send("goal_block", json!({ "value": value })));
+                            }
+                        });
+                        if let Some(value) = web_toggle(ui, crate::patcher::goal_block::MARKER_LABEL, data["goalMarker"].as_bool().unwrap_or(false), true) {
+                            actions.push(send("goal_marker", json!({ "value": value })));
+                        }
+                        web_muted(ui, "A blocked goal acts like the backboard: the ball bounces out, then goes for the other net. Only applies when you host.");
+                        if data["goalBlockNeedsLive"].as_bool().unwrap_or(false) {
+                            web_muted(ui, "Turn on Live Cosmetics for goal blocking to work.");
+                        }
                     }
                 });
             });
@@ -6998,8 +7047,9 @@ impl HebnixApp {
                 }
             });
         }
-        let accounts_empty = data["accounts"].as_array().is_none_or(Vec::is_empty);
+        let accounts_empty = data["accounts"].as_array().is_none_or(Vec::is_empty) && data["loading"].as_bool() != Some(true);
         let message = data["message"].as_str().filter(|text| !text.is_empty());
+        let queued = data["queued"].is_string();
         if accounts_empty || (!view.import_open && message.is_some()) {
             web_card(ui, |ui| {
                 if accounts_empty {
@@ -7008,8 +7058,9 @@ impl HebnixApp {
                 if let (false, Some(message)) = (view.import_open, message) {
                     ui.horizontal(|ui| {
                         ui.label(egui::RichText::new(message).small());
-                        if ui.small_button("×").on_hover_text("Dismiss warning").clicked() {
-                            actions.push(send("dismiss_message", Value::Null));
+                        // While an import waits for the game, × cancels it.
+                        if ui.small_button("×").on_hover_text(if queued { "Cancel import" } else { "Dismiss warning" }).clicked() {
+                            actions.push(send(if queued { "cancel_queued_import" } else { "dismiss_message" }, Value::Null));
                         }
                     });
                 }
@@ -7138,6 +7189,8 @@ impl HebnixApp {
         let closed = data["closed"].as_bool().unwrap_or(false);
         let plan = &data["import"];
         let mut close = false;
+        // A spawn import carries on in the background; its status shows on the page.
+        let mut submitted = false;
         web_modal(ctx, "loadout_import", 560.0, |ui| {
             ui.horizontal(|ui| {
                 web_heading(ui, &label("import"));
@@ -7158,7 +7211,7 @@ impl HebnixApp {
                 let mut draft = view.import_draft.clone().unwrap_or_else(|| val_str(&data["input"]));
                 ui.horizontal(|ui| {
                     ui.add(egui::TextEdit::singleline(&mut draft).hint_text("Paste a code here").desired_width(ui.available_width() - 80.0));
-                    if web_primary(ui, "Import", closed && !data["account"].is_null()) {
+                    if web_primary(ui, "Import", (closed || data["live"].as_bool() == Some(true)) && !data["account"].is_null()) {
                         actions.push(send("import", json!({ "code": draft })));
                         view.import_draft = None;
                         return;
@@ -7172,8 +7225,9 @@ impl HebnixApp {
                     web_muted(ui, &label("empty"));
                 } else {
                     let options: Vec<(String, String)> = rows.iter().map(|row| (val_str(&row["position"]), val_str(&row["name"]))).collect();
+                    let swap = plan["swap"].as_bool().unwrap_or(false);
                     let update = |change: Value| {
-                        let mut value = json!({ "base": plan["base"], "target": plan["target"], "replace": plan["replace"], "name": plan["name"] });
+                        let mut value = json!({ "base": plan["base"], "target": plan["target"], "replace": plan["replace"], "name": plan["name"], "swap": swap });
                         if let (Some(target), Some(extra)) = (value.as_object_mut(), change.as_object()) {
                             for (key, item) in extra {
                                 target.insert(key.clone(), item.clone());
@@ -7182,18 +7236,26 @@ impl HebnixApp {
                         send("plan", value)
                     };
                     ui.horizontal(|ui| {
-                        ui.label(label("base"));
-                        if let Some(value) = web_select(ui, "import_base", &val_str(&plan["base"]), &options, true).and_then(|value| value.parse::<u64>().ok()) {
-                            actions.push(update(json!({ "base": value })));
-                        }
+                        if ui.selectable_label(!swap, label("spawn")).clicked() { actions.push(update(json!({ "swap": false }))); }
+                        if ui.selectable_label(swap, label("swap")).clicked() { actions.push(update(json!({ "swap": true }))); }
                     });
-                    web_muted(ui, &label("baseHint"));
-                    web_muted(ui, crate::ui::loadouts::REPLACES_BASE);
+                    // Spawning makes a preset from the equipped one in game, so only swaps take a base.
+                    if swap {
+                        ui.horizontal(|ui| {
+                            ui.label(label("base"));
+                            if let Some(value) = web_select(ui, "import_base", &val_str(&plan["base"]), &options, true).and_then(|value| value.parse::<u64>().ok()) {
+                                actions.push(update(json!({ "base": value })));
+                            }
+                        });
+                        web_muted(ui, &label("baseHint"));
+                        web_muted(ui, crate::ui::loadouts::REPLACES_BASE);
+                    }
                     if let Some(preview_rows) = plan["preview"]["rows"].as_array() {
                         ui.label(egui::RichText::new(val_str(&plan["preview"]["name"])).strong());
                         // long "Also changes" lists wrap instead of widening the modal off screen
                         egui::Grid::new("import_plan").striped(true).max_col_width(ui.available_width() * 0.4).show(ui, |ui| {
-                            for heading in labels["plan"].as_array().into_iter().flatten() {
+                            let columns = if plan["preview"]["columns"].is_array() { &plan["preview"]["columns"] } else { &labels["plan"] };
+                            for heading in columns.as_array().into_iter().flatten() {
                                 ui.label(egui::RichText::new(val_str(heading)).strong());
                             }
                             ui.end_row();
@@ -7208,8 +7270,17 @@ impl HebnixApp {
                     } else if let Some(error) = plan["preview"]["error"].as_str() {
                         ui.colored_label(ui.visuals().warn_fg_color, error);
                     }
-                    let blocked = !closed || !plan["preview"]["rows"].is_array();
+                    let blocked = !plan["preview"]["rows"].is_array() || data["saving"].as_bool() == Some(true);
                     ui.horizontal(|ui| {
+                        // Spawning works in a running game through Live Cosmetics; swaps need it closed.
+                        if !swap {
+                            if web_primary(ui, &label("importEquip"), !blocked && (closed || data["live"].as_bool() == Some(true))) {
+                                actions.push(send("save_import", json!({ "apply": true })));
+                                submitted = true;
+                            }
+                            return;
+                        }
+                        let blocked = blocked || !closed;
                         if web_primary(ui, &label("apply"), !blocked) {
                             actions.push(send("save_import", json!({ "apply": true })));
                         }
@@ -7223,10 +7294,10 @@ impl HebnixApp {
                 ui.label(egui::RichText::new(message).small());
             }
         });
-        if close {
+        if close || submitted {
             view.import_open = false;
             view.import_draft = None;
-            if plan.is_object() {
+            if close && plan.is_object() {
                 actions.push(send("cancel_import", Value::Null));
             }
         }

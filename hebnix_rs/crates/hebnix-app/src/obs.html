@@ -1,0 +1,388 @@
+<!doctype html>
+<html><head><meta charset="utf-8"><title>Hebnix stream overlay</title><style>
+  /* nothing here is text to select: a double-click would otherwise highlight a
+     plugin's whole layer, on stream too */
+  html,body { margin:0; height:100%; background:transparent; overflow:hidden; user-select:none; }
+  /* the size of the game window, scaled to fit the browser source */
+  #stage { position:absolute; left:0; top:0; transform-origin:0 0; }
+  #stage > iframe, #stage > canvas {
+    position:absolute; left:0; top:0; width:100%; height:100%;
+    border:0; background:transparent; pointer-events:none; transform-origin:0 0;
+  }
+  /* arranging: double-click in OBS's Interact window */
+  #edit { position:absolute; inset:0; font:14px/20px "Segoe UI",sans-serif; }
+  #edit[hidden] { display:none; }
+  .box { position:absolute; box-sizing:border-box; border:2px dashed #ffb020;
+    background:rgba(255,176,32,0.08); cursor:move; }
+  .tag { position:absolute; left:-2px; bottom:100%; display:flex; gap:6px; padding:1px 6px;
+    color:#111; background:#ffb020; white-space:nowrap; cursor:move; }
+  .tag button { border:0; padding:0 6px; font:inherit; cursor:pointer; }
+  .handle { position:absolute; right:-9px; bottom:-9px; width:18px; height:18px;
+    background:#22d3ee; border:2px solid #04323a; box-sizing:border-box; cursor:nwse-resize; }
+  #help { position:absolute; left:50%; top:8px; transform:translateX(-50%); padding:4px 10px;
+    color:#111; background:#ffb020; white-space:nowrap; }
+</style></head>
+<body><div id="stage"></div><div id="edit" hidden></div><script>
+var stage = document.getElementById('stage');
+var size = {w:1920, h:1080};
+var items = {}, bounds = {}, delivered = {}, batches = [], images = {}, captures = {};
+var specsKey = '', queued = false;
+var places = {}, view = {s:1, x:0, y:0};
+var edit = document.getElementById('edit'), drag = null, idle = 0;
+
+function fit() {
+  var s = Math.min(window.innerWidth / size.w, window.innerHeight / size.h);
+  view = {s:s, x:(window.innerWidth - size.w * s) / 2, y:(window.innerHeight - size.h * s) / 2};
+  stage.style.width = size.w + 'px';
+  stage.style.height = size.h + 'px';
+  stage.style.transform = 'translate(' + view.x + 'px,' + view.y + 'px) scale(' + s + ')';
+  boxes();
+}
+window.addEventListener('resize', fit);
+
+// everything a plugin shows, before the user arranged it for OBS
+function extent(slug) {
+  var r = null;
+  function add(l, t, right, b) {
+    r = r ? {l:Math.min(r.l, l), t:Math.min(r.t, t), r:Math.max(r.r, right), b:Math.max(r.b, b)}
+          : {l:l, t:t, r:right, b:b};
+  }
+  batches.forEach(function (batch) {
+    if (batch.slug === slug && batch.bounds) add.apply(null, batch.bounds);
+  });
+  var raw = bounds[slug];
+  if (raw) {
+    var item = items[slug] || {dx:0, dy:0, scale:1};
+    var l = raw.left + item.dx, t = raw.top + item.dy;
+    add(l, t, l + (raw.right - raw.left) * item.scale, t + (raw.bottom - raw.top) * item.scale);
+  }
+  return r;
+}
+
+// the user's placement as a scale and a translation, scaling about the top left
+function placed(slug) {
+  var p = places[slug], e = p && extent(slug);
+  if (!p) return {s:1, x:0, y:0};
+  var l = e ? e.l : 0, t = e ? e.t : 0;
+  return {s:p.scale, x:p.dx + l * (1 - p.scale), y:p.dy + t * (1 - p.scale)};
+}
+
+// HTML pages: hebnix.draw.move's transform (a draw plugin was already moved by
+// Hebnix), then the OBS placement
+function place() {
+  stage.querySelectorAll('iframe').forEach(function (frame) {
+    var item = items[frame.dataset.slug] || {dx:0, dy:0, scale:1};
+    var raw = bounds[frame.dataset.slug] || {left:0, top:0};
+    var p = placed(frame.dataset.slug);
+    var x = p.x + p.s * (item.dx + raw.left * (1 - item.scale));
+    var y = p.y + p.s * (item.dy + raw.top * (1 - item.scale));
+    var s = p.s * item.scale;
+    frame.style.transform = x || y || s !== 1 ? 'translate(' + x + 'px,' + y + 'px) scale(' + s + ')' : '';
+  });
+  boxes();
+}
+
+// the dashed boxes, in window pixels so they stay readable however small the source is
+function boxes() {
+  if (edit.hidden) return;
+  edit.textContent = '';
+  var help = document.createElement('div');
+  help.id = 'help';
+  help.textContent = 'Drag to move, corner to resize. Double-click when done.';
+  edit.appendChild(help);
+  var seen = {};
+  stage.querySelectorAll('[data-slug]').forEach(function (layer) {
+    var slug = layer.dataset.slug, e = !seen[slug] && extent(slug);
+    seen[slug] = true;
+    if (!e) return;
+    var p = places[slug] || {dx:0, dy:0, scale:1};
+    var box = document.createElement('div');
+    box.className = 'box';
+    box.dataset.slug = slug;
+    box.style.left = view.x + (e.l + p.dx) * view.s + 'px';
+    box.style.top = view.y + (e.t + p.dy) * view.s + 'px';
+    box.style.width = (e.r - e.l) * p.scale * view.s + 'px';
+    box.style.height = (e.b - e.t) * p.scale * view.s + 'px';
+    var tag = document.createElement('div');
+    tag.className = 'tag';
+    tag.textContent = slug;
+    var reset = document.createElement('button');
+    reset.textContent = 'Reset';
+    tag.appendChild(reset);
+    var handle = document.createElement('div');
+    handle.className = 'handle';
+    box.appendChild(tag);
+    box.appendChild(handle);
+    edit.appendChild(box);
+    // the name and Reset stay on screen for a box against the top or right edge
+    if (box.offsetTop < tag.offsetHeight) tag.style.bottom = 'auto', tag.style.top = '100%';
+    var over = box.offsetLeft + tag.offsetWidth - window.innerWidth;
+    if (over > 0) tag.style.left = -2 - over + 'px';
+  });
+}
+
+function save(slug) {
+  var p = places[slug] || {dx:0, dy:0, scale:1};
+  fetch('/place', {method:'POST', body:JSON.stringify({slug:slug, dx:p.dx, dy:p.dy, scale:p.scale})})
+    .catch(function () {});
+}
+
+function arrange(on) {
+  if (drag) { save(drag.slug); drag = null; }
+  edit.hidden = !on;
+  clearTimeout(idle);
+  boxes();
+  busy();
+}
+
+// boxes left open would stay on stream
+function busy() {
+  clearTimeout(idle);
+  if (!edit.hidden) idle = setTimeout(function () { arrange(false); }, 60000);
+}
+
+document.addEventListener('dblclick', function (event) {
+  if (!event.target.closest('button, .handle')) arrange(edit.hidden);
+});
+document.addEventListener('keydown', function (event) {
+  if (event.key === 'Escape') arrange(false);
+});
+document.addEventListener('mousedown', function (event) {
+  busy();
+  var box = !edit.hidden && event.button === 0 && event.target.closest('.box');
+  if (!box) return;
+  event.preventDefault();
+  var slug = box.dataset.slug;
+  if (event.target.tagName === 'BUTTON') {
+    delete places[slug];
+    save(slug);
+    place(); repaint();
+    return;
+  }
+  var p = places[slug] || {dx:0, dy:0, scale:1};
+  var e = extent(slug);
+  drag = {slug:slug, x:event.clientX, y:event.clientY, start:{dx:p.dx, dy:p.dy, scale:p.scale},
+    w:Math.max(1, e.r - e.l), h:Math.max(1, e.b - e.t),
+    resize:event.target.classList.contains('handle'), moved:false};
+});
+document.addEventListener('mousemove', function (event) {
+  busy();
+  if (!drag) return;
+  var dx = (event.clientX - drag.x) / view.s, dy = (event.clientY - drag.y) / view.s;
+  if (!drag.moved && !dx && !dy) return;
+  drag.moved = true;
+  var p = {dx:drag.start.dx, dy:drag.start.dy, scale:drag.start.scale};
+  if (drag.resize) {
+    var s = Math.max(drag.start.scale + dx / drag.w, drag.start.scale + dy / drag.h);
+    p.scale = Math.min(4, Math.max(0.25, s));
+  } else {
+    p.dx += dx;
+    p.dy += dy;
+  }
+  places[drag.slug] = p;
+  place(); repaint();
+});
+document.addEventListener('mouseup', function () {
+  // a plain click is not a move, and leaves a double-click alone
+  if (drag && drag.moved) save(drag.slug);
+  drag = null;
+});
+
+function setLayers(msg) {
+  size = {w:msg.w, h:msg.h};
+  fit();
+  var key = JSON.stringify(msg.layers);
+  // only the size changed: keep the pages running
+  if (key !== specsKey) {
+    specsKey = key;
+    stage.textContent = '';
+    msg.layers.forEach(function (spec) {
+      if (spec.url) {
+        var frame = document.createElement('iframe');
+        frame.setAttribute('scrolling', 'no');
+        frame.setAttribute('allow', 'autoplay');
+        frame.dataset.slug = spec.slug;
+        frame.addEventListener('load', function () {
+          if (spec.slug in delivered) frame.contentWindow.postMessage(delivered[spec.slug], '*');
+        });
+        frame.src = spec.url;
+        stage.appendChild(frame);
+      }
+      if (spec.draw) {
+        var canvas = document.createElement('canvas');
+        canvas.dataset.slug = spec.slug;
+        stage.appendChild(canvas);
+      }
+    });
+    place();
+  }
+  repaint();
+}
+
+function repaint() {
+  if (queued) return;
+  queued = true;
+  // not requestAnimationFrame: a source OBS is not showing would never run it
+  setTimeout(function () {
+    queued = false;
+    var bySlug = {};
+    batches.forEach(function (batch) { bySlug[batch.slug] = batch.ops; });
+    stage.querySelectorAll('canvas').forEach(function (canvas) {
+      if (canvas.width !== size.w || canvas.height !== size.h) {
+        canvas.width = size.w; canvas.height = size.h;
+      }
+      var ctx = canvas.getContext('2d');
+      ctx.setTransform(1, 0, 0, 1, 0, 0);
+      ctx.clearRect(0, 0, size.w, size.h);
+      // scaled while drawing, so a resized plugin stays sharp
+      var p = placed(canvas.dataset.slug);
+      ctx.setTransform(p.s, 0, 0, p.s, p.x, p.y);
+      (bySlug[canvas.dataset.slug] || []).forEach(function (o) { draw(ctx, o); });
+    });
+  }, 0);
+}
+
+function picture(url) {
+  var img = images[url];
+  if (!img) {
+    img = images[url] = new Image();
+    img.onload = repaint;
+    img.onerror = function () { delete images[url]; };
+    img.src = url;
+  }
+  return img.complete && img.naturalWidth ? img : null;
+}
+
+// a capture changes every frame: show the last one that arrived while the next loads
+function capture(handle, url) {
+  var c = captures[handle] || (captures[handle] = {shown:null, loading:null});
+  if (!c.loading && (!c.shown || c.shown.dataset.url !== url)) {
+    var img = c.loading = new Image();
+    img.dataset.url = url;
+    img.onload = function () { c.shown = img; c.loading = null; repaint(); };
+    img.onerror = function () { c.loading = null; };
+    img.src = url;
+  }
+  return c.shown;
+}
+
+function font(face) {
+  if (!face) return '"Segoe UI"';
+  if (!document.fonts.has(font.faces[face])) {
+    var f = font.faces[face] = new FontFace(face, 'url(/font/' + face + ')');
+    document.fonts.add(f);
+    f.load().then(repaint, function () {});
+  }
+  return face + ', "Segoe UI"';
+}
+font.faces = {};
+
+function roundRect(ctx, o, radius) {
+  var r = Math.max(0, Math.min(radius, Math.abs(o.w) / 2, Math.abs(o.h) / 2));
+  ctx.beginPath();
+  if (r > 0) ctx.roundRect(o.x, o.y, o.w, o.h, r);
+  else ctx.rect(o.x, o.y, o.w, o.h);
+}
+
+function draw(ctx, o) {
+  ctx.save();
+  switch (o.op) {
+    case 'line':
+      ctx.strokeStyle = o.color; ctx.lineWidth = Math.max(1, o.width);
+      ctx.beginPath(); ctx.moveTo(o.x1, o.y1); ctx.lineTo(o.x2, o.y2); ctx.stroke();
+      break;
+    case 'rect':
+      roundRect(ctx, o, o.radius);
+      if (o.filled) { ctx.fillStyle = o.fill; ctx.fill(); }
+      if (!o.filled || o.width > 0) {
+        ctx.strokeStyle = o.border; ctx.lineWidth = Math.max(1, o.width); ctx.stroke();
+      }
+      break;
+    case 'gradient': {
+      var a = o.angle * Math.PI / 180, dx = Math.cos(a), dy = Math.sin(a);
+      var cx = o.x + o.w / 2, cy = o.y + o.h / 2;
+      var half = (Math.abs(o.w * dx) + Math.abs(o.h * dy)) / 2;
+      var g = ctx.createLinearGradient(cx - dx * half, cy - dy * half, cx + dx * half, cy + dy * half);
+      g.addColorStop(0, o.c1); g.addColorStop(1, o.c2);
+      roundRect(ctx, o, o.radius);
+      ctx.fillStyle = g; ctx.fill();
+      break;
+    }
+    case 'circle':
+      ctx.beginPath(); ctx.arc(o.x, o.y, Math.max(0, o.r), 0, Math.PI * 2);
+      if (o.filled) { ctx.fillStyle = o.color; ctx.fill(); }
+      else { ctx.strokeStyle = o.color; ctx.lineWidth = Math.max(1, o.width); ctx.stroke(); }
+      break;
+    case 'text':
+      if (o.clip) { ctx.beginPath(); ctx.rect(o.clip[0], o.y - 2000, o.clip[1], 4000); ctx.clip(); }
+      ctx.fillStyle = o.color;
+      ctx.font = (o.bold ? 'bold ' : '') + Math.max(6, o.size) + 'px ' + font(o.face);
+      ctx.textAlign = o.halign === 'center' || o.halign === 'right' ? o.halign : 'left';
+      // y is the top of the line, as the game overlay has it
+      ctx.fillText(o.text, o.x, o.y + ctx.measureText(o.text).fontBoundingBoxAscent);
+      break;
+    case 'polygon':
+      ctx.fillStyle = o.color; ctx.beginPath();
+      o.points.forEach(function (p, i) { i ? ctx.lineTo(p[0], p[1]) : ctx.moveTo(p[0], p[1]); });
+      ctx.closePath(); ctx.fill();
+      break;
+    case 'image':
+    case 'capture': {
+      var img = o.op === 'image' ? picture(o.url) : capture(o.handle, o.url);
+      if (!img) break;
+      if (o.radius > 0) { roundRect(ctx, o, o.radius); ctx.clip(); }
+      ctx.globalAlpha = Math.max(0, Math.min(1, o.opacity));
+      ctx.drawImage(img, o.x, o.y, o.w, o.h);
+      break;
+    }
+  }
+  ctx.restore();
+}
+
+window.addEventListener('message', function (event) {
+  var data = event.data;
+  if (!data || data.__hebnixPointerHit !== true || !('bounds' in data)) return;
+  stage.querySelectorAll('iframe').forEach(function (frame) {
+    if (frame.contentWindow !== event.source) return;
+    if (data.bounds) bounds[frame.dataset.slug] = data.bounds;
+    else delete bounds[frame.dataset.slug];
+    place();
+  });
+});
+
+var events = new EventSource('/events');
+// Hebnix closing clears the stream, rather than leaving the last frame on air
+events.onerror = function () {
+  specsKey = ''; batches = []; delivered = {};
+  stage.textContent = '';
+  drag = null;
+  arrange(false);
+};
+events.onmessage = function (event) {
+  var msg = JSON.parse(event.data);
+  if (msg.kind === 'layers') setLayers(msg);
+  else if (msg.kind === 'layout') {
+    items = {};
+    msg.items.forEach(function (item) { items[item.slug] = item; });
+    place();
+  } else if (msg.kind === 'places') {
+    // the one in the hand is ahead of what Hebnix last saved
+    var held = drag && places[drag.slug];
+    places = msg.places;
+    if (held) places[drag.slug] = held;
+    place(); repaint();
+  } else if (msg.kind === 'paint') {
+    batches = msg.batches;
+    // placement scales about the bounds, which the new frame may have changed
+    place();
+    // drop pictures the frame no longer uses, gifs keep theirs for the next loop
+    if (Object.keys(images).length > 512) images = {};
+    repaint();
+  } else if (msg.kind === 'deliver') {
+    delivered[msg.slug] = msg.data;
+    var frame = stage.querySelector('iframe[data-slug="' + CSS.escape(msg.slug) + '"]');
+    if (frame) frame.contentWindow.postMessage(msg.data, '*');
+  }
+};
+fit();
+</script></body></html>

@@ -1,6 +1,6 @@
 //! ui tabs + widgets.
 
-pub(crate) mod browser;
+pub(crate) use hebnix_kit::browser;
 pub mod console;
 pub mod dev_patches;
 pub mod loadouts;

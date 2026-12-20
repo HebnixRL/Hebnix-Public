@@ -10,15 +10,13 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, Once, OnceLock};
 use std::time::Duration;
 
-pub const PORT: u16 = 47853;
+pub use crate::hooks::PREVIEW_PORT as PORT;
 // the grid shows 16:9 previews about this size, and the engine keeps every row's texture in memory
 const WIDTH: u32 = 224;
 const HEIGHT: u32 = 126;
 
 /// the address the game downloads a map's preview from
-pub fn url(id: &str) -> String {
-    format!("http://127.0.0.1:{PORT}/p/{id}.png")
-}
+pub use crate::hooks::preview_url as url;
 
 static DIR: OnceLock<PathBuf> = OnceLock::new();
 /// one banner is fetched and shrunk at a time, so a menu opening on a cold cache is not a stampede
@@ -109,10 +107,19 @@ fn serve(mut stream: TcpStream, dir: &Path) -> std::io::Result<()> {
     }
 }
 
-fn thumbnail(_dir: &Path, id: &str) -> Option<Vec<u8>> {
+fn thumbnail(dir: &Path, id: &str) -> Option<Vec<u8>> {
     let _making = MAKING.lock().unwrap_or_else(|e| e.into_inner());
-    let banner = crate::patcher::workshop_menu::downloadable_preview(id)?;
-    let raw = crate::image_cache::download(&banner).ok()?;
+    let (banner, raw) = match crate::patcher::workshop_menu::downloadable_preview(id) {
+        Some(banner) => {
+            let raw = crate::image_cache::download(&banner).ok()?;
+            (banner, raw)
+        }
+        // an imported or peer-sent banner, kept beside the thumbs folder in the map cache
+        None => {
+            let file = crate::multiplayer_lan::local_banner_file(dir.parent()?, id)?;
+            (file.to_string_lossy().into_owned(), std::fs::read(file).ok()?)
+        }
+    };
     crate::image_cache::cached(&format!("game-map-v1|{banner}|{WIDTH}x{HEIGHT}"), ||
         letterboxed(&raw).ok_or_else(|| "Cannot make map thumbnail".into())).ok()
 }

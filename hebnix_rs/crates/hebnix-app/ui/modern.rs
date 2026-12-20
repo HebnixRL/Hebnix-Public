@@ -395,6 +395,8 @@ pub(crate) enum ManageAction {
     FreeplayPick { index: usize, value: usize },
     FreeplayReset,
     FreeplayGoalBlock { value: usize },
+    FreeplayGoalMarker { value: bool },
+    FreeplayTraining { action: crate::ui::workshop::freeplay::TrainingAction },
     PlayerName { name: String, commit: bool },
     PlayerNameEnabled { enabled: bool },
     FriendNamesEnabled { enabled: bool },
@@ -406,6 +408,7 @@ pub(crate) enum ManageAction {
     ActionButtonMove { running: bool, from: usize, to: usize },
     PluginPreviews { ids: Vec<String> },
     OverlayMove { id: String, step: i8 },
+    OverlayTarget { id: String, target: crate::config::OverlayTarget },
     PluginToggle {
         id: String,
         enabled: bool,

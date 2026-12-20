@@ -170,22 +170,33 @@ const EXTENDED_CALLS: [&str; 10] = [
 /// plugin.toml, or one of its Lua files calls an `EXTENDED_CALLS` table.
 /// shortcut: a text search, so a comment naming a call counts and `hebnix["queue"]` doesn't; set `extended` in plugin.toml to be sure
 pub fn needs_extended(manifest: &PluginManifest, dir: &Path) -> bool {
-    fn lua_uses(dir: &Path, depth: u8) -> bool {
-        let Ok(entries) = std::fs::read_dir(dir) else { return false };
-        entries.flatten().any(|entry| {
-            let path = entry.path();
-            if path.is_dir() {
-                return depth < 4 && lua_uses(&path, depth + 1);
-            }
-            if path.extension().is_none_or(|ext| !ext.eq_ignore_ascii_case("lua"))
-                || entry.metadata().is_ok_and(|m| m.len() > 4 * 1024 * 1024)
-            {
-                return false;
-            }
-            // `hebnix . queue` is still a call
-            let text: String = std::fs::read_to_string(&path).unwrap_or_default().split_whitespace().collect();
-            EXTENDED_CALLS.iter().any(|call| text.contains(call))
-        })
-    }
-    manifest.extended || lua_uses(dir, 0)
+    manifest.extended || lua_mentions(dir, 0, &EXTENDED_CALLS)
+}
+
+/// What a plugin has to say for Hebnix to turn on the game's `InputChange` events:
+/// they reach every plugin that listens, so only ones that read them get them.
+/// shortcut: the same text search as `needs_extended`
+const INPUT_CALLS: [&str; 2] = ["hebnix.car_input", "InputChange"];
+
+/// Whether a plugin reads the car input: `hebnix.car_input()` or the `InputChange` event.
+pub fn wants_inputs(dir: &Path) -> bool {
+    lua_mentions(dir, 0, &INPUT_CALLS)
+}
+
+fn lua_mentions(dir: &Path, depth: u8, needles: &[&str]) -> bool {
+    let Ok(entries) = std::fs::read_dir(dir) else { return false };
+    entries.flatten().any(|entry| {
+        let path = entry.path();
+        if path.is_dir() {
+            return depth < 4 && lua_mentions(&path, depth + 1, needles);
+        }
+        if path.extension().is_none_or(|ext| !ext.eq_ignore_ascii_case("lua"))
+            || entry.metadata().is_ok_and(|m| m.len() > 4 * 1024 * 1024)
+        {
+            return false;
+        }
+        // `hebnix . queue` is still a call
+        let text: String = std::fs::read_to_string(&path).unwrap_or_default().split_whitespace().collect();
+        needles.iter().any(|call| text.contains(call))
+    })
 }

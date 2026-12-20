@@ -289,15 +289,35 @@ function floatingPlugin() {
   rows.append(header, body);
 }
 
-function overlayOrder(list) {
+function overlayOrder(list, obs) {
   const section = element("details", "tracker-detail p-3");
   section.open = overlayOpen;
   section.addEventListener("toggle", () => { overlayOpen = section.open; });
   section.append(element("summary", "", "Overlay order"));
+  if (obs) {
+    const link = element("input", "form-control form-control-sm mt-1");
+    link.readOnly = true;
+    link.value = obs.url;
+    link.title = obs.copy;
+    link.addEventListener("click", () => link.select());
+    section.append(element("p", "small mt-2 mb-0", obs.hint), link);
+  }
   list.forEach(([id, name], index) => {
     const row = element("div", "d-flex gap-2 align-items-center mt-2");
     const move = step => send({ type: "overlay_move", id, step });
-    row.append(element("span", "flex-grow-1", name),
+    row.append(element("span", "flex-grow-1", name));
+    if (obs) {
+      const target = element("select", "form-select form-select-sm w-auto");
+      obs.options.forEach(([value, label]) => {
+        const option = element("option", "", label);
+        option.value = value;
+        target.append(option);
+      });
+      target.value = obs.targets[id] || "game";
+      target.addEventListener("change", () => send({ type: "overlay_target", id, target: target.value }));
+      row.append(target);
+    }
+    row.append(
       icon("↑", "Move " + name + " up", () => move(-1), index === 0),
       icon("↓", "Move " + name + " down", () => move(1), index === list.length - 1));
     section.append(row);
@@ -1182,8 +1202,141 @@ function workshopMenu() {
   }
   if (state.extra) right.append(element("p", "small text-body-secondary", "Other tags kept: " + state.extra));
   right.append(button("Reset to defaults", () => sendMenu("reset")));
+  if (state.heatseeker) {
+    right.append(element("p", "small text-body-secondary mt-3",
+      "While Heatseeker is selected, a normal pick of a map hosts it as a LAN match too."),
+      selectRow("Block goal", state.goalBlock.options.map((name, index) => [index, name]), state.goalBlock.pick,
+        value => sendMenu("goal_block", { value })),
+      goalMarkerRow(state.goalMarker, false, value => sendMenu("goal_marker", { value })),
+      element("p", "small text-body-secondary",
+        "A blocked goal acts like the backboard: the ball bounces out, then goes for the other net. Only applies when you host."));
+    if (state.goalBlockNeedsLive) right.append(element("p", "small text-body-secondary",
+      "Turn on Live Cosmetics for goal blocking to work."));
+  }
   columns.append(left, right);
   rows.append(columns);
+}
+
+// The ring left where a blocked goal would have scored.
+function goalMarkerRow(checked, disabled, change) {
+  const row = element("label", "d-flex align-items-center gap-2 small mb-2");
+  const box = element("input", "form-check-input mt-0");
+  box.type = "checkbox";
+  box.checked = !!checked;
+  box.disabled = disabled;
+  box.addEventListener("change", () => change(box.checked));
+  row.append(box, element("span", "", "Show where it would have scored"));
+  return row;
+}
+
+// Freeplay > Training. The page is rebuilt on every snapshot, so what is being typed or
+// dragged is kept here, and no rebuild happens while a slider is held.
+const trainingView = { dragging: false, name: null, code: "" };
+window.addEventListener("pointerup", () => {
+  if (!trainingView.dragging) return;
+  trainingView.dragging = false;
+  setTimeout(() => { if (state?.page === "freeplay") render(); }, 150);
+});
+
+function trainingPanel(training) {
+  const act = (op, data = {}) => send({ type: "freeplay_training", action: { op, ...data } });
+  const card = panel();
+  card.append(element("h2", "h6 mb-3", "Training"));
+  if (!training.installed) card.append(
+    element("p", "small text-body-secondary", "Training isn't installed. Close Rocket League, then turn Enable Training off and on again. The Console shows why if it stays uninstalled."));
+  const modes = element("div", "btn-group mb-2");
+  for (const [label, heatseeker] of [["Soccar", false], ["Heatseeker", true]]) modes.append(
+    button(label, () => { trainingView.name = null; act("mode", { heatseeker }); }, false,
+      training.heatseeker === heatseeker ? "primary" : "outline-secondary"));
+  const keyControls = (key, index) => {
+    const group = element("span", "d-inline-flex gap-1");
+    group.append(button(key || "Set key", () => act("bind", { index }), training.capturing));
+    if (key) group.append(icon("×", "Clear key", () => act("unbind", { index })));
+    return group;
+  };
+  const reset = element("div", "d-flex align-items-center gap-2 mb-2");
+  reset.append(element("span", "small", "Reset shot key"), keyControls(training.resetKey, null));
+  card.append(modes, reset, toggle("Show live in game", training.preview, on => act("preview", { on })),
+    element("p", "small text-body-secondary",
+      "Holds the ball and your car where the sliders put them, with a line showing the ball's velocity."));
+  for (const item of training.sliders) {
+    const row = element("label", "freeplay-setting");
+    const value = element("span", "small text-end", String(item.value));
+    const slider = element("input", "form-range");
+    slider.type = "range";
+    slider.min = item.min; slider.max = item.max; slider.step = item.step; slider.value = item.value;
+    slider.setAttribute("aria-label", item.label);
+    slider.addEventListener("pointerdown", () => { trainingView.dragging = true; });
+    slider.addEventListener("input", () => {
+      value.textContent = slider.value;
+      act("set", { field: item.id, value: Number(slider.value) });
+    });
+    const name = element("span", "d-flex justify-content-between gap-2");
+    name.append(element("span", "", item.label), value);
+    row.append(name, slider);
+    card.append(row);
+  }
+  const aims = element("div", "d-flex flex-wrap gap-1 mb-3");
+  aims.append(element("span", "small align-self-center me-1", "Send the ball at"));
+  training.aims.forEach((label, index) => aims.append(button(label, () => act("aim", { index }))));
+  const name = element("input", "form-control form-control-sm mb-2");
+  name.id = "training-name";
+  name.maxLength = 40;
+  name.placeholder = training.nextName;
+  name.setAttribute("aria-label", "Shot name");
+  name.value = trainingView.name ?? training.name;
+  name.addEventListener("input", () => { trainingView.name = name.value; });
+  const save = copy => {
+    act("name", { name: trainingView.name ?? training.name });
+    act("save", { copy });
+    trainingView.name = null;
+  };
+  const actions = element("div", "d-flex flex-wrap gap-1 mb-3");
+  actions.append(button("Save", () => save(false), false, "primary"));
+  if (training.editing) actions.append(button("Save as new", () => save(true)));
+  actions.append(button("New", () => { trainingView.name = null; act("new"); }),
+    button("Shoot", () => act("shoot")));
+  card.append(aims);
+  if (training.heatseeker) {
+    const net = element("div", "d-flex flex-wrap align-items-center gap-1 mb-3");
+    net.append(element("span", "small me-1", "Heatseeker ball goes for"));
+    for (const [label, orange] of [["Orange net", true], ["Blue net", false]]) net.append(
+      button(label, () => act("target", { orange }), false,
+        training.targetOrange === orange ? "primary" : "outline-secondary"));
+    card.append(net);
+  }
+  card.append(name, actions);
+  for (const shot of training.shots) {
+    const row = element("div", "d-flex flex-wrap align-items-center gap-1 mb-2");
+    const on = element("input", "form-check-input mt-0");
+    on.type = "checkbox";
+    on.checked = shot.enabled;
+    on.setAttribute("aria-label", "Enable " + shot.name);
+    on.addEventListener("change", () => act("enable", { index: shot.index, on: on.checked }));
+    row.append(on, element("span", "me-auto text-break" + (shot.editing ? " fw-bold" : ""), shot.name),
+      keyControls(shot.key, shot.index),
+      button("Play", () => act("play", { index: shot.index })),
+      button("Edit", () => { trainingView.name = null; act("load", { index: shot.index }); }),
+      button("Copy code", () => act("copy", { index: shot.index })),
+      shot.deleting ? button("Confirm delete", () => act("delete", { index: shot.index }), false, "outline-danger")
+        : icon("🗑", "Delete " + shot.name, () => act("delete", { index: shot.index }), false, "outline-danger"));
+    card.append(row);
+  }
+  const share = element("div", "d-flex gap-1");
+  const code = element("input", "form-control form-control-sm");
+  code.id = "training-code";
+  code.maxLength = 20;
+  code.placeholder = "Shot code";
+  code.setAttribute("aria-label", "Shot code");
+  code.value = trainingView.code;
+  code.addEventListener("input", () => { trainingView.code = code.value; });
+  share.append(code, button("Import", () => {
+    act("import", { code: trainingView.code });
+    trainingView.code = "";
+  }));
+  card.append(share);
+  if (training.status) card.append(element("p", "small mt-2 mb-0", training.status));
+  return card;
 }
 
 function freeplay() {
@@ -1191,10 +1344,10 @@ function freeplay() {
   const ball = panel();
   const rules = panel();
   const columns = element("div", "freeplay-columns");
-  setup.append(toggle("Enable Freeplay Mutators", state.checked,
+  setup.append(toggle("Enable Training", state.checked,
     enabled => send({ type: "freeplay_toggle", enabled }), !state.canToggle));
   if (state.patchMissing) setup.append(element("p", "text-warning",
-    "TAGame.upk no longer contains the current Freeplay patch. Close Rocket League and enable Freeplay Mutators again."));
+    "TAGame.upk no longer contains the current Freeplay patch. Close Rocket League and enable Training again."));
   ball.append(element("h2", "h6 mb-3", "Ball"));
   rules.append(element("h2", "h6 mb-3", "Cars and Rules"));
   const panels = { mode: setup, ball, rules };
@@ -1224,17 +1377,19 @@ function freeplay() {
     select.disabled = !state.enabled;
     select.addEventListener("change", () => send({ type: "freeplay_goal_block", value: Number(select.value) }));
     row.append(element("span", "", "Goal"), select);
-    block.append(row, element("p", "small text-body-secondary",
+    block.append(row, goalMarkerRow(state.goalMarker, !state.enabled,
+      value => send({ type: "freeplay_goal_marker", value })), element("p", "small text-body-secondary",
       "A blocked goal acts like the backboard: the ball bounces out, then goes for the other net. Only applies when you host."));
     if (state.goalBlockNeedsLive) block.append(element("p", "small text-body-secondary",
       "Turn on Live Cosmetics for goal blocking to work."));
   }
   if (state.lanSession) setup.append(element("p", "small text-body-secondary",
-    "This session uses Maps > In-game menu controls."));
+    "This session uses Maps > Workshop Mutators controls."));
   setup.append(button("Reset to defaults", () => send({ type: "freeplay_reset" }), !state.enabled));
   const ballColumn = element("div", "freeplay-column");
   ballColumn.append(ball);
   if (block) ballColumn.append(block);
+  ballColumn.append(trainingPanel(state.training));
   columns.append(ballColumn, rules);
   rows.append(setup, columns);
 }
@@ -1763,9 +1918,13 @@ function loadoutImport(card, labels) {
   }
   const options = state.rows.map(row => [row.position, row.name]);
   const update = change => {
-    const { base, target, replace, name } = plan;
-    loadoutAction("plan", { base, target, replace, name, ...change });
+    const { base, target, replace, name, swap } = plan;
+    loadoutAction("plan", { base, target, replace, name, swap, ...change });
   };
+  const method = element("div", "d-flex align-items-center gap-2 mb-2");
+  method.append(button(labels.spawn, () => update({ swap: false }), false, plan.swap ? "outline-secondary" : "primary"),
+    button(labels.swap, () => update({ swap: true }), false, plan.swap ? "primary" : "outline-secondary"));
+  card.append(method);
   const base = element("label", "d-flex align-items-center gap-2 mb-2");
   base.append(labels.base, loadoutSelect(labels.base, options, plan.base, value => update({ base: Number(value) })));
   const mode = element("div", "d-flex align-items-center gap-2 mb-2");
@@ -1781,12 +1940,12 @@ function loadoutImport(card, labels) {
     name.addEventListener("change", () => update({ name: name.value }));
     target.append(labels.name, name);
   }
-  card.append(base, element("p", "small text-body-secondary", labels.baseHint), mode, target);
+  if (plan.swap) card.append(base, element("p", "small text-body-secondary", labels.baseHint), mode, target);
   if (plan.preview?.rows) {
     const table = element("table", "table table-sm");
     const head = element("thead", "");
     const heading = element("tr", "");
-    heading.append(...labels.plan.map(label => element("th", "", label)));
+    heading.append(...(plan.preview.columns || labels.plan).map(label => element("th", "", label)));
     head.append(heading);
     const body = element("tbody", "");
     for (const cells of plan.preview.rows) {
@@ -1805,8 +1964,9 @@ function loadoutImport(card, labels) {
     loadoutView.importSubmitted = true;
     loadoutAction("save_import", { apply });
   };
-  // Applying swaps patches game files, which needs the game closed.
-  actions.append(button(labels.apply, () => save(true), blocked || !state.closed, "primary"),
+  // Applying swaps patches game files, which needs the game closed. Spawning works either way.
+  if (!plan.swap) actions.append(button(labels.importEquip, () => save(true), blocked, "primary"));
+  else actions.append(button(labels.apply, () => save(true), blocked || !state.closed, "primary"),
     button(labels.importOnly, () => save(false), blocked, state.closed ? undefined : "primary"));
   card.append(actions);
 }
@@ -2326,11 +2486,14 @@ function loadouts() {
     button("Reload catalogs", () => send({ type: "loadouts_reload_catalogs" })));
   const save = panel();
 
-  if (!state.accounts.length) save.append(element("p", "small text-body-secondary mt-2 mb-0", labels.noSave));
+  if (!state.accounts.length && !state.loading) save.append(element("p", "small text-body-secondary mt-2 mb-0", labels.noSave));
   if (!loadoutView.importOpen && state.message) {
     const warning=element("div","d-flex justify-content-between align-items-start gap-3");
     warning.setAttribute("role","status");
-    warning.append(element("p","small mb-0",state.message),icon("×","Dismiss warning",()=>loadoutAction("dismiss_message")));
+    // While an import waits for the game, × cancels it.
+    warning.append(element("p","small mb-0",state.message),state.queued
+      ? icon("×","Cancel import",()=>loadoutAction("cancel_queued_import"))
+      : icon("×","Dismiss warning",()=>loadoutAction("dismiss_message")));
     save.append(warning);
   }
   const layout = element("div", "loadout-layout");
@@ -4558,6 +4721,7 @@ function activeSpawned() {
 }
 
 function render() {
+  if (trainingView.dragging && state.page === "freeplay") return;
   const studio = state.page === "studio-asset" && state.kind === "decal";
   const scrollPositions = [];
   if (studio) {
@@ -4568,7 +4732,7 @@ function render() {
   const paneScroll = studio ? [...rows.querySelectorAll(".studio-decal-library,.studio-decal-active")].map(node => [node.dataset?.decalScroll || node.className, node.scrollTop]) : [];
   if (studio) for (const [key, top] of paneScroll) (studioAssetView.scrolls ||= {})[key] = top;
   const widgetStatesOpen = rows.querySelector(".theme-editor details")?.open;
-  const creatorFocus = document.activeElement?.id?.startsWith("creator-") ? document.activeElement : null;
+  const creatorFocus = /^(creator|training)-/.test(document.activeElement?.id || "") ? document.activeElement : null;
   const creatorSelection = creatorFocus && creatorFocus.type !== "number" ? [creatorFocus.selectionStart, creatorFocus.selectionEnd] : null;
   const layout = rows.querySelector(".plugin-settings-layout");
   const samePlugin = state.page === "plugin-settings" && layout?.dataset.plugin === String(state.selected);
@@ -4709,7 +4873,7 @@ function renderContent() {
     const tools = [...controls.children];
     controls.replaceChildren();
     field("plugin-refresh").append(...tools);
-    if (state.overlay.length) rows.append(overlayOrder(state.overlay));
+    if (state.overlay.length) rows.append(overlayOrder(state.overlay, state.obs));
     rows.append(...list.map(installedRow));
     return;
   }

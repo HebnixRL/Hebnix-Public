@@ -4,10 +4,9 @@ mod bot_detection;
 mod replay_metadata;
 mod replay_scan;
 mod replay_timeline;
+mod input_recorder;
 mod replay_source;
 mod replay_history_log;
-mod replay_history_patch;
-mod patcher;
 mod ball {
     pub use crate::patcher::ball::*;
 }
@@ -21,9 +20,7 @@ mod car_patcher {
 mod colours {
     pub use crate::patcher::colours::*;
 }
-mod config;
-mod edition;
-mod image_cache;
+mod training_shots;
 mod cosmetic_thumbnail {
     pub use crate::patcher::cosmetic_thumbnail::*;
 }
@@ -42,8 +39,9 @@ mod dpi_fix;
 #[path = "dpi_fix_linux.rs"]
 mod dpi_fix;
 mod epic_connection;
-mod panel;
 mod preview_server;
+#[cfg(target_os = "windows")]
+mod obs;
 mod ingame_menu;
 #[cfg(target_os = "windows")]
 mod hotkey;
@@ -52,9 +50,6 @@ mod hotkey;
 mod hotkey;
 #[cfg(target_os = "windows")]
 mod hosts_file;
-mod i18n;
-mod item_cleanup;
-mod messages;
 #[cfg(target_os = "windows")]
 mod monitor;
 #[path = "../ui/modern.rs"]
@@ -68,13 +63,11 @@ mod multiplayer_assets;
 mod multiplayer_lan;
 #[cfg(target_os = "linux")]
 mod multiplayer_lan;
-mod notifications;
 #[cfg(target_os = "windows")]
 mod overlay;
 #[cfg(target_os = "linux")]
 #[path = "overlay/mod_linux.rs"]
 mod overlay;
-mod owned_inventory;
 mod veryimportantfile;
 mod patch_core {
     pub use crate::patcher::patch_core::*;
@@ -83,11 +76,6 @@ mod plugins;
 mod profile_pictures;
 mod scoreboard;
 mod presets;
-#[cfg(target_os = "windows")]
-mod rl_launch;
-#[cfg(target_os = "linux")]
-#[path = "rl_launch_linux.rs"]
-mod rl_launch;
 #[cfg(target_os = "windows")]
 mod recovery_tasks;
 #[cfg(target_os = "linux")]
@@ -107,15 +95,9 @@ mod speed_patch {
 mod swapper {
     pub use crate::patcher::swapper::*;
 }
-mod fonts;
 mod neko;
-mod theme;
-mod toast;
 mod tray;
 mod ui;
-mod ui_work;
-mod update;
-mod maintenance;
 mod upk_keys {
     pub use crate::patcher::upk_keys::*;
 }
@@ -129,20 +111,32 @@ mod webview;
 #[cfg(target_os = "linux")]
 #[path = "webview_linux.rs"]
 mod webview;
-mod winutil;
-mod file_pick;
-#[cfg(target_os = "windows")]
-mod window_state;
-#[cfg(target_os = "linux")]
-#[path = "window_state_linux.rs"]
-mod window_state;
 #[cfg(target_os = "windows")]
 mod visibility;
 #[cfg(target_os = "linux")]
 #[path = "visibility_linux.rs"]
 mod visibility;
 
+use hebnix_kit::{
+    config, edition, file_pick, fonts, gamepad_icons, hooks, i18n, image_cache, layout,
+    maintenance, map_name, messages, msg_types, notifications, panel, theme, toast, ui_work,
+    update, rl_launch, window_state, winutil,
+};
+use hebnix_patcher as patcher;
+use hebnix_patcher::{item_cleanup, owned_inventory, replay_history_patch};
+
 use app::HebnixApp;
+
+/// what the patcher and the preview server call across the crate layers
+fn register_hooks() {
+    let _ = hooks::PREVIEW_WARM.set(preview_server::warm);
+    let _ = hooks::REPLACEMENT_RUNNING.set(watchdog::replacement_is_running);
+    let _ = patcher::workshop_menu::UI_HOOKS.set(patcher::workshop_menu::UiHooks {
+        all_maps: ui::workshop::ingame_menu::all_maps,
+        refresh_list: ui::workshop::ingame_menu::refresh,
+        ensure_textures: ui::workshop::ensure_workshop_textures,
+    });
+}
 
 fn load_window_icon(base_dir: &std::path::Path) -> Option<eframe::egui::IconData> {
     let bytes =
@@ -259,6 +253,7 @@ fn dcomp_wgpu_options() -> eframe::egui_wgpu::WgpuConfiguration {
 
 #[cfg(target_os = "linux")]
 fn main() -> eframe::Result {
+    register_hooks();
     unsafe {
         crate::webview::render_mode::init();
         if std::env::var_os("WAYLAND_DISPLAY").is_some_and(|value| !value.is_empty()) {
@@ -355,6 +350,7 @@ fn main() -> eframe::Result {
 
 #[cfg(target_os = "windows")]
 fn main() -> eframe::Result {
+    register_hooks();
     // TEMP-HASHED-DUMP: remove after verification
     if let (Some(flag), Some(dir), Some(out)) = (std::env::args().nth(1), std::env::args().nth(2), std::env::args().nth(3)) {
         if flag == "--temp-dump-hashed" {

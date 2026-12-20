@@ -134,6 +134,20 @@ struct Snapshot {
 struct AccountSettings {
     presence_visibility: String,
     friend_code: String,
+    /// Rocket League accounts this Discord user owns, from `me`.
+    #[serde(default)]
+    links: Vec<FriendLink>,
+}
+
+/// The suppression key for an account: the app's platform code and the ID.
+/// The server answers with its own platform names.
+fn link_key(platform: &str, platform_id: &str) -> String {
+    let platform = match platform.to_ascii_lowercase().as_str() {
+        "ps4" | "ps5" | "psn" => "psn".to_owned(),
+        "xboxone" | "xbox" | "xbl" => "xbox".to_owned(),
+        other => other.to_owned(),
+    };
+    format!("{platform}:{platform_id}")
 }
 
 enum Update {
@@ -142,6 +156,8 @@ enum Update {
     FriendRequestSent,
     FriendRanks(String, hebnix_sdk::tracker::PlayerStats),
     Linked(Value),
+    LinkTaken(Value, String),
+    Unlinked(String),
     SignedIn(Session),
     Snapshot(Snapshot),
     Modified,
@@ -388,6 +404,8 @@ enum View {
 struct PresenceNotificationSettings {
     hide_match_users: bool,
     hide: bool,
+    /// Accounts the user unlinked; they are not linked again automatically.
+    unlinked: Vec<String>,
     #[serde(skip)]
     loaded: bool,
 }
@@ -430,6 +448,13 @@ pub(super) struct Network {
     live_token: Option<String>,
     live_cancel: Option<mpsc::Sender<()>>,
     live_healthy: bool,
+    /// Set once the server turns out not to offer the v2 live protocol.
+    live_legacy: bool,
+    live_v2: bool,
+    live_match: Arc<Mutex<Value>>,
+    /// Online count and the people who chose to be listed (v2 only).
+    online_count: Option<u64>,
+    community: Vec<CommunityMember>,
     live_retry: Option<Instant>,
     live_failures: u32,
     linked: Option<Value>,
@@ -505,6 +530,12 @@ impl Network {
             "presence": settings.map(|settings| &settings.presence_visibility),
             "hide_match_users": self.notification_settings.hide_match_users,
             "hide_presence": self.notification_settings.hide,
+            "links": settings.map(|settings| settings.links.iter().map(|link| json!({
+                "platform": link.platform, "platformId": link.platform_id, "name": link.display_name,
+            })).collect::<Vec<_>>()),
+            "unlinked": self.notification_settings.unlinked,
+            "online_count": self.online_count,
+            "community": self.listed_players(),
         })
     }
 
@@ -548,9 +579,11 @@ impl Network {
                 self.account_settings_requested = true;
                 self.account_settings_request(ctx, session, None);
             }
-            Presence { value } if matches!(value.as_str(), "friends" | "offline") => {
+            Presence { value } if matches!(value.as_str(), "friends" | "offline" | "everyone") => {
                 self.account_settings_request(ctx, session, Some(value));
             }
+            Unlink { platform, platform_id } => self.unlink(ctx, session, platform, platform_id),
+            Relink { key } => self.relink(&key),
             Add { code } if code.len() == 8 && code.bytes().all(|byte| byte.is_ascii_alphanumeric()) => {
                 self.start(ctx, move |client| {
                     request(&client, &session, reqwest::Method::POST, "friends", None,
@@ -591,6 +624,26 @@ impl Network {
             }
             _ => {}
         }
+    }
+
+    /// Removes an account from the signed-in Discord user. The server takes the
+    /// user from the session token and device secret, never from the request.
+    fn unlink(&mut self, ctx: &egui::Context, session: Session, platform: String, platform_id: String) {
+        let key = link_key(&platform, &platform_id);
+        self.start(ctx, move |client| {
+            request(&client, &session, reqwest::Method::DELETE, "links", None,
+                Some(json!({"platform": platform, "platformId": platform_id})))?;
+            Ok(Update::Unlinked(key))
+        });
+    }
+
+    fn relink(&mut self, key: &str) {
+        self.notification_settings.unlinked.retain(|entry| entry != key);
+        if let Err(error) = self.notification_settings.save() {
+            self.error = error.to_string();
+        }
+        self.linked = None;
+        self.next_link_check = None;
     }
 
     fn sign_out(&mut self) {
@@ -749,8 +802,29 @@ impl Network {
                     }
                     self.next_poll = None;
                 }
-                Ok(Update::Linked(link)) => self.linked = Some(link),
-                Ok(Update::Snapshot(snapshot)) if !self.live_healthy => {
+                Ok(Update::Linked(link)) => {
+                    self.linked = Some(link);
+                    self.account_settings = None;
+                    self.account_settings_requested = false;
+                }
+                Ok(Update::LinkTaken(link, message)) => {
+                    self.linked = Some(link);
+                    self.error = message;
+                    toasts.push("hebnix-network", "Network",
+                        "This Rocket League account is linked to another Discord user", Default::default());
+                }
+                Ok(Update::Unlinked(key)) => {
+                    if let Some(settings) = &mut self.account_settings {
+                        settings.links.retain(|link| link_key(&link.platform, &link.platform_id) != key);
+                    }
+                    if !self.notification_settings.unlinked.contains(&key) {
+                        self.notification_settings.unlinked.push(key);
+                        if let Err(error) = self.notification_settings.save() {
+                            self.error = error.to_string();
+                        }
+                    }
+                    self.linked = None;
+                }                Ok(Update::Snapshot(snapshot)) if !self.live_healthy => {
                     self.apply_snapshot(snapshot, toasts, now)
                 }
                 Ok(Update::Snapshot(_)) => {}
@@ -794,22 +868,31 @@ impl Network {
             {
                 self.next_link_check = Some(now + Duration::from_secs(5));
                 let last_link = self.linked.clone();
+                let unlinked = self.notification_settings.unlinked.clone();
                 self.start(ctx, move |client| {
                     let Some(link) = local_player_link() else {
                         return Ok(Update::GuestPresence);
                     };
-                    if last_link.as_ref() == Some(&link) {
+                    let key = link_key(
+                        link["platform"].as_str().unwrap_or_default(),
+                        link["platformId"].as_str().unwrap_or_default(),
+                    );
+                    if last_link.as_ref() == Some(&link) || unlinked.contains(&key) {
                         return Ok(Update::GuestPresence);
                     }
-                    request(
+                    match request(
                         &client,
                         &session,
                         reqwest::Method::PUT,
                         "links",
                         None,
                         Some(link.clone()),
-                    )?;
-                    Ok(Update::Linked(link))
+                    ) {
+                        Ok(_) => Ok(Update::Linked(link)),
+                        // Someone else owns it: say so once rather than retrying.
+                        Err(failure) if failure.status == 409 => Ok(Update::LinkTaken(link, failure.message)),
+                        Err(failure) => Err(failure),
+                    }
                 });
                 return;
             }
@@ -1018,9 +1101,11 @@ impl Network {
             };
             let body = visibility.map(|value| json!({"presenceVisibility": value}));
             let settings = request(&client, &session, method, "settings", None, body)?;
-            serde_json::from_value(settings)
-                .map(Update::AccountSettings)
-                .map_err(|_| "Invalid Network settings".to_owned().into())
+            let mut settings: AccountSettings = serde_json::from_value(settings)
+                .map_err(|_| "Invalid Network settings".to_owned())?;
+            let me = request(&client, &session, reqwest::Method::GET, "me", None, None)?;
+            settings.links = serde_json::from_value(me["links"].clone()).unwrap_or_default();
+            Ok(Update::AccountSettings(settings))
         });
     }
 
@@ -1218,7 +1303,40 @@ impl Network {
                     self.error = error.to_string();
                 }
             }
-            if signed_in.is_some() {
+            if let Some(session) = signed_in.clone() {
+                if let Some(current) = self.account_settings.as_ref()
+                    .map(|settings| settings.presence_visibility.clone())
+                    .filter(|value| value != "offline")
+                {
+                    let mut everyone = current == "everyone";
+                    if ui.add_enabled(can_act, egui::Checkbox::new(&mut everyone, "Show me to everyone online")).changed() {
+                        let value = if everyone { "everyone" } else { "friends" };
+                        self.account_settings_request(ui.ctx(), session.clone(), Some(value.to_owned()));
+                    }
+                }
+                if let Some(count) = self.online_count {
+                    section_label(ui, "Online now");
+                    ui.label(format!("{count} online"));
+                    for name in self.listed_players() {
+                        ui.label(name);
+                    }
+                }
+                let links = self.account_settings.as_ref()
+                    .map(|settings| settings.links.clone()).unwrap_or_default();
+                if !links.is_empty() || !self.notification_settings.unlinked.is_empty() {
+                    section_label(ui, "Linked accounts");
+                }
+                for link in links {
+                    let label = format!("Unlink {} ({})", link.display_name, link.platform);
+                    if ui.add_enabled(can_act, egui::Button::new(label)).clicked() {
+                        self.unlink(ui.ctx(), session.clone(), link.platform, link.platform_id);
+                    }
+                }
+                for key in self.notification_settings.unlinked.clone() {
+                    if ui.button(format!("Link again: {key}")).clicked() {
+                        self.relink(&key);
+                    }
+                }
                 section_label(ui, "Account");
                 if ui
                     .add_sized(
@@ -1679,12 +1797,38 @@ pub(crate) enum WebAction {
     Add { code: String },
     Friend { id: String, operation: String },
     Ranks { id: String, index: usize },
+    Unlink { platform: String, platform_id: String },
+    Relink { key: String },
 }
 #[derive(Deserialize)]
 struct LiveFrame {
     #[serde(rename = "type")]
     kind: String,
     friends: Option<Vec<Player>>,
+    /// v2 deltas.
+    #[serde(rename = "playerId")]
+    player_id: Option<String>,
+    presence: Option<Presence>,
+    players: Option<Vec<MatchedAccount>>,
+    me: Option<Value>,
+    online: Option<u64>,
+    community: Option<Vec<CommunityMember>>,
+    joined: Option<Vec<CommunityMember>>,
+    left: Option<Vec<String>>,
+}
+
+#[derive(Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct CommunityMember {
+    player_id: String,
+    username: String,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct MatchedAccount {
+    platform: String,
+    platform_id: String,
 }
 
 enum LiveEvent {
@@ -1692,19 +1836,28 @@ enum LiveEvent {
     End {
         planned: bool,
         session_rejected: bool,
+        /// The server has no v2 endpoint; use the old protocol.
+        unsupported: bool,
     },
 }
 
 fn live_connection(
     session: Session,
+    v2: bool,
     presence: Arc<Mutex<Value>>,
+    match_roster: Arc<Mutex<Value>>,
     tx: &mpsc::Sender<LiveEvent>,
     cancel: mpsc::Receiver<()>,
     ctx: &egui::Context,
 ) -> Result<bool, tungstenite::Error> {
     use std::net::{TcpStream, ToSocketAddrs};
     use tungstenite::{Message, client::IntoClientRequest, http::HeaderValue};
-    let mut request = "wss://req.hebnix.com/network/v1/live".into_client_request()?;
+    let url = if v2 {
+        "wss://req.hebnix.com/network/v1/live/v2"
+    } else {
+        "wss://req.hebnix.com/network/v1/live"
+    };
+    let mut request = url.into_client_request()?;
     let headers = request.headers_mut();
     let header = |value: &str| {
         HeaderValue::from_str(value).map_err(|_| {
@@ -1747,18 +1900,43 @@ fn live_connection(
     let mut sent = Value::Null;
     let mut last_ping = started;
     let mut snapshot = false;
-    while started.elapsed() < HEARTBEAT
+    let mut sent_match = Value::Null;
+    let mut heard = started;
+    // v1 closes every minute; a v2 socket stays open while the server answers.
+    while (if v2 { heard.elapsed() < Duration::from_secs(75) } else { started.elapsed() < HEARTBEAT })
         && matches!(cancel.try_recv(), Err(mpsc::TryRecvError::Empty))
     {
         let current = presence
             .lock()
             .map_err(|_| std::io::Error::other("Network presence unavailable"))?
             .clone();
-        if current != sent {
-            socket.send(Message::Text(
-                json!({"type": "presence", "presence": current}).to_string(),
-            ))?;
-            sent = current;
+        let mut status = current.clone();
+        if v2 {
+            // The match clock ticks every second and is not worth a message.
+            if let Some(fields) = status.as_object_mut() {
+                fields.remove("timeSeconds");
+                fields.remove("account");
+            }
+        }
+        let changed = if v2 { json!([status, current["account"]]) } else { status.clone() };
+        // v2 waits for `ready`, so the first status is not sent into the handshake.
+        if changed != sent && (!v2 || snapshot) {
+            let mut message = json!({"type": "presence", "presence": status});
+            if v2 && session.token.is_empty() && !current["account"].is_null() {
+                message["identity"] = current["account"].clone();
+            }
+            socket.send(Message::Text(message.to_string()))?;
+            sent = changed;
+        }
+        if v2 && snapshot {
+            let roster = match_roster
+                .lock()
+                .map_err(|_| std::io::Error::other("Network match unavailable"))?
+                .clone();
+            if roster != sent_match && !roster.is_null() {
+                socket.send(Message::Text(json!({"type": "match", "players": roster}).to_string()))?;
+                sent_match = roster;
+            }
         }
         if last_ping.elapsed() >= Duration::from_secs(20) {
             socket.send(Message::Ping(Vec::new()))?;
@@ -1766,8 +1944,11 @@ fn live_connection(
         }
         match socket.read() {
             Ok(Message::Text(text)) => {
+                heard = Instant::now();
                 if let Ok(frame) = serde_json::from_str::<LiveFrame>(&text) {
-                    if frame.kind == "snapshot" || (snapshot && frame.kind == "update") {
+                    if frame.kind == "snapshot" || frame.kind == "ready" || (snapshot
+                        && matches!(frame.kind.as_str(), "update" | "friends" | "presence" | "match" | "me" | "community"))
+                    {
                         snapshot = true;
                         if tx.send(LiveEvent::Frame(frame)).is_err() {
                             return Ok(false);
@@ -1776,10 +1957,14 @@ fn live_connection(
                     }
                 }
             }
-            Ok(Message::Ping(_)) => socket.flush()?,
+            Ok(Message::Ping(_)) => {
+                heard = Instant::now();
+                socket.flush()?;
+            }
+            Ok(Message::Pong(_)) => heard = Instant::now(),
             Ok(Message::Close(_)) => {
                 let _ = socket.flush();
-                return Ok(snapshot && started.elapsed() >= Duration::from_secs(58));
+                return Ok(!v2 && snapshot && started.elapsed() >= Duration::from_secs(58));
             }
             Err(tungstenite::Error::Io(error))
                 if matches!(
@@ -1817,17 +2002,48 @@ impl Network {
             Err(mpsc::TryRecvError::Disconnected) => Some(LiveEvent::End {
                 planned: false,
                 session_rejected: false,
+                unsupported: false,
             }),
             Err(mpsc::TryRecvError::Empty) => None,
         }) {
             match event {
-                LiveEvent::Frame(frame) => {
+                LiveEvent::Frame(mut frame) => {
                     let active_token = self.session.as_ref().map(|session| &session.token);
                     if self.live_token.as_ref() != active_token {
                         continue;
                     }
                     let signed_in = active_token.is_some_and(|token| !token.is_empty());
-                    let replace = frame.kind == "snapshot";
+                    self.apply_community(&mut frame);
+                    match frame.kind.as_str() {
+                        "community" => continue,
+                        "match" => {
+                            self.notify_match(frame.players.unwrap_or_default(), toasts);
+                            continue;
+                        }
+                        "me" => {
+                            if let (Some(settings), Some(me)) = (&mut self.account_settings, frame.me) {
+                                settings.links = serde_json::from_value(me["links"].clone()).unwrap_or_default();
+                                if let Some(value) = me["presenceVisibility"].as_str() {
+                                    settings.presence_visibility = value.to_owned();
+                                }
+                            }
+                            continue;
+                        }
+                        "presence" => {
+                            // One friend changed: update just that entry.
+                            let Some(snapshot) = &self.snapshot else { continue };
+                            let mut friends = snapshot.friends.clone();
+                            if let Some(friend) = friends.iter_mut()
+                                .find(|friend| Some(&friend.player_id) == frame.player_id.as_ref())
+                            {
+                                friend.presence = frame.presence.take();
+                            }
+                            frame.friends = Some(friends);
+                        }
+                        "ready" => self.live_v2 = true,
+                        _ => {}
+                    }
+                    let replace = matches!(frame.kind.as_str(), "snapshot" | "ready");
                     if signed_in && replace && frame.friends.is_none() {
                         continue;
                     }
@@ -1852,10 +2068,19 @@ impl Network {
                 LiveEvent::End {
                     planned,
                     session_rejected,
+                    unsupported,
                 } => {
                     self.live = None;
                     self.live_cancel.take();
                     self.live_healthy = false;
+                    self.live_v2 = false;
+                    self.online_count = None;
+                    self.community.clear();
+                    if unsupported {
+                        self.live_legacy = true;
+                        self.live_retry = None;
+                        continue;
+                    }
                     if session_rejected {
                         if let Some(session) = &mut self.session {
                             if self.live_token.as_ref() == Some(&session.token)
@@ -1903,15 +2128,62 @@ impl Network {
         self.live_cancel = Some(cancel_tx);
         let ctx = ctx.clone();
         let presence = Arc::clone(&self.live_presence);
+        let match_roster = Arc::clone(&self.live_match);
+        let v2 = !self.live_legacy;
         std::thread::spawn(move || {
-            let result = live_connection(session, presence, &tx, cancel_rx, &ctx);
-            let session_rejected = matches!(&result, Err(tungstenite::Error::Http(response)) if response.status().as_u16() == 401);
+            let result = live_connection(session, v2, presence, match_roster, &tx, cancel_rx, &ctx);
+            let status = match &result {
+                Err(tungstenite::Error::Http(response)) => Some(response.status().as_u16()),
+                _ => None,
+            };
             let _ = tx.send(LiveEvent::End {
                 planned: matches!(result, Ok(true)),
-                session_rejected,
+                session_rejected: status == Some(401),
+                unsupported: v2 && status == Some(404),
             });
             ctx.request_repaint();
         });
+    }
+
+    fn apply_community(&mut self, frame: &mut LiveFrame) {
+        if let Some(online) = frame.online {
+            self.online_count = Some(online);
+        }
+        if let Some(list) = frame.community.take() {
+            self.community = list;
+        }
+        for member in frame.joined.take().into_iter().flatten() {
+            self.community.retain(|entry| entry.player_id != member.player_id);
+            self.community.push(member);
+        }
+        if let Some(left) = frame.left.take() {
+            self.community.retain(|entry| !left.contains(&entry.player_id));
+        }
+    }
+
+    /// Everyone listed except yourself, by name.
+    fn listed_players(&self) -> Vec<&str> {
+        let own = self.session.as_ref().and_then(|session| session.player_id.as_deref());
+        let mut names: Vec<_> = self.community.iter()
+            .filter(|member| Some(member.player_id.as_str()) != own)
+            .map(|member| member.username.as_str())
+            .collect();
+        names.sort_by_key(|name| name.to_lowercase());
+        names
+    }
+
+    fn notify_match(&mut self, players: Vec<MatchedAccount>, toasts: &mut crate::toast::ToastCenter) {
+        if self.notification_settings.hide_match_users {
+            return;
+        }
+        for matched in players {
+            let Some((platform, id, name)) = self.match_players.iter()
+                .find(|(platform, id, _)| platform == &matched.platform && id == &matched.platform_id)
+                .cloned() else { continue };
+            if self.match_notified.insert((platform, id)) {
+                toasts.push("hebnix-network", "Network", &format!("{name} is using Hebnix"), Default::default());
+            }
+        }
     }
 
     pub(super) fn set_match_kind(&mut self, game: Option<&hebnix_sdk::log::LogGameInfo>) {
@@ -1973,6 +2245,24 @@ impl Network {
         toasts: &mut crate::toast::ToastCenter,
         now: Instant,
     ) {
+        // With v2 the server holds the roster and tells us; no polling.
+        let local_id = self.presence_account.as_ref()
+            .and_then(|account| account["platformId"].as_str().map(str::to_owned));
+        let roster: Vec<Value> = if self.notification_settings.hide_match_users || local_id.is_none() {
+            Vec::new()
+        } else {
+            self.match_players.iter()
+                .filter(|(_, id, _)| Some(id) != local_id.as_ref())
+                .map(|(platform, id, _)| json!({"platform": platform, "platformId": id}))
+                .collect()
+        };
+        if let Ok(mut current) = self.live_match.lock() {
+            *current = Value::Array(roster);
+        }
+        if self.live_v2 && self.live_healthy {
+            self.match_lookup = None;
+            return;
+        }
         if self.notification_settings.hide_match_users || self.match_players.is_empty() {
             self.match_lookup = None;
             return;

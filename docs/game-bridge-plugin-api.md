@@ -115,6 +115,12 @@ after they happen, so time inputs by `frame`, not by when the event arrives:
 | `"DoubleJump"` | `{frame}`: your second jump started, without a dodge. |
 | `"Dodge"` | `{frame, x, y}`: you dodged. `x, y` is the direction, length 1: `x` forward, `y` right. `math.deg(math.atan(y, x))` is its angle, negative to the left. |
 | `"FlipCancel"` | `{frame}`: pitch went past 0.8 (stick pulled back) during a dodge. Speedflip Trainer times flip cancels this way. |
+| `"InputChange"` | `{frame, pitch, yaw, roll, steer, throttle, boost, replay}`: one of the sticks or the throttle moved by 0.05 or more, or boost was pressed or released. `boost` is true while held. `replay` is the match's replay frame, 30 a second, the clock a saved replay plays on (0 when no replay is recording). Sent only while a plugin that reads it is on, or while your "record my inputs" setting is on. |
+
+`InputChange` is off until an enabled plugin has `hebnix.car_input` or `InputChange` in its
+Lua. The game sends nothing otherwise, so a plugin that doesn't read inputs adds no
+Stats API traffic. `hebnix.car_input()` returns the latest event's data, or `nil` before the
+first one. Values are what the game's own input holds: keyboard, any pad.
 
 ```lua
 return {

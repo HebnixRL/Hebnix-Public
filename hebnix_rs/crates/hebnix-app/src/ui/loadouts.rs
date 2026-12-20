@@ -18,6 +18,7 @@ use serde_json::{Value, json};
 
 pub(crate) mod web;
 mod creator;
+mod spawn_import;
 
 #[derive(Default, Clone, Copy, PartialEq, Eq)]
 enum SaveMode {
@@ -90,6 +91,13 @@ pub struct LoadoutsPanel {
     target: usize,
     name: String,
     plan: Option<(PlanKey, Result<Plan, String>)>,
+    /// BakkesMod import by item swaps instead of spawning the items.
+    swap: bool,
+    spawn_plan: Option<(spawn_import::SpawnKey, Result<spawn_import::SpawnPlan, String>)>,
+    /// A spawning import: spawns, then the new preset; its result is the message.
+    spawn_job: Option<spawn_import::ImportJob>,
+    /// Whether an import queued before Hebnix last closed has been picked up.
+    import_resumed: bool,
     web_previews: Vec<usize>,
     creator: Option<creator::Creator>,
     creator_attempt: u64,
@@ -151,6 +159,16 @@ impl LoadoutsPanel {
         }
     }
 
+    /// Picks up, once per Hebnix launch, an import still waiting for the game when Hebnix last closed.
+    pub(crate) fn resume_queued_import(&mut self, spoofer: &std::sync::Arc<crate::spoofer::SpooferManager>, ctx: &egui::Context) {
+        if self.import_resumed { return; }
+        self.import_resumed = true;
+        if self.spawn_job.is_none() && let Some(job) = spawn_import::resume(spoofer.clone(), ctx.clone()) {
+            self.message = t_args("loadouts-bakkes-waiting-game", &[("name", job.name.as_str().into())]);
+            self.spawn_job = Some(job);
+        }
+    }
+
     fn finish(&mut self, result: Result<(), String>) {
         self.message = result.err().map(|error| if error.contains("Cannot delete the last loadout") { "Cannot delete the last loadout. Keep at least one preset.".into() } else { error }).unwrap_or_default();
         self.reload();
@@ -169,11 +187,28 @@ impl LoadoutsPanel {
         self.message.clear();
         match after {
             After::Update { position, name, body } if position < self.names.len() => {
+                // Spawned items and colours remembered for the preset follow its new name.
+                if self.names[position] != name {
+                    let old = &self.names[position];
+                    if let Some(save) = self.save.as_deref() && let Err(error) = crate::item_cleanup::rename_preset(save, old, &name) {
+                        crate::toast::console(format!("[Loadouts] Couldn't move \"{old}\"'s spawned items to its new name: {error}"));
+                    }
+                    if let Err(error) = crate::patcher::live_cosmetics::rename_preset_colours(old, &name) {
+                        crate::toast::console(format!("[Loadouts] Couldn't move \"{old}\"'s colours to its new name: {error}"));
+                    }
+                }
                 self.names[position] = name;
                 self.bodies[position] = body;
             }
             After::Delete { position } if position < self.names.len() => {
-                self.names.remove(position);
+                let name = self.names.remove(position);
+                // A later preset with this name must not get this one's spawned items or colours.
+                if let Some(save) = self.save.as_deref() && let Err(error) = crate::item_cleanup::forget_preset(save, &name) {
+                    crate::toast::console(format!("[Loadouts] Couldn't forget \"{name}\"'s spawned items: {error}"));
+                }
+                if let Err(error) = crate::patcher::live_cosmetics::forget_preset_colours(&name) {
+                    crate::toast::console(format!("[Loadouts] Couldn't forget \"{name}\"'s colours: {error}"));
+                }
                 self.bodies.remove(position);
             }
             After::Move { from, to } if from < self.names.len() && to < self.names.len() => {

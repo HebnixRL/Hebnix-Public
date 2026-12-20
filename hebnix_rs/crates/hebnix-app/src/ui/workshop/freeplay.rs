@@ -1,8 +1,9 @@
 //! Independent Freeplay settings, applied through the Workshop travel patch.
 use super::lan_mutators;
+pub(crate) use super::training::Action as TrainingAction;
 use crate::patcher::goal_block::{self, Block};
 use crate::patcher::patch_queue::PATCHES;
-use crate::patcher::{live_cosmetics, workshop_host, workshop_menu};
+use crate::patcher::{live_cosmetics, training_patch, workshop_host, workshop_menu};
 use eframe::egui;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
@@ -23,6 +24,7 @@ pub(crate) struct State {
     package_stamp: Option<(u64, std::time::SystemTime)>,
     patch_probe: Option<std::sync::mpsc::Receiver<bool>>,
     patch_ready: Option<bool>,
+    pub(crate) training: super::training::State,
 }
 
 fn launch_settings(picks: &[usize]) -> (String, &'static str) {
@@ -119,7 +121,7 @@ impl State {
             if ui
                 .add_enabled(
                     closed && !self.patch_busy(),
-                    egui::Checkbox::new(&mut enabled, "Enable Freeplay Mutators"),
+                    egui::Checkbox::new(&mut enabled, "Enable Training"),
                 )
                 .on_disabled_hover_text(
                     "Close Rocket League before enabling or disabling the Freeplay patch.",
@@ -129,7 +131,7 @@ impl State {
                 self.toggle_patch(&cooked, enabled, ui.ctx());
             }
             if self.enabled && self.patch_ready == Some(false) {
-                ui.weak("TAGame.upk no longer contains the current Freeplay patch. Close Rocket League and enable Freeplay Mutators again.");
+                ui.weak("TAGame.upk no longer contains the current Freeplay patch. Close Rocket League and enable Training again.");
             }
             ui.add_enabled_ui(self.enabled, |ui| {
                 ui.horizontal_wrapped(|ui| {
@@ -151,7 +153,7 @@ impl State {
                 .session_check
                 .is_some_and(|(_, origin)| origin == SessionOrigin::WorkshopOrLan)
             {
-                ui.weak("This session uses Maps > In-game menu controls.");
+                ui.weak("This session uses Maps > Workshop Mutators controls.");
             }
             ui.horizontal(|ui| {
                 if ui
@@ -193,9 +195,15 @@ impl State {
                             if chosen != current {
                                 self.set_goal_block(rl_path, chosen);
                             }
+                            let mut marker = live_cosmetics::goal_marker();
+                            if ui.checkbox(&mut marker, goal_block::MARKER_LABEL).changed() {
+                                self.set_goal_marker(rl_path, marker);
+                            }
                         });
                     });
                 }
+            columns[0].add_space(8.0);
+            self.training.render(&mut columns[0], rl_path);
             let rules = &mut columns[1];
             egui::ScrollArea::vertical()
                 .id_salt("freeplay-rules-scroll")
@@ -235,6 +243,12 @@ impl State {
         std::thread::spawn(move || {
             // One patch writes at a time: wait for any other job, then run this one start to finish.
             let _turn = PATCHES.lock_as(FREEPLAY_TURN);
+            // Training comes out first, so the file loader's name can go back with Freeplay's patch
+            if !enabled {
+                if let Err(error) = training_patch::restore(&cooked) {
+                    crate::toast::console(format!("[Freeplay] Training: {error}"));
+                }
+            }
             let result =
                 workshop_host::set_freeplay_patch(&cooked, enabled).and_then(|()| {
                     workshop_menu::store_solo_preferences(
@@ -247,9 +261,14 @@ impl State {
                 });
             // The goal block rides along with the Freeplay patch. Its failure leaves Freeplay on.
             if result.is_ok() {
-                let blocked = if enabled { goal_block::enable(&cooked) } else { goal_block::restore(&cooked) };
+                let blocked = if enabled { goal_block::enable(&cooked) } else { goal_block::release(&cooked) };
                 if let Err(error) = blocked {
                     crate::toast::console(format!("[Freeplay] Goal block: {error}"));
+                }
+                if enabled {
+                    if let Err(error) = training_patch::enable(&cooked) {
+                        crate::toast::console(format!("[Freeplay] Training: {error}"));
+                    }
                 }
             }
             let _ = tx.send(result);
@@ -261,6 +280,14 @@ impl State {
     pub(crate) fn set_goal_block(&mut self, rl_path: &str, block: Block) {
         let cooked = Path::new(rl_path).join("TAGame").join("CookedPCConsole");
         self.status = match live_cosmetics::set_goal_block(&cooked, block) {
+            Ok(()) => "Goal block saved.".into(),
+            Err(error) => error,
+        };
+    }
+
+    pub(crate) fn set_goal_marker(&mut self, rl_path: &str, on: bool) {
+        let cooked = Path::new(rl_path).join("TAGame").join("CookedPCConsole");
+        self.status = match live_cosmetics::set_goal_marker(&cooked, on) {
             Ok(()) => "Goal block saved.".into(),
             Err(error) => error,
         };
@@ -310,8 +337,10 @@ impl State {
                 "pick": live_cosmetics::goal_block().index(),
                 "options": Block::ALL.map(Block::label),
             },
+            "goalMarker": live_cosmetics::goal_marker(),
             "goalBlockNeedsLive": !live_cosmetics::managed(),
             "lanSession": self.session_check.is_some_and(|(_, origin)| origin == SessionOrigin::WorkshopOrLan),
+            "training": self.training.web_snapshot(rl_path),
             "status": self.status,
         })
     }
@@ -343,6 +372,8 @@ impl State {
     }
 
     pub(crate) fn poll_patch(&mut self, ctx: &egui::Context, rl_path: &str) {
+        let cooked = Path::new(rl_path).join("TAGame/CookedPCConsole");
+        self.training.poll(ctx, &cooked, lan_mutators::heatseeker(&self.picks));
         if self.patch_job.is_some() {
             // while the job waits its turn, say what it waits for
             self.status = match PATCHES.running() {
@@ -362,9 +393,9 @@ impl State {
                             self.enabled = enabled;
                             self.patch_ready = Some(enabled);
                             if enabled {
-                                "Freeplay mutators enabled.".into()
+                                "Training enabled.".into()
                             } else {
-                                "Freeplay mutators disabled.".into()
+                                "Training disabled.".into()
                             }
                         }
                         Err(error) => error,

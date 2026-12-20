@@ -19,13 +19,7 @@ const DOWNLOADED_FILE: &str = "steam_maps.json";
 const SEARCH_CACHE_FILE: &str = "steam_search_cache.json";
 const SEARCH_CACHE_LIMIT: usize = 500;
 
-/// one page of workshop results as catalog entries
-#[derive(Debug)]
-pub struct SteamPage {
-    pub items: Vec<Value>,
-    pub total: u64,
-    pub next_cursor: Option<String>,
-}
+pub use crate::msg_types::SteamPage;
 
 /// a pasted workshop link (has a scheme or a domain and an `id=`), as opposed to a name
 fn pasted_link_id(query: &str) -> Option<String> {

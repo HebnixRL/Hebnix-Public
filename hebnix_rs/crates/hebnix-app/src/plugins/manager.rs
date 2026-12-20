@@ -40,6 +40,8 @@ pub struct PluginRuntime {
     lua: Lua,
     plugin_table: RegistryKey,
     pub host: Rc<HostCtx>,
+    /// The plugin reads the car input, so the game has to send it (`manifest::wants_inputs`).
+    wants_inputs: bool,
 }
 
 pub struct LoadedPlugin {
@@ -107,6 +109,8 @@ impl PluginManager {
             plugins: Vec::new(),
             tx,
             shared: Rc::new(RefCell::new(HostShared {
+                obs_only: Default::default(),
+                obs_requests: Vec::new(),
                 is_gui_open: true,
                 rl_connected: false,
                 in_match: false,
@@ -119,6 +123,9 @@ impl PluginManager {
                 cooked_pc: PathBuf::new(),
                 cvars: CvarRegistry::default(),
                 ball_path_owner: None,
+                input_events: None,
+                last_input: None,
+                record_inputs: false,
                 stats_socket_up: false,
                 overlay_messages: Vec::new(),
             })),
@@ -453,10 +460,12 @@ impl PluginManager {
             .create_registry_value(table)
             .map_err(|e| e.to_string())?;
 
+        let wants_inputs = super::manifest::wants_inputs(&host.dir);
         Ok(PluginRuntime {
             lua,
             plugin_table,
             host,
+            wants_inputs,
         })
     }
 
@@ -538,6 +547,9 @@ impl PluginManager {
     /// dispatch a game event to every enabled plugin. one that errors gets
     /// force-disabled.
     pub fn dispatch_game_event(&mut self, event: &StatsEvent) {
+        if event.event_type == "InputChange" {
+            self.shared.borrow_mut().last_input = Some(event.raw_data.clone());
+        }
         self.dispatch_named(&event.event_type.clone(), |lua| {
             let t = lua.create_table()?;
             t.set("event_type", event.event_type.clone())?;
@@ -609,8 +621,28 @@ impl PluginManager {
         self.dispatch_tick();
     }
 
+    /// Tell the game to send `InputChange` events while an enabled plugin reads them, and
+    /// to stop once none does: they cost the game work for every tick the stick moves.
+    fn sync_input_events(&mut self) {
+        let recording = self.shared.borrow().record_inputs;
+        let wanted = recording || self.plugins.iter().any(|p| p.enabled && p.runtime.as_ref().is_some_and(|rt| rt.wants_inputs));
+        let mut shared = self.shared.borrow_mut();
+        if shared.input_events == Some(wanted) {
+            return;
+        }
+        let Some(socket) = shared.local_chat_socket.as_ref().filter(|s| s.connected()) else { return };
+        let sent = crate::patcher::chat_test::send_bridge(socket, lua_api::INPUT_EVENTS, serde_json::json!({ "On": if wanted { "1" } else { "" } }));
+        if sent.is_ok() {
+            shared.input_events = Some(wanted);
+            if !wanted {
+                shared.last_input = None;
+            }
+        }
+    }
+
     /// Call on_tick on every enabled plugin.
     pub fn dispatch_tick(&mut self) {
+        self.sync_input_events();
         let mut crashed: Vec<(usize, String, String)> = Vec::new();
 
         for (idx, plugin) in self.plugins.iter_mut().enumerate() {

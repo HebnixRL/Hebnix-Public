@@ -11,7 +11,17 @@ is that player's tailcat address. Nothing is stored on disk; restarting the
 service just means everyone reappears within 20 s. Stopping it stops new
 connections; players already connected stay connected until they disconnect.
 
-Python 3 standard library only.
+A host also leases the LAN map slot (`hbx_slotNNN`) its map loads under, at
+the same URL: `{"id", "slot_for": "<map id>", "slot"?, "avoid"?}` returns
+`{"slot": n}`. One map id gets one slot for every host, and different maps never
+share one, so guests can stage every host's map. Hebnix renews every 40 s
+while hosting and DELETEs the same body when the match ends; a lease nobody
+renews for 120 s is freed. Leases are in memory too: after a restart a
+renewal sends the slot it uses and keeps it if it is still free. A directory
+without this answers 400 and Hebnix falls back to picking a slot no online host
+advertises.
+
+Python 3 standard library only. Tests: `python -m unittest test_directory`.
 
 ## Setup
 
@@ -66,7 +76,8 @@ returns `{"peers": [...]}` with the test entry in it (gone again after 60 s).
 
 ## Limits
 
-- 60 announces per minute per client IP (Hebnix sends 3, so about 20 players
-  behind one NAT), 1000 players at once.
+- 60 requests per minute per client IP (Hebnix sends 3 announces, plus 1.5
+  lease renewals while hosting, so 13 or more players behind one NAT),
+  1000 players at once, 128 hosted maps at once.
 - An X-Forwarded-For header is trusted for the client IP, so only expose it
   through the reverse proxy (it binds 127.0.0.1).

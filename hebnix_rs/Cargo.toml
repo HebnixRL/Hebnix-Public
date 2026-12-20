@@ -1,9 +1,9 @@
 [workspace]
 resolver = "2"
-members = ["crates/hebnix-sdk", "crates/hebnix-app", "crates/hebnix-mapview"]
+members = ["crates/hebnix-sdk", "crates/hebnix-assets", "crates/hebnix-kit", "crates/hebnix-patcher", "crates/hebnix-app", "crates/hebnix-mapview"]
 
 [workspace.package]
-version = "2.5.1"
+version = "2.5.2"
 edition = "2021"
 authors = ["Hebbins", "nixvio64"]
 

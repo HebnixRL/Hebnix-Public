@@ -63,12 +63,33 @@ use crate::ui::console::ConsoleState;
 use crate::ui::workshop::{ImageState, WorkshopState};
 use crate::winutil;
 
-pub const APP_VERSION: &str = "2.5.1";
+pub const APP_VERSION: &str = "2.5.2";
 
-pub const DEFAULT_WIDTH: f32 = 1250.0;
-pub const DEFAULT_HEIGHT: f32 = 700.0;
-pub const MIN_WIDTH: f32 = DEFAULT_WIDTH;
-pub const MIN_HEIGHT: f32 = DEFAULT_HEIGHT;
+/// draws toast cards on the overlay
+struct OverlayToastPainter;
+
+impl crate::toast::ToastPainter for OverlayToastPainter {
+    fn measure_text(&self, s: &str, size: f32, bold: bool) -> f32 {
+        crate::overlay::measure_text(s, size, bold)
+    }
+    fn rect(&self, x: f32, y: f32, w: f32, h: f32, fill: [u8; 4], border: [u8; 4], width: f32, filled: bool, radius: f32) {
+        let c = |c: [u8; 4]| crate::overlay::Rgba(c[0], c[1], c[2], c[3]);
+        #[cfg(target_os = "windows")]
+        crate::overlay::rect(x, y, w, h, c(fill), c(border), width, filled, radius);
+        #[cfg(target_os = "linux")]
+        crate::overlay::rect_styled(x, y, w, h, c(fill), c(border), width, filled, radius);
+    }
+    fn image(&self, path: &str, x: f32, y: f32, w: f32, h: f32, opacity: f32, radius: f32) {
+        crate::overlay::image(path, x, y, w, h, opacity, radius);
+    }
+    fn text(&self, x: f32, y: f32, s: &str, color: [u8; 4], size: f32, halign: &str, font: &str, bold: bool, clip: Option<(f32, f32)>) {
+        crate::overlay::text(x, y, s, crate::overlay::Rgba(color[0], color[1], color[2], color[3]), size, halign, font, bold, clip);
+    }
+}
+
+pub use crate::panel::{MIN_HEIGHT, MIN_WIDTH};
+pub const DEFAULT_WIDTH: f32 = MIN_WIDTH;
+pub const DEFAULT_HEIGHT: f32 = MIN_HEIGHT;
 
 const USERNAME_HISTORY_LIMIT: usize = 9;
 
@@ -784,6 +805,12 @@ pub struct HebnixApp {
     items_subtab: ItemsSubTab,
     replays_subtab: ReplaysSubTab,
     replay_timeline: crate::replay_timeline::ReplayTimeline,
+    input_recorder: crate::input_recorder::InputRecorder,
+    input_playback: crate::input_recorder::InputPlayback,
+    /// The match GUID of the replay being watched, from its own Stats events.
+    replay_match: String,
+    /// The recorded row last handed to the game for the replay overlay.
+    replay_input_sent: Option<serde_json::Value>,
     speed_patch: crate::speed_patch::State,
     console: ConsoleState,
     dev_patches: crate::ui::dev_patches::DevPatches,
@@ -857,6 +884,11 @@ pub struct HebnixApp {
     overlay_unavailable_said: bool,
     overlay_rect: Option<(i32, i32, i32, i32)>,
     overlay_rect_checked: Option<std::time::Instant>,
+    /// the game window's size for the OBS page, and when it was last read
+    #[cfg(windows)]
+    obs_size: Option<(std::time::Instant, (u32, u32))>,
+    #[cfg(windows)]
+    obs_unavailable_said: bool,
     plugin_monitor_size: (f32, f32),
     plugin_monitor_checked: Option<std::time::Instant>,
     update_info: Option<crate::update::UpdateInfo>,
@@ -1254,6 +1286,15 @@ impl HebnixApp {
         let startup_enabled = winutil::is_startup_enabled();
 
         let spoofer_mgr = Arc::new(SpooferManager::new(base_dir.clone(), tx.clone()));
+        {
+            // Login delivery waits on the inventory poll: run it off the UI thread,
+            // so a hidden or idle window doesn't slow it down.
+            let spoofer = spoofer_mgr.clone();
+            std::thread::spawn(move || loop {
+                let _ = spoofer.native_inventory_status();
+                std::thread::sleep(Duration::from_millis(100));
+            });
+        }
 
         let mut spoofer_username_enabled = false;
         let mut spoofer_username = "Hebnix".to_string();
@@ -1481,6 +1522,10 @@ impl HebnixApp {
             items_subtab: ItemsSubTab::Swapper,
             replays_subtab: ReplaysSubTab::AutoUploadReplays,
             replay_timeline: crate::replay_timeline::ReplayTimeline::new(&base_dir, &cc.egui_ctx),
+            input_recorder: Default::default(),
+            input_playback: Default::default(),
+            replay_match: String::new(),
+            replay_input_sent: None,
             speed_patch: crate::speed_patch::State::default(),
             console: ConsoleState::default(),
             dev_patches: Default::default(),
@@ -1541,6 +1586,10 @@ impl HebnixApp {
             overlay_unavailable_said: false,
             overlay_rect: None,
             overlay_rect_checked: None,
+            #[cfg(windows)]
+            obs_size: None,
+            #[cfg(windows)]
+            obs_unavailable_said: false,
             plugin_monitor_size: (1920.0, 1080.0),
             plugin_monitor_checked: None,
             update_info: None,
@@ -3969,6 +4018,11 @@ impl HebnixApp {
                     self.console.write(message);
                 }
                 AppMsg::WorkshopTailnetStarted { result } => {
+                    let result = result.and_then(|handle| {
+                        handle
+                            .downcast::<std::sync::Arc<crate::multiplayer_lan::TailcatSidecarHandle>>()
+                            .map_err(|_| "unexpected multiplayer payload".to_string())
+                    });
                     if let Err(error) = &result {
                         self.console.write(format!(
                             "[Multiplayer] Could not start: {}",
@@ -3978,12 +4032,21 @@ impl HebnixApp {
                     self.workshop.finish_tailnet_started(result, &self.tx, ctx);
                 }
                 AppMsg::WorkshopRelayStarted { result } => {
+                    let result = result.and_then(|session| {
+                        session
+                            .downcast::<crate::multiplayer_lan::HostSession>()
+                            .map_err(|_| "unexpected multiplayer payload".to_string())
+                    });
                     self.workshop.finish_relay_started(result);
                 }
                 AppMsg::WorkshopPlayerUpdated { result } => {
                     self.workshop.finish_player_update(result);
                 }
                 AppMsg::WorkshopHostSessionCheck { result } => {
+                    let result = result.and_then(|room| {
+                        room.downcast::<crate::multiplayer_lan::Room>()
+                            .map_err(|_| "unexpected multiplayer payload".to_string())
+                    });
                     self.workshop.finish_host_session_check(result);
                 }
                 AppMsg::WorkshopLaunchCheck {
@@ -4161,8 +4224,146 @@ impl HebnixApp {
         }
     }
 
+    /// Linux has no OBS page, so everything stays on screen there.
+    fn overlay_target(&self, slug: &str) -> crate::config::OverlayTarget {
+        if cfg!(windows) {
+            self.config.overlay_targets.get(slug).copied().unwrap_or_default()
+        } else {
+            Default::default()
+        }
+    }
+
+    fn set_overlay_target(&mut self, slug: &str, target: crate::config::OverlayTarget) {
+        if target == Default::default() {
+            self.config.overlay_targets.remove(slug);
+        } else {
+            self.config.overlay_targets.insert(slug.to_owned(), target);
+        }
+        self.save_config();
+    }
+
+    /// `hebnix.draw.obs`: save what plugins asked for, then tell them where they are
+    #[cfg(windows)]
+    fn sync_obs_requests(&mut self) {
+        use crate::config::OverlayTarget;
+        let requests = std::mem::take(&mut self.plugin_mgr.shared.borrow_mut().obs_requests);
+        for (slug, on) in requests {
+            self.set_overlay_target(&slug, if on { OverlayTarget::Obs } else { OverlayTarget::Game });
+        }
+        let obs_only = self
+            .config
+            .overlay_targets
+            .iter()
+            .filter(|(_, target)| **target == OverlayTarget::Obs)
+            .map(|(slug, _)| slug.clone())
+            .collect();
+        self.plugin_mgr.shared.borrow_mut().obs_only = obs_only;
+    }
+
+    /// Feed the OBS browser source. Gives back what the plugins shown in both places
+    /// drew, so the game overlay reuses it instead of running them twice a frame.
+    #[cfg(windows)]
+    fn render_obs_overlay(&mut self) -> std::collections::HashMap<String, Vec<crate::overlay::native::Cmd>> {
+        use crate::overlay::native;
+        let mut shared = std::collections::HashMap::new();
+        let layers = self.plugin_mgr.overlay_layers(&self.config.overlay_order);
+        let wanted = layers.iter().any(|layer| self.overlay_target(&layer.0).in_obs());
+        // with nothing set to OBS, only clear a source that is still showing something
+        if !wanted && !crate::obs::connected() {
+            return shared;
+        }
+        if let Err(error) = crate::obs::start() {
+            if !self.obs_unavailable_said {
+                self.obs_unavailable_said = true;
+                self.console.write(format!(
+                    "[Core] OBS overlay could not start on port {}: {error}",
+                    crate::obs::PORT
+                ));
+            }
+            return shared;
+        }
+
+        let now = std::time::Instant::now();
+        let size = match self.obs_size {
+            Some((read, size)) if now.duration_since(read).as_millis() < 500 => size,
+            previous => {
+                let size = hebnix_sdk::process::get_rocket_league_window_rect()
+                    .map(|(l, t, r, b)| ((r - l).max(1) as u32, (b - t).max(1) as u32))
+                    // game closed or minimised: keep the last size, or a 1080p canvas
+                    .filter(|(w, h)| *w > 200 && *h > 200)
+                    .or(previous.map(|(_, size)| size))
+                    .unwrap_or((1920, 1080));
+                self.obs_size = Some((now, size));
+                size
+            }
+        };
+
+        let draws = self.plugin_mgr.overlay_plugins();
+        let shown: Vec<_> = layers
+            .into_iter()
+            .filter(|layer| self.overlay_target(&layer.0).in_obs())
+            .map(|(slug, page, assets, _)| {
+                let draws = draws.contains(&slug);
+                (slug, page, assets, draws)
+            })
+            .collect();
+        crate::obs::set_layers(&shown, size);
+        let mut items = self.plugin_mgr.layout_items();
+        items.retain(|item| item["slug"].as_str().is_some_and(|slug| self.overlay_target(slug).in_obs()));
+        crate::obs::set_layout(&items);
+        // what the user arranged in the browser source
+        let moved = crate::obs::take_moved();
+        if !moved.is_empty() {
+            for (slug, place) in moved {
+                if !shown.iter().any(|layer| layer.0 == slug) {
+                    continue;
+                }
+                if place.is_default() {
+                    self.config.obs_layouts.remove(&slug);
+                } else {
+                    self.config.obs_layouts.insert(slug, place);
+                }
+            }
+            self.save_config();
+        }
+        crate::obs::set_places(&self.config.obs_layouts);
+
+        // no one watching, no need to run the plugins
+        if !crate::obs::connected() {
+            return shared;
+        }
+        let for_game = self.last_rl_open && self.game_drawn();
+        let mut batches = Vec::new();
+        for (slug, _, _, draws) in &shown {
+            if !*draws {
+                continue;
+            }
+            let both = self.overlay_target(slug).in_game();
+            let mut error = None;
+            let cmds = native::record_layer(size, both && for_game, |width, height| {
+                error = self.plugin_mgr.render_overlay_gdi(slug, width, height).err();
+            });
+            if let Some(error) = error {
+                self.console.write(format!("[Core] Overlay error in '{slug}': {error}"));
+            }
+            batches.push((slug.clone(), native::obs_ops(&cmds), native::bounds(&cmds)));
+            if both {
+                shared.insert(slug.clone(), cmds);
+            }
+        }
+        crate::obs::paint(batches);
+        shared
+    }
+
     fn deliver_overlay_messages(&self) {
         for (slug, data) in self.plugin_mgr.take_overlay_messages() {
+            #[cfg(windows)]
+            if self.overlay_target(&slug).in_obs() {
+                crate::obs::deliver(&slug, &data);
+            }
+            if !self.overlay_target(&slug).in_game() {
+                continue;
+            }
             if let Some(webview) = &self.webview {
                 if let Err(error) = webview.deliver(&slug, data) {
                     tracing::debug!("overlay.send from '{slug}' dropped: {error}");
@@ -4173,7 +4374,13 @@ impl HebnixApp {
 
     fn handle_game_event(&mut self, event: hebnix_sdk::stats::StatsEvent, _ctx: &egui::Context) {
         self.home.event(&event);
+        self.plugin_mgr.shared.borrow_mut().record_inputs = self.config.game_mods.record_inputs;
         let replay_event = self.replay_timeline.is_replay_event(&event);
+        if replay_event {
+            if let Some(guid) = event.match_guid.as_deref().filter(|guid| !guid.is_empty()) {
+                self.replay_match = guid.to_owned();
+            }
+        }
         self.replay_timeline.event(&event, &self.ws_stats);
         self.sync_proxy_consumers();
         if !replay_event
@@ -4187,6 +4394,9 @@ impl HebnixApp {
                 if !replay_event {
                     let cooked = Path::new(&self.config.settings.rl_path).join("TAGame/CookedPCConsole");
                     crate::patcher::instant_suite::clear_match_end(&cooked);
+                    if self.config.game_mods.record_inputs {
+                        self.input_recorder.start(event.match_guid.as_deref());
+                    }
                 }
                 self.plugin_mgr.dispatch_game_event(&event);
             }
@@ -4227,6 +4437,7 @@ impl HebnixApp {
                 if !replay_event {
                     self.network.clear_match_presence();
                     self.auto_upload_replays.match_over();
+                    self.input_recorder.finish();
                 }
                 if !replay_event && !self.match_ended {
                     let cooked = Path::new(&self.config.settings.rl_path).join("TAGame/CookedPCConsole");
@@ -4248,6 +4459,7 @@ impl HebnixApp {
                     self.network.clear_match_presence();
                     // left early: no MatchEnded, but the replay can still be looked for
                     self.auto_upload_replays.match_over();
+                    self.input_recorder.finish();
                 }
                 if !replay_event {
                     let cooked = Path::new(&self.config.settings.rl_path).join("TAGame/CookedPCConsole");
@@ -4266,12 +4478,51 @@ impl HebnixApp {
                 self.plugin_mgr
                     .dispatch_simple("GameLeft", event.raw_data.clone());
             }
+            "InputChange" => {
+                if !replay_event {
+                    self.input_recorder.sample(&event.raw_data);
+                }
+                self.plugin_mgr.dispatch_game_event(&event);
+            }
+            "ReplayFrame" => {
+                let frame = event.raw_data["frame"].as_i64().unwrap_or(0);
+                // the game's replay header has no match GUID, so use the one the replay's own events carry
+                let guid = match event.raw_data["match"].as_str().unwrap_or_default() {
+                    "" => self.replay_match.clone(),
+                    guid => guid.to_owned(),
+                };
+                // what was pressed at this frame of the replay, for the overlay; sent only when it changes
+                let row = self.input_playback.at(&guid, frame);
+                if row != self.replay_input_sent {
+                    self.push_replay_input(row.as_ref());
+                    self.replay_input_sent = row;
+                }
+                self.plugin_mgr.dispatch_game_event(&event);
+            }
             "HebnixChat" => {
                 crate::patcher::chat_export::record(&event.raw_data);
                 self.plugin_mgr.dispatch_game_event(&event);
             }
+            "HebnixWorkshop" => crate::ui::workshop::workshop_request(&event.raw_data),
             _ => self.plugin_mgr.dispatch_game_event(&event),
         }
+    }
+
+    /// Hands the recorded row to the game as saved values, for controller-overlay.lua's replay
+    /// view. `None` clears them: the overlay then shows the replay's own data.
+    fn push_replay_input(&self, row: Option<&serde_json::Value>) {
+        let shared = self.plugin_mgr.shared.borrow();
+        let Some(socket) = shared.local_chat_socket.as_ref().filter(|s| s.connected()) else { return };
+        let num = |key: &str| row.and_then(|row| row[key].as_f64()).unwrap_or(0.0).to_string();
+        let boost = if row.and_then(|row| row["boost"].as_bool()).unwrap_or(false) { "1" } else { "0" };
+        let pads = crate::input_recorder::pad_binds();
+        let data = serde_json::json!({
+            "On": if row.is_some() { "1" } else { "" },
+            "Pitch": num("pitch"), "Yaw": num("yaw"), "Roll": num("roll"),
+            "Steer": num("steer"), "Throttle": num("throttle"), "Boost": boost,
+            "JumpPad": pads[0], "BoostPad": pads[1], "HandbrakePad": pads[2],
+        });
+        let _ = crate::patcher::chat_test::send_bridge(socket, crate::patcher::chat_test::REPLAY_INPUT, data);
     }
 
     fn handle_rl_status(&mut self, rl_open: bool, api_open: bool) {
@@ -4360,6 +4611,9 @@ impl HebnixApp {
             let up = shared.local_chat_socket.as_ref().is_some_and(|s| s.connected());
             if std::mem::replace(&mut shared.stats_socket_up, up) != up && up {
                 PluginManager::hide_ball_path(&mut shared);
+                // the game starts with the input events off in its saved values; ask again
+                shared.input_events = None;
+                shared.last_input = None;
             }
         }
         if !self.in_match && !self.match_ended {
@@ -5474,7 +5728,7 @@ impl HebnixApp {
     /// topmost first. hidden with fewer than two layers.
     fn render_overlay_order(&mut self, ui: &mut egui::Ui) {
         let layers = self.plugin_mgr.overlay_layers(&self.config.overlay_order);
-        if layers.len() < 2 {
+        if layers.is_empty() || (!cfg!(windows) && layers.len() < 2) {
             return;
         }
         let draws = self.plugin_mgr.overlay_plugins();
@@ -5501,6 +5755,7 @@ impl HebnixApp {
             .collect();
 
         let mut moved: Option<(usize, usize)> = None;
+        let mut retargeted: Option<(String, crate::config::OverlayTarget)> = None;
         egui::CollapsingHeader::new(t_args(
             "overlay-order-overlay-order-rows-layers",
             &[("rows", (rows.len()).to_string().into())],
@@ -5508,6 +5763,14 @@ impl HebnixApp {
         .id_salt("overlay_order")
         .show(ui, |ui| {
             ui.label(t("overlay-order-drag-to-reorder-renders-based-on"));
+            #[cfg(windows)]
+            ui.horizontal_wrapped(|ui| {
+                ui.label(t("overlay-obs-hint"));
+                ui.monospace(crate::obs::URL);
+                if ui.button(t("overlay-obs-copy")).clicked() {
+                    ui.ctx().copy_text(crate::obs::URL.to_owned());
+                }
+            });
             ui.add_space(4.0);
             for (index, (slug, name, kind)) in rows.iter().enumerate() {
                 let row_id = egui::Id::new(("overlay_layer", slug));
@@ -5522,6 +5785,27 @@ impl HebnixApp {
                                 ui.weak(format!("({kind})"));
                             });
                         });
+                        #[cfg(windows)]
+                        {
+                            use crate::config::OverlayTarget;
+                            let label = |target| match target {
+                                OverlayTarget::Game => t("overlay-target-game"),
+                                OverlayTarget::Obs => t("overlay-target-obs"),
+                                OverlayTarget::Both => t("overlay-target-both"),
+                            };
+                            let current = self.overlay_target(slug);
+                            let mut target = current;
+                            egui::ComboBox::from_id_salt(("overlay_target", slug))
+                                .selected_text(label(current))
+                                .show_ui(ui, |ui| {
+                                    for option in [OverlayTarget::Game, OverlayTarget::Obs, OverlayTarget::Both] {
+                                        ui.selectable_value(&mut target, option, label(option));
+                                    }
+                                });
+                            if target != current {
+                                retargeted = Some((slug.clone(), target));
+                            }
+                        }
                     },
                 );
                 if let Some(from) = dropped {
@@ -5529,6 +5813,10 @@ impl HebnixApp {
                 }
             }
         });
+
+        if let Some((slug, target)) = retargeted {
+            self.set_overlay_target(&slug, target);
+        }
 
         if let Some((from, to)) = moved
             && from != to
@@ -8885,6 +9173,11 @@ impl HebnixApp {
     }
 
     fn render_game_overlay(&mut self) {
+        // first, and whether or not the game is open or focused: viewers only see OBS
+        #[cfg(windows)]
+        self.sync_obs_requests();
+        #[cfg(windows)]
+        let mut shared = self.render_obs_overlay();
         if !self.last_rl_open {
             self.toasts.update(false);
             crate::overlay::set_webview_clickable(false);
@@ -8905,7 +9198,7 @@ impl HebnixApp {
         let layers = self.plugin_mgr.overlay_layers(&self.config.overlay_order);
         let html_layers = layers
             .iter()
-            .filter(|(_, page, _, _)| page.is_some() && !game_drawn)
+            .filter(|(slug, page, _, _)| page.is_some() && !game_drawn && self.overlay_target(slug).in_game())
             .cloned()
             .collect::<Vec<_>>();
         // hebnix.draw.move: what the user dragged since last frame, then what the
@@ -8935,7 +9228,7 @@ impl HebnixApp {
         let slugs = layers
             .iter()
             .map(|(slug, _, _, _)| slug.clone())
-            .filter(|slug| draws.contains(slug))
+            .filter(|slug| draws.contains(slug) && self.overlay_target(slug).in_game())
             .collect::<Vec<_>>();
         let webview_wants = !game_drawn
             && self
@@ -9013,11 +9306,17 @@ impl HebnixApp {
             let toast_pos = self.config.settings.toast_position;
             let draw = |width, height| {
                 for slug in &slugs {
+                    // already run for OBS this frame
+                    #[cfg(windows)]
+                    if let Some(cmds) = shared.remove(slug) {
+                        crate::overlay::native::replay(cmds);
+                        continue;
+                    }
                     if let Err(error) = plugin_manager.render_overlay_gdi(slug, width, height) {
                         errors.push(format!("[Core] Overlay error in '{slug}': {error}"));
                     }
                 }
-                toasts.draw(width, height, toast_pos);
+                toasts.draw(width, height, toast_pos, &OverlayToastPainter);
             };
             if game_drawn {
                 self.native_overlay.frame_for_game(rect, draw);
@@ -9316,6 +9615,10 @@ impl eframe::App for HebnixApp {
         crate::item_cleanup::delivery::set_enabled(self.config.settings.live_cosmetics_enabled);
         crate::item_cleanup::delivery::set_in_match(self.in_match && self.last_api_open);
         let _ = self.spoofer_mgr.native_inventory_status();
+        self.loadouts.resume_queued_import(&self.spoofer_mgr, ctx);
+        if self.config.settings.live_cosmetics_enabled && self.last_rl_open {
+            crate::patcher::live_cosmetics::sync_preset_colours(&PathBuf::from(&self.config.settings.rl_path).join("TAGame").join("CookedPCConsole"));
+        }
         if self.owned_inventory.in_header && let Some(id) = self.owned_inventory.selected_account_id() {
             self.profile_pictures.select_save_account(id);
         }
@@ -9386,6 +9689,14 @@ impl eframe::App for HebnixApp {
         // Controls are drained at the start of logic(), including while occluded.
         self.home_tracker.tick(ctx);
         self.workshop.tick_multiplayer(&self.config.settings.rl_path, &self.tx, ctx);
+        // peers' map names and the game's requests need this on every tab, hidden or
+        // minimized: Host LAN is pressed in the game, where Hebnix is usually minimized.
+        // Not while the screens that take over ui() rewrite the game files.
+        if !(self.recovery_running() || self.maintenance_running || self.update_info.is_some()) {
+            let join_rl_path = self.config.settings.rl_path.clone();
+            self.workshop.sync_lan_connection(&join_rl_path);
+            self.workshop.poll_downloads(&join_rl_path, &self.tx.clone(), ctx);
+        }
         self.deliver_overlay_messages();
         self.replay_timeline.tick(ctx, &self.ws_stats,
             self.tab == Tab::Replays && self.replays_subtab == ReplaysSubTab::ReplayTimeline);
@@ -9395,6 +9706,12 @@ impl eframe::App for HebnixApp {
             self.tx.clone(), ctx.clone(), false);
         if winutil::take_minimize_request() && !self.hidden {
             self.set_hidden(ctx, true);
+        }
+        if winutil::take_show_request() {
+            if self.hidden {
+                self.set_hidden(ctx, false);
+            }
+            winutil::focus_main_window();
         }
         #[cfg(target_os = "linux")]
         self.track_window_geometry();
@@ -9694,11 +10011,8 @@ impl eframe::App for HebnixApp {
                 ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(true));
             }
         }
-        // peers' map names and the game's sync button need this on every tab, hidden or not
-        let join_rl_path = self.config.settings.rl_path.clone();
-        self.workshop.sync_lan_connection(&join_rl_path);
-        self.workshop.poll_downloads(&join_rl_path, &self.tx.clone(), ctx);
         self.workshop.panel_mode = self.panel.active;
+        let join_rl_path = self.config.settings.rl_path.clone();
         if wry_ui {
             self.workshop.poll_join_prompt(ctx, &join_rl_path);
         } else {
@@ -9739,6 +10053,12 @@ impl HebnixApp {
         if winutil::take_minimize_request() && !self.hidden {
             self.set_hidden(ctx, true);
         }
+        if winutil::take_show_request() {
+            if self.hidden {
+                self.set_hidden(ctx, false);
+            }
+            winutil::focus_main_window();
+        }
         #[cfg(target_os = "linux")]
         self.track_window_geometry();
         self.run_plugins_and_overlay(ctx);
@@ -9756,7 +10076,12 @@ impl HebnixApp {
             return;
         }
         let fast_ms = 1000 / u64::from(self.config.settings.overlay_refresh_fps.clamp(20, 60));
-        let plugin_tick_interval = if self.last_rl_open {
+        // a stream overlay is watched whether or not the game is open
+        #[cfg(windows)]
+        let on_stream = crate::obs::connected();
+        #[cfg(not(windows))]
+        let on_stream = false;
+        let plugin_tick_interval = if self.last_rl_open || on_stream {
             Duration::from_millis(fast_ms)
         } else {
             Duration::from_millis(500)
@@ -9776,10 +10101,15 @@ impl HebnixApp {
         self.render_game_overlay();
         self.send_game_drawn_overlay();
 
-        let fast = self.last_rl_open
-            && (self.plugin_mgr.has_tick_plugins()
-                || !self.plugin_mgr.overlay_plugins().is_empty()
-                || self.toasts.has_work());
+        #[cfg(windows)]
+        let streaming = crate::obs::connected();
+        #[cfg(not(windows))]
+        let streaming = false;
+        let fast = streaming
+            || self.last_rl_open
+                && (self.plugin_mgr.has_tick_plugins()
+                    || !self.plugin_mgr.overlay_plugins().is_empty()
+                    || self.toasts.has_work());
         let heartbeat = if self.toasts.showing() {
             Duration::from_millis(16)
         } else if fast {

@@ -13,7 +13,18 @@ and gets back everyone currently announced, itself included:
 
 A clean departure sends DELETE with the same id and token. An entry that
 isn't refreshed for TTL seconds is dropped. Nothing is written
-to disk. The key is the same for every Hebnix build (baked in at build time),
+to disk.
+
+A host also leases the LAN map slot (hbx_slotNNN) its map loads under, so two
+hosts never put different maps in one slot:
+
+    POST /  {"id": "<16 hex>", "slot_for": "<map id>", "slot": n, "avoid": [n, ...]}
+
+returns {"slot": n}. The same map id gets the same slot for every host. `slot`
+is the one a renewal already uses, kept when free (a restart forgets leases);
+`avoid` lists slots older hosts use without a lease. A host renews every 40
+seconds; a lease no host renews for LEASE_TTL seconds is freed. DELETE with
+the same body gives it up. The key is the same for every Hebnix build (baked in at build time),
 so it only keeps casual scrapers out; matches are protected by their in-game
 LAN password, as with the old headscale setup.
 
@@ -39,11 +50,16 @@ MAX_ENTRIES = 1000
 RATE_LIMIT = 60
 MAX_BODY = 2048
 
+SLOTS = 128
+LEASE_TTL = 120
+
 ID_RE = re.compile(r"^[0-9a-f]{16}$")
 TOKEN_RE = re.compile(r"^tc[A-Za-z0-9+/=_.:-]{20,1000}$")
+MAP_RE = re.compile(r"^[A-Za-z0-9_-]{1,32}$")
 
 _entries = {}  # id -> (expires_at, entry)
 _recent = {}  # client ip -> [monotonic stamps]
+_leases = {}  # map id -> {"slot": n, "holders": {node id: expires_at}}
 _lock = threading.Lock()
 
 
@@ -64,6 +80,47 @@ def clean_name(value):
     return value[:64]
 
 
+def slot_number(value):
+    return value if isinstance(value, int) and not isinstance(value, bool) and 1 <= value <= SLOTS else None
+
+
+def lease(data, now, *, departing=False):
+    """a map slot lease, under _lock. returns (status, reply)"""
+    node, map_id = data.get("id"), data.get("slot_for")
+    if not isinstance(node, str) or not ID_RE.match(node):
+        return 400, {"error": "bad id"}
+    if not isinstance(map_id, str) or not MAP_RE.match(map_id):
+        return 400, {"error": "bad map id"}
+    for key in list(_leases):
+        holders = _leases[key]["holders"]
+        for holder in [h for h, expires in holders.items() if expires < now]:
+            del holders[holder]
+        if not holders:
+            del _leases[key]
+    if departing:
+        current = _leases.get(map_id)
+        if current:
+            current["holders"].pop(node, None)
+            if not current["holders"]:
+                del _leases[map_id]
+        return 200, {}
+    current = _leases.get(map_id)
+    if current is None:
+        used = {l["slot"] for l in _leases.values()}
+        avoid = data.get("avoid")
+        avoid = {slot_number(n) for n in avoid[:SLOTS]} if isinstance(avoid, list) else set()
+        wanted = slot_number(data.get("slot"))
+        if wanted is not None and wanted not in used:
+            slot = wanted
+        else:
+            slot = next((n for n in range(1, SLOTS + 1) if n not in used and n not in avoid), None)
+        if slot is None:
+            return 503, {"error": "no free map slot"}
+        current = _leases[map_id] = {"slot": slot, "holders": {}}
+    current["holders"][node] = now + LEASE_TTL
+    return 200, {"slot": current["slot"]}
+
+
 def announce(body, client, *, departing=False):
     """returns (status, reply)"""
     try:
@@ -72,6 +129,12 @@ def announce(body, client, *, departing=False):
         return 400, {"error": "bad json"}
     if not isinstance(data, dict):
         return 400, {"error": "bad request"}
+    if "slot_for" in data:
+        now = time.monotonic()
+        with _lock:
+            if not allowed(client, now):
+                return 429, {"error": "too many requests, try again in a minute"}
+            return lease(data, now, departing=departing)
     entry_id, token = data.get("id"), data.get("token")
     if not isinstance(entry_id, str) or not ID_RE.match(entry_id):
         return 400, {"error": "bad id"}

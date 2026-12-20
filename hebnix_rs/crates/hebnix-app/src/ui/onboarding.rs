@@ -572,6 +572,6 @@ fn feature_icon(id: &str) -> egui::ImageSource<'static> {
 pub(super) fn install_bar(ui: &mut egui::Ui, (done, total): (usize, usize)) {
     let fraction = if total == 0 { 1.0 } else { done as f32 / total as f32 };
     ui.add(egui::ProgressBar::new(fraction)
-        .desired_width(300.0)
-        .text(format!("Installing features {done}/{total}. Wait before starting the game")));
+        .desired_width(380.0)
+        .text(format!("Installing {done}/{total}. Keep the game closed until done")));
 }

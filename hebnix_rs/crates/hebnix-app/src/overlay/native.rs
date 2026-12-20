@@ -12,8 +12,8 @@ enum Canvas {
 /// presented when it differs from the last one, so a static overlay costs dwm
 /// nothing per tick, and an empty one hides the window so the game can go
 /// back to flipping straight to the screen.
-#[derive(PartialEq)]
-enum Cmd {
+#[derive(Clone, PartialEq)]
+pub enum Cmd {
     Line(f32, f32, f32, f32, Rgba, f32),
     Rect {
         x: f32,
@@ -470,6 +470,74 @@ pub fn capture_image(
         h,
         opacity,
     });
+}
+
+/// What `draw_fn` draws, kept rather than painted. `for_game` is what `draw.game_drawn()`
+/// reports meanwhile.
+pub fn record_layer(size: (u32, u32), for_game: bool, draw_fn: impl FnOnce(f32, f32)) -> Vec<Cmd> {
+    GAME_FRAME.with(|g| g.set(for_game));
+    let cmds = recorded((0, 0, size.0 as i32, size.1 as i32), draw_fn);
+    GAME_FRAME.with(|g| g.set(false));
+    cmds
+}
+
+/// put commands recorded earlier into the frame being recorded now
+pub fn replay(cmds: Vec<Cmd>) {
+    for cmd in cmds {
+        record(cmd);
+    }
+}
+
+/// left, top, right, bottom of everything in `cmds`
+pub fn bounds(cmds: &[Cmd]) -> Option<Bounds> {
+    cmds.iter()
+        .filter_map(Cmd::bounds)
+        .reduce(|a, b| (a.0.min(b.0), a.1.min(b.1), a.2.max(b.2), a.3.max(b.3)))
+}
+
+/// the same commands as the OBS page's canvas draws them
+pub fn obs_ops(cmds: &[Cmd]) -> Vec<serde_json::Value> {
+    use serde_json::json;
+    let css = |c: &Rgba| format!("rgba({},{},{},{:.3})", c.0, c.1, c.2, f32::from(c.3) / 255.0);
+    cmds.iter()
+        .filter_map(|cmd| {
+            Some(match cmd {
+                Cmd::Line(x1, y1, x2, y2, color, width) => {
+                    json!({"op": "line", "x1": x1, "y1": y1, "x2": x2, "y2": y2, "color": css(color), "width": width})
+                }
+                Cmd::Rect { x, y, w, h, fill, border, width, filled, radius } => {
+                    json!({"op": "rect", "x": x, "y": y, "w": w, "h": h, "fill": css(fill), "border": css(border),
+                        "width": width, "filled": filled, "radius": radius})
+                }
+                Cmd::Gradient(x, y, w, h, c1, c2, radius, angle) => {
+                    json!({"op": "gradient", "x": x, "y": y, "w": w, "h": h, "c1": css(c1), "c2": css(c2),
+                        "radius": radius, "angle": angle})
+                }
+                Cmd::Circle(x, y, r, color, width, filled) => {
+                    json!({"op": "circle", "x": x, "y": y, "r": r, "color": css(color), "width": width, "filled": filled})
+                }
+                Cmd::Text { x, y, s, color, size, halign, font, bold, clip } => {
+                    json!({"op": "text", "x": x, "y": y, "text": s, "color": css(color), "size": size, "halign": halign,
+                        "face": crate::patcher::rl_font::face_for(font), "bold": bold, "clip": clip})
+                }
+                Cmd::Polygon(points, color) => json!({"op": "polygon", "points": points, "color": css(color)}),
+                Cmd::Image(path, x, y, w, h, opacity, radius) => {
+                    json!({"op": "image", "url": crate::obs::image_url(path)?, "x": x, "y": y, "w": w, "h": h,
+                        "opacity": opacity, "radius": radius})
+                }
+                Cmd::Input { live: Some((x, y, w, h)), color, .. } => {
+                    let fill = css(color);
+                    json!({"op": "rect", "x": x, "y": y, "w": w, "h": h, "fill": fill, "border": fill,
+                        "width": 0, "filled": true, "radius": 0})
+                }
+                Cmd::Input { live: None, .. } => return None,
+                Cmd::Capture { handle, frame, x, y, w, h, opacity, .. } => {
+                    json!({"op": "capture", "handle": handle, "url": crate::obs::capture_url(*handle, frame),
+                        "x": x, "y": y, "w": w, "h": h, "opacity": opacity, "radius": 0})
+                }
+            })
+        })
+        .collect()
 }
 
 /// The overlay as the game draws it itself, for exclusive fullscreen where this window

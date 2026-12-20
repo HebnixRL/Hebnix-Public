@@ -4,6 +4,9 @@ use super::lan_mutators::{self, SETTINGS};
 use super::local_import::parse_workshop_vdf;
 use super::steam_download::fetch_details;
 use crate::messages::AppMsg;
+use crate::patcher::goal_block::{self, Block};
+use crate::patcher::live_cosmetics;
+use crate::patcher::patch_queue::PATCHES;
 use crate::patcher::workshop_menu::{self, WorkshopMap};
 use crossbeam_channel::Sender;
 use eframe::egui;
@@ -37,6 +40,8 @@ pub(crate) enum WebMenuAction {
     Bots { value: usize },
     Access { custom: bool, name: String, password: String },
     Mutator { index: usize, value: usize },
+    GoalBlock { value: u8 },
+    GoalMarker { value: bool },
     Reset,
 }
 
@@ -126,10 +131,11 @@ impl LanHost {
         format!("{}{LISTEN}", tags.join(","))
     }
 
-    /// Save the settings read by the in-game Host LAN launch path.
+    /// Save the settings read by the in-game Host LAN launch path. Heatseeker only exists
+    /// in a hosted match, so while it is selected a normal pick of a map hosts as well.
     fn sync(&self, cooked: &Path) -> Result<bool, String> {
         let heatseeker = lan_mutators::heatseeker(&self.picks);
-        workshop_menu::store_host(cooked, &self.file_text(), false, heatseeker)
+        workshop_menu::store_host(cooked, &self.file_text(), heatseeker, heatseeker)
     }
 }
 
@@ -143,77 +149,60 @@ pub fn sync_lan(cooked: &Path, _connected: bool) {
     lan.load(cooked);
     // the map list tells the menu whether a plain pick hosts
     if let Ok(true) = lan.sync(cooked) {
-        let _ = refresh(cooked);
+        refresh_in_background(cooked);
     }
 }
 
-/// Follow the game's Launch.log for the LAN browser's sync requests.
-pub fn watch_ticks() {
-    static STARTED: std::sync::Once = std::sync::Once::new();
-    STARTED.call_once(|| {
-        std::thread::spawn(|| {
-            let log = hebnix_sdk::utils::paths::documents_dir()
-                .map(|d| d.join("My Games/Rocket League/TAGame/Logs/Launch.log"));
-            // ticks from an earlier game session were already applied
-            let mut seen = log
-                .as_ref()
-                .and_then(|l| fs::metadata(l).ok())
-                .map_or(0, |m| m.len());
-            loop {
-                std::thread::sleep(Duration::from_millis(250));
-                let Some(log) = &log else { continue };
-                let Ok(len) = fs::metadata(log).map(|m| m.len()) else {
-                    continue;
-                };
-                // a new game launch starts a new log
-                if len < seen {
-                    seen = 0;
-                }
-                if len == seen {
-                    continue;
-                }
-                let Ok(mut file) = fs::File::open(log) else {
-                    continue;
-                };
-                if std::io::Seek::seek(&mut file, std::io::SeekFrom::Start(seen)).is_err() {
-                    continue;
-                }
-                let mut bytes = Vec::new();
-                if file.read_to_end(&mut bytes).is_err() {
-                    continue;
-                }
-                // a line the game is still writing waits for the next pass
-                let Some(end) = bytes.iter().rposition(|b| *b == b'\n') else {
-                    continue;
-                };
-                seen += end as u64 + 1;
-                let text = String::from_utf8_lossy(&bytes[..end]);
-                queue_sync(&text);
-                queue_downloads(&text);
-                queue_host(&text);
-            }
-        });
-    });
+fn refresh_in_background(cooked: &Path) {
+    let cooked = cooked.to_owned();
+    std::thread::spawn(move || drop(refresh(&cooked)));
+}
+
+/// One request from the Workshop menus: a line they log through DevUtil.Log,
+/// sent at once as a `HebnixWorkshop` Stats API event by the live cosmetics hook
+/// (`live_cosmetics::game_mods`).
+pub fn workshop_request(data: &serde_json::Value) {
+    let text = data["text"].as_str().unwrap_or_default().trim();
+    let tag = data["tag"].as_str().unwrap_or_default();
+    tracing::info!("workshop request: {tag} {text}");
+    match tag {
+        "HBXSYNC" => queue_sync(text),
+        "HBXDL" => queue_download(text),
+        "HBXHOSTREQ" => queue_host(text),
+        "HBXSEARCH" => queue_search(text),
+        _ => {}
+    }
+}
+
+/// the downloader's search box and when it last changed: the game sends it on every key typed
+static SEARCH: std::sync::Mutex<Option<(String, std::time::Instant)>> = std::sync::Mutex::new(None);
+
+fn queue_search(query: &str) {
+    if let Ok(mut search) = SEARCH.lock() {
+        *search = Some((query.to_string(), std::time::Instant::now()));
+    }
+}
+
+/// what the game's downloader searched for, once the typing has stopped
+pub fn take_search_request() -> Option<String> {
+    let mut search = SEARCH.lock().ok()?;
+    if search.as_ref()?.1.elapsed() < Duration::from_millis(600) {
+        return None;
+    }
+    search.take().map(|(query, _)| query)
+}
+
+/// a search is still waiting for the typing to stop
+pub fn search_waiting() -> bool {
+    SEARCH.lock().is_ok_and(|search| search.is_some())
 }
 
 static SYNC: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
 
-/// the LAN browser's sync button logs owner|server|map of the selected row; the
+/// the LAN browser's sync button sends owner|server|map of the selected row; the
 /// map title is what is kept for the multiplayer code to pick up
-fn queue_sync(text: &str) {
-    let Some(row) = text
-        .lines()
-        .rev()
-        .find_map(|line| line.split_once("HBXSYNC: [GFx] ").map(|(_, row)| row))
-    else {
-        return;
-    };
-    let title = row
-        .trim()
-        .rsplit('|')
-        .next()
-        .unwrap_or_default()
-        .to_string();
+fn queue_sync(row: &str) {
+    let title = row.trim().rsplit('|').next().unwrap_or_default().to_string();
     if let Ok(mut request) = SYNC.lock() {
         *request = Some(title);
     }
@@ -222,36 +211,38 @@ fn queue_sync(text: &str) {
 
 static DOWNLOADS: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
 
-/// the Workshop menu's downloader logs the catalogue id of each map picked
-fn queue_downloads(text: &str) {
+/// the Workshop menu's downloader sends the catalogue id of each map picked
+fn queue_download(id: &str) {
     let Ok(mut queue) = DOWNLOADS.lock() else {
         return;
     };
-    for id in text
-        .lines()
-        .filter_map(|line| line.split_once("HBXDL: [GFx] ").map(|(_, id)| id.trim()))
-    {
-        if !id.is_empty() && !queue.iter().any(|queued| queued == id) {
-            queue.push(id.to_string());
-        }
+    if !id.is_empty() && !queue.iter().any(|queued| queued == id) {
+        queue.push(id.to_string());
     }
 }
 
 static HOST: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
+/// a host request is queued or being prepared
+static HOST_BUSY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
-/// the Workshop list logs the path of a map it was asked to host before its
-/// LAN slot copy exists; Hebnix makes the copy and starts the match
-fn queue_host(text: &str) {
-    let Some(path) = text
-        .lines()
-        .rev()
-        .find_map(|line| line.split_once("HBXHOSTREQ: [GFx] ").map(|(_, path)| path.trim()))
-    else {
+/// the Workshop list sends the path of a map it was asked to host; Hebnix
+/// leases a LAN slot, puts the map in it and starts the match
+fn queue_host(path: &str) {
+    tracing::info!("lan host: request received");
+    // a second press while one is getting ready would copy the map twice
+    if HOST_BUSY.swap(true, std::sync::atomic::Ordering::SeqCst) {
         return;
-    };
+    }
+    // shown from here so the card does not wait for Hebnix's next frame
+    crate::toast::report("lan-host", "[Workshop] Getting the map ready to host...", Some(0.0), false);
     if let Ok(mut request) = HOST.lock() {
         *request = Some(path.to_string());
     }
+}
+
+/// the host request taken from `take_host_request` is finished
+pub fn host_done() {
+    HOST_BUSY.store(false, std::sync::atomic::Ordering::SeqCst);
 }
 
 /// the path of a map the game asked to host, once
@@ -259,22 +250,16 @@ pub fn take_host_request() -> Option<String> {
     HOST.lock().ok()?.take()
 }
 
-/// Copy the map the in-game list asked to host into its LAN slot and queue it
-/// to start. `path` comes from the game log, so it must be a listed map.
-pub(crate) fn host_lan_path(cooked: &Path, path: &str) -> Result<String, String> {
-    let folder = workshop_menu::maps_folder(cooked);
+/// Put the map the in-game list asked to host into a leased LAN slot and queue
+/// it to start. `path` comes from the game log, so it must be a listed map.
+/// `advertised` are the slots online peers host in (`hosted::advertised`).
+pub(crate) fn host_lan_path(cooked: &Path, path: &str, advertised: &[(usize, String)]) -> Result<String, String> {
     let maps = all_maps(cooked);
     let map = maps
         .iter()
         .find(|m| crate::patcher::game_path::for_game(&m.path) == path || m.path.to_string_lossy() == path)
         .ok_or("the game asked to host a map that is not in the Workshop folder")?;
-    let dir = map
-        .path
-        .strip_prefix(&folder)
-        .ok()
-        .and_then(|rest| rest.components().next())
-        .ok_or("the map is not in the Workshop folder")?;
-    host_lan(cooked, &dir.as_os_str().to_string_lossy())?;
+    host_lan(cooked, map, advertised)?;
     Ok(map.title.clone())
 }
 
@@ -468,53 +453,38 @@ pub(crate) fn all_maps(cooked: &Path) -> Vec<WorkshopMap> {
     scan(&workshop_menu::maps_folder(cooked))
 }
 
-/// List each ticked map by its LAN slot copy. Hosting needs no patch, only the copy.
-fn slot_for_lan(cooked: &Path, maps: &[WorkshopMap]) {
-    let report = crate::patcher::workshop_slots::assign_host(cooked, maps);
-    if report.skipped > 0 {
-        crate::toast::report(
-            "slot-full",
-            &format!(
-                "{} maps have no LAN slot (128 max), untick some to host them",
-                report.skipped
-            ),
-            None,
-            true,
-        );
+/// Make a map joinable over LAN: lease it a slot, hardlink (or copy) it in and
+/// name the slot copy in the run file the game's host command loads. Each
+/// step moves the `lan-host` card the log watcher put up.
+fn host_lan(cooked: &Path, map: &WorkshopMap, advertised: &[(usize, String)]) -> Result<(), String> {
+    const KEY: &str = "lan-host";
+    let started = std::time::Instant::now();
+    let step = |text: &str, fraction: f32| {
+        tracing::info!("lan host: {text} at {} ms", started.elapsed().as_millis());
+        crate::toast::report(KEY, &format!("[Workshop] {text}"), Some(fraction), false);
+    };
+    if !crate::patcher::workshop_host::ready(cooked) {
+        return Err("Hebnix's in-game host command is not installed yet, let Hebnix finish setting up live features and try again".into());
     }
-}
-
-/// Make the maps in one workshop-folder directory joinable over LAN: copy (or
-/// hardlink) them into their slots and refresh the in-game list if it is on.
-pub(super) fn host_lan(cooked: &Path, dir: &str) -> Result<(), String> {
-    let folder = workshop_menu::maps_folder(cooked).join(dir);
-    let maps = all_maps(cooked);
-    let mine: Vec<_> = maps
-        .iter()
-        .filter(|m| m.path.starts_with(&folder))
-        .collect();
-    if mine.is_empty() {
-        return Err("the map is not in the Workshop folder".into());
-    }
-    for map in &mine {
-        crate::patcher::workshop_slots::set_ticked(cooked, &map.path, true)?;
-    }
-    slot_for_lan(cooked, &maps);
-    refresh(cooked)?;
-    // the path a right-click in the game's list would load: the slot copy, with the host settings named last
-    let slot = mine
-        .iter()
-        .find_map(|m| crate::patcher::workshop_slots::filled(cooked, &m.path))
-        .ok_or("the map is not in a LAN slot yet (all 128 are used, or the game holds its slot)")?;
     if workshop_menu::read_host(cooked).is_none() {
         return Err(
             "LAN host settings are missing, open the in-game Workshop menu settings once".into(),
         );
     }
+    step("Checking the map...", 0.05);
+    let id = super::hosted::map_id(&map.path, |done| {
+        crate::toast::report(KEY, "[Workshop] Checking the map...", Some(0.05 + done * 0.6), false);
+    })
+    .ok_or("could not read the map file")?;
+    step("Reserving a LAN slot...", 0.7);
+    let slot = super::hosted::start_lease(&id, advertised)?;
+    step(&format!("Linking the map into {slot}..."), 0.8);
+    let copy = crate::patcher::workshop_slots::host(cooked, &map.path, &map.title, &slot, KEY)?;
+    step("Starting the match...", 1.0);
     let host = workshop_menu::host_path(cooked);
     let text = format!(
         "{}?{}",
-        crate::patcher::game_path::for_game(&slot),
+        crate::patcher::game_path::for_game(&copy),
         host.file_name().unwrap_or_default().to_string_lossy()
     );
     let run = crate::patcher::workshop_host::run_file(cooked);
@@ -529,7 +499,6 @@ pub(crate) fn refresh(cooked: &Path) -> Result<Option<usize>, String> {
     }
     let mut maps = all_maps(cooked);
     from_steam(&mut maps, cooked);
-    slot_for_lan(cooked, &maps);
     workshop_menu::write_list(cooked, &maps)?;
     Ok(Some(maps.len()))
 }
@@ -554,6 +523,10 @@ impl InGameMenuState {
             "count": self.maps.len(), "team": self.lan.team_size, "bots": self.lan.bots,
             "botChoices": BOTS.map(|label| label.trim_start_matches("Bots")),
             "custom": self.lan.override_credentials, "name": self.lan.name, "password": self.lan.password,
+            "heatseeker": lan_mutators::heatseeker(&self.lan.picks),
+            "goalBlock": { "pick": live_cosmetics::goal_block().index(), "options": Block::ALL.map(Block::label) },
+            "goalMarker": live_cosmetics::goal_marker(),
+            "goalBlockNeedsLive": !live_cosmetics::managed(),
             "extra": self.lan.extra, "offers": crate::patcher::workshop_lan_trial::offer_status(cooked),
             "freeplay": super::freeplay::current_session_origin() == super::freeplay::SessionOrigin::Freeplay,
         })
@@ -592,6 +565,10 @@ impl InGameMenuState {
                 self.lan.picks[index] = value;
                 self.sync_web_lan(cooked);
             }
+            WebMenuAction::GoalBlock { value } if usize::from(value) < Block::ALL.len() => {
+                self.set_goal_block(ctx, cooked, Block::from_index(value));
+            }
+            WebMenuAction::GoalMarker { value } => self.set_goal_marker(cooked, value),
             WebMenuAction::Reset => {
                 self.lan.picks.fill(0);
                 self.lan.extra.clear();
@@ -604,10 +581,39 @@ impl InGameMenuState {
     fn sync_web_lan(&mut self, cooked: &Path) {
         match self.lan.sync(cooked) {
             Err(error) => self.status = error,
-            Ok(true) => drop(refresh(cooked)),
+            Ok(true) => refresh_in_background(cooked),
             Ok(false) => {}
         }
     }
+
+    /// Choose the goals Heatseeker can't score in, and install the patch that does it if needed.
+    fn set_goal_block(&mut self, ctx: &egui::Context, cooked: &Path, block: Block) {
+        if let Err(error) = live_cosmetics::set_goal_block(cooked, block) {
+            self.status = error;
+            return;
+        }
+        self.status = "Goal block saved.".into();
+        if block == Block::None || goal_block::enabled(cooked) || self.busy() {
+            return;
+        }
+        if hebnix_sdk::process::is_rocket_league_running() {
+            self.status = "Goal block saved. Close Rocket League, then press Update Workshop patch to install it.".into();
+            return;
+        }
+        let cooked = cooked.to_owned();
+        self.spawn(ctx, move || {
+            let _turn = PATCHES.lock_as("Goal block");
+            Job::Done(goal_block::enable(&cooked).map(|()| "Goal block installed.".into()))
+        });
+    }
+
+    fn set_goal_marker(&mut self, cooked: &Path, on: bool) {
+        self.status = match live_cosmetics::set_goal_marker(cooked, on) {
+            Ok(()) => "Goal block saved.".into(),
+            Err(error) => error,
+        };
+    }
+
     fn spawn(&mut self, ctx: &egui::Context, job: impl FnOnce() -> Job + Send + 'static) {
         let (tx, rx) = channel();
         let ctx = ctx.clone();
@@ -692,12 +698,26 @@ impl InGameMenuState {
             let mut maps = all_maps(&cooked);
             self.spawn(ctx, move || {
                 from_steam(&mut maps, &cooked);
-                slot_for_lan(&cooked, &maps);
-                Job::Done(workshop_menu::apply(&cooked, &backups, &folder, &maps))
+                let applied = workshop_menu::apply(&cooked, &backups, &folder, &maps);
+                // Goal blocking comes with the menu. Its failure leaves the menu on.
+                if applied.is_ok() {
+                    let _turn = PATCHES.lock_as("Goal block");
+                    if let Err(error) = goal_block::enable(&cooked) {
+                        crate::toast::console(format!("[Workshop Menu] Goal block: {error}"));
+                    }
+                }
+                Job::Done(applied)
             });
         } else {
             self.spawn(ctx, move || {
-                Job::Done(workshop_menu::restore_from_dashboard(&cooked, &backups))
+                let restored = workshop_menu::restore_from_dashboard(&cooked, &backups);
+                if restored.is_ok() {
+                    let _turn = PATCHES.lock_as("Goal block");
+                    if let Err(error) = goal_block::release(&cooked) {
+                        crate::toast::console(format!("[Workshop Menu] Goal block: {error}"));
+                    }
+                }
+                Job::Done(restored)
             });
         }
     }
@@ -728,6 +748,8 @@ impl InGameMenuState {
             ui.weak("The active practice session uses the Freeplay tab. LAN settings below apply to Workshop and LAN matches.");
         }
         let mut changed = false;
+        let mut chosen_block = None;
+        let mut chosen_marker = None;
         ui.columns(2, |columns| {
             let [left, right] = columns else { unreachable!() };
             egui::ScrollArea::vertical().id_salt("workshop_menu_controls").show(left, |ui| {
@@ -835,14 +857,47 @@ impl InGameMenuState {
                     lan.extra.clear();
                     changed = true;
                 }
+                if lan_mutators::heatseeker(&lan.picks) {
+                    ui.separator();
+                    ui.weak("While Heatseeker is selected, a normal pick of a map hosts it as a LAN match too.");
+                    let current = live_cosmetics::goal_block();
+                    let mut chosen = current;
+                    ui.horizontal(|ui| {
+                        ui.label("Block goal");
+                        egui::ComboBox::from_id_salt("workshop-goal-block")
+                            .selected_text(current.label())
+                            .show_ui(ui, |ui| {
+                                for block in Block::ALL {
+                                    ui.selectable_value(&mut chosen, block, block.label());
+                                }
+                            });
+                    });
+                    ui.weak("A blocked goal acts like the backboard: the ball bounces out, then goes for the other net. Only applies when you host.");
+                    if !live_cosmetics::managed() {
+                        ui.weak("Turn on Live Cosmetics for goal blocking to work.");
+                    }
+                    if chosen != current {
+                        chosen_block = Some(chosen);
+                    }
+                    let mut marker = live_cosmetics::goal_marker();
+                    if ui.checkbox(&mut marker, goal_block::MARKER_LABEL).changed() {
+                        chosen_marker = Some(marker);
+                    }
+                }
                 });
             });
         });
+        if let Some(on) = chosen_marker {
+            self.set_goal_marker(&cooked, on);
+        }
+        if let Some(block) = chosen_block {
+            self.set_goal_block(&ctx, &cooked, block);
+        }
         let lan = &mut self.lan;
         if changed {
             match lan.sync(&cooked) {
                 Err(e) => self.status = e,
-                Ok(true) => drop(refresh(&cooked)),
+                Ok(true) => refresh_in_background(&cooked),
                 Ok(false) => {}
             }
         }

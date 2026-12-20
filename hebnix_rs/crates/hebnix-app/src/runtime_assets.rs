@@ -72,13 +72,3 @@ fn copy_missing(source: &Path, destination: &Path) -> std::io::Result<()> {
     }
     Ok(())
 }
-
-pub(crate) fn write_if_changed(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
-    if std::fs::read(path).is_ok_and(|existing| existing == bytes) {
-        return Ok(());
-    }
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent)?;
-    }
-    std::fs::write(path, bytes)
-}

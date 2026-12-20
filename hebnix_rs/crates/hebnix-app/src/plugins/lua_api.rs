@@ -29,6 +29,10 @@ use rodio::{Decoder, OutputStream, Sink};
 /// app-wide state visible to plugins (set each frame)
 #[derive(Clone)]
 pub struct HostShared {
+    /// plugins set to show in OBS only, for `hebnix.draw.obs`
+    pub obs_only: std::collections::HashSet<String>,
+    /// `hebnix.draw.obs = ...` writes, for the app to save
+    pub obs_requests: Vec<(String, bool)>,
     pub is_gui_open: bool,
     pub rl_connected: bool,
     pub in_match: bool,
@@ -48,6 +52,12 @@ pub struct HostShared {
     pub cvars: CvarRegistry,
     /// The plugin that last turned on `hebnix.ball.show_path`.
     pub ball_path_owner: Option<String>,
+    /// Whether the game was last told to send `InputChange` events (None: not told since it
+    /// connected), and the latest one for `hebnix.car_input()`.
+    pub input_events: Option<bool>,
+    pub last_input: Option<serde_json::Value>,
+    /// The user's "record my inputs" setting, mirrored here for `sync_input_events`.
+    pub record_inputs: bool,
     /// The StatsAPI socket was connected when last checked.
     pub stats_socket_up: bool,
     /// Produced only by UI-thread Lua callbacks and drained every UI logic pass.
@@ -56,6 +66,8 @@ pub struct HostShared {
 }
 
 pub(crate) const BALL_SHOW: &str = "HebnixBallShow";
+/// `HebnixInputEvents` {On: "1" or ""}: whether the game sends `InputChange` events.
+pub(crate) const INPUT_EVENTS: &str = "HebnixInputEvents";
 
 /// `HebnixBallShow`'s data that hides the drawn ball path.
 pub(crate) fn ball_path_hidden() -> serde_json::Value {
@@ -2125,6 +2137,21 @@ pub fn install_api(lua: &Lua, host: Rc<HostCtx>) -> mlua::Result<()> {
                 .unwrap_or(0.0))
         })?,
     )?;
+
+    // hebnix.car_input() -> the latest car input {frame, pitch, yaw, roll, steer, throttle, boost},
+    // or nil. The game sends it when it changes, to plugins that name this call or the
+    // "InputChange" event in their Lua (see manifest::wants_inputs). Not hebnix.input: that
+    // table already holds the keyboard `send`.
+    {
+        let host = Rc::clone(&host);
+        hebnix.set(
+            "car_input",
+            lua.create_function(move |lua, ()| match &host.shared.borrow().last_input {
+                Some(input) => to_lua(lua, input),
+                None => Ok(LuaValue::Nil),
+            })?,
+        )?;
+    }
 
     // connected pads (Universal Analog Support)
     hebnix.set(
@@ -4377,6 +4404,17 @@ fn install_move(lua: &Lua, draw: &Table, host: Rc<HostCtx>) -> mlua::Result<()> 
             lua.create_function(move |_, (table, key, value): (Table, LuaValue, LuaValue)| {
                 if matches!(&key, LuaValue::String(s) if s.as_bytes() == b"move") {
                     host.layout.borrow_mut().move_on = truthy(&value);
+                } else if matches!(&key, LuaValue::String(s) if s.as_bytes() == b"obs") {
+                    if cfg!(windows) {
+                        let on = truthy(&value);
+                        let mut shared = host.shared.borrow_mut();
+                        if on {
+                            shared.obs_only.insert(host.slug.clone());
+                        } else {
+                            shared.obs_only.remove(&host.slug);
+                        }
+                        shared.obs_requests.push((host.slug.clone(), on));
+                    }
                 } else {
                     table.raw_set(key, value)?;
                 }
@@ -4389,6 +4427,10 @@ fn install_move(lua: &Lua, draw: &Table, host: Rc<HostCtx>) -> mlua::Result<()> 
         lua.create_function(move |_, (_, key): (Table, LuaValue)| {
             Ok(match &key {
                 LuaValue::String(s) if s.as_bytes() == b"move" => LuaValue::Table(proxy.clone()),
+                // nil where there is no OBS page, so a plugin can hide its checkbox
+                LuaValue::String(s) if s.as_bytes() == b"obs" && cfg!(windows) => {
+                    LuaValue::Boolean(host.shared.borrow().obs_only.contains(&host.slug))
+                }
                 _ => LuaValue::Nil,
             })
         })?,

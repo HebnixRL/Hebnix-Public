@@ -341,6 +341,11 @@ impl Menu {
         match head {
             "home" => self.page = Page::Home,
             "plugins" => self.page = Page::Plugins,
+            "record" => {
+                let Some(on) = ticked(value) else { return false };
+                config.game_mods.record_inputs = on;
+                return true;
+            }
             "checkpoint" => self.page = Page::Checkpoint,
             "plugin" => {
                 self.page = Page::Plugin(rest.to_owned());
@@ -437,6 +442,7 @@ impl Menu {
                 }
                 rows.push(tickbox("instant:private", t("game-mod-instant-suite-private"), "", cfg.instant_suite_private));
                 rows.push(tickbox("instant:tournaments", t("game-mod-instant-suite-tournaments"), "", cfg.instant_suite_tournaments));
+                rows.push(tickbox("record", "RECORD MY INPUTS", "Save your car inputs in each match, so replays of it show them.", cfg.record_inputs));
             }
             Page::Checkpoint => {
                 rows.push(button("home", "< BACK", ""));

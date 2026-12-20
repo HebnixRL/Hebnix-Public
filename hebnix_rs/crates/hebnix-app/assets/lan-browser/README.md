@@ -3,8 +3,9 @@
 `lan_browser_ui.swf` is Rocket League's `GFX_ServerBrowserMenu.ServerBrowserMenu`
 Flash movie (the Local Matches list) with a SYNC MAP entry added to
 `menus.ServerBrowserMenu`: right-click on a row, Y on a controller, or the
-button in the legend. It logs `HBXSYNC: owner|server|map` to Launch.log, which
-Hebnix reads (`ui/workshop/ingame_menu.rs`) to sync the map slots and fetch the
+button in the legend. It logs `HBXSYNC: owner|server|map`, which the live
+cosmetics `DevUtil.Log` hook sends to Hebnix as a Stats API event
+(`ui/workshop/ingame_menu.rs`) to sync the map slots and fetch the
 hosted map if it is missing. Hebnix writes it into `GFX_ServerBrowserMenu_SF.upk`
 with the in-game Workshop menu (`patcher/workshop_menu_ui.rs`), but only over
 the vanilla movie (sha256 `49cb7605...13ac`); the original package is kept in

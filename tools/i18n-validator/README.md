@@ -81,8 +81,8 @@ Note that `git diff` does not display untracked files. Use `git status --short` 
 ## Current scope and limitations
 
 - English (`en`) is the reference locale.
-- Locale metadata is read from `hebnix_rs/crates/hebnix-app/locales/locales.toml`.
-- Locale files are read from `hebnix_rs/crates/hebnix-app/locales/<locale-code>/`.
+- Locale metadata is read from `hebnix_rs/crates/hebnix-kit/locales/locales.toml`.
+- Locale files are read from `hebnix_rs/crates/hebnix-kit/locales/<locale-code>/`.
 - The validator checks Fluent syntax and message IDs. It does not evaluate translation quality, verify that translations preserve intended meaning, or guarantee that variables and formatting are semantically consistent across languages.
 - Missing IDs are warnings, so incomplete translations can still pass validation.
 - The validator is independent of the main Hebnix workspace so it can be run without building the application and its other assets.

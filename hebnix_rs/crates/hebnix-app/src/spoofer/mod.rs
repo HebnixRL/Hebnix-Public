@@ -93,7 +93,7 @@ fn is_hebnix_proxy_server(server: &str) -> bool {
     port.is_some_and(|port| server == proxy_server(port))
         || server == format!("{PROXY_HOST}:8080")
 }
-pub const MAX_NAME_LENGTH: usize = 32;
+pub use crate::config::MAX_NAME_LENGTH;
 pub const WEBSOCKET_UNAVAILABLE: &str = "WebSocket proxy features are unavailable.";
 
 const INET_KEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Internet Settings";
@@ -446,6 +446,9 @@ impl SpooferManager {
     }
     pub fn spawn_native_item(&self, save: &std::path::Path, product: i32, paint: u8, label: &str, finish: bool) -> Result<String, String> {
         self.item_cleanup.spawn_native_item(save, product, paint, label, finish)
+    }
+    pub fn spawn_quiet_item(&self, save: &std::path::Path, product: i32, paint: u8, label: &str, finish: bool) -> Result<String, String> {
+        self.item_cleanup.spawn_quiet_item(save, product, paint, label, finish)
     }
     pub fn prepare_spawned_inventory_startup(&self) -> Result<bool, String> {
         self.item_cleanup.prepare_startup()
