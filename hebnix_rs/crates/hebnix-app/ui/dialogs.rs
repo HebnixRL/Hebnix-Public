@@ -60,7 +60,18 @@ impl HebnixApp {
                     ui.add_space(8.0);
                     egui::ScrollArea::vertical().max_height(screen.height() * 0.5).auto_shrink([true, true]).show(ui, |ui| {
                         for line in data["lines"].as_array().into_iter().flatten() {
-                            ui.add(egui::Label::new(line.as_str().unwrap_or_default()).wrap());
+                            let text = line.as_str().or_else(|| line["text"].as_str()).unwrap_or_default();
+                            match line["author"].as_str() {
+                                Some(login) => {
+                                    ui.horizontal_wrapped(|ui| {
+                                        crate::update::avatar(ui, login);
+                                        ui.add(egui::Label::new(text).wrap());
+                                    });
+                                }
+                                None => {
+                                    ui.add(egui::Label::new(text).wrap());
+                                }
+                            }
                             ui.add_space(4.0);
                         }
                     });
@@ -346,12 +357,13 @@ impl HebnixApp {
             ));
         }
         if let Some(entry) = &self.changelog_popup {
-            let mut lines = vec![t_args(
+            // a line is text, or {text, author} when an entry names its author; the web dialog draws the avatar
+            let mut lines = vec![json!(t_args(
                 "changelog-heading",
                 &[("version", entry.version.as_str().into())],
-            )];
+            ))];
             if !entry.release_date.is_empty() {
-                lines.push(entry.release_date.clone());
+                lines.push(json!(entry.release_date));
             }
             lines.extend(entry.changelog.lines().filter_map(|line| {
                 let line = line.trim();
@@ -363,17 +375,17 @@ impl HebnixApp {
                         ("[Removed]", "changelog-removed"),
                     ] {
                         if let Some(body) = line.strip_prefix(tag) {
-                            return format!(
-                                "{} {}",
-                                t(label),
-                                crate::update::split_author(body.trim().trim_start_matches(':').trim()).1
-                            );
+                            let (author, body) = crate::update::split_author(body.trim().trim_start_matches(':').trim());
+                            return json!({ "text": format!("{} {}", t(label), body), "author": author });
                         }
                     }
-                    crate::update::split_author(line).1.to_owned()
+                    let (author, body) = crate::update::split_author(line);
+                    json!({ "text": body, "author": author })
                 })
             }));
-            return Some(prompt("changelog", t("changelog-title"), lines, &[close()]));
+            let mut dialog = prompt("changelog", t("changelog-title"), Vec::new(), &[close()]);
+            dialog["lines"] = json!(lines);
+            return Some(dialog);
         }
         if self.req_clock_warning_open {
             return Some(prompt(
@@ -543,6 +555,11 @@ impl HebnixApp {
             ("lan-install", "primary" | "dismiss") => {
                 self.workshop
                     .web_resolve_peer(key == "primary", &self.config.settings.rl_path, ctx)
+            }
+            ("changelog", key) if key.starts_with("profile:") => {
+                if let Some(url) = crate::update::profile_url(&key["profile:".len()..]) {
+                    let _ = open::that(url);
+                }
             }
             ("changelog", "dismiss") => {
                 self.changelog_popup = None;
