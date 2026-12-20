@@ -1,0 +1,10 @@
+[package]
+name = "hebnix-assets"
+version.workspace = true
+edition = "2024"
+
+[dependencies]
+flate2 = "1.0"
+
+[build-dependencies]
+flate2 = "1.0"

@@ -3,7 +3,7 @@
 An external patch is a Lua file that rewrites UnrealScript functions in `TAGame.upk`.
 Hebnix runs it and writes the result into the live package, so you can change game
 behaviour without rebuilding Hebnix. The loader is
-`hebnix_rs/crates/hebnix-app/src/patcher/external_patch.rs`. A full working example is
+`hebnix_rs/crates/hebnix-patcher/src/external_patch.rs`. A full working example is
 `hebnix_rs/crates/hebnix-app/ext-patches/checkpoint.lua` (the Freeplay checkpoint mod).
 
 ## Workflow
