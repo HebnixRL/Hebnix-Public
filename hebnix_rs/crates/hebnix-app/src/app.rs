@@ -784,6 +784,12 @@ pub struct HebnixApp {
     items_subtab: ItemsSubTab,
     replays_subtab: ReplaysSubTab,
     replay_timeline: crate::replay_timeline::ReplayTimeline,
+    input_recorder: crate::input_recorder::InputRecorder,
+    input_playback: crate::input_recorder::InputPlayback,
+    /// The match GUID of the replay being watched, from its own Stats events.
+    replay_match: String,
+    /// The recorded row last handed to the game for the replay overlay.
+    replay_input_sent: Option<serde_json::Value>,
     speed_patch: crate::speed_patch::State,
     console: ConsoleState,
     dev_patches: crate::ui::dev_patches::DevPatches,
@@ -1495,6 +1501,10 @@ impl HebnixApp {
             items_subtab: ItemsSubTab::Swapper,
             replays_subtab: ReplaysSubTab::AutoUploadReplays,
             replay_timeline: crate::replay_timeline::ReplayTimeline::new(&base_dir, &cc.egui_ctx),
+            input_recorder: Default::default(),
+            input_playback: Default::default(),
+            replay_match: String::new(),
+            replay_input_sent: None,
             speed_patch: crate::speed_patch::State::default(),
             console: ConsoleState::default(),
             dev_patches: Default::default(),
@@ -4329,7 +4339,13 @@ impl HebnixApp {
 
     fn handle_game_event(&mut self, event: hebnix_sdk::stats::StatsEvent, _ctx: &egui::Context) {
         self.home.event(&event);
+        self.plugin_mgr.shared.borrow_mut().record_inputs = self.config.game_mods.record_inputs;
         let replay_event = self.replay_timeline.is_replay_event(&event);
+        if replay_event {
+            if let Some(guid) = event.match_guid.as_deref().filter(|guid| !guid.is_empty()) {
+                self.replay_match = guid.to_owned();
+            }
+        }
         self.replay_timeline.event(&event, &self.ws_stats);
         self.sync_proxy_consumers();
         if !replay_event
@@ -4343,6 +4359,9 @@ impl HebnixApp {
                 if !replay_event {
                     let cooked = Path::new(&self.config.settings.rl_path).join("TAGame/CookedPCConsole");
                     crate::patcher::instant_suite::clear_match_end(&cooked);
+                    if self.config.game_mods.record_inputs {
+                        self.input_recorder.start(event.match_guid.as_deref());
+                    }
                 }
                 self.plugin_mgr.dispatch_game_event(&event);
             }
@@ -4383,6 +4402,7 @@ impl HebnixApp {
                 if !replay_event {
                     self.network.clear_match_presence();
                     self.auto_upload_replays.match_over();
+                    self.input_recorder.finish();
                 }
                 if !replay_event && !self.match_ended {
                     let cooked = Path::new(&self.config.settings.rl_path).join("TAGame/CookedPCConsole");
@@ -4404,6 +4424,7 @@ impl HebnixApp {
                     self.network.clear_match_presence();
                     // left early: no MatchEnded, but the replay can still be looked for
                     self.auto_upload_replays.match_over();
+                    self.input_recorder.finish();
                 }
                 if !replay_event {
                     let cooked = Path::new(&self.config.settings.rl_path).join("TAGame/CookedPCConsole");
@@ -4422,12 +4443,51 @@ impl HebnixApp {
                 self.plugin_mgr
                     .dispatch_simple("GameLeft", event.raw_data.clone());
             }
+            "InputChange" => {
+                if !replay_event {
+                    self.input_recorder.sample(&event.raw_data);
+                }
+                self.plugin_mgr.dispatch_game_event(&event);
+            }
+            "ReplayFrame" => {
+                let frame = event.raw_data["frame"].as_i64().unwrap_or(0);
+                // the game's replay header has no match GUID, so use the one the replay's own events carry
+                let guid = match event.raw_data["match"].as_str().unwrap_or_default() {
+                    "" => self.replay_match.clone(),
+                    guid => guid.to_owned(),
+                };
+                // what was pressed at this frame of the replay, for the overlay; sent only when it changes
+                let row = self.input_playback.at(&guid, frame);
+                if row != self.replay_input_sent {
+                    self.push_replay_input(row.as_ref());
+                    self.replay_input_sent = row;
+                }
+                self.plugin_mgr.dispatch_game_event(&event);
+            }
             "HebnixChat" => {
                 crate::patcher::chat_export::record(&event.raw_data);
                 self.plugin_mgr.dispatch_game_event(&event);
             }
+            "HebnixWorkshop" => crate::ui::workshop::workshop_request(&event.raw_data),
             _ => self.plugin_mgr.dispatch_game_event(&event),
         }
+    }
+
+    /// Hands the recorded row to the game as saved values, for controller-overlay.lua's replay
+    /// view. `None` clears them: the overlay then shows the replay's own data.
+    fn push_replay_input(&self, row: Option<&serde_json::Value>) {
+        let shared = self.plugin_mgr.shared.borrow();
+        let Some(socket) = shared.local_chat_socket.as_ref().filter(|s| s.connected()) else { return };
+        let num = |key: &str| row.and_then(|row| row[key].as_f64()).unwrap_or(0.0).to_string();
+        let boost = if row.and_then(|row| row["boost"].as_bool()).unwrap_or(false) { "1" } else { "0" };
+        let pads = crate::input_recorder::pad_binds();
+        let data = serde_json::json!({
+            "On": if row.is_some() { "1" } else { "" },
+            "Pitch": num("pitch"), "Yaw": num("yaw"), "Roll": num("roll"),
+            "Steer": num("steer"), "Throttle": num("throttle"), "Boost": boost,
+            "JumpPad": pads[0], "BoostPad": pads[1], "HandbrakePad": pads[2],
+        });
+        let _ = crate::patcher::chat_test::send_bridge(socket, crate::patcher::chat_test::REPLAY_INPUT, data);
     }
 
     fn handle_rl_status(&mut self, rl_open: bool, api_open: bool) {
@@ -4516,6 +4576,9 @@ impl HebnixApp {
             let up = shared.local_chat_socket.as_ref().is_some_and(|s| s.connected());
             if std::mem::replace(&mut shared.stats_socket_up, up) != up && up {
                 PluginManager::hide_ball_path(&mut shared);
+                // the game starts with the input events off in its saved values; ask again
+                shared.input_events = None;
+                shared.last_input = None;
             }
         }
         if !self.in_match && !self.match_ended {
@@ -9591,6 +9654,14 @@ impl eframe::App for HebnixApp {
         // Controls are drained at the start of logic(), including while occluded.
         self.home_tracker.tick(ctx);
         self.workshop.tick_multiplayer(&self.config.settings.rl_path, &self.tx, ctx);
+        // peers' map names and the game's requests need this on every tab, hidden or
+        // minimized: Host LAN is pressed in the game, where Hebnix is usually minimized.
+        // Not while the screens that take over ui() rewrite the game files.
+        if !(self.recovery_running() || self.maintenance_running || self.update_info.is_some()) {
+            let join_rl_path = self.config.settings.rl_path.clone();
+            self.workshop.sync_lan_connection(&join_rl_path);
+            self.workshop.poll_downloads(&join_rl_path, &self.tx.clone(), ctx);
+        }
         self.deliver_overlay_messages();
         self.replay_timeline.tick(ctx, &self.ws_stats,
             self.tab == Tab::Replays && self.replays_subtab == ReplaysSubTab::ReplayTimeline);
@@ -9905,11 +9976,8 @@ impl eframe::App for HebnixApp {
                 ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(true));
             }
         }
-        // peers' map names and the game's sync button need this on every tab, hidden or not
-        let join_rl_path = self.config.settings.rl_path.clone();
-        self.workshop.sync_lan_connection(&join_rl_path);
-        self.workshop.poll_downloads(&join_rl_path, &self.tx.clone(), ctx);
         self.workshop.panel_mode = self.panel.active;
+        let join_rl_path = self.config.settings.rl_path.clone();
         if wry_ui {
             self.workshop.poll_join_prompt(ctx, &join_rl_path);
         } else {

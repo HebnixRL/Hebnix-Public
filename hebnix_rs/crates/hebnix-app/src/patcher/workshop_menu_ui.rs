@@ -38,7 +38,9 @@ const MOVIES: [Movie; 2] = [
 /// could be turned off before v28).
 /// They differ from the current build in the constant pool, which the ABC
 /// merge cannot carry over, so they are replaced outright.
-const OLD_BUILDS: [&str; 7] = [
+const OLD_BUILDS: [&str; 8] = [
+    // workshop menu v32, whose downloader search only filtered the maps Hebnix had listed
+    "0eebd200f0408b8ccc3f70dc44b5ea7257d9dfaa3971f4cf850488afd60ea803",
     // workshop menu v31
     "53810c75ac32b7c7c51cd6c1576fd4266ebbca0a9c2df13f3a84a04f3a63f25e",
     // workshop menu v26

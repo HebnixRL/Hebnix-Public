@@ -52,6 +52,12 @@ pub struct HostShared {
     pub cvars: CvarRegistry,
     /// The plugin that last turned on `hebnix.ball.show_path`.
     pub ball_path_owner: Option<String>,
+    /// Whether the game was last told to send `InputChange` events (None: not told since it
+    /// connected), and the latest one for `hebnix.car_input()`.
+    pub input_events: Option<bool>,
+    pub last_input: Option<serde_json::Value>,
+    /// The user's "record my inputs" setting, mirrored here for `sync_input_events`.
+    pub record_inputs: bool,
     /// The StatsAPI socket was connected when last checked.
     pub stats_socket_up: bool,
     /// Produced only by UI-thread Lua callbacks and drained every UI logic pass.
@@ -60,6 +66,8 @@ pub struct HostShared {
 }
 
 pub(crate) const BALL_SHOW: &str = "HebnixBallShow";
+/// `HebnixInputEvents` {On: "1" or ""}: whether the game sends `InputChange` events.
+pub(crate) const INPUT_EVENTS: &str = "HebnixInputEvents";
 
 /// `HebnixBallShow`'s data that hides the drawn ball path.
 pub(crate) fn ball_path_hidden() -> serde_json::Value {
@@ -2129,6 +2137,21 @@ pub fn install_api(lua: &Lua, host: Rc<HostCtx>) -> mlua::Result<()> {
                 .unwrap_or(0.0))
         })?,
     )?;
+
+    // hebnix.car_input() -> the latest car input {frame, pitch, yaw, roll, steer, throttle, boost},
+    // or nil. The game sends it when it changes, to plugins that name this call or the
+    // "InputChange" event in their Lua (see manifest::wants_inputs). Not hebnix.input: that
+    // table already holds the keyboard `send`.
+    {
+        let host = Rc::clone(&host);
+        hebnix.set(
+            "car_input",
+            lua.create_function(move |lua, ()| match &host.shared.borrow().last_input {
+                Some(input) => to_lua(lua, input),
+                None => Ok(LuaValue::Nil),
+            })?,
+        )?;
+    }
 
     // connected pads (Universal Analog Support)
     hebnix.set(

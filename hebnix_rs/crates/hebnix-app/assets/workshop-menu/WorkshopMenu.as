@@ -14,6 +14,7 @@ package menus
    import flash.text.TextField;
    import flash.text.TextFormat;
    import flash.utils.getDefinitionByName;
+   import flash.utils.getTimer;
    import projectx.api.InputTypes;
    import projectx.api.ShellAPI;
    import projectx.controls.ImageLoader;
@@ -125,6 +126,13 @@ package menus
 
       public var hbxFades:Array;
 
+      // the downloader search last sent to Hebnix, and until when the list reloads for its results
+      public var hbxQuery:String = "";
+
+      public var hbxReloadAt:int;
+
+      public var hbxReloadUntil:int;
+
       public function WorkshopMenu()
       {
          captureAllInput = true;
@@ -207,6 +215,17 @@ package menus
       
       protected function handleWorkshopItemsChanged() : void
       {
+         if(this.hbxDl)
+         {
+            // search results landing while the downloader is open: redraw only when they add cards
+            var _loc9_:Array = this.hbxGridMatch();
+            if(_loc9_.length != this.hbxRows.length)
+            {
+               this.hbxRows = _loc9_;
+               this.hbxGridSet(this.hbxPage,this.hbxSel);
+            }
+            return;
+         }
          this.loadingIcon.visible = false;
          this.loadingLabel.text = s_stringNoItems;
          var _loc1_:Array = WorkshopItems.getAllRows();
@@ -358,6 +377,15 @@ package menus
       
       public function hbxUpdate(param1:*) : void
       {
+         if(this.hbxDl && this.hbxReloadUntil > 0 && getTimer() >= this.hbxReloadAt)
+         {
+            this.hbxReloadAt = getTimer() + 1000;
+            if(getTimer() > this.hbxReloadUntil)
+            {
+               this.hbxReloadUntil = 0;
+            }
+            Workshop.LoadAllWorkshopMapData();
+         }
          if(UIMenu.getActiveMenu() === this)
          {
             if(this.hbxMode == 0)
@@ -1024,6 +1052,22 @@ package menus
 
       public function hbxGridRows() : void
       {
+         this.hbxRows = this.hbxGridMatch();
+         this.hbxGridSet(0,0);
+         // the list holds only the maps Hebnix has seen: ask it to search Steam,
+         // then reload the list for a while as the results land
+         var _loc1_:String = this.hbxSearch ? String(this.hbxSearch.text) : "";
+         if(_loc1_ != "SEARCH" && _loc1_.length > 1 && _loc1_ != this.hbxQuery)
+         {
+            this.hbxQuery = _loc1_;
+            DevUtil.Log("HBXSEARCH",_loc1_);
+            this.hbxReloadAt = getTimer() + 1000;
+            this.hbxReloadUntil = getTimer() + 20000;
+         }
+      }
+
+      public function hbxGridMatch() : Array
+      {
          var _loc1_:Array = WorkshopItems.getAllRows();
          var _loc2_:String = "";
          if(this.hbxSearch)
@@ -1047,8 +1091,7 @@ package menus
                _loc3_.push(_loc5_);
             }
          }
-         this.hbxRows = _loc3_;
-         this.hbxGridSet(0,0);
+         return _loc3_;
       }
       
       public function hbxGridSet(param1:*, param2:*) : void
@@ -1307,6 +1350,8 @@ package menus
             this.hbxLabel.visible = true;
          }
          this.hbxSearch.text = "";
+         this.hbxQuery = "";
+         this.hbxReloadUntil = 0;
          this.handleWorkshopItemsChanged();
          this.hbxMake();
       }

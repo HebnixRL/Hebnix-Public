@@ -40,6 +40,8 @@ mod steam_download;
 use background_changer::BackgroundChangerState;
 use hosted::{HOSTING_SLOT, HostedMap};
 use ingame_menu::InGameMenuState;
+// the Workshop menus' requests, from their Stats API event
+pub use ingame_menu::workshop_request;
 use menu_map::MenuMapState;
 pub use steam_catalog::SteamPage;
 
@@ -161,6 +163,12 @@ fn multiplayer_client_token() -> String {
     }
     let _ = std::fs::write(path, &token);
     token
+}
+
+/// the node id this player's sidecar announces to the directory
+fn multiplayer_node_id() -> String {
+    let digest = <sha2::Sha256 as sha2::Digest>::digest(multiplayer_client_token().as_bytes());
+    hex::encode(&digest[..8])
 }
 
 /// the -multihome value Rocket League was last launched with, if any.
@@ -1315,6 +1323,16 @@ impl WorkshopState {
             return;
         }
         let cooked = Path::new(rl_path).join("TAGame").join("CookedPCConsole");
+        // the game's downloader only lists maps Hebnix has seen, so its search runs
+        // here; the results reach its list through publish_downloadable
+        if let Some(query) = ingame_menu::take_search_request().filter(|q| q.trim() != self.steam_query) {
+            self.search = query;
+            self.request_steam_page(false, tx, ctx);
+        }
+        // nothing else wakes a minimized Hebnix when the typing stops
+        if ingame_menu::search_waiting() {
+            ctx.request_repaint_after(std::time::Duration::from_millis(200));
+        }
         if let Some((ip, name)) = self.multiplayer.join_ready.take() {
             match crate::patcher::workshop_host::join_lan(&cooked, ip, self.multiplayer.join_password.trim()) {
                 Ok(command) => {
@@ -1325,26 +1343,34 @@ impl WorkshopState {
             }
         }
         if let Some(path) = ingame_menu::take_host_request() {
+            let offers = self.multiplayer.relay.as_ref().map(HostSession::peer_offers).unwrap_or_default();
+            let advertised = hosted::advertised(&offers);
             let (cooked, tx, ctx) = (cooked.clone(), tx.clone(), ctx.clone());
             std::thread::spawn(move || {
-                crate::toast::report("lan-host", "[Workshop] Getting the map ready to host...", None, false);
-                // The slot copy reports its own progress card. HebnixHost loads the
-                // slot copy; without its TAGame.upk block the next pick from a
-                // reopened list does.
-                let msg = match ingame_menu::host_lan_path(&cooked, &path) {
-                    Ok(name) if crate::patcher::workshop_host::ready(&cooked) => {
+                // the log watcher already put up the card; each step moves its bar.
+                // HebnixHost loads the slot copy the run file names.
+                let (msg, failed) = match ingame_menu::host_lan_path(&cooked, &path, &advertised) {
+                    Ok(name) => {
                         let command = hebnix_sdk::stats::WsCommand::new(crate::patcher::workshop_host::MESSAGE);
                         let _ = tx.send(AppMsg::SendWsCommand(command));
-                        format!("[Workshop] Hosting '{name}' over LAN.")
+                        (format!("[Workshop] Hosting '{name}' over LAN."), false)
                     }
-                    Ok(_) => "[Workshop] Map ready: reopen the Workshop list and host it again.".to_string(),
-                    Err(e) => format!("[Workshop] Could not host that map over LAN: {e}"),
+                    Err(e) => {
+                        hosted::drop_lease();
+                        (format!("[Workshop] Could not host that map over LAN: {e}"), true)
+                    }
                 };
-                crate::toast::report("lan-host", &msg, None, true);
+                ingame_menu::host_done();
+                if failed {
+                    crate::toast::report_failed("lan-host", &msg);
+                } else {
+                    crate::toast::report("lan-host", &msg, None, true);
+                }
                 let _ = tx.send(AppMsg::Log(msg));
                 ctx.request_repaint();
             });
         }
+        hosted::keep_lease(&cooked);
         let downloader = crate::patcher::workshop_menu::downloader_on(&cooked);
         if downloader {
             crate::preview_server::start(&self.manager.cache_dir);
@@ -1605,8 +1631,6 @@ impl WorkshopState {
             return;
         }
         self.startup_done = true;
-        // the game's sync button and ticks reach Hebnix through this, whatever tab is open
-        ingame_menu::watch_ticks();
         crate::patcher::workshop_menu::move_legacy_maps(&cooked);
         if crate::patcher::workshop_lan_trial::enabled(&cooked) && crate::patcher::workshop_slots::ensure_pool(&cooked) > 0 {
             crate::toast::report("slot-pool", "LAN map slots created, restart Rocket League once to use them", None, true);
@@ -1633,7 +1657,6 @@ impl WorkshopState {
         if self.lan_synced != Some(connected) {
             self.lan_synced = Some(connected);
             ingame_menu::sync_lan(&Path::new(rl_path).join("TAGame").join("CookedPCConsole"), connected);
-            ingame_menu::watch_ticks();
             self.startup_sync(rl_path, ctx);
         }
         self.workshop_maps = crate::patcher::workshop_menu::workshop_dir(
@@ -2274,8 +2297,7 @@ impl WorkshopState {
                         )));
                     }
                 }
-                let digest = <sha2::Sha256 as sha2::Digest>::digest(multiplayer_client_token().as_bytes());
-                let node_id = hex::encode(&digest[..8]);
+                let node_id = multiplayer_node_id();
                 TailcatSidecarHandle::spawn(
                     &multiplayer_player_name(), &node_id, relay_only, tx.clone(),
                 ).map(Arc::new)

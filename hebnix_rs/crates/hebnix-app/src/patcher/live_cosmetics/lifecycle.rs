@@ -945,7 +945,9 @@ mod build_tests {
         runtime::prepare_imports(&mut package).unwrap();
         let (package_inner, ..) = super::super::super::profile_pictures::scoreboard::prepare_live(package).unwrap();
         let mut package = package_inner;
-        super::super::game_mods::prepare(&mut package, &scratch).unwrap();
+        let mods = super::super::game_mods::prepare(&mut package, &scratch).unwrap();
+        // it falls back quietly when the function's shape changes
+        assert!(mods.iter().any(|(path, ..)| path == "GFxData_DevUtil_TA.Log"), "no Workshop request hook");
         runtime::generate_with_paths(&package, &scratch.join("live.ini"), &scratch.join("runtime.ini")).unwrap();
         // Folder paths are written into the hooks, so a long one must still fit.
         // This is about the length of a data folder under a long Windows user name, and then some.

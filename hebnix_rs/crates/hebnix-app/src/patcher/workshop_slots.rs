@@ -1,22 +1,20 @@
 //! fixed package names for LAN custom maps. the engine only resolves a package
 //! by a name it indexed at launch, so every PC keeps the same pool of hbx_slotNN
-//! placeholders. the host loads a map under a slot name, the joiner swaps that
-//! slot to the same map while the game runs.
+//! placeholders. the host loads a map under a slot name (leased from the
+//! directory, see ui/workshop/hosted.rs) only while hosting it, the joiner
+//! swaps that slot to the same map while the game runs.
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::BTreeMap;
 use std::fs;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
-use super::workshop_menu::WorkshopMap;
-
 pub const SLOTS: usize = 128;
 const PREFIX: &str = "hbx_slot";
 const HOST_DIR: &str = "HbxSlots";
+// the slot each map this player hosts is in, slot -> map path
 const STATE: &str = "slots.json";
-// maps the player ticked for LAN, by path
-const TICKED: &str = "lan_ready.json";
 // a small vanilla package, copied to make each placeholder
 const PLACEHOLDER: &str = "Woods_SFX.upk";
 
@@ -42,30 +40,9 @@ fn read_state(dir: &Path) -> BTreeMap<String, String> {
         .unwrap_or_default()
 }
 
-/// paths of the maps ticked for LAN. before the first tick, the maps whose
-/// slot copy exists count as ticked.
-pub fn ticked(cooked: &Path) -> HashSet<String> {
-    let dir = host_dir(cooked);
-    match fs::read_to_string(dir.join(TICKED)).ok().and_then(|t| serde_json::from_str::<Vec<String>>(&t).ok()) {
-        Some(list) => list.into_iter().collect(),
-        None => read_state(&dir)
-            .into_iter()
-            .filter(|(slot, _)| is_slot(slot) && dir.join(format!("{slot}.udk")).is_file())
-            .map(|(_, path)| path)
-            .collect(),
-    }
-}
-
-pub fn set_ticked(cooked: &Path, map: &Path, on: bool) -> Result<(), String> {
-    let mut set = ticked(cooked);
-    let path = map.to_string_lossy().into_owned();
-    if on { set.insert(path) } else { set.remove(&path) };
-    let dir = host_dir(cooked);
-    fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
-    let mut list: Vec<_> = set.into_iter().collect();
-    list.sort();
-    let text = serde_json::to_string_pretty(&list).map_err(|e| e.to_string())?;
-    fs::write(dir.join(TICKED), text).map_err(|e| e.to_string())
+fn write_state(dir: &Path, state: &BTreeMap<String, String>) -> Result<(), String> {
+    let text = serde_json::to_string_pretty(state).map_err(|e| e.to_string())?;
+    fs::write(dir.join(STATE), text).map_err(|e| e.to_string())
 }
 
 /// same size and write time, which a copy or link keeps
@@ -121,112 +98,86 @@ pub fn original(hosted: &Path) -> Option<PathBuf> {
     read_state(dir).remove(&stem).map(PathBuf::from)
 }
 
-/// the slot copy path a map was given, which only exists once the map is ticked
-pub fn reserved(cooked: &Path, map: &Path) -> Option<PathBuf> {
-    let slot = slot_of(cooked, map)?;
-    let host = host_dir(cooked).join(format!("{slot}.udk"));
-    (same_file(&host, map) && same_file(&cooked.join(format!("{slot}.upk")), map))
-        .then_some(host)
-}
-
-/// A host slot is usable only when both copies hold the selected map.
-pub fn filled(cooked: &Path, map: &Path) -> Option<PathBuf> {
-    reserved(cooked, map)
-}
-
 /// Joining moves a local map out of its slot for the session rather than
 /// unticking it, so joining never requires an untick-driven menu refresh.
 pub fn take_unticked() -> bool {
     false
 }
 
-/// the slot a map was given, for display
-pub fn slot_of(cooked: &Path, map: &Path) -> Option<String> {
-    let want = map.to_string_lossy();
-    read_state(&host_dir(cooked)).into_iter().find(|(_, path)| *path == want).map(|(slot, _)| slot)
-}
-
-pub struct HostReport {
-    pub skipped: usize,
-    pub errors: Vec<String>,
-}
-
-/// reserve a slot for every listed map and copy the ticked ones into theirs, so
-/// a right-click can load the map under a package name every player has ready.
-/// maps keep a slot until they are removed; unticked maps are never copied.
-/// more maps than slots leave the extra ones without.
-pub fn assign_host(cooked: &Path, maps: &[WorkshopMap]) -> HostReport {
+/// put a map into `slot` to host it: the copy the game loads (HbxSlots) and the
+/// one LAN resolves by bare package name (CookedPCConsole). the job's progress
+/// goes to the toast `key`. returns the path to load.
+pub fn host(cooked: &Path, map: &Path, title: &str, slot: &str, key: &str) -> Result<PathBuf, String> {
+    if !is_slot(slot) {
+        return Err(format!("{slot} is not a map slot"));
+    }
     let dir = host_dir(cooked);
-    let mut report = HostReport { skipped: 0, errors: Vec::new() };
-    if let Err(e) = fs::create_dir_all(&dir) {
-        report.errors.push(e.to_string());
-        return report;
+    fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+    let host = dir.join(format!("{slot}.udk"));
+    let copies = [(host.clone(), 1), (cooked.join(format!("{slot}.upk")), 2)];
+    for (dest, n) in &copies {
+        if same_file(dest, map) {
+            continue;
+        }
+        if dest.exists() {
+            fs::remove_file(dest).map_err(|e| format!("{slot} is in use by the game: {e}"))?;
+        }
+        link_or_copy(map, dest, key, &format!("[Workshop] Copying {title} into {slot} ({n}/2)"))?;
     }
     let mut state = read_state(&dir);
-    let ticked = ticked(cooked);
-    let listed: Vec<String> = maps.iter().map(|m| m.path.to_string_lossy().into_owned()).collect();
+    state.insert(slot.to_string(), map.to_string_lossy().into_owned());
+    write_state(&dir, &state)?;
+    Ok(host)
+}
+
+/// put every slot this player hosted back to its placeholder, except the one
+/// being hosted now. a slot the game still holds is kept for the next call.
+pub fn end_host(cooked: &Path, hosting: Option<&Path>) {
+    let dir = host_dir(cooked);
+    let mut state = read_state(&dir);
+    let before = state.len();
+    let hosting = hosting.and_then(|path| fs::canonicalize(path).ok());
     state.retain(|slot, path| {
-        // the old two digit slot names are dropped with their copies
-        let keep = is_slot(slot) && listed.contains(path);
-        if !keep {
-            let _ = fs::remove_file(dir.join(format!("{slot}.udk")));
+        let copy = dir.join(format!("{slot}.udk"));
+        if hosting.is_some() && fs::canonicalize(&copy).ok() == hosting {
+            return true;
         }
-        keep
+        // a guest session may have staged another host's map there since
+        let upk = cooked.join(format!("{slot}.upk"));
+        let mine = same_file(&upk, Path::new(path.as_str())) || same_file(&upk, &copy);
+        if copy.exists() && fs::remove_file(&copy).is_err() {
+            return true;
+        }
+        is_slot(slot) && mine && !release(cooked, slot)
     });
-    for map in maps {
-        let path = map.path.to_string_lossy().into_owned();
-        let slot = match state.iter().find(|(_, p)| **p == path) {
-            Some((slot, _)) => slot.clone(),
-            None => match (1..=SLOTS).map(slot_name).find(|s| !state.contains_key(s)) {
-                Some(slot) => slot,
-                None => {
-                    report.skipped += 1;
-                    continue;
-                }
-            },
-        };
-        let dest = dir.join(format!("{slot}.udk"));
-        if !ticked.contains(&path) {
-            let _ = fs::remove_file(&dest);
-            state.insert(slot, path);
-            continue;
-        }
-        if !same_file(&dest, &map.path) {
-            let key = format!("slot-{slot}");
-            let label = format!("Preparing {} for LAN ({slot})", map.title);
-            crate::toast::report(&key, &label, None, false);
-            let copied = (|| {
-                if dest.exists() {
-                    fs::remove_file(&dest).map_err(|e| format!("{slot} is in use: {e}"))?;
-                }
-                link_or_copy(&map.path, &dest, &key, &label)
-            })();
-            match copied {
-                Ok(()) => crate::toast::report(&key, "", None, true),
-                Err(e) => {
-                    crate::toast::report(&key, &format!("LAN slot failed for {}: {e}", map.title), None, true);
-                    report.errors.push(e);
-                    state.remove(&slot);
-                    continue;
-                }
-            }
-        }
-        // LAN resolves packages by bare name as well as the explicit Workshop
-        // path. Keep both files consistent; this alone does not resolve the
-        // duplicate NetIndex failures seen when hosting some renamed maps.
-        if let Err(e) = place(cooked, &slot, &map.path, &map.title) {
-            report.errors.push(e.clone());
-            crate::toast::report(&format!("slot-{slot}"), &e, None, true);
-            let _ = fs::remove_file(&dest);
-            state.remove(&slot);
-            continue;
-        }
-        state.insert(slot, path);
+    if state.len() != before {
+        let _ = write_state(&dir, &state);
     }
-    if let Ok(text) = serde_json::to_string_pretty(&state) {
-        let _ = fs::write(dir.join(STATE), text);
+    sweep_orphans(cooked, &state);
+}
+
+/// Older versions dropped reservations without putting the slot back, leaving
+/// maps under slot names nobody tracks. Once per run (until it succeeds), any
+/// slot not hosted here and not staged by a guest session gets its placeholder.
+fn sweep_orphans(cooked: &Path, state: &BTreeMap<String, String>) {
+    static SWEPT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    if SWEPT.load(std::sync::atomic::Ordering::Relaxed) {
+        return;
     }
-    report
+    let placeholder = cooked.join(PLACEHOLDER);
+    let Ok(size) = fs::metadata(&placeholder).map(|m| m.len()) else { return };
+    let staged = cooked.parent().unwrap_or(cooked).join("HbxLanTrial");
+    let mut clean = true;
+    for slot in (1..=SLOTS).map(slot_name) {
+        let upk = cooked.join(format!("{slot}.upk"));
+        let orphan = !state.contains_key(&slot)
+            && !staged.join(format!("{slot}.staged")).exists()
+            && fs::metadata(&upk).is_ok_and(|m| m.len() != size);
+        if orphan && !release(cooked, &slot) {
+            clean = false;
+        }
+    }
+    SWEPT.store(clean, std::sync::atomic::Ordering::Relaxed);
 }
 
 /// make sure every slot has a placeholder before the game starts; how many were new
@@ -293,18 +244,19 @@ fn local_host_map(cooked: &Path, slot: &str) -> Option<PathBuf> {
     let state = read_state(&dir);
     let path = state.get(slot)?;
     let host = dir.join(format!("{slot}.udk"));
-    (ticked(cooked).contains(path) && host.is_file()).then_some(host)
+    (!path.is_empty() && host.is_file()).then_some(host)
 }
 
 /// Restore the local host map, or the placeholder, unless the game holds it.
-pub fn release(cooked: &Path, slot: &str) {
+/// Whether the slot holds it now.
+pub fn release(cooked: &Path, slot: &str) -> bool {
     let source = local_host_map(cooked, slot).unwrap_or_else(|| cooked.join(PLACEHOLDER));
     let dest = cooked.join(format!("{slot}.upk"));
     if same_file(&source, &dest) {
-        return;
+        return true;
     }
     if dest.exists() && fs::remove_file(&dest).is_err() {
-        return;
+        return false;
     }
-    let _ = link_or_copy(&source, &dest, &format!("slot-{slot}"), "Restoring LAN slot");
+    link_or_copy(&source, &dest, &format!("slot-{slot}"), "Restoring LAN slot").is_ok()
 }

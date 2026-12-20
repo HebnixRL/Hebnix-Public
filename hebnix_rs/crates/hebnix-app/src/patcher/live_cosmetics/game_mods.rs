@@ -7,7 +7,17 @@ type R<T> = Result<T, String>;
 pub const TARGETS: &[&str] = &["PlayerController_TA.NetClientInputRate", "PlayerInput_TA.GetDefaultActions",
     "HUDBase_TA.AddChatMessage", "GFxData_TextModerationManager_TA.HandleMessageReceived", "TextChatActor_TA.ServerSendMessageToPlayers",
     "Car_TA.OnSuperSonicChanged", "Car_TA.OnGroundChanged", "CarComponent_Jump_TA.Active.BeginState", "Car_TA.OnJumpReleased",
-    "CarComponent_DoubleJump_TA.Active.BeginState", "CarComponent_Dodge_TA.Active.BeginState", "Car_TA.SetVehicleInput"];
+    "CarComponent_DoubleJump_TA.Active.BeginState", "CarComponent_Dodge_TA.Active.BeginState", "Car_TA.SetVehicleInput",
+    DEV_LOG, REPLAY_TICK];
+/// The replay game's tick: the replay's playback frame goes out as a `ReplayFrame` event.
+const REPLAY_TICK: &str = "GameInfo_Replay_TA.Tick";
+/// The Workshop menus ask Hebnix for things (host a map, download one, sync a LAN
+/// row) through `DevUtil.Log`, which lands here. Launch.log reached Hebnix minutes
+/// late, as the game writes it in 4 KB blocks, so the hook also sends those
+/// requests as Stats API events.
+const DEV_LOG: &str = "GFxData_DevUtil_TA.Log";
+/// The log categories Hebnix acts on (`ui/workshop/ingame_menu.rs::workshop_request`).
+const WORKSHOP_REQUESTS: [&str; 4] = ["HBXHOSTREQ", "HBXDL", "HBXSYNC", "HBXSEARCH"];
 /// Conditions an event checks first, or its data as `"key":value` JSON pieces.
 type Parts = fn(&UpkPackage) -> R<Vec<Script>>;
 /// Car events for plugins, sent as Stats API events before each function returns: the event,
@@ -17,15 +27,16 @@ type Parts = fn(&UpkPackage) -> R<Vec<Script>>;
 /// their only return, so the event follows every path through them.
 /// No HitWorld: the game never calls ApplyHitWallAdjustmentForces for a car hitting
 /// a wall, and nothing else in script sees it.
-const CAR_EVENTS: [(&str, &str, Option<&str>, Parts, Parts); 7] = [
-    ("Car_TA.OnSuperSonicChanged", "Supersonic", None, nothing,
+/// `late` conditions come after the ones every event has, for events only some plugins read.
+const CAR_EVENTS: [(&str, &str, Option<&str>, Parts, Parts, Parts); 8] = [
+    ("Car_TA.OnSuperSonicChanged", "Supersonic", None, nothing, nothing,
         |p| Ok(vec![text("\"on\":"), choice(self_bool(p, "Vehicle_TA.bSupersonic")?, text("true"), text("false"))?])),
-    ("Car_TA.OnGroundChanged", "Landed", None, |p| Ok(vec![self_bool(p, "Vehicle_TA.bOnGround")?]), nothing),
-    ("CarComponent_Jump_TA.Active.BeginState", "Jump", Some("CarComponent_TA.Car"), nothing, nothing),
-    ("Car_TA.OnJumpReleased", "JumpReleased", None, nothing, nothing),
-    ("CarComponent_DoubleJump_TA.Active.BeginState", "DoubleJump", Some("CarComponent_TA.Car"), nothing, nothing),
+    ("Car_TA.OnGroundChanged", "Landed", None, |p| Ok(vec![self_bool(p, "Vehicle_TA.bOnGround")?]), nothing, nothing),
+    ("CarComponent_Jump_TA.Active.BeginState", "Jump", Some("CarComponent_TA.Car"), nothing, nothing, nothing),
+    ("Car_TA.OnJumpReleased", "JumpReleased", None, nothing, nothing, nothing),
+    ("CarComponent_DoubleJump_TA.Active.BeginState", "DoubleJump", Some("CarComponent_TA.Car"), nothing, nothing, nothing),
     // DodgeDirection is the stick direction the dodge took, x forward and y right, length 1
-    ("CarComponent_Dodge_TA.Active.BeginState", "Dodge", Some("CarComponent_TA.Car"), nothing, |p| {
+    ("CarComponent_Dodge_TA.Active.BeginState", "Dodge", Some("CarComponent_TA.Car"), nothing, nothing, |p| {
         let axis = |name| Ok::<_, String>(cast(0x55, member(p, "Core.Object.Vector", name, var(p, 0x01, "CarComponent_Dodge_TA.DodgeDirection")?, false)?));
         Ok(vec![text("\"x\":"), axis("X")?, text(",\"y\":"), axis("Y")?])
     }),
@@ -37,14 +48,38 @@ const CAR_EVENTS: [(&str, &str, Option<&str>, Parts, Parts); 7] = [
         let pitched = |input: Script| Ok::<_, String>(native(0xb1, &[member(p, "_Types_TA.VehicleInputs", "Pitch", input, false)?, float(0.8)]));
         Ok(vec![native(0xce, &[dodge.clone(), raw(&[0x2a])]), context(p, dodge, active, Some("CarComponent_TA.bActive"))?,
             pitched(var(p, 0x01, "Vehicle_TA.Input")?)?, native(0x81, &[pitched(var(p, 0x2b, "Car_TA.SetVehicleInput.OldInput")?)?])])
-    }, nothing),
+    }, nothing, nothing),
+    // The stick, throttle and boost, when one changes (the sticks in steps of 0.05). Only while a plugin
+    // that reads them is on: Hebnix sets the flag, and the compare after it runs for no one else.
+    ("Car_TA.SetVehicleInput", "InputChange", None, nothing, |p| {
+        let now = || var(p, 0x01, "Vehicle_TA.Input");
+        let old = || var(p, 0x2b, "Car_TA.SetVehicleInput.OldInput");
+        let step = |input: Script, name: &str| Ok::<_, String>(cast(0x53, cast(0x44, native(0xab, &[member(p, "_Types_TA.VehicleInputs", name, input, false)?, float(20.)]))));
+        let held = |input: Script| member(p, "_Types_TA.VehicleInputs", "bHoldingBoost", input, false);
+        let boost = choice(held(now()?)?, native(0x81, &[held(old()?)?]), held(old()?)?)?;
+        let moved = INPUT_AXES.iter().rev().try_fold(boost, |rest, axis| Ok::<_, String>(choice(native(0xc0, &[step(now()?, axis)?, step(old()?, axis)?]), raw(&[0x27]), rest)?))?;
+        Ok(vec![flag(p, "input-events")?, moved])
+    }, |p| {
+        let axes = INPUT_AXES.iter().map(|axis| Ok::<_, String>(vec![text(&format!("\"{}\":", axis.to_lowercase())),
+            cast(0x55, member(p, "_Types_TA.VehicleInputs", axis, var(p, 0x01, "Vehicle_TA.Input")?, false)?), text(",")])).collect::<R<Vec<_>>>()?;
+        let mut data: Vec<Script> = axes.into_iter().flatten().collect();
+        data.extend([text("\"boost\":"), choice(member(p, "_Types_TA.VehicleInputs", "bHoldingBoost", var(p, 0x01, "Vehicle_TA.Input")?, false)?, text("true"), text("false"))?]);
+        // the replay's NumFrames (30 a second while recording): the clock a replay plays on, 0 without one
+        let game_event = field(p, var(p, 0x01, "Vehicle_TA.PRI")?, "PRI_TA.GameEvent")?;
+        let director = field(p, dynamic(p, "GameEvent_Soccar_TA", game_event)?, "GameEvent_Soccar_TA.ReplayDirector")?;
+        let replay = field(p, director, "ReplayDirector_TA.Replay")?;
+        data.extend([text(",\"replay\":"), cast(0x53, field(p, replay, "Replay_TA.NumFrames")?)]);
+        Ok(data)
+    }),
 ];
+/// The stick and throttle axes of `_Types_TA.VehicleInputs` an `InputChange` event carries.
+const INPUT_AXES: [&str; 5] = ["Pitch", "Yaw", "Roll", "Steer", "Throttle"];
 fn nothing(_: &UpkPackage) -> R<Vec<Script>> { Ok(Vec::new()) }
 fn self_bool(p: &UpkPackage, path: &str) -> R<Script> { let mut s = raw(&[0x2d]); s.append(&var(p, 0x01, path)?); Ok(s) }
 /// `[if (<only>)] if (Controller != None) if (Controller.IsLocalPlayerController()) if (Chat Functions on)
 /// if (exporter != None) exporter.SendDataToSockets(..)`: every car runs these, so only yours
 /// reports, remote cars have no Controller, and with the Stats API off there is no exporter.
-fn car_event(p: &UpkPackage, base: usize, name: &str, car: Option<&str>, only: Parts, data: Parts) -> R<Script> {
+fn car_event(p: &UpkPackage, base: usize, name: &str, car: Option<&str>, only: Parts, late: Parts, data: Parts) -> R<Script> {
     use crate::patcher::chat_test::{exporter, send_event_from, stats_event};
     let on_car = |body: Script, property: &str| match car {
         None => Ok(body),
@@ -60,6 +95,7 @@ fn car_event(p: &UpkPackage, base: usize, name: &str, car: Option<&str>, only: P
     // cheapest first: physics runs these for every car, and the flag read is a long chain
     let mut conditions = only(p)?;
     conditions.extend([native(0xce, &[controller, raw(&[0x2a])]), local, flag(p, "mods.chat-test")?, native(0xce, &[exporter(p)?, raw(&[0x2a])])]);
+    conditions.extend(late(p)?);
     // innermost first; each guard starts where the conditions before it end
     let starts: Vec<usize> = conditions.iter().scan(base, |at, c| { let start = *at; *at += 3 + c.mem_size(); Some(start) }).collect();
     for (condition, start) in conditions.into_iter().zip(starts).rev() { body = guard(start, condition, body)?; }
@@ -123,7 +159,7 @@ pub fn prepare(p: &mut UpkPackage, backups: &Path) -> R<Vec<(String, Vec<u8>, Ve
             return Err(format!("{path} still has an older Hebnix hook. Verify Rocket League's files in Epic or Steam, then reinstall Live Cosmetics"));
         }
     }
-    let mut compiled = Vec::new();
+    let mut compiled: Vec<(String, Vec<u8>, Vec<u8>)> = Vec::new();
     let (_, before) = bytes(p, TARGETS[1])?;
     for slot in 1..=3 { actions::add(p, slot, &format!("NetClientInputRate {slot}"))?; }
     let (index, after) = bytes(p, TARGETS[1])?;
@@ -166,13 +202,65 @@ pub fn prepare(p: &mut UpkPackage, backups: &Path) -> R<Vec<(String, Vec<u8>, Ve
     let body = lan_commands::live_body(p, base + 3 + enabled.mem_size())?;
     script.insert_before_tail(3, &guard(base, enabled, body)?);
     compiled.push((path.into(), before.clone(), function_payload(&before, &script)?));
-    for (path, name, car, only, data) in CAR_EVENTS {
+    for (path, name, car, only, late, data) in CAR_EVENTS {
         let (_, before) = bytes(p, path)?;
-        let mut script = Script::of_function(&before)?;
+        // a function with two events (SetVehicleInput) gets the second one after the first
+        let earlier = compiled.iter().position(|(done, ..)| done.as_str() == path);
+        let mut script = Script::of_function(earlier.map_or(&before, |i| &compiled[i].2))?;
         if !script.bytes().ends_with(&[0x04, 0x0b, 0x4c]) { return Err(format!("Unexpected {path} ending")); }
-        let body = car_event(p, script.mem_size() - 3, name, car, only, data)?;
+        let body = car_event(p, script.mem_size() - 3, name, car, only, late, data)?;
         script.insert_before_tail(3, &body);
-        compiled.push((path.into(), before.clone(), function_payload(&before, &script)?));
+        let payload = function_payload(&before, &script)?;
+        match earlier {
+            Some(i) => compiled[i].2 = payload,
+            None => compiled.push((path.into(), before, payload)),
+        }
     }
+    compiled.extend(workshop_requests(p)?);
+    compiled.push(replay_frame(p)?);
     Ok(compiled)
+}
+/// `GameInfo_Replay_TA.Tick`, which only a replay runs: `if (exporter != None)
+/// exporter.SendDataToSockets({"Event":"ReplayFrame","Data":{"frame":CurrentFrame,"match":MatchGUID}})`.
+/// Hebnix finds the input recorded at that frame of that match.
+fn replay_frame(p: &UpkPackage) -> R<(String, Vec<u8>, Vec<u8>)> {
+    use crate::patcher::chat_test::{exporter, json_string, send_event_from, stats_event};
+    let (_, before) = bytes(p, REPLAY_TICK)?;
+    let mut script = Script::of_function(&before)?;
+    if !script.bytes().ends_with(&[0x04, 0x0b, 0x4c]) { return Err(format!("Unexpected {REPLAY_TICK} ending")); }
+    let replay = var(p, 0x01, "GameInfo_Replay_TA.Replay")?;
+    let frame = cast(0x53, field(p, replay.clone(), "Replay_TA.CurrentFrame")?);
+    let send = send_event_from(p, stats_event("ReplayFrame", vec![
+        text("\"frame\":"), frame, text(",\"match\":"), json_string(field(p, replay, "Replay_TA.MatchGUID")?)]))?;
+    let exported = native(0xce, &[exporter(p)?, raw(&[0x2a])]);
+    let base = script.mem_size() - 3;
+    script.insert_before_tail(3, &guard(base, exported, send)?);
+    Ok((REPLAY_TICK.into(), before.clone(), function_payload(&before, &script)?))
+}
+/// `if (Category == "HBXHOSTREQ" || ..) if (exporter != None)
+/// exporter.SendDataToSockets({"Event":"HebnixWorkshop","Data":{"tag":Category,"text":Message}})`
+/// before DevUtil.Log returns. None, leaving the rest of live cosmetics alone, when
+/// this game build's function has another shape.
+fn workshop_requests(p: &UpkPackage) -> R<Option<(String, Vec<u8>, Vec<u8>)>> {
+    use crate::patcher::chat_test::{exporter, json_string, send_event_from, stats_event};
+    let (_, before) = bytes(p, DEV_LOG)?;
+    let mut script = Script::of_function(&before)?;
+    // its own Log_Native(Category, ..) reads the parameter as a local, as the hook will
+    let category = var(p, 0x2b, &format!("{DEV_LOG}.Category"))?;
+    if !script.bytes().ends_with(&[0x04, 0x0b, 0x4c]) || !script.bytes().windows(5).any(|w| w == category.bytes()) {
+        tracing::warn!("live cosmetics: {DEV_LOG} changed shape, Workshop menu requests stay in Launch.log");
+        return Ok(None);
+    }
+    let param = |name: &str| var(p, 0x2b, &format!("{DEV_LOG}.{name}"));
+    // Category == a or (Category == b or ..), as ?: with 0x27 true
+    let is = |tag: &str| Ok::<_, String>(native(0xcc, &[param("Category")?, text(tag)]));
+    let (last, rest) = WORKSHOP_REQUESTS.split_last().ok_or("No Workshop requests")?;
+    let wanted = rest.iter().rev().try_fold(is(last)?, |or, tag| choice(is(tag)?, raw(&[0x27]), or))?;
+    let base = script.mem_size() - 3;
+    let send = send_event_from(p, stats_event("HebnixWorkshop", vec![
+        text("\"tag\":"), json_string(param("Category")?), text(",\"text\":"), json_string(param("Message")?)]))?;
+    let exported = native(0xce, &[exporter(p)?, raw(&[0x2a])]);
+    let inner = guard(base + 3 + wanted.mem_size(), exported, send)?;
+    script.insert_before_tail(3, &guard(base, wanted, inner)?);
+    Ok(Some((DEV_LOG.into(), before.clone(), function_payload(&before, &script)?)))
 }

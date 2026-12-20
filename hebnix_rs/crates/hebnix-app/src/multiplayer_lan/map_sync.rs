@@ -320,15 +320,26 @@ pub fn local_map_id(sha256_hex: &str) -> String {
 }
 
 pub fn hash_file(path: &Path) -> std::io::Result<String> {
+    hash_file_with(path, |_| ())
+}
+
+/// hash_file, telling `progress` how much is done (0 to 1) every 16 MB
+pub fn hash_file_with(path: &Path, mut progress: impl FnMut(f32)) -> std::io::Result<String> {
     let mut file = std::fs::File::open(path)?;
+    let total = file.metadata()?.len().max(1);
     let mut hasher = Sha256::new();
     let mut buffer = [0u8; 65536];
+    let mut done = 0u64;
     loop {
         let count = file.read(&mut buffer)?;
         if count == 0 {
             break;
         }
         hasher.update(&buffer[..count]);
+        done += count as u64;
+        if done % (16 << 20) < count as u64 {
+            progress(done as f32 / total as f32);
+        }
     }
     Ok(hex::encode(hasher.finalize()))
 }

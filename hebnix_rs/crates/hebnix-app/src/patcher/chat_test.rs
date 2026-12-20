@@ -47,6 +47,16 @@ const PATH_TIME: &str = "HbxBallPath.time";
 const SHOW: &str = "HebnixBallShow";
 const SHOW_PREFIX: &str = "{\"Command\":\"HebnixBallShow\",\"Data\":";
 const SHOW_KEYS: [(&str, &str); 5] = [("Time", "HbxBallShow.time"), ("R", "HbxBallShow.r"), ("G", "HbxBallShow.g"), ("B", "HbxBallShow.b"), ("Marks", "HbxBallShow.marks")];
+const INPUT_EVENTS: &str = "HebnixInputEvents";
+/// `HebnixReplayInput`: the recorded input of the replay being watched, as saved values that
+/// controller-overlay.lua reads. `On` is "1" while a recording is shown, "" when it isn't.
+pub(crate) const REPLAY_INPUT: &str = "HebnixReplayInput";
+const REPLAY_KEYS: [(&str, &str); 10] = [
+    ("On", "HbxLive.replay-on"), ("Pitch", "HbxLive.replay-pitch"), ("Yaw", "HbxLive.replay-yaw"),
+    ("Roll", "HbxLive.replay-roll"), ("Steer", "HbxLive.replay-steer"), ("Throttle", "HbxLive.replay-throttle"),
+    ("Boost", "HbxLive.replay-boost"), ("JumpPad", "HbxLive.replay-pad-jump"),
+    ("BoostPad", "HbxLive.replay-pad-boost"), ("HandbrakePad", "HbxLive.replay-pad-handbrake"),
+];
 /// The bridge commands that only read or draw, so they answer whenever installed.
 const OPEN_PREFIXES: [&str; 3] = [PREDICT_PREFIX, PATH_PREFIX, SHOW_PREFIX];
 /// Player chat commands, by channel, and the chat box function each calls.
@@ -560,6 +570,14 @@ fn bridge_blocks(upk: &UpkPackage, bridge: Bridge) -> Result<Vec<(&'static str, 
         ("HebnixSettingGet", setting),
     ];
     if bridge == Bridge::Current {
+        // `HebnixInputEvents` {On} turns the game's InputChange events on ("1") or off, for
+        // `flag("input-events")` in the car hook (live_cosmetics/game_mods.rs)
+        blocks.push((INPUT_EVENTS, super::live_cosmetics::save_value(upk, "HbxLive.input-events", data_string(upk, "On")?)?));
+        let mut replay = Script::new();
+        for (field, saved) in REPLAY_KEYS {
+            replay.append(&super::live_cosmetics::save_value(upk, saved, data_string(upk, field)?)?);
+        }
+        blocks.push((REPLAY_INPUT, replay));
         blocks.push((PREDICT, predict_command(upk)?));
         if with_path() {
             let mut path = super::live_cosmetics::save_value(upk, PATH_TIME, data_string(upk, "Time")?)?;
@@ -1249,6 +1267,21 @@ fn live_group_public(upk: &UpkPackage, base: usize) -> Result<Script, String> {
     gated(upk, base, live_blocks(upk, true, Some(Bridge::Answers), true)?)
 }
 
+/// The group from before `HebnixInputEvents`, which Rocket League has until Chat Test
+/// installs again. Kept so it comes off.
+fn live_group_v9(upk: &UpkPackage, base: usize) -> Result<Script, String> {
+    let mut blocks = live_blocks(upk, true, Some(Bridge::Current), true)?;
+    blocks.retain(|(name, _)| !name.contains(INPUT_EVENTS));
+    gated(upk, base, blocks)
+}
+
+/// The group from before `HebnixReplayInput`: the current one without it. Kept so it comes off.
+fn live_group_v10(upk: &UpkPackage, base: usize) -> Result<Script, String> {
+    let mut blocks = live_blocks(upk, true, Some(Bridge::Current), true)?;
+    blocks.retain(|(name, _)| !name.contains(REPLAY_INPUT));
+    gated(upk, base, blocks)
+}
+
 /// The eighth live group: the ball path, no game drawn overlay. Kept so it comes off.
 fn live_group_v8(upk: &UpkPackage, base: usize) -> Result<Script, String> {
     gated(upk, base, live_blocks(upk, true, Some(Bridge::Current), false)?)
@@ -1368,7 +1401,7 @@ pub(crate) fn remove_popups_at_tail(upk: &mut UpkPackage) -> Result<bool, String
 }
 
 pub(crate) fn remove_live_at_tail(upk: &mut UpkPackage) -> Result<bool, String> {
-    Ok(remove_at_tail(upk, live_group)? || remove_at_tail(upk, live_group_public)? || remove_at_tail(upk, live_group_v8)? || remove_at_tail(upk, live_group_v7)? || remove_at_tail(upk, live_group_v6)? || remove_at_tail(upk, live_group_v5)? || remove_at_tail(upk, live_group_v4)? || remove_at_tail(upk, live_group_v3)? || remove_at_tail(upk, live_group_v2)?
+    Ok(remove_at_tail(upk, live_group)? || remove_at_tail(upk, live_group_v10)? || remove_at_tail(upk, live_group_v9)? || remove_at_tail(upk, live_group_public)? || remove_at_tail(upk, live_group_v8)? || remove_at_tail(upk, live_group_v7)? || remove_at_tail(upk, live_group_v6)? || remove_at_tail(upk, live_group_v5)? || remove_at_tail(upk, live_group_v4)? || remove_at_tail(upk, live_group_v3)? || remove_at_tail(upk, live_group_v2)?
         || remove_at_tail(upk, live_group_v1)?)
 }
 
@@ -1543,7 +1576,7 @@ fn current(upk: &UpkPackage) -> Result<bool, String> {
     let (_, script) = payload(upk)?;
     let has = |needle: &[u8]| script.bytes().windows(needle.len()).any(|part| part == needle);
     Ok(live_present(&script) && !has(OLD_LABEL) && has(BUTTONS_PREFIX.as_bytes()) && has(SAY[0].0.as_bytes()) && bridge_markers(upk)?.iter().all(|marker| has(marker))
-        && has(DRAW_NAME.as_bytes()) && has(SHOW_PREFIX.as_bytes()) && all_hooks(upk, true)? && !old_hooks_left(upk)?)
+        && has(DRAW_NAME.as_bytes()) && has(SHOW_PREFIX.as_bytes()) && has(INPUT_EVENTS.as_bytes()) && has(REPLAY_INPUT.as_bytes()) && all_hooks(upk, true)? && !old_hooks_left(upk)?)
 }
 
 /// Whether nothing of Chat Test is left in the package.

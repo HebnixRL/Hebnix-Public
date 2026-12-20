@@ -4,6 +4,7 @@ mod bot_detection;
 mod replay_metadata;
 mod replay_scan;
 mod replay_timeline;
+mod input_recorder;
 mod replay_source;
 mod replay_history_log;
 mod replay_history_patch;

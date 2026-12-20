@@ -1076,9 +1076,10 @@ fn list_path(cooked: &Path) -> PathBuf {
 }
 
 /// What the menu's code reads from the fields the list does not otherwise
-/// use. ItemPath is what a right-click loads: the map's LAN slot copy, or the
-/// map itself, with the host settings file named at the end. Filename holds
-/// flags: "t" when the slot copy is ready, "h" when a plain pick hosts too.
+/// use. ItemPath is the map with the host settings file named at the end.
+/// Filename holds flags: "h" when a plain pick hosts too. The "t" flag (load
+/// the slot copy directly) is never set: a map is only in a LAN slot while
+/// hosted, so every host goes through Hebnix (HBXHOSTREQ), which leases one.
 struct LanFields {
     item_path: String,
     flags: String,
@@ -1089,15 +1090,8 @@ fn lan_fields(cooked: &Path, maps: &[WorkshopMap]) -> Vec<LanFields> {
     let next = NEXT.lock().map(|n| n.clone()).unwrap_or_default();
     maps.iter()
         .map(|map| {
-            let slot = super::workshop_slots::filled(cooked, &map.path);
-            let in_slot = slot.is_some();
-            let lan = slot.unwrap_or_else(|| map.path.clone());
+            let lan = map.path.clone();
             let mut flags = String::new();
-            // the menu loads the slot copy of a map flagged "t"; for any other map
-            // it asks Hebnix to make the copy (HBXHOSTREQ) and never loads the map itself
-            if in_slot {
-                flags.push('t');
-            }
             if on {
                 flags.push('h');
             }
