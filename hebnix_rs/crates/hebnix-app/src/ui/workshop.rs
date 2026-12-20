@@ -877,11 +877,7 @@ pub fn spawn_image_fetch(
 
 // Tab state
 
-pub enum ImageState {
-    Loading,
-    Ready(Arc<[u8]>),
-    Failed,
-}
+pub use crate::msg_types::ImageState;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum WorkshopView {
@@ -2302,6 +2298,7 @@ impl WorkshopState {
                     &multiplayer_player_name(), &node_id, relay_only, tx.clone(),
                 ).map(Arc::new)
             })();
+            let result = result.map(crate::msg_types::Opaque::new);
             let _ = tx.send(AppMsg::WorkshopTailnetStarted { result });
             repaint.request_repaint();
         });
@@ -2454,6 +2451,7 @@ impl WorkshopState {
         let repaint = ctx.clone();
         std::thread::spawn(move || {
             let result = HostSession::start(sidecar, map_provider, map_files, tx.clone());
+            let result = result.map(crate::msg_types::Opaque::new);
             let _ = tx.send(AppMsg::WorkshopRelayStarted { result });
             repaint.request_repaint();
         });

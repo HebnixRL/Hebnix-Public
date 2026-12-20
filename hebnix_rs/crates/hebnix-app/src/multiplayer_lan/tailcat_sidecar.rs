@@ -43,15 +43,7 @@ pub struct PeerInfo {
     pub online: bool,
 }
 
-/// another player's connection, for the UI
-#[derive(Debug, Clone)]
-pub struct PeerLink {
-    pub name: String,
-    pub alias: Option<std::net::IpAddr>,
-    /// "direct", "relay <region>" or "unreachable"
-    pub path: String,
-    pub latency_ms: Option<f64>,
-}
+pub use crate::msg_types::PeerLink;
 
 #[derive(Deserialize, Default)]
 #[serde(default)]

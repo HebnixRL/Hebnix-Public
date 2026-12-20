@@ -103,7 +103,7 @@ fn main() -> ExitCode {
         .map(PathBuf::from)
         .unwrap_or_else(|| PathBuf::from("."));
 
-    let locales = root.join("hebnix_rs/crates/hebnix-app/locales");
+    let locales = root.join("hebnix_rs/crates/hebnix-kit/locales");
     let english = locales.join("en/hebnix.ftl");
     let locale_config = locales.join("locales.toml");
 

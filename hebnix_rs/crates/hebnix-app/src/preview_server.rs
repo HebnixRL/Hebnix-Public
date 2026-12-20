@@ -10,15 +10,13 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, Once, OnceLock};
 use std::time::Duration;
 
-pub const PORT: u16 = 47853;
+pub use crate::hooks::PREVIEW_PORT as PORT;
 // the grid shows 16:9 previews about this size, and the engine keeps every row's texture in memory
 const WIDTH: u32 = 224;
 const HEIGHT: u32 = 126;
 
 /// the address the game downloads a map's preview from
-pub fn url(id: &str) -> String {
-    format!("http://127.0.0.1:{PORT}/p/{id}.png")
-}
+pub use crate::hooks::preview_url as url;
 
 static DIR: OnceLock<PathBuf> = OnceLock::new();
 /// one banner is fetched and shrunk at a time, so a menu opening on a cold cache is not a stampede

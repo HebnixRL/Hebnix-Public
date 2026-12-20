@@ -20,32 +20,7 @@ const RETRY_INTERVAL: Duration = Duration::from_secs(15);
 const MATCH_TIMEOUT: Duration = Duration::from_secs(180);
 const HISTORY_JOB: &str = "__replay_history_check__";
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct UploadHistoryEntry {
-    pub match_guid: String,
-    pub replay_id: String,
-    pub location: String,
-    #[serde(default)]
-    pub title: String,
-    #[serde(default)]
-    pub warning: String,
-    #[serde(default)]
-    pub duplicate: bool,
-    #[serde(default)]
-    pub local_path: String,
-    #[serde(default)]
-    pub recorded_at: i64,
-    #[serde(default)]
-    pub player_id: String,
-    #[serde(default)]
-    pub source_hash: String,
-}
-
-#[derive(Debug)]
-pub struct UploadResult {
-    pub match_guid: String,
-    pub result: Result<Option<UploadHistoryEntry>, String>,
-}
+pub use crate::msg_types::{UploadHistoryEntry, UploadResult};
 
 #[derive(Debug, Clone)]
 struct TrackedMatch {

@@ -93,7 +93,7 @@ fn is_hebnix_proxy_server(server: &str) -> bool {
     port.is_some_and(|port| server == proxy_server(port))
         || server == format!("{PROXY_HOST}:8080")
 }
-pub const MAX_NAME_LENGTH: usize = 32;
+pub use crate::config::MAX_NAME_LENGTH;
 pub const WEBSOCKET_UNAVAILABLE: &str = "WebSocket proxy features are unavailable.";
 
 const INET_KEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Internet Settings";

@@ -35,9 +35,7 @@ pub use models::{
 };
 pub use tailcat_sidecar::{PeerLink, TailcatSidecarHandle, redact};
 
-mod directory_auth {
-    include!(concat!(env!("OUT_DIR"), "/directory_key.rs"));
-}
+use hebnix_assets::directory_key as directory_auth;
 
 /// where every player's sidecar announces itself and finds the others
 /// (sidecar/directory)

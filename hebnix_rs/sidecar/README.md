@@ -6,7 +6,7 @@ the Tailscale team). It needs no network adapter, no Windows service, no
 driver and no administrator rights.
 
 - `hebnix-tc/`: the sidecar's source. The built `hebnix-tc.exe` is checked in
-  at `crates/hebnix-app/assets/multiplayer/` and embedded in Hebnix, which
+  at `crates/hebnix-assets/assets/multiplayer/` and embedded in Hebnix, which
   extracts it to `%AppData%\Hebnix\multiplayer-lan` on start.
 - `directory/`: the small web service every sidecar announces itself to so
   players find each other (no join codes). It runs on the multiplayer server;
@@ -40,7 +40,7 @@ its stdin (or Hebnix exiting) stops it and drops every connection.
 Go 1.27+, from `hebnix-tc/`:
 
 ```
-GOOS=windows GOARCH=amd64 CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o ../../crates/hebnix-app/assets/multiplayer/hebnix-tc.exe .
+GOOS=windows GOARCH=amd64 CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o ../../crates/hebnix-assets/assets/multiplayer/hebnix-tc.exe .
 ```
 
 `go test ./...` runs the LAN-response rewrite tests. Bump the tailcat version

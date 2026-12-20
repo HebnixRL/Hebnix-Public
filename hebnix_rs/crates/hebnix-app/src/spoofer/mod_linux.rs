@@ -56,7 +56,7 @@ pub(crate) fn bind_local(what: &str, ports: &[u16]) -> Result<std::net::TcpListe
         last_error.map_or_else(|| "no ports to try".to_string(), |e| e.to_string())
     ))
 }
-pub const MAX_NAME_LENGTH: usize = 32;
+pub use crate::config::MAX_NAME_LENGTH;
 pub const WEBSOCKET_UNAVAILABLE: &str = "WebSocket proxy features are unavailable.";
 
 pub fn is_admin() -> bool {

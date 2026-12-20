@@ -12,7 +12,7 @@ pub fn has_live_handoff() -> bool {
 pub fn finish_live_handoff() {}
 use windows::Win32::System::Threading::{OpenProcess, PROCESS_SYNCHRONIZE, WaitForSingleObject};
 
-pub const CLEANUP_WATCHDOG_ARG: &str = "--cleanup-watchdog";
+pub use crate::hooks::CLEANUP_WATCHDOG_ARG;
 static CHILD: Mutex<Option<std::process::Child>> = Mutex::new(None);
 
 pub fn is_ready() -> bool {
@@ -150,15 +150,7 @@ pub fn restore_on_session_end() {
         });
 }
 
-pub fn parent_pid() -> Option<u32> {
-    let mut args = std::env::args();
-    while let Some(argument) = args.next() {
-        if argument == CLEANUP_WATCHDOG_ARG {
-            return args.next()?.parse().ok();
-        }
-    }
-    None
-}
+pub use crate::hooks::parent_pid;
 
 pub fn run(parent_pid: u32) {
     restore_on_session_end();

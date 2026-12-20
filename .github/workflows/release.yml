@@ -32,7 +32,7 @@ on:
 permissions:
   contents: write
 
-# Baked in at build time (see hebnix-sdk/build.rs and hebnix-app/build.rs).
+# Baked in at build time (see hebnix-sdk/build.rs, hebnix-assets/build.rs and hebnix-app/build.rs).
 # Without HEBNIX_REQ_KEY the build sends no token; without HEBNIX_DIRECTORY_KEY
 # Workshop multiplayer can't find other players.
 env:

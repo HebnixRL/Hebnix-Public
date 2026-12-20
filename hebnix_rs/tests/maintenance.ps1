@@ -2,7 +2,7 @@
 $ErrorActionPreference = 'Stop'
 $testRoot = Join-Path ([IO.Path]::GetTempPath()) ('hebnix-maintenance-tests-' + [Guid]::NewGuid().ToString('N'))
 New-Item -ItemType Directory -Path $testRoot | Out-Null
-$source = Get-Content -LiteralPath (Join-Path $PSScriptRoot '../crates/hebnix-app/src/maintenance.ps1') -Raw
+$source = Get-Content -LiteralPath (Join-Path $PSScriptRoot '../crates/hebnix-kit/src/maintenance.ps1') -Raw
 $psExe = Join-Path $env:SystemRoot 'System32/WindowsPowerShell/v1.0/powershell.exe'
 function Assert($condition, [string]$message) { if (!$condition) { throw $message } }
 function Run-Helper($plan, [string]$name) {

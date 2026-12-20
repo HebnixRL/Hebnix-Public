@@ -63,12 +63,33 @@ use crate::ui::console::ConsoleState;
 use crate::ui::workshop::{ImageState, WorkshopState};
 use crate::winutil;
 
-pub const APP_VERSION: &str = "2.5.1";
+pub const APP_VERSION: &str = "2.5.2";
 
-pub const DEFAULT_WIDTH: f32 = 1250.0;
-pub const DEFAULT_HEIGHT: f32 = 700.0;
-pub const MIN_WIDTH: f32 = DEFAULT_WIDTH;
-pub const MIN_HEIGHT: f32 = DEFAULT_HEIGHT;
+/// draws toast cards on the overlay
+struct OverlayToastPainter;
+
+impl crate::toast::ToastPainter for OverlayToastPainter {
+    fn measure_text(&self, s: &str, size: f32, bold: bool) -> f32 {
+        crate::overlay::measure_text(s, size, bold)
+    }
+    fn rect(&self, x: f32, y: f32, w: f32, h: f32, fill: [u8; 4], border: [u8; 4], width: f32, filled: bool, radius: f32) {
+        let c = |c: [u8; 4]| crate::overlay::Rgba(c[0], c[1], c[2], c[3]);
+        #[cfg(target_os = "windows")]
+        crate::overlay::rect(x, y, w, h, c(fill), c(border), width, filled, radius);
+        #[cfg(target_os = "linux")]
+        crate::overlay::rect_styled(x, y, w, h, c(fill), c(border), width, filled, radius);
+    }
+    fn image(&self, path: &str, x: f32, y: f32, w: f32, h: f32, opacity: f32, radius: f32) {
+        crate::overlay::image(path, x, y, w, h, opacity, radius);
+    }
+    fn text(&self, x: f32, y: f32, s: &str, color: [u8; 4], size: f32, halign: &str, font: &str, bold: bool, clip: Option<(f32, f32)>) {
+        crate::overlay::text(x, y, s, crate::overlay::Rgba(color[0], color[1], color[2], color[3]), size, halign, font, bold, clip);
+    }
+}
+
+pub use crate::panel::{MIN_HEIGHT, MIN_WIDTH};
+pub const DEFAULT_WIDTH: f32 = MIN_WIDTH;
+pub const DEFAULT_HEIGHT: f32 = MIN_HEIGHT;
 
 const USERNAME_HISTORY_LIMIT: usize = 9;
 
@@ -3997,6 +4018,11 @@ impl HebnixApp {
                     self.console.write(message);
                 }
                 AppMsg::WorkshopTailnetStarted { result } => {
+                    let result = result.and_then(|handle| {
+                        handle
+                            .downcast::<std::sync::Arc<crate::multiplayer_lan::TailcatSidecarHandle>>()
+                            .map_err(|_| "unexpected multiplayer payload".to_string())
+                    });
                     if let Err(error) = &result {
                         self.console.write(format!(
                             "[Multiplayer] Could not start: {}",
@@ -4006,12 +4032,21 @@ impl HebnixApp {
                     self.workshop.finish_tailnet_started(result, &self.tx, ctx);
                 }
                 AppMsg::WorkshopRelayStarted { result } => {
+                    let result = result.and_then(|session| {
+                        session
+                            .downcast::<crate::multiplayer_lan::HostSession>()
+                            .map_err(|_| "unexpected multiplayer payload".to_string())
+                    });
                     self.workshop.finish_relay_started(result);
                 }
                 AppMsg::WorkshopPlayerUpdated { result } => {
                     self.workshop.finish_player_update(result);
                 }
                 AppMsg::WorkshopHostSessionCheck { result } => {
+                    let result = result.and_then(|room| {
+                        room.downcast::<crate::multiplayer_lan::Room>()
+                            .map_err(|_| "unexpected multiplayer payload".to_string())
+                    });
                     self.workshop.finish_host_session_check(result);
                 }
                 AppMsg::WorkshopLaunchCheck {
@@ -9281,7 +9316,7 @@ impl HebnixApp {
                         errors.push(format!("[Core] Overlay error in '{slug}': {error}"));
                     }
                 }
-                toasts.draw(width, height, toast_pos);
+                toasts.draw(width, height, toast_pos, &OverlayToastPainter);
             };
             if game_drawn {
                 self.native_overlay.frame_for_game(rect, draw);
