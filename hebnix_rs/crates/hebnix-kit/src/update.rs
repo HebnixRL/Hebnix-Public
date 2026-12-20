@@ -1,5 +1,4 @@
 use serde_json::Value;
-use std::io::Read;
 use std::path::Path;
 use std::time::Duration;
 
@@ -198,47 +197,28 @@ pub fn split_author(body: &str) -> (Option<&str>, &str) {
     (Some(&rest[..len]), rest[len..].trim_start_matches(':').trim())
 }
 
-/// The author's GitHub avatar, 20 px, opening their profile on click. The image is fetched once
-/// in the background and handed to egui, so a placeholder takes its place until it arrives.
-fn avatar(ui: &mut eframe::egui::Ui, login: &str) {
-    use eframe::egui::{self, Sense, load::BytesPoll};
-    let uri = format!("bytes://github-avatar/{login}.png");
-    let ctx = ui.ctx().clone();
-    let ready = matches!(ctx.try_load_bytes(&uri), Ok(BytesPoll::Ready { .. }));
-    let requested = ctx.data(|d| d.get_temp::<bool>(egui::Id::new(&uri)).is_some());
-    if !ready && !requested {
-        ctx.data_mut(|d| d.insert_temp(egui::Id::new(&uri), true));
-        let (fetch_ctx, fetch_uri, fetch_login) = (ctx.clone(), uri.clone(), login.to_owned());
-        std::thread::spawn(move || {
-            if let Some(bytes) = fetch_avatar(&fetch_login) {
-                fetch_ctx.include_bytes(fetch_uri, bytes);
-            }
-            fetch_ctx.request_repaint();
-        });
-    }
-    let size = egui::vec2(20.0, 20.0);
-    let response = if ready {
-        ui.add(egui::Image::from_uri(uri).fit_to_exact_size(size).sense(Sense::click()))
-    } else {
-        ui.allocate_exact_size(size, Sense::click()).1
-    };
-    if response.clicked() {
-        ctx.open_url(egui::OpenUrl::new_tab(format!("https://github.com/{login}")));
-    }
-    response.on_hover_text(format!("@{login}"));
+/// The GitHub profile for a login, if the login has the shape GitHub gives them.
+pub fn profile_url(login: &str) -> Option<String> {
+    let valid = !login.is_empty() && login.len() <= 39 && login.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-');
+    valid.then(|| format!("https://github.com/{login}"))
 }
 
-fn fetch_avatar(login: &str) -> Option<Vec<u8>> {
-    let agent = ureq::AgentBuilder::new().try_proxy_from_env(false).build();
-    let resp = agent
-        .get(&format!("https://github.com/{login}.png?size=40"))
-        .timeout(Duration::from_secs(10))
-        .call()
-        .ok()?;
-    let mut bytes = Vec::new();
-    // an avatar is a few KB; anything bigger is not one
-    resp.into_reader().take(512 * 1024).read_to_end(&mut bytes).ok()?;
-    Some(bytes)
+/// The author's GitHub avatar, 20 px and round, opening their profile on click. The image loads
+/// through the app's disk-cached image loader (cache/thumbnails), so it is fetched once, not per launch.
+pub fn avatar(ui: &mut eframe::egui::Ui, login: &str) {
+    use eframe::egui::{self, Sense};
+    let Some(profile) = profile_url(login) else { return };
+    let size = egui::vec2(20.0, 20.0);
+    let response = ui.add(
+        egui::Image::from_uri(format!("{profile}.png?size=40"))
+            .fit_to_exact_size(size)
+            .corner_radius(size.x / 2.0)
+            .sense(Sense::click()),
+    );
+    if response.clicked() {
+        ui.ctx().open_url(egui::OpenUrl::new_tab(profile));
+    }
+    response.on_hover_text(format!("@{login}"));
 }
 
 #[cfg(test)]

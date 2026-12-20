@@ -24,6 +24,26 @@ function submit(key) {
   }, window.matchMedia("(prefers-reduced-motion: reduce)").matches ? 0 : 150);
 }
 
+// a changelog author: their GitHub avatar, which opens their profile through the dialog's IPC
+function authorLink(id, login) {
+  const link = document.createElement("button");
+  link.type = "button";
+  link.className = "btn btn-link p-0 me-1 align-middle";
+  link.title = "@" + login;
+  link.setAttribute("aria-label", "@" + login + " on GitHub");
+  const image = document.createElement("img");
+  image.src = "https://github.com/" + encodeURIComponent(login) + ".png?size=40";
+  image.width = 20;
+  image.height = 20;
+  image.alt = "";
+  image.className = "rounded-circle";
+  link.append(image);
+  link.addEventListener("click", () => {
+    window.ipc.postMessage(JSON.stringify({ type: "dialog", id, key: "profile:" + login }));
+  });
+  return link;
+}
+
 window.showDialog = data => {
   const changed = activeId !== data.id;
   activeId = data.id;
@@ -34,7 +54,12 @@ window.showDialog = data => {
   for (const line of data.lines) {
     const row = document.createElement("p");
     row.className = "mb-2";
-    row.textContent = line;
+    if (typeof line === "string") {
+      row.textContent = line;
+    } else {
+      if (line.author) row.append(authorLink(data.id, line.author), " ");
+      row.append(line.text);
+    }
     body.append(row);
   }
   if (data.error) {
