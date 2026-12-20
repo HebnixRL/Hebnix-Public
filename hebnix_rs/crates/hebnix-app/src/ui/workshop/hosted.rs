@@ -99,6 +99,14 @@ fn describe(hosted: &Path, cache_dir: &Path, list: &Path) -> Option<SlotMap> {
             .or_else(|| loader[loader_key].as_str()).unwrap_or_default().to_string()
     };
     let stem = file.file_stem()?.to_string_lossy().to_string();
+    // a local preview-server address or an imported banner means peers get the image itself instead
+    let preview_url = [meta["preview_url"].as_str(), loader["PreviewURL"].as_str()]
+        .into_iter()
+        .flatten()
+        .filter(|url| !super::is_local_banner(url))
+        .map(crate::multiplayer_lan::clean_preview_url)
+        .find(|url| !url.is_empty())
+        .unwrap_or_default();
     Some(SlotMap {
         slot: HOSTING_SLOT.to_string(),
         file: stem.clone(),
@@ -107,6 +115,7 @@ fn describe(hosted: &Path, cache_dir: &Path, list: &Path) -> Option<SlotMap> {
         name: Some(text("title")).filter(|t| !t.is_empty()).unwrap_or(stem),
         author: text("author"),
         description: text("description"),
+        preview_url,
         id,
     })
 }

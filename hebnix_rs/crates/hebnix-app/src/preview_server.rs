@@ -109,10 +109,19 @@ fn serve(mut stream: TcpStream, dir: &Path) -> std::io::Result<()> {
     }
 }
 
-fn thumbnail(_dir: &Path, id: &str) -> Option<Vec<u8>> {
+fn thumbnail(dir: &Path, id: &str) -> Option<Vec<u8>> {
     let _making = MAKING.lock().unwrap_or_else(|e| e.into_inner());
-    let banner = crate::patcher::workshop_menu::downloadable_preview(id)?;
-    let raw = crate::image_cache::download(&banner).ok()?;
+    let (banner, raw) = match crate::patcher::workshop_menu::downloadable_preview(id) {
+        Some(banner) => {
+            let raw = crate::image_cache::download(&banner).ok()?;
+            (banner, raw)
+        }
+        // an imported or peer-sent banner, kept beside the thumbs folder in the map cache
+        None => {
+            let file = crate::multiplayer_lan::local_banner_file(dir.parent()?, id)?;
+            (file.to_string_lossy().into_owned(), std::fs::read(file).ok()?)
+        }
+    };
     crate::image_cache::cached(&format!("game-map-v1|{banner}|{WIDTH}x{HEIGHT}"), ||
         letterboxed(&raw).ok_or_else(|| "Cannot make map thumbnail".into())).ok()
 }

@@ -18,7 +18,7 @@ use crate::multiplayer_lan::{hash_file, local_map_id};
 /// first bytes of every unreal engine package
 const UPK_MAGIC: [u8; 4] = [0xC1, 0x83, 0x2A, 0x9E];
 const MAX_BANNER_BYTES: u64 = 8 * 1024 * 1024;
-const LOCAL_BANNER_DIR: &str = "files/maps/local";
+use crate::multiplayer_lan::LOCAL_BANNER_DIR;
 const LOCAL_MAPS_FILE: &str = "local_maps.json";
 
 #[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq)]
@@ -129,24 +129,29 @@ fn store_banner(cache_dir: &Path, id: &str, source: &Path) -> Result<String, Str
         return Err("That image is too large (8 MB max).".to_string());
     }
     let bytes = std::fs::read(source).map_err(|e| format!("Could not read the image: {e}"))?;
-    let extension = match image::guess_format(&bytes) {
+    store_banner_bytes(cache_dir, id, &bytes)
+}
+
+/// stores banner bytes the way `store_banner` does, e.g. ones a peer sent
+pub fn store_banner_bytes(cache_dir: &Path, id: &str, bytes: &[u8]) -> Result<String, String> {
+    let extension = match image::guess_format(bytes) {
         Ok(image::ImageFormat::Png) => "png",
         Ok(image::ImageFormat::Jpeg) => "jpg",
         Ok(image::ImageFormat::WebP) => "webp",
         Ok(image::ImageFormat::Bmp) => "bmp",
         _ => return Err("The banner must be a PNG, JPG, WebP or BMP image.".to_string()),
     };
-    image::load_from_memory(&bytes).map_err(|e| format!("That image could not be decoded: {e}"))?;
+    image::load_from_memory(bytes).map_err(|e| format!("That image could not be decoded: {e}"))?;
     let tag = {
         use sha2::{Digest, Sha256};
-        hex::encode(&Sha256::digest(&bytes)[..4])
+        hex::encode(&Sha256::digest(bytes)[..4])
     };
     let relative = format!("{LOCAL_BANNER_DIR}/{id}_{tag}.{extension}");
     let target = cache_dir.join(&relative);
     if let Some(parent) = target.parent() {
         std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
     }
-    std::fs::write(&target, &bytes).map_err(|e| e.to_string())?;
+    std::fs::write(&target, bytes).map_err(|e| e.to_string())?;
     Ok(format!("/{relative}"))
 }
 

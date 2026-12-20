@@ -623,6 +623,27 @@ pub(crate) fn top_level_export_names(raw: &[u8]) -> Result<Vec<String>, String> 
     Ok(top)
 }
 
+/// The name table of a package with a plain (unencrypted) header, without
+/// decompressing its chunks. None for encrypted or unreadable packages.
+pub fn plain_names(path: &Path) -> Option<Vec<String>> {
+    let raw = std::fs::read(path).ok()?;
+    let header = read_header(&raw).ok()?;
+    if header.licensee_version >= 33 {
+        return None;
+    }
+    let dec = raw.get(header.name_offset..header.total_header_size)?;
+    if !validate_names(dec, header.name_count) {
+        return None;
+    }
+    let mut r = Cursor::new(dec);
+    let mut names = Vec::with_capacity(header.name_count);
+    for _ in 0..header.name_count {
+        names.push(r.fstring().ok()?);
+        r.skip(8).ok()?;
+    }
+    Some(names)
+}
+
 impl UpkPackage {
     pub fn load(path: &Path) -> Result<Self, String> {
         let raw =

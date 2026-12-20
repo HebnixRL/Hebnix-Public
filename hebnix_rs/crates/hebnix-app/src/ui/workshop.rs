@@ -520,8 +520,12 @@ impl MapManager {
         let mut map_data = map_data.clone();
         if steam_catalog::is_steam_entry(&map_data) {
             // keep the map's own package name: a LAN join matches on it
+            let host_file = Some(str_of(&map_data, "file", "").to_string())
+                .filter(|file| crate::multiplayer_lan::valid_package_stem(file));
             let file = match steam_catalog::downloaded_file(&self.runtime_dir, &map_id) {
                 Some(file) if self.is_cached(&map_id) => file,
+                // fetched from a peer: the cache already holds it under the host's package name
+                _ if self.is_cached(&map_id) && host_file.is_some() => host_file.unwrap_or_default(),
                 _ => {
                     MAP_DL_DONE.store(0, Ordering::Relaxed);
                     MAP_DL_TOTAL.store(0, Ordering::Relaxed);
@@ -571,28 +575,59 @@ impl MapManager {
             .join(crate::patcher::workshop_menu::map_dir_name(&id));
         std::fs::create_dir_all(&folder).map_err(|e| e.to_string())?;
         let name = str_of(map_data, "name", &id);
+        let stem: String = name
+            .chars()
+            .filter(|c| c.is_ascii_alphanumeric() || *c == '_')
+            .collect();
+        let original = original_package_name(cached, &stem);
         // the game matches a join by file name, so keep the host's when known
         let file = match str_of(map_data, "file", "") {
-            "" => name
-                .chars()
-                .filter(|c| c.is_ascii_alphanumeric() || *c == '_')
-                .collect(),
+            "" => original.clone().unwrap_or(stem),
             file if crate::multiplayer_lan::valid_package_stem(file) => file.to_string(),
             _ => return Err("Invalid workshop package filename.".into()),
         };
         let file = if file.is_empty() { id.clone() } else { file };
-        std::fs::copy(cached, folder.join(format!("{file}.udk"))).map_err(|e| e.to_string())?;
+        let udk = folder.join(format!("{file}.udk"));
+        std::fs::copy(cached, &udk).map_err(|e| e.to_string())?;
+        // hosted over LAN the map runs as a slot package, so its scripts' text
+        // paths to itself only resolve through a .upk under its original name,
+        // whatever the .udk is called. best effort: the game may hold an old copy open
+        if let Some(original) = &original {
+            let upk = folder.join(format!("{original}.upk"));
+            let _ = std::fs::remove_file(&upk);
+            if std::fs::hard_link(&udk, &upk).is_err() {
+                let _ = std::fs::copy(&udk, &upk);
+            }
+        }
         let banner = str_of(map_data, "banner_path", "");
         let meta = serde_json::json!({
             "title": name,
             "author": str_of(map_data, "author", ""),
             "description": str_of(map_data, "description", str_of(map_data, "short_description", "")),
-            "preview_url": if banner.is_empty() || banner.starts_with("https://") { banner.to_string() } else { banner_url_and_cache_rel(banner).0 },
+            // the game downloads previews itself, so an imported banner goes through the local preview server
+            "preview_url": if is_local_banner(banner) { crate::preview_server::url(&id) } else { web_banner_url(banner) },
         });
         std::fs::write(folder.join(ingame_menu::META), meta.to_string())
             .map_err(|e| e.to_string())
     }
 
+}
+
+/// A map's scripts name their own package ("LethWhirlyTanks2.archetypes..."), so
+/// the file must keep that name. If the map's name table holds exactly one longer
+/// name that ends with the title-derived `stem`, that is the author's file name.
+fn original_package_name(map: &Path, stem: &str) -> Option<String> {
+    if stem.is_empty() {
+        return None;
+    }
+    let names = crate::patcher::upk_package::plain_names(map)?;
+    let mut found = names.iter().filter(|n| {
+        n.len() > stem.len()
+            && n.to_ascii_lowercase().ends_with(&stem.to_ascii_lowercase())
+            && crate::multiplayer_lan::valid_package_stem(n)
+    });
+    let first = found.next()?;
+    found.next().is_none().then(|| first.clone())
 }
 
 /// the player list grows a search box past this many players
@@ -789,6 +824,21 @@ pub fn banner_url_and_cache_rel(banner_path: &str) -> (String, String) {
     (url, normalized.trim_start_matches('/').to_string())
 }
 
+/// a banner's address on the web, empty for an imported banner that only
+/// exists in the local cache (`/files/maps/local/...`)
+pub fn web_banner_url(banner_path: &str) -> String {
+    if banner_path.is_empty() || is_local_banner(banner_path) {
+        return String::new();
+    }
+    if banner_path.starts_with("https://") { banner_path.to_string() } else { banner_url_and_cache_rel(banner_path).0 }
+}
+
+pub fn is_local_banner(banner_path: &str) -> bool {
+    banner_path
+        .replace('\\', "/")
+        .contains(&format!("/{}/", crate::multiplayer_lan::LOCAL_BANNER_DIR))
+}
+
 /// fetch banner_path cached under cache_dir
 pub fn spawn_image_fetch(
     key: String,
@@ -798,9 +848,13 @@ pub fn spawn_image_fetch(
     done: impl FnOnce(String, Vec<u8>) -> AppMsg + Send + 'static,
 ) {
     std::thread::spawn(move || {
-        let (url, _) = banner_url_and_cache_rel(&key);
-        let _ = cache_dir; // Keep the caller API; image bytes now share one cache.
-        let bytes = crate::image_cache::download(&url).ok();
+        let (url, relative) = banner_url_and_cache_rel(&key);
+        // imported banners are never on the web, only in the cache
+        let bytes = if is_local_banner(&key) {
+            std::fs::read(cache_dir.join(relative)).ok()
+        } else {
+            crate::image_cache::download(&url).ok()
+        };
         let bytes = bytes.and_then(|bytes| match banner_image::prepare(bytes) {
             Ok(bytes) => Some(bytes),
             Err(error) => {
@@ -2355,6 +2409,7 @@ impl WorkshopState {
                             local: is_local_map_id(&id),
                             author: str_of(data, "author", "").to_string(),
                             description: str_of(data, "short_description", "").to_string(),
+                            preview_url: web_banner_url(str_of(data, "banner_path", "")),
                             id,
                         })
                     })
@@ -2848,6 +2903,9 @@ impl WorkshopState {
         if crate::multiplayer_lan::valid_package_stem(&map.file) {
             map_data["file"] = Value::String(map.file.clone());
         }
+        if str_of(&map_data, "banner_path", "").is_empty() && !map.preview_url.is_empty() {
+            map_data["banner_path"] = Value::String(map.preview_url.clone());
+        }
         let manager = self.manager.clone();
         let busy = self.multiplayer.map_install_busy.clone();
         let result = self.multiplayer.map_install_result.clone();
@@ -2878,12 +2936,26 @@ impl WorkshopState {
         std::thread::spawn(move || {
             let outcome = (|| {
                 manager.cache_from_workshop_folder(&map.id, &rl_path)?;
-                // the cdn goes first: a long distance transfer from a peer often drops, so a
-                // peer only serves a cdn map when the cdn fails. imported maps have no cdn copy.
+                // the cdns go first: a long distance transfer from a peer often drops, so a
+                // peer only serves a cdn map when the cdns fail. imported maps have no cdn copy.
+                // steam first: old hebnix cdn ids are digits too, but fail steam's rocket league check
                 if from_peer && !map.local && !manager.is_cached(&map.id) {
-                    let _ = manager.download_map_file(&map.id, &manager.cache_dir.join(format!("{}.upk", map.id)));
+                    let progress = |done, total| {
+                        transfer.done.store(done, Ordering::Relaxed);
+                        transfer.total.store(total, Ordering::Relaxed);
+                    };
+                    match steam_catalog::download_map(&map.id, &manager.cache_dir, &progress) {
+                        Ok(file) => {
+                            map_data["file"] = Value::String(file);
+                            map_data["steam"] = Value::Bool(true);
+                        }
+                        Err(_) => {
+                            let _ = manager.download_map_file(&map.id, &manager.cache_dir.join(format!("{}.upk", map.id)));
+                        }
+                    }
                 }
-                if (map.local || from_peer) && !manager.is_cached(&map.id) {
+                let fetched = (map.local || from_peer) && !manager.is_cached(&map.id);
+                if fetched {
                     fetch_map_file(
                         peer,
                         MAP_SYNC_PORT,
@@ -2892,22 +2964,37 @@ impl WorkshopState {
                         MAX_MAP_BYTES,
                         &transfer,
                     )?;
-                    if map.local {
-                        let entry = LocalMap {
-                            id: map.id.clone(),
-                            name: map.name.clone(),
-                            author: if map.author.is_empty() {
-                                "Unknown".to_string()
-                            } else {
-                                map.author.clone()
-                            },
-                            description: map.description.clone(),
-                            banner_path: String::new(),
-                        };
-                        record_received_map(&manager.runtime_dir, &entry)?;
-                        if let Ok(mut inbox) = received.lock() {
-                            inbox.push(entry);
-                        }
+                }
+                // the poll only carries a short description and a web banner; the
+                // rest is best effort, the map installs without it
+                if let Ok(meta) = crate::multiplayer_lan::fetch_map_meta(peer, MAP_SYNC_PORT, &map.id) {
+                    let known = str_of(&map_data, "description", str_of(&map_data, "short_description", "")).chars().count();
+                    if meta.description.chars().count() > known {
+                        map_data["description"] = Value::String(meta.description);
+                    }
+                    let banner = str_of(&map_data, "banner_path", "");
+                    if !meta.banner.is_empty() && (banner.is_empty() || is_local_banner(banner))
+                        && let Ok(path) = local_import::store_banner_bytes(&manager.cache_dir, &map.id, &meta.banner)
+                    {
+                        map_data["banner_path"] = Value::String(path);
+                    }
+                }
+                if fetched && map.local {
+                    let banner = str_of(&map_data, "banner_path", "");
+                    let entry = LocalMap {
+                        id: map.id.clone(),
+                        name: map.name.clone(),
+                        author: if map.author.is_empty() {
+                            "Unknown".to_string()
+                        } else {
+                            map.author.clone()
+                        },
+                        description: str_of(&map_data, "description", &map.description).to_string(),
+                        banner_path: if is_local_banner(banner) { banner.to_string() } else { String::new() },
+                    };
+                    record_received_map(&manager.runtime_dir, &entry)?;
+                    if let Ok(mut inbox) = received.lock() {
+                        inbox.push(entry);
                     }
                 }
                 manager.install_map(&map_data, WORKSHOP_TARGET, &rl_path)?;
