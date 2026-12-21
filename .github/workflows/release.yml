@@ -99,7 +99,10 @@ jobs:
 
       - uses: Swatinem/rust-cache@v2
         with:
-          workspaces: hebnix_rs -> target
+          shared-key: "linux-release"
+          workspaces: |
+            hebnix_rs -> target
+            tools/i18n-validator -> tools/i18n-validator/target
 
       - name: check translations
         run: cargo run --locked --manifest-path tools/i18n-validator/Cargo.toml -- .
@@ -181,6 +184,12 @@ jobs:
       - name: Stamp version
         shell: bash
         run: bash hebnix_rs/packaging/stamp-version.sh ${{ needs.meta.outputs.base }}
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          prefix-key: "arch-release"
+          shared-key: "arch-release"
+          workspaces: hebnix_rs -> target
 
       - name: Build release
         run: |
