@@ -3132,6 +3132,7 @@ dependencies = [
  "javascriptcore-rs",
  "jpeg-decoder",
  "libc",
+ "memmap2",
  "mlua",
  "nix 0.29.0",
  "open",

@@ -35,6 +35,7 @@ serde_json.workspace = true
 thiserror.workspace = true
 toml = "1.1.2"
 fontdb = "0.24"
+memmap2 = "0.9"
 time ={ version = "0.3.55", features = ["local-offset"] }
 tracing.workspace = true
 tracing-subscriber = { version = "0.3.23", features = ["env-filter"] }
