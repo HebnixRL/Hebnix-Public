@@ -1786,20 +1786,7 @@ fn player_header(
     }
 }
 
-#[derive(Deserialize)]
-#[serde(tag = "type", rename_all = "snake_case")]
-pub(crate) enum WebAction {
-    SignIn,
-    SignOut,
-    LoadSettings,
-    Presence { value: String },
-    Notifications { hide_match_users: bool, hide_presence: bool },
-    Add { code: String },
-    Friend { id: String, operation: String },
-    Ranks { id: String, index: usize },
-    Unlink { platform: String, platform_id: String },
-    Relink { key: String },
-}
+pub(crate) use crate::web_actions::NetworkWebAction as WebAction;
 #[derive(Deserialize)]
 struct LiveFrame {
     #[serde(rename = "type")]

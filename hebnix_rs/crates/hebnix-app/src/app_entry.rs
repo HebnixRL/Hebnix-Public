@@ -20,7 +20,6 @@ mod car_patcher {
 mod colours {
     pub use crate::patcher::colours::*;
 }
-mod training_shots;
 mod cosmetic_thumbnail {
     pub use crate::patcher::cosmetic_thumbnail::*;
 }
@@ -32,16 +31,12 @@ mod decal_patcher {
 }
 mod deep_link;
 mod discord_link;
-mod discord_presence;
 #[cfg(target_os = "windows")]
 mod dpi_fix;
 #[cfg(target_os = "linux")]
 #[path = "dpi_fix_linux.rs"]
 mod dpi_fix;
 mod epic_connection;
-mod preview_server;
-#[cfg(target_os = "windows")]
-mod obs;
 mod ingame_menu;
 #[cfg(target_os = "windows")]
 mod hotkey;
@@ -49,46 +44,17 @@ mod hotkey;
 #[path = "hotkey_linux.rs"]
 mod hotkey;
 #[cfg(target_os = "windows")]
-mod hosts_file;
-#[cfg(target_os = "windows")]
 mod monitor;
-#[path = "../ui/modern.rs"]
-mod modern_ui;
 #[cfg(target_os = "linux")]
 #[path = "monitor_linux.rs"]
 mod monitor;
-mod multiplayer_assets;
-#[cfg(target_os = "windows")]
-#[path = "multiplayer-lan/mod.rs"]
-mod multiplayer_lan;
-#[cfg(target_os = "linux")]
-mod multiplayer_lan;
-#[cfg(target_os = "windows")]
-mod overlay;
-#[cfg(target_os = "linux")]
-#[path = "overlay/mod_linux.rs"]
-mod overlay;
 mod veryimportantfile;
 mod patch_core {
     pub use crate::patcher::patch_core::*;
 }
-mod plugins;
 mod profile_pictures;
 mod scoreboard;
-mod presets;
-#[cfg(target_os = "windows")]
-mod recovery_tasks;
-#[cfg(target_os = "linux")]
-#[path = "recovery_tasks_linux.rs"]
-mod recovery_tasks;
 mod runtime_assets;
-mod screen;
-#[cfg(target_os = "windows")]
-mod spoofer;
-#[cfg(target_os = "linux")]
-#[path = "spoofer/mod_linux.rs"]
-mod spoofer;
-mod statsapi_ini;
 mod speed_patch {
     pub use crate::patcher::speed_patch::*;
 }
@@ -97,7 +63,6 @@ mod swapper {
 }
 mod neko;
 mod tray;
-mod ui;
 mod upk_keys {
     pub use crate::patcher::upk_keys::*;
 }
@@ -107,11 +72,6 @@ mod watchdog;
 #[path = "watchdog_linux.rs"]
 mod watchdog;
 #[cfg(target_os = "windows")]
-mod webview;
-#[cfg(target_os = "linux")]
-#[path = "webview_linux.rs"]
-mod webview;
-#[cfg(target_os = "windows")]
 mod visibility;
 #[cfg(target_os = "linux")]
 #[path = "visibility_linux.rs"]
@@ -120,10 +80,20 @@ mod visibility;
 use hebnix_kit::{
     config, edition, file_pick, fonts, gamepad_icons, hooks, i18n, image_cache, layout,
     maintenance, map_name, messages, msg_types, notifications, panel, theme, toast, ui_work,
-    update, rl_launch, window_state, winutil,
+    rl_launch_setup, update, rl_launch, web_actions, window_state, winutil,
 };
 use hebnix_patcher as patcher;
 use hebnix_patcher::{item_cleanup, owned_inventory, replay_history_patch};
+pub use hebnix_overlay::{overlay, plugins, preview_server, screen, webview};
+#[cfg(target_os = "windows")]
+pub use hebnix_overlay::obs;
+pub use hebnix_lan::{
+    discord_presence, multiplayer_assets, multiplayer_lan, presets, recovery_tasks, spoofer,
+    statsapi_ini, training_shots,
+};
+#[cfg(target_os = "windows")]
+pub use hebnix_lan::hosts_file;
+pub use hebnix_ui::{modern_ui, ui};
 
 use app::HebnixApp;
 
@@ -131,6 +101,8 @@ use app::HebnixApp;
 fn register_hooks() {
     let _ = hooks::PREVIEW_WARM.set(preview_server::warm);
     let _ = hooks::REPLACEMENT_RUNNING.set(watchdog::replacement_is_running);
+    let _ = hooks::WATCHDOG_READY.set(watchdog::is_ready);
+    let _ = hooks::WATCHDOG_SPAWN.set(watchdog::spawn);
     let _ = patcher::workshop_menu::UI_HOOKS.set(patcher::workshop_menu::UiHooks {
         all_maps: ui::workshop::ingame_menu::all_maps,
         refresh_list: ui::workshop::ingame_menu::refresh,
@@ -350,6 +322,12 @@ fn main() -> eframe::Result {
 
 #[cfg(target_os = "windows")]
 fn main() -> eframe::Result {
+    if rl_launch::is_wrapper_launch() {
+        if let Err(error) = rl_launch::run_wrapper() {
+            rl_launch::report_wrapper_error(&error);
+        }
+        return Ok(());
+    }
     register_hooks();
     // TEMP-HASHED-DUMP: remove after verification
     if let (Some(flag), Some(dir), Some(out)) = (std::env::args().nth(1), std::env::args().nth(2), std::env::args().nth(3)) {
@@ -385,6 +363,13 @@ fn main() -> eframe::Result {
         return Ok(());
     }
     let base_dir = config::base_dir();
+    // before the log is rotated: a second launch must not wipe the running instance's log
+    let Some(_mutex) = winutil::acquire_single_instance() else {
+        // a deep link still has to reach the running instance
+        deep_link::register_and_queue_from_args(&base_dir);
+        winutil::focus_existing_instance();
+        return Ok(());
+    };
     setup_logging(&base_dir);
     if let Err(error) = relocation {
         tracing::warn!("Hebnix installation: {error}");
@@ -412,10 +397,6 @@ fn main() -> eframe::Result {
     i18n::init(&cfg.settings.language, Some(base_dir.join("locales")));
     tracing::info!("startup localization initialized");
 
-    let Some(_mutex) = winutil::acquire_single_instance() else {
-        winutil::focus_existing_instance();
-        return Ok(());
-    };
     let cfg = config::Config::load(&base_dir);
     let shortcut_base = base_dir.clone();
     std::thread::spawn(move || maintenance::first_launch_shortcut(&shortcut_base));

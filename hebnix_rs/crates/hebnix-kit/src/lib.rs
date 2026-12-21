@@ -17,6 +17,7 @@ pub mod messages;
 pub mod msg_types;
 pub mod notifications;
 pub mod panel;
+pub mod rl_launch_setup;
 #[cfg(target_os = "windows")]
 pub mod rl_launch;
 #[cfg(target_os = "linux")]
@@ -26,6 +27,7 @@ pub mod theme;
 pub mod toast;
 pub mod ui_work;
 pub mod update;
+pub mod web_actions;
 #[cfg(target_os = "windows")]
 pub mod window_state;
 #[cfg(target_os = "linux")]

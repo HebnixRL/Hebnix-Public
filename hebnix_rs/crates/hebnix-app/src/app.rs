@@ -1241,16 +1241,27 @@ impl HebnixApp {
         if let Some(hk) = &mut hotkey {
             hk.rebind(&config.settings.hotkey);
         }
-        if let Some(hotkey) = &hotkey {
-            let tx = control_tx.clone();
-            let ctx = cc.egui_ctx.clone();
-            hotkey.listen(move || {
-                // a window minimized on Wayland gets no redraws, so the toggle
-                // below would never be handled until it is back
-                #[cfg(target_os = "linux")]
-                winutil::wake_minimized_main_window();
-                let _ = crate::ui_work::send_toggle_control(&tx, &ctx, AppMsg::ToggleVisibility);
-            });
+        let toggle_tx = control_tx.clone();
+        let toggle_ctx = cc.egui_ctx.clone();
+        let on_toggle = move || {
+            // a window minimized on Wayland gets no redraws, so the toggle
+            // below would never be handled until it is back
+            #[cfg(target_os = "linux")]
+            winutil::wake_minimized_main_window();
+            let queued = crate::ui_work::send_toggle_control(&toggle_tx, &toggle_ctx, AppMsg::ToggleVisibility);
+            tracing::info!(queued, "show/hide key pressed");
+        };
+        // Windows: RegisterHotKey, polling never saw the key while Rocket League had focus
+        #[cfg(target_os = "windows")]
+        {
+            winutil::set_toggle_action(on_toggle);
+            winutil::bind_toggle_key(&config.settings.hotkey);
+        }
+        #[cfg(not(target_os = "windows"))]
+        {
+            if let Some(hotkey) = &hotkey {
+                hotkey.listen(on_toggle);
+            }
         }
 
         // tags the live match for bot detection; the key is dropped while it is switched off
@@ -3104,6 +3115,7 @@ impl HebnixApp {
         }
         let rocket_league_had_focus =
             !hidden && hebnix_sdk::process::is_rocket_league_focused();
+        tracing::info!(hidden, rocket_league_had_focus, rl_window = ?hebnix_sdk::process::rocket_league_hwnd(), foreground_ours = winutil::foreground_window_is_ours(), "visibility focus state");
         // window_state::apply_window_visibility re-maximizes a window that was
         // maximized when hidden.
         let maximized = ctx.input(|i| i.viewport().maximized) == Some(true);
@@ -4640,6 +4652,8 @@ impl HebnixApp {
             .as_mut()
             .map(|hk| hk.rebind(key_name))
             .unwrap_or(false);
+        #[cfg(target_os = "windows")]
+        let ok = ok && winutil::bind_toggle_key(key_name);
         if ok {
             self.config.settings.hotkey = key_name.to_string();
             self.save_config();
