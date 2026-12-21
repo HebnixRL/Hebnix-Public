@@ -61,7 +61,7 @@ pub fn pad_binds() -> &'static [String; 3] {
     static BINDS: std::sync::OnceLock<[String; 3]> = std::sync::OnceLock::new();
     BINDS.get_or_init(|| {
         let mut binds: [String; 3] = Default::default();
-        let ini = dirs::document_dir().map(|docs| docs.join("My Games/Rocket League/TAGame/Config/TAInput.ini"));
+        let ini = hebnix_sdk::utils::paths::documents_dir().map(|docs| docs.join("My Games/Rocket League/TAGame/Config/TAInput.ini"));
         let Some(text) = ini.and_then(|path| std::fs::read_to_string(path).ok()) else { return binds };
         for (slot, action) in ["Jump", "Boost", "Handbrake"].into_iter().enumerate() {
             let start = format!("GamepadBindings=( Action=\"{action}\"");
@@ -102,17 +102,16 @@ impl InputPlayback {
 }
 
 fn load(guid: &str) -> Vec<Value> {
-    let Some(dir) = folder() else { return Vec::new() };
     if !valid_guid(guid) { return Vec::new(); }
-    std::fs::read(dir.join(format!("{guid}.json")))
+    std::fs::read(folder().join(format!("{guid}.json")))
         .ok()
         .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok())
         .and_then(|file| file["rows"].as_array().cloned())
         .unwrap_or_default()
 }
 
-fn folder() -> Option<PathBuf> {
-    Some(PathBuf::from(std::env::var_os("APPDATA")?).join("Hebnix").join("input-recordings"))
+fn folder() -> PathBuf {
+    hebnix_sdk::utils::paths::base_dir().join("input-recordings")
 }
 
 fn save(guid: &str, rows: &[Value]) {
@@ -122,7 +121,7 @@ fn save(guid: &str, rows: &[Value]) {
 }
 
 fn write(guid: &str, rows: &[Value]) -> Result<(), String> {
-    let dir = folder().ok_or("APPDATA is not set")?;
+    let dir = folder();
     std::fs::create_dir_all(&dir).map_err(|e| format!("could not create {}: {e}", dir.display()))?;
     let body = serde_json::to_vec(&json!({ "match_guid": guid, "rows": rows })).map_err(|e| e.to_string())?;
     // Written whole, then renamed, so a half-written file never replaces a good one.
