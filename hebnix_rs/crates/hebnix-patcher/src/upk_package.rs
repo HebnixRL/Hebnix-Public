@@ -646,6 +646,10 @@ pub fn plain_names(path: &Path) -> Option<Vec<String>> {
 
 impl UpkPackage {
     pub fn load(path: &Path) -> Result<Self, String> {
+        // TAGame.upk takes ~430 MB while it loads (file, chunks, image). The startup status
+        // checks each load it on their own thread, which peaked at 3 GB, so one loads at a time.
+        static LOAD_GATE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        let _gate = LOAD_GATE.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
         let raw =
             std::fs::read(path).map_err(|e| format!("Could not read {}: {e}", path.display()))?;
         Self::from_bytes(raw)

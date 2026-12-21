@@ -107,6 +107,61 @@ fn log_name(raw: &str) -> Option<String> {
     (!name.is_empty()).then(|| name.to_string())
 }
 
+/// `(account id, name)` pairs from one launch log, first name per id. Launch logs reach
+/// 140 MB and this runs on every account lookup, so a log is only streamed again when
+/// its size or modified time changes.
+fn log_accounts(path: &Path) -> Vec<(String, String)> {
+    type Stamp = (u64, Option<std::time::SystemTime>);
+    static CACHE: std::sync::Mutex<Option<std::collections::HashMap<PathBuf, (Stamp, Vec<(String, String)>)>>> =
+        std::sync::Mutex::new(None);
+    let stamp: Stamp = match std::fs::metadata(path) {
+        Ok(meta) => (meta.len(), meta.modified().ok()),
+        Err(_) => return Vec::new(),
+    };
+    if stamp.1.is_some() {
+        let hit = CACHE.lock().ok().and_then(|c| c.as_ref()?.get(path).cloned());
+        if let Some((cached, found)) = hit {
+            if cached == stamp {
+                return found;
+            }
+        }
+    }
+    let id_re = regex::Regex::new(r"-epicuserid=([0-9a-fA-F]{32})").expect("valid epic id regex");
+    let name_re =
+        regex::Regex::new(r#"-epicusername=(?:"([^"]+)"|(\S+))"#).expect("valid epic name regex");
+    let mut found: Vec<(String, String)> = Vec::new();
+    if let Ok(file) = std::fs::File::open(path) {
+        use std::io::BufRead;
+        let mut reader = std::io::BufReader::new(file);
+        let mut raw = Vec::new();
+        while matches!(reader.read_until(b'\n', &mut raw), Ok(n) if n > 0) {
+            let line = String::from_utf8_lossy(&raw);
+            if line.contains("-epicuserid=") {
+                if let Some(id) = id_re
+                    .captures(&line)
+                    .and_then(|capture| capture.get(1))
+                    .map(|value| value.as_str().to_ascii_lowercase())
+                {
+                    if !found.iter().any(|(known, _)| *known == id) {
+                        if let Some(name) = name_re
+                            .captures(&line)
+                            .and_then(|capture| capture.get(1).or_else(|| capture.get(2)))
+                            .and_then(|value| log_name(value.as_str()))
+                        {
+                            found.push((id, name));
+                        }
+                    }
+                }
+            }
+            raw.clear();
+        }
+    }
+    if let Ok(mut cache) = CACHE.lock() {
+        cache.get_or_insert_with(Default::default).insert(path.to_path_buf(), (stamp, found.clone()));
+    }
+    found
+}
+
 fn account_display_names(save_dir: &Path) -> std::collections::HashMap<String, String> {
     let mut names = std::collections::HashMap::new();
     let Some(tagame) = save_dir.parent().and_then(Path::parent) else {
@@ -116,9 +171,6 @@ fn account_display_names(save_dir: &Path) -> std::collections::HashMap<String, S
     let Ok(entries) = std::fs::read_dir(logs) else {
         return names;
     };
-    let id_re = regex::Regex::new(r"-epicuserid=([0-9a-fA-F]{32})").expect("valid epic id regex");
-    let name_re =
-        regex::Regex::new(r#"-epicusername=(?:"([^"]+)"|(\S+))"#).expect("valid epic name regex");
     let mut logs: Vec<_> = entries
         .flatten()
         .map(|entry| entry.path())
@@ -134,27 +186,8 @@ fn account_display_names(save_dir: &Path) -> std::collections::HashMap<String, S
     });
     logs.reverse();
     for path in logs {
-        let Ok(text) = std::fs::read_to_string(path) else {
-            continue;
-        };
-        for line in text.lines() {
-            let Some(id) = id_re
-                .captures(line)
-                .and_then(|capture| capture.get(1))
-                .map(|value| value.as_str().to_ascii_lowercase())
-            else {
-                continue;
-            };
-            if names.contains_key(&id) {
-                continue;
-            }
-            if let Some(name) = name_re
-                .captures(line)
-                .and_then(|capture| capture.get(1).or_else(|| capture.get(2)))
-                .and_then(|value| log_name(value.as_str()))
-            {
-                names.insert(id, name);
-            }
+        for (id, name) in log_accounts(&path) {
+            names.entry(id).or_insert(name);
         }
     }
     names

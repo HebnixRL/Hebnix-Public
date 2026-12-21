@@ -105,6 +105,12 @@ impl TailcatSidecarHandle {
             // not a flag, so it doesn't show up in process listings
             .env("HEBNIX_DIRECTORY_KEY", key)
             .env("HEBNIX_WORKSHOP_NODE_ID", node_id);
+        // Go's heap otherwise grows to ~150 MB private for a node that mostly idles
+        for (name, value) in [("GOGC", "50"), ("GOMEMLIMIT", "48MiB")] {
+            if std::env::var_os(name).is_none() {
+                command.env(name, value);
+            }
+        }
         hide_console_window(&mut command);
         let mut child = command
             .stdin(Stdio::piped())
