@@ -599,7 +599,9 @@ fn game_list(cmds: &[Cmd]) -> String {
             }
             Cmd::Line(x1, y1, x2, y2, color, width) => records.push(('L', [*x1, *y1, *x2, *y2], *color, width.max(1.0), 0.0, None)),
             Cmd::Text { x, y, s, color, size, halign, clip, .. } => {
-                let mut units: Vec<u16> = s.encode_utf16().collect();
+                // the game's JSON parser aborts the process on a character past Latin-1 in the list
+                // ("Bad Json escaped char", a CJK or Hangul song title), so those draw as ?
+                let mut units: Vec<u16> = s.encode_utf16().map(|unit| if unit > 0xFF { u16::from(b'?') } else { unit }).collect();
                 // shortcut: the width is a guess from the size, the game's font isn't measured
                 let char_width = size * 0.55;
                 let width = units.len() as f32 * char_width;
