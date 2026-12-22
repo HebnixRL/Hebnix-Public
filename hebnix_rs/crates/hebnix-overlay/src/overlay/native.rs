@@ -562,7 +562,12 @@ const GAME_TEXT: usize = 1500;
 /// The game's Canvas font is about this tall at scale 1.
 const GAME_FONT: f32 = 12.0;
 /// At most one list every this long: each one goes through the Stats API socket.
-const GAME_INTERVAL: std::time::Duration = std::time::Duration::from_millis(66);
+static GAME_INTERVAL_MS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(66);
+
+/// Settings > Plugins: how often a list may go, clamped to 16 to 200 ms.
+pub fn set_game_interval(ms: u32) {
+    GAME_INTERVAL_MS.store(ms.clamp(16, 200), std::sync::atomic::Ordering::Relaxed);
+}
 
 fn game_list(cmds: &[Cmd]) -> String {
     use crate::patcher::chat_test::{DRAW_RECORD, IMAGE_KEY};
@@ -670,7 +675,7 @@ pub fn game_list_due(fullscreen: bool) -> Option<String> {
     GAME.with(|g| {
         let g = g.borrow();
         let wanted = if fullscreen { g.latest.clone() } else { String::new() };
-        let recent = g.at.is_some_and(|at| at.elapsed() < GAME_INTERVAL);
+        let recent = g.at.is_some_and(|at| at.elapsed().as_millis() < u128::from(GAME_INTERVAL_MS.load(std::sync::atomic::Ordering::Relaxed)));
         // never sent counts as unknown: the game can still hold an old Hebnix's list
         (g.sent.as_deref() != Some(wanted.as_str()) && !recent).then_some(wanted)
     })

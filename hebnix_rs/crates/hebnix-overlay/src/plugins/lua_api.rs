@@ -4266,7 +4266,7 @@ fn build_draw_table(lua: &Lua, host: Rc<HostCtx>) -> mlua::Result<Table> {
 
     // draw.game_drawn() -- true when the game draws this frame itself (Fullscreen compatibility
     // mode), where draw.input_* follow the game's own input every frame. Then each frame
-    // reaches the game at most every 66 ms, so anything else drawn from Hebnix's own
+    // reaches the game only every few tens of ms (Settings > Plugins), so anything else drawn from Hebnix's own
     // reading lags by up to that much.
     draw.set("game_drawn", lua.create_function(|_, ()| Ok(overlay::game_frame()))?)?;
 

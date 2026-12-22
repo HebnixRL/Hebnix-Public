@@ -1487,6 +1487,9 @@ impl HebnixApp {
                 "game_drawn_always": self.config.settings.game_drawn_always,
                 "game_drawn_always_label": t("plugins-game-drawn-always"),
                 "game_drawn_always_hover": t("plugins-game-drawn-always-hover"),
+                "game_drawn_interval": self.config.settings.game_drawn_interval_ms,
+                "game_drawn_interval_label": t("plugins-game-drawn-interval"),
+                "game_drawn_interval_hover": t("plugins-game-drawn-interval-hover"),
             });
         }
         let banners: Vec<_> = self
@@ -2158,6 +2161,12 @@ impl HebnixApp {
                 "game_drawn_always" => {
                     self.config.settings.game_drawn_always = !self.config.settings.game_drawn_always;
                     self.save_config();
+                }
+                key if key.starts_with("game_drawn_interval:") => {
+                    if let Ok(ms) = key["game_drawn_interval:".len()..].parse::<u32>() {
+                        self.config.settings.game_drawn_interval_ms = ms.clamp(16, 200);
+                        self.save_config();
+                    }
                 }
                 "refresh_installed" => {
                     self.plugin_mgr.refresh(&mut self.config, true);

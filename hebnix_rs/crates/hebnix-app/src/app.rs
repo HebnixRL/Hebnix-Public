@@ -9190,6 +9190,7 @@ impl HebnixApp {
             native::game_list_forget();
             return;
         }
+        native::set_game_interval(self.config.settings.game_drawn_interval_ms);
         let Some(list) = native::game_list_due(self.last_rl_open && self.game_drawn()) else { return };
         match crate::patcher::chat_test::send_bridge(&self.ws_stats, crate::patcher::chat_test::DRAW_NAME, serde_json::json!({ "List": list })) {
             Ok(()) => native::game_list_sent(list),

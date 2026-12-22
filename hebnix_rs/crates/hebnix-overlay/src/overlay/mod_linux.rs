@@ -827,7 +827,7 @@ pub fn take_force_hide() -> bool {
 pub mod native {
     pub use super::NativeOverlay;
 
-    pub use super::game_list::{game_list_due, game_list_forget, game_list_sent};
+    pub use super::game_list::{game_list_due, game_list_forget, game_list_sent, set_game_interval};
 }
 
 /// Windows hosts the HTML plugin overlays in a DirectComposition window. The

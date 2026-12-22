@@ -150,6 +150,8 @@ pub struct SettingsCfg {
     pub fullscreen_override: bool,
     /// the game draws plugin overlays in every window mode and the overlay window stays off
     pub game_drawn_always: bool,
+    /// the shortest wait between game-drawn overlay lists, in ms
+    pub game_drawn_interval_ms: u32,
     pub suppress_statsapi_rate_warning: bool,
     pub allow_draw_on_hebnix_focus: bool,
     pub toast_position: crate::toast::ToastPos,
@@ -237,6 +239,7 @@ impl Default for SettingsCfg {
             suppress_left_alerts: false,
             fullscreen_override: false,
             game_drawn_always: false,
+            game_drawn_interval_ms: 66,
             suppress_statsapi_rate_warning: false,
             allow_draw_on_hebnix_focus: true,
             toast_position: Default::default(),
