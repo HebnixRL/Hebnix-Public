@@ -1198,6 +1198,10 @@ scoreboard-current-playlist = Show current playlist
 scoreboard-current-gamemode = Show current gamemode
 scoreboard-manual-selection = Choose a playlist manually
 scoreboard-choose-mode = Choose a gamemode
+scoreboard-club-tags = Club tags
+scoreboard-club-show = Show club tags
+scoreboard-club-hide-self = Hide my club tag
+scoreboard-club-hide-all = Hide everyone's club tags
 
 settings-nav-preferences = Preferences
 settings-heading-preferences = Preferences

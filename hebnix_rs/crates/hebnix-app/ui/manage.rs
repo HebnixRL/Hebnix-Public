@@ -2715,6 +2715,16 @@ impl HebnixApp {
         });
         ui.add_space(12.0);
         web_card(ui, |ui| {
+            web_heading(ui, &label("club"));
+            let current = data["clubTags"].as_u64().unwrap_or(0);
+            for (mode, key) in ["clubShow", "clubSelf", "clubAll"].into_iter().enumerate() {
+                if ui.radio(current == mode as u64, label(key)).clicked() && current != mode as u64 {
+                    set("club_tags", json!(mode));
+                }
+            }
+        });
+        ui.add_space(12.0);
+        web_card(ui, |ui| {
             web_heading(ui, &label("mmr"));
             if let Some(value) = web_toggle(ui, &label("enableMmr"), data["mmr"].as_bool().unwrap_or(false), ready) {
                 set("mmr", json!(value));

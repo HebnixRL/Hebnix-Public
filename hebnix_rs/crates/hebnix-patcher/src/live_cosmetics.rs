@@ -146,6 +146,8 @@ pub struct Settings {
     pub avatar_border: Paint,
     pub scoreboard_mmr: bool,
     pub scoreboard_names: bool,
+    /// Club tags on the scoreboard: 0 shown, 1 hidden for you, 2 hidden for everyone.
+    pub club_tags: u8,
     /// Which goals Heatseeker can't score in, as `goal_block::Block::index`.
     pub goal_block: u8,
     /// Ring a blocked goal where the ball would have scored.
@@ -296,7 +298,8 @@ impl Settings {
         let block = super::goal_block::Block::from_index(self.goal_block);
         text.push_str(&format!("HbxLive.goal-block.blue={}\nHbxLive.goal-block.orange={}\n", u8::from(block.blue()), u8::from(block.orange())));
         text.push_str(&format!("HbxLive.goal-block.marker={}\n", u8::from(self.goal_marker)));
-        text.push_str(&format!("HbxLive.scoreboard.mmr={}\nHbxLive.scoreboard.names={}\nHbxLive.end=1\n", u8::from(self.scoreboard_mmr), u8::from(self.scoreboard_names)));
+        text.push_str(&format!("HbxLive.scoreboard.mmr={}\nHbxLive.scoreboard.names={}\nHbxLive.scoreboard.club-self={}\nHbxLive.scoreboard.club-all={}\nHbxLive.end=1\n",
+            u8::from(self.scoreboard_mmr), u8::from(self.scoreboard_names), u8::from(self.club_tags == 1), u8::from(self.club_tags >= 2)));
         if text.len() > 8192 { return Err("Live cosmetic settings exceed the runtime file limit".into()); }
         Ok(text)
     }
@@ -546,6 +549,11 @@ pub fn set_goal_marker(cooked: &Path, on: bool) -> Result<(), String> {
     let mut settings = values();
     settings.goal_marker = on;
     update(cooked, settings)
+}
+pub fn club_tags() -> u8 { values().club_tags }
+pub fn set_club_tags(game: &Path, mode: u8) -> Result<(), String> {
+    let mut s = values(); s.club_tags = mode.min(2);
+    update(&game.join("TAGame/CookedPCConsole"), s)
 }
 pub fn scoreboard_options() -> (bool, bool) { let s = values(); (s.scoreboard_mmr, s.scoreboard_names) }
 pub fn set_scoreboard(game: &Path, mmr: bool, names: bool) -> Result<(), String> {

@@ -11,6 +11,9 @@ pub const TARGETS: &[&str] = &["PlayerController_TA.NetClientInputRate", "Player
     DEV_LOG, REPLAY_TICK, "CameraSettingsActor_TA.SetCameraRotation", "CameraSettingsActor_TA.SetUsingSecondaryCamera",
     "CameraSettingsActor_TA.SetUsingBehindView", "GFxData_PRI_TA.HandleClub", "GFxData_PRI_TA.HandleClubID",
     "ClubPersonas_TA.RefreshPersona", "ClubPersonas_TA.ClubTagWithNameSanitized"];
+/// The scoreboard row's club tag comes from the ClubID these two set: with the setting on they
+/// put the default (none) back before they return.
+const CLUB_TAG_HANDLERS: [&str; 2] = ["GFxData_PRI_TA.HandleClub", "GFxData_PRI_TA.HandleClubID"];
 /// The replay game's tick: the replay's playback frame goes out as a `ReplayFrame` event.
 const REPLAY_TICK: &str = "GameInfo_Replay_TA.Tick";
 /// The Workshop menus ask Hebnix for things (host a map, download one, sync a LAN
@@ -123,6 +126,33 @@ fn car_event(p: &UpkPackage, base: usize, name: &str, car: Option<&str>, only: P
     let starts: Vec<usize> = conditions.iter().scan(base, |at, c| { let start = *at; *at += 3 + c.mem_size(); Some(start) }).collect();
     for (condition, start) in conditions.into_iter().zip(starts).rev() { body = guard(start, condition, body)?; }
     Ok(body)
+}
+/// The persona's own ClubTag, which the scoreboard text and chat read, is set by these two (the second after the
+/// word filter answers): with the setting on, `Persona.ClubTag = "";` follows. Yours is the persona whose
+/// PlayerID prints the same as the local player's.
+fn club_tag_persona(p: &UpkPackage, base: usize, path: &str) -> R<Script> {
+    let persona = if path.ends_with("RefreshPersona") { var(p, 0x2b, "ClubPersonas_TA.RefreshPersona.Persona")? }
+        else { field(p, var(p, 0x2b, "ClubPersonas_TA.ClubTagWithNameSanitized.PClub")?, "PersonaClubData.Persona")? };
+    let engine = static_call(p, "Engine.Engine", call(p, "Engine.Engine.GetEngine", &[])?, Some("Engine.Engine.GetEngine.ReturnValue"))?;
+    let local = dynamic(p, "LocalPlayer_TA", element(0, field(p, engine, "Engine.Engine.GamePlayers")?))?;
+    let online = field(p, local, "ProjectX.LocalPlayer_X.OnlinePlayer")?;
+    let id = |uid: Script| static_call(p, "ProjectX.Online_X", virtual_call(p, "UniqueNetIdToString", &[uid])?, Some("PlayerVanity_TA.PlayerName"));
+    let mine = native(0xcc, &[id(field(p, persona.clone(), "Persona_TA.PlayerID")?)?, id(field(p, online, "ProjectX.OnlinePlayer_X.PlayerID")?)?]);
+    let hidden = choice(flag(p, "scoreboard.club-self")?, mine, raw(&[0x28]))?;
+    let hidden = choice(flag(p, "scoreboard.club-all")?, raw(&[0x27]), hidden)?;
+    guard(base, hidden, assign(field(p, persona, "Persona_TA.ClubTag")?, text("")))
+}
+/// `if (club-all || (club-self && PRI == the local player's PRI)) ClubID = default.ClubID;`. The row's
+/// bLocalPlayer is not set yet when the first HandleClubID runs, so it compares the PRI itself.
+fn club_tag_hide(p: &UpkPackage, base: usize) -> R<Script> {
+    let shell = var(p, 0x01, "ProjectX.GFxDataRow_X.Shell")?;
+    let player = field(p, shell, "ProjectX.GFxShell_X.Player")?;
+    let local = field(p, field(p, player, "Engine.Player.Actor")?, "Engine.Controller.PlayerReplicationInfo")?;
+    let mine = native(0x81, &[native(0xce, &[var(p, 0x01, "GFxData_PRI_TA.PRI")?, local])]);
+    let hidden = choice(flag(p, "scoreboard.club-self")?, mine, raw(&[0x28]))?;
+    let hidden = choice(flag(p, "scoreboard.club-all")?, raw(&[0x27]), hidden)?;
+    let clear = assign(var(p, 0x01, "GFxData_PRI_TA.ClubID")?, default_value(p, "GFxData_PRI_TA", "GFxData_PRI_TA.ClubID")?);
+    guard(base, hidden, clear)
 }
 /// `if (only) if (Input events on) if (exporter != None) exporter.SendDataToSockets(CameraChange)`,
 /// before a CameraSettingsActor_TA function returns.
@@ -257,6 +287,22 @@ pub fn prepare(p: &mut UpkPackage, backups: &Path) -> R<Vec<(String, Vec<u8>, Ve
             Some(i) => compiled[i].2 = payload,
             None => compiled.push((path.into(), before, payload)),
         }
+    }
+    for path in ["ClubPersonas_TA.RefreshPersona", "ClubPersonas_TA.ClubTagWithNameSanitized"] {
+        let (_, before) = bytes(p, path)?;
+        let mut script = Script::of_function(&before)?;
+        if !script.bytes().ends_with(&[0x04, 0x0b, 0x4c]) { return Err(format!("Unexpected {path} ending")); }
+        let body = club_tag_persona(p, script.mem_size() - 3, path)?;
+        script.insert_before_tail(3, &body);
+        compiled.push((path.into(), before.clone(), function_payload(&before, &script)?));
+    }
+    for path in CLUB_TAG_HANDLERS {
+        let (_, before) = bytes(p, path)?;
+        let mut script = Script::of_function(&before)?;
+        if !script.bytes().ends_with(&[0x04, 0x0b, 0x4c]) { return Err(format!("Unexpected {path} ending")); }
+        let body = club_tag_hide(p, script.mem_size() - 3)?;
+        script.insert_before_tail(3, &body);
+        compiled.push((path.into(), before.clone(), function_payload(&before, &script)?));
     }
     for (path, only) in CAMERA_EVENTS {
         let (_, before) = bytes(p, path)?;

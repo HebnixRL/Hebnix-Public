@@ -458,7 +458,18 @@ function friendNames() {
 function scoreboard() {
   const labels = state.labels;
   const set = (key, value) => send({ type: "scoreboard", key, value });
-  const names = panel(), ratings = panel();
+  const names = panel(), ratings = panel(), clubs = panel();
+  clubs.append(element("h2", "h6", labels.club));
+  [labels.clubShow, labels.clubSelf, labels.clubAll].forEach((text, mode) => {
+    const label = element("label", "d-flex gap-2 align-items-center mb-2");
+    const radio = element("input", "form-check-input mt-0");
+    radio.type = "radio";
+    radio.name = "club-tags";
+    radio.checked = state.clubTags === mode;
+    radio.addEventListener("change", () => set("club_tags", mode));
+    label.append(radio, text);
+    clubs.append(label);
+  });
   names.append(element("h2", "h6", labels.names),
     toggle(labels.enableNames, state.names, value => set("names", value), !state.ready),
     toggle(labels.ignore, state.ignore, value => set("ignore", value)));
@@ -485,7 +496,7 @@ function scoreboard() {
   }
   status.textContent = state.status || (state.loading ? "Loading…" : "");
   status.hidden = !status.textContent;
-  rows.append(names, ratings);
+  rows.append(names, ratings, clubs);
 }
 
 function actionButtons() {
