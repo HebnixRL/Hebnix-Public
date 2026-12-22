@@ -4321,7 +4321,11 @@ function launchSetup(model) {
       fields.append(element("p", "small text-warning mb-0", labels.warning),
         button(labels.scan, () => sendSetup("scan")));
       if (!model.candidates.length) fields.append(element("p", "small text-body-secondary mb-0", labels.empty));
-      model.candidates.forEach((label, index) => fields.append(button(label, () => sendSetup("candidate", index))));
+      model.candidates.forEach((label, index) => fields.append(button(label, () => {
+        Object.assign(draft, model.picks[index]);
+        refreshFields();
+        sendSetup("candidate", index);
+      })));
       fields.append(input("steam_id", labels.shortcut));
       if (draft.shortcut_exe) fields.append(element("p", "small text-break mb-0", draft.shortcut_exe));
     }

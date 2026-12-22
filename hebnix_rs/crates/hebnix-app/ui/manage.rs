@@ -745,7 +745,11 @@ impl HebnixApp {
                 (RlLaunchMode::SteamShortcut, t("settings-rl-mode-steam-shortcut")),
             ];
             let candidates: Vec<_> = self.rl_launch_shortcut_candidates.iter().map(|item| format!("{}  ({})", item.app_name, item.exe)).collect();
-            json!({"draft": self.rl_launch_draft, "modes": modes, "labels": labels, "candidates": candidates})
+            // what picking each candidate sets, for the page's own copy of the draft
+            let picks: Vec<_> = self.rl_launch_shortcut_candidates.iter()
+                .map(|item| json!({"steam_id": item.rungameid.to_string(), "shortcut_exe": item.exe.trim().trim_matches('"')}))
+                .collect();
+            json!({"draft": self.rl_launch_draft, "modes": modes, "labels": labels, "candidates": candidates, "picks": picks})
         });
         json!({ "page": "files-settings", "paths": paths, "ini": ini, "labels": labels, "setup": setup })
     }
@@ -4563,6 +4567,10 @@ impl HebnixApp {
                     }
                     for (index, name) in candidates.iter().enumerate() {
                         if ui.button(val_str(name)).clicked() {
+                            // this dialog shows its own draft, so the pick has to land here too
+                            if let Some(pick) = model["picks"][index].as_object() {
+                                for (key, value) in pick { draft[key] = value.clone(); }
+                            }
                             actions.push(send("candidate", &draft, json!(index)));
                         }
                     }
