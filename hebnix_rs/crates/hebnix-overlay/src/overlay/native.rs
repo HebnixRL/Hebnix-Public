@@ -309,7 +309,7 @@ impl Cmd {
                 *w *= s;
                 *h *= s;
                 // a stick's range is pixels, a trigger's arg is which side
-                if *kind == 'S' {
+                if matches!(*kind, 'S' | 'C') {
                     *arg *= s;
                 }
                 if let Some((lx, ly, lw, lh)) = live {

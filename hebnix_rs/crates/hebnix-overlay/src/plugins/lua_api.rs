@@ -4302,16 +4302,33 @@ fn build_draw_table(lua: &Lua, host: Rc<HostCtx>) -> mlua::Result<Table> {
         )?,
     )?;
 
-    // draw.input_trigger(x, y, w, h, "left"|"right", {color=, value=0}) -- filled from the
-    // left, `w` wide when fully pressed. The game reads its car's throttle (reverse for
+    // draw.input_camera(x, y, w, h, range, {color=, x=0, y=0}) -- moved by the camera swivel
+    // (the right stick), `range` pixels at full tilt. The game reads the player's swivel input
+    // itself; x and y are -1 to 1, up positive, for the overlay window.
+    draw.set(
+        "input_camera",
+        lua.create_function(
+            |_, (x, y, w, h, range, opts): (f32, f32, f32, f32, f32, Option<Table>)| {
+                let sx = opt_f32(&opts, "x", 0.0).clamp(-1.0, 1.0);
+                let sy = opt_f32(&opts, "y", 0.0).clamp(-1.0, 1.0);
+                let live = Some((x + sx * range, y - sy * range, w, h));
+                overlay::input_rect('C', "", range, (x, y, w, h), opt_rgba(&opts, "color", WHITE), live);
+                Ok(())
+            },
+        )?,
+    )?;
+
+    // draw.input_trigger(x, y, w, h, "left"|"right", {color=, value=0, vertical=false}) -- filled from the
+    // left, `w` wide when fully pressed, or from the bottom up with `vertical`. The game reads its car's throttle (reverse for
     // "left"); value is 0 to 1.
     draw.set(
         "input_trigger",
         lua.create_function(
             |_, (x, y, w, h, side, opts): (f32, f32, f32, f32, String, Option<Table>)| {
                 let value = opt_f32(&opts, "value", 0.0).clamp(0.0, 1.0);
-                let live = (value > 0.0).then_some((x, y, w * value, h));
-                let right = if side == "right" { 1.0 } else { 0.0 };
+                let up = opt_bool(&opts, "vertical", false);
+                let live = (value > 0.0).then_some(if up { (x, y + h * (1.0 - value), w, h * value) } else { (x, y, w * value, h) });
+                let right = if side == "right" { 1.0 } else { 0.0 } + if up { 2.0 } else { 0.0 };
                 overlay::input_rect('B', "", right, (x, y, w, h), opt_rgba(&opts, "color", WHITE), live);
                 Ok(())
             },

@@ -1059,16 +1059,24 @@ impl Paint<'_> {
 /// The start of GetZAngleFromLocation: when a HUD made the camera state, paint the list.
 /// The stock body still runs after it, on the changed parameters; DrawHUD drops its result.
 fn paint_hook(upk: &UpkPackage, base: usize) -> Result<Script, String> {
-    paint_with(upk, base, DRAW_RECORD, Images::Named, Inputs::Drawn)
+    paint_with(upk, base, DRAW_RECORD, Images::Named, Inputs::Bars)
 }
 
-/// Whether a paint hook draws K, S and B records.
+/// Whether a paint hook draws K, S, B and C records.
 #[derive(Clone, Copy, PartialEq)]
 enum Inputs {
     None,
     /// the first input hook, which drew the stick upside down (Pitch is positive pulled back)
     FlippedStick,
+    /// K, S and B only, before the camera stick
     Drawn,
+    /// the first camera stick, read from the player's input axes, which stay zero
+    CameraAxes,
+    /// the camera stick with its pitch upside down
+    CameraFlipped,
+    /// the camera stick, trigger bars that fill upward (see `input_section`)
+    Camera,
+    Bars,
 }
 
 /// How a paint hook draws I records.
@@ -1111,7 +1119,7 @@ fn paint_with(upk: &UpkPackage, base: usize, record: usize, images: Images, inpu
         image_section(&p, &mut asm, next, images == Images::Cast)?;
     }
     if inputs != Inputs::None {
-        input_section(&p, &mut asm, next, &hud, inputs == Inputs::FlippedStick)?;
+        input_section(&p, &mut asm, next, &hud, inputs)?;
     }
     asm.jump_unless(next, &p.kind("L")?);
     asm.add(&assign(p.counter("Y", true)?, float(0.0)));
@@ -1174,7 +1182,7 @@ fn image_section(p: &Paint, asm: &mut Asm, next: usize, name_cast: bool) -> Resu
 /// K, S and B records, drawn from the game's own input so a plugin's input display needs no
 /// Stats API round trip per change (see `DRAW_RECORD`). K reads `PlayerOwner.PlayerInput.PressedKeys`,
 /// S and B `PlayerController_TA(PlayerOwner).Car.Input`, and skip without a car. Other kinds fall through.
-fn input_section(p: &Paint, asm: &mut Asm, next: usize, hud: &Script, flipped: bool) -> Result<(), String> {
+fn input_section(p: &Paint, asm: &mut Asm, next: usize, hud: &Script, inputs: Inputs) -> Result<(), String> {
     let upk = p.upk;
     let none = || token(&[0x2a]);
     let owner = || read(upk, hud.clone(), "Engine.HUD.PlayerOwner");
@@ -1197,7 +1205,7 @@ fn input_section(p: &Paint, asm: &mut Asm, next: usize, hud: &Script, flipped: b
         asm.jump(next);
         Ok(())
     };
-    let (not_key, not_stick, not_bar) = (asm.label(), asm.label(), asm.label());
+    let (not_key, not_stick, not_bar, not_camera) = (asm.label(), asm.label(), asm.label(), asm.label());
 
     // PressedKeys.Find(name(Mid(List, f, g))) != -1
     asm.jump_unless(not_key, &p.kind("K")?);
@@ -1216,7 +1224,7 @@ fn input_section(p: &Paint, asm: &mut Asm, next: usize, hud: &Script, flipped: b
     asm.jump_unless(next, &native(0xce, &[owner()?, none()]));
     asm.jump_unless(next, &native(0xce, &[car()?, none()]));
     let x = native(0xae, &[p.value('a')?, native(0xab, &[car_input("Steer")?, p.number(46)?])]);
-    let y = native(if flipped { 0xaf } else { 0xae }, &[p.value('b')?, native(0xab, &[car_input("Pitch")?, p.number(46)?])]);
+    let y = native(if inputs == Inputs::FlippedStick { 0xaf } else { 0xae }, &[p.value('b')?, native(0xab, &[car_input("Pitch")?, p.number(46)?])]);
     draw(asm, x, y, p.value('c')?)?;
     asm.here(not_stick);
 
@@ -1228,8 +1236,66 @@ fn input_section(p: &Paint, asm: &mut Asm, next: usize, hud: &Script, flipped: b
     let forward = choice(native(0xb1, &[throttle()?, float(0.0)]), throttle()?, float(0.0))?;
     let reverse = choice(native(0xb0, &[throttle()?, float(0.0)]), native(0xaf, &[float(0.0), throttle()?]), float(0.0))?;
     let amount = choice(native(0xb1, &[p.number(46)?, float(0.5)]), forward, reverse)?;
-    draw(asm, p.value('a')?, p.value('b')?, native(0xab, &[p.value('c')?, amount]))?;
+    if inputs == Inputs::Bars {
+        // g: 0 left, 1 right, 2 left filling upward, 3 right filling upward
+        let g = || p.number(46);
+        let forward = || choice(native(0xb1, &[throttle()?, float(0.0)]), throttle()?, float(0.0));
+        let reverse = || choice(native(0xb0, &[throttle()?, float(0.0)]), native(0xaf, &[float(0.0), throttle()?]), float(0.0));
+        let side = choice(native(0xb1, &[g()?, float(2.5)]), forward()?, choice(native(0xb1, &[g()?, float(1.5)]), reverse()?,
+            choice(native(0xb1, &[g()?, float(0.5)]), forward()?, reverse()?)?)?)?;
+        asm.add(&assign(p.counter("Y", true)?, side));
+        let amount = || p.counter("Y", false);
+        let upward = || Ok::<_, String>(native(0xb1, &[g()?, float(1.5)]));
+        let x = p.value('a')?;
+        let y = choice(upward()?, native(0xaf, &[native(0xae, &[p.value('b')?, p.value('d')?]), native(0xab, &[p.value('d')?, amount()?])]), p.value('b')?)?;
+        let w = choice(upward()?, p.value('c')?, native(0xab, &[p.value('c')?, amount()?]))?;
+        let h = choice(upward()?, native(0xab, &[p.value('d')?, amount()?]), p.value('d')?)?;
+        asm.add(&p.canvas("SetPos", &[x, y, native_nothing()])?);
+        asm.add(&p.canvas("DrawRect", &[w, h, native_nothing()])?);
+        asm.jump(next);
+    } else {
+        draw(asm, p.value('a')?, p.value('b')?, native(0xab, &[p.value('c')?, amount]))?;
+    }
     asm.here(not_bar);
+
+    if inputs == Inputs::CameraAxes {
+        asm.jump_unless(not_camera, &p.kind("C")?);
+        asm.jump_unless(next, &native(0xce, &[owner()?, none()]));
+        asm.jump_unless(next, &native(0xce, &[input()?, none()]));
+        let swivel = |name: &str| -> Result<Script, String> {
+            let mut player_input = field(upk, 0x2e, "PlayerInput_TA")?;
+            player_input.append(&input()?);
+            read(upk, player_input, &format!("PlayerInput_TA.{name}"))
+        };
+        let across = native(0xaf, &[swivel("aTurnRight")?, swivel("aTurnLeft")?]);
+        let down = native(0xaf, &[swivel("aLookDown")?, read(upk, input()?, "Engine.PlayerInput.aLookUp")?]);
+        let x = native(0xae, &[p.value('a')?, native(0xab, &[across, p.number(46)?])]);
+        let y = native(0xae, &[p.value('b')?, native(0xab, &[down, p.number(46)?])]);
+        draw(asm, x, y, p.value('c')?)?;
+        asm.here(not_camera);
+    }
+    // (a + Yaw * g, b - Pitch * g): the camera swivel the game has made of the right stick, as
+    // CameraSettingsActor_TA's bytes (127 centred), -1 to 1; pitch is positive up
+    if matches!(inputs, Inputs::Camera | Inputs::CameraFlipped | Inputs::Bars) {
+        asm.jump_unless(not_camera, &p.kind("C")?);
+        asm.jump_unless(next, &native(0xce, &[owner()?, none()]));
+        let pri = || {
+            let mut controller = field(upk, 0x2e, "PlayerController_TA")?;
+            controller.append(&owner()?);
+            read(upk, controller, "PlayerController_TA.PRI")
+        };
+        let camera = || read(upk, pri()?, "PRI_TA.PersistentCamera");
+        asm.jump_unless(next, &native(0xce, &[pri()?, none()]));
+        asm.jump_unless(next, &native(0xce, &[camera()?, none()]));
+        let swivel = |name: &str| -> Result<Script, String> {
+            let byte = cast(0x3c, read(upk, camera()?, &format!("CameraSettingsActor_TA.{name}"))?);
+            Ok(native(0xac, &[native(0xaf, &[byte, float(127.0)]), float(127.0)]))
+        };
+        let x = native(0xae, &[p.value('a')?, native(0xab, &[swivel("CameraYaw")?, p.number(46)?])]);
+        let y = native(if inputs == Inputs::CameraFlipped { 0xae } else { 0xaf }, &[p.value('b')?, native(0xab, &[swivel("CameraPitch")?, p.number(46)?])]);
+        draw(asm, x, y, p.value('c')?)?;
+        asm.here(not_camera);
+    }
     Ok(())
 }
 
@@ -1437,8 +1503,8 @@ const HOOKS: [(&str, Hook, At); 4] = [
 /// seventh group's prediction, the first ball path's, the ball path alone in DrawHUD,
 /// the public build's DrawHUD hook, the first paint hook, before images, the first
 /// image hook, which crashed the game, the paint hook before input records, and the first
-/// input hook, whose stick was upside down.
-const OLD_HOOKS: [(&str, Hook, At); 8] = [
+/// input hook, whose stick was upside down, and the one before the camera stick.
+const OLD_HOOKS: [(&str, Hook, At); 12] = [
     (PREDICT_FUNCTION, predict_hook_v7, At::Tail),
     (PREDICT_FUNCTION, predict_hook_v8, At::Tail),
     (DRAW_FUNCTION, ball_draw_hook, At::Tail),
@@ -1447,6 +1513,10 @@ const OLD_HOOKS: [(&str, Hook, At); 8] = [
     (PAINT_FUNCTION, paint_hook_v2, At::Start(PAINT_STOCK.0, PAINT_STOCK.1)),
     (PAINT_FUNCTION, paint_hook_v3, At::Start(PAINT_STOCK.0, PAINT_STOCK.1)),
     (PAINT_FUNCTION, paint_hook_v4, At::Start(PAINT_STOCK.0, PAINT_STOCK.1)),
+    (PAINT_FUNCTION, paint_hook_v5, At::Start(PAINT_STOCK.0, PAINT_STOCK.1)),
+    (PAINT_FUNCTION, paint_hook_v6, At::Start(PAINT_STOCK.0, PAINT_STOCK.1)),
+    (PAINT_FUNCTION, paint_hook_v7, At::Start(PAINT_STOCK.0, PAINT_STOCK.1)),
+    (PAINT_FUNCTION, paint_hook_v8, At::Start(PAINT_STOCK.0, PAINT_STOCK.1)),
 ];
 
 fn paint_hook_v1(upk: &UpkPackage, base: usize) -> Result<Script, String> {
@@ -1459,6 +1529,22 @@ fn paint_hook_v2(upk: &UpkPackage, base: usize) -> Result<Script, String> {
 
 fn paint_hook_v3(upk: &UpkPackage, base: usize) -> Result<Script, String> {
     paint_with(upk, base, DRAW_RECORD, Images::Named, Inputs::None)
+}
+
+fn paint_hook_v8(upk: &UpkPackage, base: usize) -> Result<Script, String> {
+    paint_with(upk, base, DRAW_RECORD, Images::Named, Inputs::Camera)
+}
+
+fn paint_hook_v7(upk: &UpkPackage, base: usize) -> Result<Script, String> {
+    paint_with(upk, base, DRAW_RECORD, Images::Named, Inputs::CameraFlipped)
+}
+
+fn paint_hook_v6(upk: &UpkPackage, base: usize) -> Result<Script, String> {
+    paint_with(upk, base, DRAW_RECORD, Images::Named, Inputs::CameraAxes)
+}
+
+fn paint_hook_v5(upk: &UpkPackage, base: usize) -> Result<Script, String> {
+    paint_with(upk, base, DRAW_RECORD, Images::Named, Inputs::Drawn)
 }
 
 fn paint_hook_v4(upk: &UpkPackage, base: usize) -> Result<Script, String> {
