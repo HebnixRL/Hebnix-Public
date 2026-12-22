@@ -2,7 +2,7 @@
 use super::super::{script_patch::{Script, function_payload}, upk_package::UpkPackage};
 use super::super::slot_ledger::{LIVE_COSMETICS, Ledger, is_hebnix_name, referenced_names};
 // Bump whenever generated hooks or their Game Mods/scoreboard dependencies change.
-pub const REVISION: u32 = 124;
+pub const REVISION: u32 = 128;
 #[path = "inventory.rs"]
 mod inventory;
 #[path = "loadouts.rs"]

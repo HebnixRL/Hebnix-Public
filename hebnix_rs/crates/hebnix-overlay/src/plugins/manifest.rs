@@ -176,7 +176,7 @@ pub fn needs_extended(manifest: &PluginManifest, dir: &Path) -> bool {
 /// What a plugin has to say for Hebnix to turn on the game's `InputChange` events:
 /// they reach every plugin that listens, so only ones that read them get them.
 /// shortcut: the same text search as `needs_extended`
-const INPUT_CALLS: [&str; 2] = ["hebnix.car_input", "InputChange"];
+const INPUT_CALLS: [&str; 3] = ["hebnix.car_input", "InputChange", "CameraChange"];
 
 /// Whether a plugin reads the car input: `hebnix.car_input()` or the `InputChange` event.
 pub fn wants_inputs(dir: &Path) -> bool {

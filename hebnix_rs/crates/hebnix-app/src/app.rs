@@ -806,6 +806,8 @@ pub struct HebnixApp {
     replays_subtab: ReplaysSubTab,
     replay_timeline: crate::replay_timeline::ReplayTimeline,
     input_recorder: crate::input_recorder::InputRecorder,
+    /// The newest `CameraChange`, as `camera_fields`: merged into every `InputChange` row.
+    camera_state: serde_json::Value,
     input_playback: crate::input_recorder::InputPlayback,
     /// The match GUID of the replay being watched, from its own Stats events.
     replay_match: String,
@@ -1534,6 +1536,7 @@ impl HebnixApp {
             replays_subtab: ReplaysSubTab::AutoUploadReplays,
             replay_timeline: crate::replay_timeline::ReplayTimeline::new(&base_dir, &cc.egui_ctx),
             input_recorder: Default::default(),
+            camera_state: serde_json::json!({}),
             input_playback: Default::default(),
             replay_match: String::new(),
             replay_input_sent: None,
@@ -4494,8 +4497,18 @@ impl HebnixApp {
                     .dispatch_simple("GameLeft", event.raw_data.clone());
             }
             "InputChange" => {
+                // the right stick and camera buttons ride along on every input row
+                let mut event = event;
+                crate::input_recorder::merge(&mut event.raw_data, &self.camera_state);
                 if !replay_event {
                     self.input_recorder.sample(&event.raw_data);
+                }
+                self.plugin_mgr.dispatch_game_event(&event);
+            }
+            "CameraChange" => {
+                self.camera_state = crate::input_recorder::camera_fields(&event.raw_data);
+                if !replay_event {
+                    self.input_recorder.sample_camera(&event.raw_data);
                 }
                 self.plugin_mgr.dispatch_game_event(&event);
             }
@@ -4508,6 +4521,11 @@ impl HebnixApp {
                 };
                 // what was pressed at this frame of the replay, for the overlay; sent only when it changes
                 let row = self.input_playback.at(&guid, frame);
+                // plugins get the row blended toward the next one on every frame; an empty payload clears it
+                let smooth = self.input_playback.smooth(&guid, frame);
+                if smooth.is_some() || self.replay_input_sent.is_some() {
+                    self.plugin_mgr.dispatch_simple("ReplayInput", smooth.unwrap_or_else(|| serde_json::json!({})));
+                }
                 if row != self.replay_input_sent {
                     self.push_replay_input(row.as_ref());
                     self.replay_input_sent = row;
