@@ -3480,10 +3480,19 @@ impl WorkshopState {
     /// immediately (which would kick everyone out of the room over an
     /// ordinary crash or restart), this arms a grace window; see
     /// tick_shutdown_grace for the part that actually tears things down.
+    pub fn trim_sidecar_memory(&self) {
+        #[cfg(windows)]
+        if let Some(sidecar) = &self.multiplayer.sidecar {
+            sidecar.trim_memory();
+        }
+    }
+
     pub fn shutdown_multiplayer(&mut self) {
         self.multiplayer.rl_open = false;
         self.multiplayer.launch_ready = false;
-        if self.multiplayer.relay.is_none() || self.multiplayer.shutdown_deadline.is_some() {
+        if (self.multiplayer.relay.is_none() && self.multiplayer.sidecar.is_none())
+            || self.multiplayer.shutdown_deadline.is_some()
+        {
             return;
         }
         self.multiplayer.shutdown_deadline =
@@ -3509,6 +3518,16 @@ impl WorkshopState {
         }
         self.multiplayer.shutdown_deadline = None;
         let relay = self.multiplayer.relay.take();
+        // an idle tailnet node is only worth its memory while the game is open;
+        // it resumes with the next launch if the user left it connected
+        if self.multiplayer.sidecar.take().is_some() {
+            self.multiplayer.wizard_started = false;
+            self.multiplayer.tailnet_requested = false;
+            self.multiplayer.tunnel_ready = false;
+            self.multiplayer.players.clear();
+            self.multiplayer.peer_presence.clear();
+            self.multiplayer.resume_pending = self.multiplayer.reconnect_enabled;
+        }
         self.multiplayer.status =
             t("tick-shutdown-grace-workshop-multiplayer-stopped-because-roc").to_string();
 

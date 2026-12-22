@@ -3667,7 +3667,10 @@ impl HebnixApp {
                         self.check_statsapi_rate();
                         self.check_web_port();
                     }
-                    self.workshop.resume_multiplayer(&self.tx, ctx);
+                    // the tailnet sidecar costs ~95 MB, so it only comes back with the game
+                    if rl_open {
+                        self.workshop.resume_multiplayer(&self.tx, ctx);
+                    }
                     if rl_state_changed || platform_changed {
                         self.workshop.refresh_launch_status(&self.tx, ctx);
                     }
@@ -9598,6 +9601,8 @@ impl eframe::App for HebnixApp {
     }
 
     fn logic(&mut self, ctx: &egui::Context, _: &mut eframe::Frame) {
+        #[cfg(windows)]
+        self.trim_working_set_when_idle(ctx);
         // Controls must precede network, patch recovery and plugin polling:
         // a slow background task must not prevent the selected hotkey or tray
         // from delivering an already-queued visibility request.
@@ -10051,6 +10056,33 @@ impl eframe::App for HebnixApp {
 impl HebnixApp {
     /// What Hebnix Lite runs each pass: plugins, the overlay and live match data.
     /// Nothing here reads or writes the game's files.
+    /// A hidden Hebnix with the game closed keeps ~100 MB of GPU driver, UI and plugin pages
+    /// resident for nothing. Dropping them leaves only what the idle ticks touch again.
+    #[cfg(windows)]
+    fn trim_working_set_when_idle(&self, ctx: &egui::Context) {
+        use std::sync::Mutex;
+        use std::time::Instant;
+        static LAST: Mutex<Option<Instant>> = Mutex::new(None);
+        unsafe extern "system" {
+            fn GetCurrentProcess() -> *mut std::ffi::c_void;
+            fn K32EmptyWorkingSet(process: *mut std::ffi::c_void) -> i32;
+        }
+        let minimized = ctx.input(|i| i.viewport().minimized.unwrap_or(false));
+        if !(self.hidden || minimized) {
+            return;
+        }
+        // with the game open the overlay keeps touching pages, so trim less often
+        let every = Duration::from_secs(if self.last_rl_open { 60 } else { 20 });
+        let Ok(mut last) = LAST.lock() else { return };
+        if last.is_some_and(|at| at.elapsed() < every) {
+            return;
+        }
+        *last = Some(Instant::now());
+        self.workshop.trim_sidecar_memory();
+        // SAFETY: both calls only take the pseudo handle for this process
+        unsafe { K32EmptyWorkingSet(GetCurrentProcess()) };
+    }
+
     fn logic_lite(&mut self, ctx: &egui::Context) {
         crate::visibility::poll(ctx);
         #[cfg(target_os = "linux")]

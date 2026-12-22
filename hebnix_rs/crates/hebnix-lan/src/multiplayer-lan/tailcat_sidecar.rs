@@ -84,6 +84,21 @@ impl std::fmt::Debug for TailcatSidecarHandle {
 }
 
 impl TailcatSidecarHandle {
+    /// Drops the sidecar's resident pages; its Go runtime keeps ~50 MB warm while it idles.
+    #[cfg(windows)]
+    pub fn trim_memory(&self) {
+        use std::os::windows::io::AsRawHandle;
+        unsafe extern "system" {
+            fn K32EmptyWorkingSet(process: *mut std::ffi::c_void) -> i32;
+        }
+        if let Ok(child) = self.child.lock() {
+            if let Some(child) = child.as_ref() {
+                // SAFETY: std's child handle is opened with full access and lives as long as `child`
+                unsafe { K32EmptyWorkingSet(child.as_raw_handle()) };
+            }
+        }
+    }
+
     /// Starts the sidecar and waits until it has announced itself to the
     /// directory. `relay_only` sends everything through relay servers (the
     /// "Hide my IP" setting).
