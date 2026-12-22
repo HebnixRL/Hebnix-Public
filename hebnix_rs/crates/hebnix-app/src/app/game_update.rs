@@ -96,6 +96,7 @@ impl HebnixApp {
             || self.celebration.busy()
             || self.bots_freeplay.busy()
             || self.freeplay_checkpoint.busy()
+            || self.queue_both.busy()
             || self.startup_music.busy()
             || self.hebnix_settings.busy()
             || self.menu_access.busy()
@@ -108,6 +109,7 @@ impl HebnixApp {
             || self.swapper.busy()
             || self.scoreboard.busy()
             || self.profile_pictures.busy()
+            || self.banner_border.busy()
             || self.workshop.maintenance_busy()
             || self.replay_history_patch.busy()
     }

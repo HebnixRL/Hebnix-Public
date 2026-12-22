@@ -697,6 +697,10 @@ button.net-head:focus-visible, .net-chip:focus-visible, .net-seg:focus-visible {
 .profile-tile > .btn:first-child { width: 100%; padding: .25rem; }
 .profile-tile img { display: block; width: 100%; aspect-ratio: 1; object-fit: cover; border-radius: .25rem; }
 .profile-tile > .btn:last-child { position: absolute; top: .3rem; right: .3rem; background: #111c2a; }
+/* Banners are 420 x 100: two wide tiles a row, with a smaller remove button. */
+.banner-gallery { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+.banner-gallery img { aspect-ratio: 21 / 5; }
+.banner-gallery .profile-tile > .btn:last-child { width: 1.4rem; height: 1.4rem; top: .15rem; right: .15rem; }
 .loadout-layout { display: grid; align-items: start; grid-template-columns: minmax(7rem, 18%) minmax(0, 1fr); gap: .75rem; }
 .loadout-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(min(100%, 11rem), 1fr)); gap: .6rem; }
 .btn.ui-icon-button, .action-drag-handle { display: inline-grid; place-items: center; flex: 0 0 auto; width: 1.95rem; height: 1.95rem; padding: 0; }

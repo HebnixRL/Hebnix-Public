@@ -865,19 +865,70 @@ pub(super) fn refresh_vanity(p: &UpkPackage, base: usize) -> R<Script> {
         let mut update = Script::new();
         let marker = join(vanity_prefix(p, target.clone())?, text(".saved"));
         let previous = native(0xcc, &[get_dynamic(p, marker)?, text("1")]);
-        let enabled = flag(p, &format!("{key}.enabled"))?;
+        let enabled = choose(flag(p, &format!("{key}.enabled"))?, raw(&[0x27]), has_texture(p, vanity_texture(p, key)?)?)?;
+        let replaced = native(0xcc, &[get_dynamic(p, join(vanity_prefix(p, target.clone())?, text(".texture")))?, text("1")]);
+        let previous = choose(previous, raw(&[0x27]), replaced)?;
         let stamp_key = join(vanity_prefix(p, target.clone())?, text(".lastApplied"));
-        let changed = native(0xc0, &[vanity_stamp(p, key)?, get_dynamic(p, stamp_key.clone())?]);
+        // The texture name notices the game reloading the item's own art.
+        let stamp = join(vanity_stamp(p, key)?, cast(0x56, field(p, target.clone(), "PlayerVanity_TA.ToPlayer")?));
+        let changed = native(0xc0, &[stamp, get_dynamic(p, stamp_key.clone())?]);
         let active = choose(enabled, changed, previous)?;
         let colour = field(p, target.clone(), "PlayerVanity_TA.ColorValue")?;
         let mut refresh = context(p, target.clone(), call(p, "PlayerVanity_TA.ApplyColor", &[colour])?, None)?;
         // Commit only after the scoped update; native changes outside this
         // pass invalidate it in the ApplyColor hook.
-        refresh.append(&set_dynamic(p, stamp_key, vanity_stamp(p, key)?)?);
+        let stamp = join(vanity_stamp(p, key)?, cast(0x56, field(p, target.clone(), "PlayerVanity_TA.ToPlayer")?));
+        refresh.append(&set_dynamic(p, stamp_key, stamp)?);
         update.append(&guard(start + update.mem_size(), active, refresh)?);
         out.append(&guard(base + out.mem_size(), exists, update)?);
     }
     out.append(&set(p, "HbxVanityLocalPass", text("0"))?);
+    Ok(out)
+}
+/// The custom image path for a banner or border; "0" when none is set.
+fn vanity_texture(p: &UpkPackage, key: &str) -> R<Script> { get(p, &format!("HbxLive.decal-asset.VANITY-{key}")) }
+fn has_texture(p: &UpkPackage, path: Script) -> R<Script> {
+    Ok(native(0x9b, &[virtual_call(p, "InStr", &[path, text(".")])?, int(-1)]))
+}
+/// Draw the custom image in place of the equipped item's art, or put the item's
+/// art back from its asset. Animated and layered art is switched off meanwhile.
+fn vanity_art(p: &UpkPackage, base: usize, class: &str, key: &str) -> R<Script> {
+    let mut out = set(p, "HbxVanityTexture", vanity_texture(p, key)?)?;
+    let marker = join(get(p, "HbxVanityOriginalKey")?, text(".texture"));
+    let movie = var(p, 0x01, "PlayerVanity_TA.MovieReference")?;
+    let art = var(p, 0x01, "PlayerVanity_TA.ToPlayer")?;
+    let paintable = var(p, 0x01, "PlayerVanity_TA.PaintableLayer")?;
+    let tintable = var(p, 0x01, "PlayerVanity_TA.TintableLayer")?;
+
+    let wanted = has_texture(p, get(p, "HbxVanityTexture")?)?;
+    let load = dynamic(p, "Engine.Texture2D", call(p, "Core.Object.DynamicLoadObject", &[
+        get(p, "HbxVanityTexture")?, var(p, 0x20, "Engine.Texture2D")?, raw(&[0x28])])?)?;
+    let loaded = native(0xce, &[load.clone(), raw(&[0x2a])]);
+    let mut apply = assign(art.clone(), load);
+    apply.append(&assign(movie.clone(), text("")));
+    apply.append(&assign(paintable.clone(), raw(&[0x2a])));
+    apply.append(&assign(tintable.clone(), raw(&[0x2a])));
+    apply.append(&set_dynamic(p, marker.clone(), text("1"))?);
+    apply.append(&set_bool(p, raw(&[0x17]), "PlayerVanity_TA.bIsDirty", true)?);
+    let at = base + out.mem_size();
+    out.append(&guard(at, wanted.clone(), guard(at + 3 + wanted.mem_size(), loaded, apply)?)?);
+
+    let none = native(0x81, &[wanted]);
+    let replaced = native(0xcc, &[get_dynamic(p, marker.clone())?, text("1")]);
+    let asset = var(p, 0x01, &format!("{class}.Asset"))?;
+    let present = native(0xce, &[asset.clone(), raw(&[0x2a])]);
+    let own = |name: &str| field(p, asset.clone(), &format!("ProductAsset_PlayerVanity_TA.{name}"));
+    let path = context(p, own("MovieReference")?, call(p, "Core.Object.GetPathName", &[])?, Some("Core.Object.GetPathName.ReturnValue"))?;
+    let mut restore = assign(movie, path);
+    restore.append(&assign(art, own("ToPlayer")?));
+    restore.append(&assign(paintable, own("PaintableLayer")?));
+    restore.append(&assign(tintable, own("TintableLayer")?));
+    restore.append(&set_dynamic(p, marker, text("0"))?);
+    restore.append(&set_bool(p, raw(&[0x17]), "PlayerVanity_TA.bIsDirty", true)?);
+    let at = base + out.mem_size();
+    let inner = at + 3 + none.mem_size();
+    let deepest = inner + 3 + replaced.mem_size();
+    out.append(&guard(at, none, guard(inner, replaced, guard(deepest, present, restore)?)?)?);
     Ok(out)
 }
 pub(super) fn vanity(p: &UpkPackage, base: usize) -> R<Script> {
@@ -920,6 +971,7 @@ pub(super) fn vanity(p: &UpkPackage, base: usize) -> R<Script> {
         restore.append(&set_bool(p, raw(&[0x17]), "PlayerVanity_TA.bIsDirty", true)?);
         let cached_base = at + part.mem_size() + 3 + disabled.mem_size();
         part.append(&guard(at + part.mem_size(), disabled, guard(cached_base, cached, restore)?)?);
+        part.append(&vanity_art(p, at + part.mem_size(), class, key)?);
         body.append(&guard(start + body.mem_size(), matches, part)?);
     }
     let mut out = guard(base, local.clone(), body)?;

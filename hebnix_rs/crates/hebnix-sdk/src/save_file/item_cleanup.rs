@@ -483,26 +483,31 @@ impl Document {
 }
 
 /// Leftover saves from before the versioned header (magic, one version word,
-/// length, root marker) can't be edited, and needn't be unless they hold a
-/// target. True for such a save with no target in it.
-fn old_format_without(raw: &[u8], targets: &BTreeSet<String>) -> Result<bool> {
+/// length, root marker) can't be edited. The decrypted bytes of such a save.
+fn old_format(raw: &[u8]) -> Result<Option<Vec<u8>>> {
     if raw.len() > MAX_SAVE {
-        return Ok(false);
+        return Ok(None);
     }
     let len = u32_at(raw, 0)? as usize;
     let Some(encrypted) = len.checked_add(8).and_then(|end| raw.get(8..end)) else {
-        return Ok(false);
+        return Ok(None);
     };
     if len == 0 || len % 16 != 0 || crc32(encrypted) != u32_at(raw, 4)? {
-        return Ok(false);
+        return Ok(None);
     }
     let dec = aes_decrypt(encrypted);
-    if u32_at(&dec, 0)? != 0xF005_BA11
-        || u32_at(&dec, 4)? == 0x7FFF_FFFF
-        || u32_at(&dec, 12)? != u32::MAX
-    {
+    let old = u32_at(&dec, 0)? == 0xF005_BA11
+        && u32_at(&dec, 4)? != 0x7FFF_FFFF
+        && u32_at(&dec, 12)? == u32::MAX;
+    Ok(old.then_some(dec))
+}
+
+/// An old-format save needn't be edited unless it holds a target. True for such
+/// a save with no target in it.
+fn old_format_without(raw: &[u8], targets: &BTreeSet<String>) -> Result<bool> {
+    let Some(dec) = old_format(raw)? else {
         return Ok(false);
-    }
+    };
     let holds = |half: &str| {
         u64::from_str_radix(half, 16)
             .map(|value| dec.windows(8).any(|w| w == value.to_le_bytes()))
@@ -574,6 +579,11 @@ pub fn plan_saved_values_cleanup(raw: &[u8], prefix: &str) -> Result<Option<(Vec
     if prefix.is_empty() {
         return Err("empty saved-value prefix".into());
     }
+    // Old-format saves predate Hebnix's values; failing here would abort the
+    // cleanup of the account's other saves.
+    if old_format(raw)?.is_some() {
+        return Ok(None);
+    }
     let mut doc = Document::read(raw)?;
     // A no-op codec round-trip must reproduce every byte before editing anything.
     if doc.encode()? != raw {
@@ -603,6 +613,22 @@ pub fn plan_saved_values_cleanup(raw: &[u8], prefix: &str) -> Result<Option<(Vec
 mod tests {
     use super::*;
     use crate::save_file::binary_serializer::write_ue3;
+
+    #[test]
+    fn cleanups_leave_old_format_saves_alone() {
+        let dec: Vec<u8> = [0xF005_BA11u32, 0x72, 0, u32::MAX]
+            .iter()
+            .flat_map(|word| word.to_le_bytes())
+            .collect();
+        let encrypted = aes_encrypt(&dec);
+        let mut raw = (encrypted.len() as u32).to_le_bytes().to_vec();
+        raw.extend(crc32(&encrypted).to_le_bytes());
+        raw.extend(&encrypted);
+
+        assert!(plan_saved_values_cleanup(&raw, "Hbx").unwrap().is_none());
+        let targets = BTreeSet::from(["1".repeat(32)]);
+        assert!(!plan_cleanup(&raw, &targets).unwrap().report.changed());
+    }
 
     #[test]
     fn reads_fixed_size_struct_arrays() {

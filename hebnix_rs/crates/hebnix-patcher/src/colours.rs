@@ -745,7 +745,7 @@ fn colour_row(ui: &mut egui::Ui, label: &str, colour: &mut [u8; 3]) {
             [label_w, 20.0],
             egui::Label::new(label).halign(egui::Align::Min),
         );
-        ui.color_edit_button_srgb(colour);
+        crate::colour_picker::button(ui, colour);
         ui.monospace(format!(
             "#{:02X}{:02X}{:02X}",
             colour[0], colour[1], colour[2]

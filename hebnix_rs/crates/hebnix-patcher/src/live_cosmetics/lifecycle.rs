@@ -305,6 +305,7 @@ pub fn start(root: &str) {
     });
     *COOKED.get_or_init(|| Mutex::new(cooked.clone())).lock().unwrap_or_else(|e| e.into_inner()) = cooked.clone();
     let mut settings = values();
+    bag_input::listen(&cooked);
     let backups = cooked.join("Backups");
     for (id, marker) in [("forfeit", "ForfeitCommand/state.json"), ("celebration", "Celebration/state.json"),
         ("bots-freeplay", "BotsFreeplay/state.json"), ("chat-export", "ChatExport/state.json"),
@@ -473,6 +474,7 @@ pub fn reconcile_async() {
                     took("Freeplay restart");
                     optional("External patches", super::super::external_patch::reapply_all(&cooked));
                     optional("Freeplay checkpoint", super::super::freeplay_checkpoint::reapply(&cooked));
+                    optional("Casual and competitive queue", super::super::queue_both::reapply(&cooked));
                     optional("Goal block", super::super::goal_block::reapply(&cooked));
                     optional("Direct connect", super::super::direct_connect::reapply(&cooked));
                     optional("Training", super::super::training_patch::reapply(&cooked));
@@ -949,7 +951,11 @@ mod build_tests {
         let mods = super::super::game_mods::prepare(&mut package, &scratch).unwrap();
         // it falls back quietly when the function's shape changes
         assert!(mods.iter().any(|(path, ..)| path == "GFxData_DevUtil_TA.Log"), "no Workshop request hook");
-        runtime::generate_with_paths(&package, &scratch.join("live.ini"), &scratch.join("runtime.ini")).unwrap();
+        let hooks = runtime::generate_with_paths(&package, &scratch.join("live.ini"), &scratch.join("runtime.ini")).unwrap();
+        // A PlayerTick section that doesn't fit is dropped silently, so look for it.
+        for path in ["PlayerController_TA.PlayerTick", "PlayerController_Menu_TA.PlayerTick", "UISavedValues_TA.Contains"] {
+            assert!(hooks.iter().any(|(name, bytes)| name == path && bytes.windows(10).any(|w| w == b"HbxBag.run")), "no bagged suspension in {path}");
+        }
         // Folder paths are written into the hooks, so a long one must still fit.
         // This is about the length of a data folder under a long Windows user name, and then some.
         let long = PathBuf::from(format!("/{}", "d".repeat(119)));

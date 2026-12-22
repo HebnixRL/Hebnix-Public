@@ -537,6 +537,7 @@ impl HebnixApp {
             self.chat_paste.web_snapshot(ctx, &backups, &cooked, |error| self.console.write(format!("[Chat Paste] {error}"))),
             self.chat_test.web_snapshot(&cooked, &self.ws_stats),
             self.instant_suite.web_snapshot(&cooked, cfg),
+            self.queue_both.web_snapshot(ctx, &cooked),
             self.celebration.web_snapshot(ctx, &backups, &cfg.celebration_key, &cfg.celebration_pad),
             self.bots_freeplay.web_snapshot(ctx, &backups, &cfg.bots_freeplay_key, &cfg.bots_freeplay_pad),
             self.freeplay_checkpoint.web_snapshot(ctx, &cooked, cfg, self.config.settings.live_cosmetics_enabled),
@@ -597,6 +598,7 @@ impl HebnixApp {
                 "menu-access" => { self.menu_access.set_enabled(&cooked, &backups, enabled); return; }
                 "font-glyphs" => { self.font_glyphs.set_enabled(&cooked, &backups, enabled); return; }
                 "freeplay-checkpoint" => { self.freeplay_checkpoint.set_enabled(&cooked, enabled); return; }
+                "queue-casual-competitive" => { self.queue_both.set_enabled(&cooked, enabled); return; }
                 "hebnix-settings" => { self.hebnix_settings.set_enabled(&cooked, enabled); return; }
                 "chat-paste" => {
                     let rules = self.title_rules();
@@ -1401,6 +1403,7 @@ impl HebnixApp {
             SpooferSubTab::ProfilePictures => self
                 .profile_pictures
                 .web_snapshot(std::path::Path::new(&self.config.settings.rl_path)),
+            SpooferSubTab::BannerBorder => self.banner_border.web_snapshot(),
             SpooferSubTab::TitleRank => {
                 let rows: Vec<_> = super::RANK_SPOOF_PLAYLISTS.iter().map(|&(id, name, _)| {
                     let icon = [10, 11, 13, 27, 28, 29, 30, 34, 61, 63].iter().position(|key| *key == id).unwrap_or(0);
@@ -1672,6 +1675,10 @@ impl HebnixApp {
             ManageAction::BallAppearance { key, value } if self.tab == Tab::Patcher && self.items_mode == super::ItemsMode::BallAppearance => {
                 if let Some(action) = self.colours.web_ball_action(&key, &value) { self.web_colour_action(action, ctx); }
             }
+            ManageAction::BagBinding { clear } if self.on_live_colours_page() && self.config.settings.live_cosmetics_enabled => {
+                if clear { crate::patcher::live_cosmetics::bag_clear_binding(); }
+                else { crate::patcher::live_cosmetics::bag_capture_start(ctx); }
+            }
             ManageAction::LiveCosmetics { settings }
                 if (self.on_live_colours_page() || self.tab == Tab::Patcher && self.items_mode == super::ItemsMode::GoalExplosion)
                     && self.config.settings.live_cosmetics_enabled => {
@@ -1883,6 +1890,11 @@ impl HebnixApp {
                     &value,
                     ctx,
                 );
+            }
+            ManageAction::BannerBorder { key, value }
+                if self.tab == Tab::Spoofer && self.spoofer_subtab == SpooferSubTab::BannerBorder => {
+                let cooked = self.swapper_cooked_path();
+                self.banner_border.web_action(&cooked, &key, &value, ctx);
             }
             ManageAction::PlayerRank {
                 id,
@@ -2453,7 +2465,7 @@ impl HebnixApp {
         match self.tab {
             Tab::Spoofer => matches!(
                 self.spoofer_subtab,
-                SpooferSubTab::Username | SpooferSubTab::Friends | SpooferSubTab::Scoreboard | SpooferSubTab::ProfilePictures
+                SpooferSubTab::Username | SpooferSubTab::Friends | SpooferSubTab::Scoreboard | SpooferSubTab::ProfilePictures | SpooferSubTab::BannerBorder
             ),
             Tab::Settings if self.on_active_spawned_page() => true,
             Tab::Settings => matches!(
@@ -2564,6 +2576,7 @@ impl HebnixApp {
                 "item-artwork" => Self::egui_item_artwork(ui, data, &mut actions),
                 "anthems" => Self::egui_anthems(ui, data, &mut actions),
                 "profile-pictures" => Self::egui_profile_pictures(ui, data, &mut actions),
+                "banner-border" => Self::egui_banner_border(ui, data, &mut actions),
                 "presets" => Self::egui_presets(ui, data, &mut actions),
                 "loadouts" => Self::egui_loadouts(ui, data, &mut actions),
                 "preset-creator" => Self::egui_preset_creator(ui, data, &mut actions),
@@ -4933,7 +4946,7 @@ fn web_colour(ui: &mut egui::Ui, rgb: [u8; 3], enabled: bool) -> Option<[u8; 3]>
         .scope(|ui| {
             // the colour button sizes itself from interact_size, which themes make tall
             ui.spacing_mut().interact_size = egui::vec2(56.0, 20.0);
-            ui.add_enabled(enabled, |ui: &mut egui::Ui| ui.color_edit_button_srgb(&mut next))
+            ui.add_enabled(enabled, |ui: &mut egui::Ui| crate::patcher::colour_picker::button(ui, &mut next))
         })
         .inner
         .changed();
@@ -5355,6 +5368,12 @@ impl HebnixApp {
                     settings["alignment"] = json!({ "camber": 0, "vertical": 0, "lateral": 0 });
                     changed = true;
                 }
+                ui.separator();
+                let mut bag: crate::patcher::live_cosmetics::Bagged = serde_json::from_value(settings["bagged"].clone()).unwrap_or_default();
+                if crate::patcher::live_cosmetics::bagged_controls(ui, &mut bag) {
+                    settings["bagged"] = json!(bag);
+                    changed = true;
+                }
             }),
             _ => {
                 Self::egui_live_colours(ui, &mut settings, &mut changed, page == "game-colours");
@@ -5396,46 +5415,17 @@ impl HebnixApp {
     }
 
     fn egui_live_colours(ui: &mut egui::Ui, settings: &mut Value, changed: &mut bool, game_only: bool) {
+        use crate::patcher::live_cosmetics::{colour_sections, Settings};
         web_card(ui, |ui| {
             web_heading(ui, if game_only { "Heatseeker Ball" } else { "Colours" });
-            let sections: [(&str, &[(&str, &str)]); 4] = [
-                ("Car Colours", &[("primary", "Primary paint"), ("secondary", "Secondary paint"), ("trim", "Body / trim"), ("decal", "Decal"), ("wheels", "Wheels"), ("topper", "Topper")]),
-                ("Effects", &[("boost", "Boost"), ("trail", "Trail"), ("goal_explosion", "Goal explosion"), ("flip_reset", "Flip reset")]),
-                ("Player Colours", &[("banner", "Player banner"), ("avatar_border", "Avatar border")]),
-                ("Heatseeker Ball", &[("heatseeker", "Heatseeker ball")]),
-            ];
-            for (title, entries) in sections {
-                if (title == "Heatseeker Ball") != game_only { continue; }
-                ui.add_space(8.0);
-                if !game_only { web_heading(ui, title); }
-                for (key, name) in entries {
-                    if !settings[*key].is_object() {
-                        continue;
-                    }
-                    let disabled_rainbow = matches!(*key, "goal_explosion" | "boost" | "trail" | "flip_reset");
-                    let rainbow = !disabled_rainbow && settings[*key]["rainbow"].as_bool().unwrap_or(false);
-                    ui.horizontal(|ui| {
-                        let mut on = settings[*key]["enabled"].as_bool().unwrap_or(false);
-                        if ui.checkbox(&mut on, *name).changed() {
-                            settings[*key]["enabled"] = json!(on);
-                            *changed = true;
-                        }
-                        if let Some(rgb) = web_colour(ui, web_rgb_of(&settings[*key]["rgb"]), !rainbow) {
-                            settings[*key]["rgb"] = json!(rgb);
-                            *changed = true;
-                        }
-                        if !disabled_rainbow {
-                            let mut flag = rainbow;
-                            if ui.checkbox(&mut flag, "Rainbow").changed() {
-                                settings[*key]["rainbow"] = json!(flag);
-                                *changed = true;
-                            }
-                        }
-                    });
-                    if *key == "goal_explosion" {
-                        web_muted(ui, "Only in game");
-                    }
-                }
+            // Never fall back to defaults here: saving them would wipe the user's colours.
+            let Ok(mut typed) = serde_json::from_value::<Settings>(settings.clone()) else {
+                web_muted(ui, "Starting…");
+                return;
+            };
+            if colour_sections(ui, &mut typed, Some(game_only)) {
+                *settings = json!(typed);
+                *changed = true;
             }
         });
     }
@@ -6758,6 +6748,78 @@ impl HebnixApp {
 }
 
 impl HebnixApp {
+    pub(crate) fn egui_banner_border(ui: &mut egui::Ui, data: &Value, actions: &mut Vec<Value>) {
+        let set = |key: &str, kind: &Value, id: &Value| json!({ "type": "banner_border", "key": key, "value": { "kind": kind, "id": id } });
+        let busy = data["busy"].as_bool().unwrap_or(false);
+        ui.horizontal(|ui| {
+            ui.label("Replaces the art of whichever banner or border you have equipped. Only you see it.");
+            if ui.add_enabled(!busy, egui::Button::new("Update")).on_hover_text("Re-apply your images and update the in-game part").clicked() {
+                actions.push(set("update", &Value::Null, &Value::Null));
+            }
+        });
+        for section in data["sections"].as_array().into_iter().flatten() {
+            let kind = &section["kind"];
+            ui.add_space(8.0);
+            web_card(ui, |ui| {
+                web_heading(ui, section["name"].as_str().unwrap_or_default());
+                web_muted(ui, section["hint"].as_str().unwrap_or_default());
+                ui.horizontal(|ui| {
+                    if ui.add_enabled(!busy, egui::Button::new("Import picture…")).clicked() {
+                        actions.push(set("import", kind, &Value::Null));
+                    }
+                    if ui.add_enabled(!busy && section["on"].as_bool().unwrap_or(false), egui::Button::new("Revert to Default")).clicked() {
+                        actions.push(set("off", kind, &Value::Null));
+                    }
+                });
+                ui.add_space(6.0);
+                let aspect = section["height"].as_f64().unwrap_or(1.0) / section["width"].as_f64().unwrap_or(1.0);
+                let width: f32 = if aspect < 0.5 { 200.0 } else { 84.0 };
+                let size = egui::vec2(width, width * aspect as f32);
+                let per_row = 3.min(((ui.available_width() / (size.x + 12.0)) as usize).max(1));
+                let rows = section["rows"].as_array().cloned().unwrap_or_default();
+                for chunk in rows.chunks(per_row) {
+                    ui.horizontal_top(|ui| {
+                        for entry in chunk {
+                            let active = entry["id"] == section["active"];
+                            let (rect, response) = ui.allocate_exact_size(size + egui::vec2(8.0, 8.0), if busy { egui::Sense::hover() } else { egui::Sense::click() });
+                            let stroke = if active {
+                                egui::Stroke::new(2.0, ui.visuals().selection.stroke.color)
+                            } else {
+                                egui::Stroke::new(1.0, ui.visuals().widgets.noninteractive.bg_stroke.color)
+                            };
+                            ui.painter().rect_stroke(rect, 6.0, stroke, egui::StrokeKind::Inside);
+                            if let Some(image) = entry["image"].as_str() {
+                                ui.put(rect.shrink(4.0), |ui: &mut egui::Ui| {
+                                    web_image(ui, image, rect.shrink(4.0).size());
+                                    ui.label("")
+                                });
+                            }
+                            let corner = egui::Rect::from_center_size(rect.right_top() + egui::vec2(-4.0, 4.0), egui::vec2(18.0, 18.0));
+                            let remove = ui.interact(corner, response.id.with("remove"), if busy { egui::Sense::hover() } else { egui::Sense::click() });
+                            let fill = if remove.hovered() && !busy { ui.visuals().error_fg_color } else { ui.visuals().widgets.inactive.bg_fill };
+                            ui.painter().circle(corner.center(), 9.0, fill, ui.visuals().widgets.noninteractive.bg_stroke);
+                            ui.painter().text(corner.center(), egui::Align2::CENTER_CENTER, "×", egui::FontId::proportional(13.0), ui.visuals().strong_text_color());
+                            if remove.on_hover_text("Remove from recent pictures").clicked() {
+                                actions.push(set("remove", kind, &entry["id"]));
+                            } else if response.on_hover_text("Use picture").clicked() {
+                                actions.push(set("apply", kind, &entry["id"]));
+                            }
+                        }
+                    });
+                }
+            });
+        }
+        let status = data["status"].as_str().unwrap_or_default();
+        if !status.is_empty() || busy {
+            let text = if status.is_empty() { "Working…" } else { status };
+            if data["error"].as_bool().unwrap_or(false) {
+                ui.colored_label(ui.visuals().warn_fg_color, text);
+            } else {
+                web_muted(ui, text);
+            }
+        }
+    }
+
     fn egui_profile_pictures(ui: &mut egui::Ui, data: &Value, actions: &mut Vec<Value>) {
         let set = |key: &str, value: Value| json!({ "type": "profile_picture", "key": key, "value": value });
         let busy = data["busy"].as_bool().unwrap_or(false);
@@ -7498,7 +7560,7 @@ impl HebnixApp {
             ui.add_space(8.0);
             ui.horizontal(|ui| {
                 ui.label("Any colour");
-                ui.color_edit_button_srgb(&mut view.custom_rgb);
+                crate::patcher::colour_picker::button(ui, &mut view.custom_rgb);
                 if web_primary(ui, "Use colour", data["closed"].as_bool().unwrap_or(false)) {
                     actions.push(send("custom_colour", json!({ "team": model["team"], "primary": key == "primary", "rgb": view.custom_rgb })));
                     close = true;

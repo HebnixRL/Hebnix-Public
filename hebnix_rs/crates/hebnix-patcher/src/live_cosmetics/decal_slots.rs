@@ -44,7 +44,7 @@ pub(super) fn prepare(cooked: &Path) -> Result<(), String> {
     let settings = values();
     // Ball textures share this already-indexed asset pool. Keep their current
     // carrier reserved across launches as well as all current decal carriers.
-    pool.used = settings.decal_assets.values().chain(settings.ball_texture.iter()).chain(settings.boost_meter_texture.iter()).filter_map(|path| path.split('.').next())
+    pool.used = settings.decal_assets.values().chain(settings.ball_texture.iter()).chain(settings.boost_meter_texture.iter()).chain(settings.banner_texture.iter()).chain(settings.border_texture.iter()).filter_map(|path| path.split('.').next())
         .filter(|root| pool.owned.contains(*root)).map(str::to_owned).collect();
     save(cooked, &pool)
 }

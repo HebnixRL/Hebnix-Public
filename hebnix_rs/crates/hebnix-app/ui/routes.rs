@@ -71,6 +71,7 @@ pub(super) fn subtabs(tab: Tab) -> &'static [(Subtab, &'static str)] {
                 Player(SpooferSubTab::ProfilePictures),
                 "nav-profile-pictures",
             ),
+            (Player(SpooferSubTab::BannerBorder), "nav-banner-border"),
             (Player(SpooferSubTab::Scoreboard), "nav-scoreboard"),
             (Player(SpooferSubTab::TitleRank), "spoofer-rank"),
             (Player(SpooferSubTab::Friends), "spoofer-friends"),

@@ -1333,11 +1333,11 @@ fn live_group_public(upk: &UpkPackage, base: usize) -> Result<Script, String> {
     gated(upk, base, live_blocks(upk, true, Some(Bridge::Answers), true)?)
 }
 
-/// The group from before `HebnixInputEvents`, which Rocket League has until Chat Test
-/// installs again. Kept so it comes off.
+/// The group from before `HebnixInputEvents`, so before `HebnixReplayInput` too. Rocket
+/// League has it until Chat Test installs again. Kept so it comes off.
 fn live_group_v9(upk: &UpkPackage, base: usize) -> Result<Script, String> {
     let mut blocks = live_blocks(upk, true, Some(Bridge::Current), true)?;
-    blocks.retain(|(name, _)| !name.contains(INPUT_EVENTS));
+    blocks.retain(|(name, _)| !name.contains(INPUT_EVENTS) && !name.contains(REPLAY_INPUT));
     gated(upk, base, blocks)
 }
 

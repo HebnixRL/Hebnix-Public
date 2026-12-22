@@ -1,9 +1,11 @@
 //! Dev patches window: apply the Lua patch files in `%APPDATA%\Hebnix\patches` to
 //! TAGame.upk without rebuilding Hebnix. Hidden until the code Ctrl + up, up, down, down,
 //! left, right, left, right is typed; typing it again hides it. Whether it is shown
-//! is remembered in a marker file beside the patches.
+//! is remembered in a marker file beside the patches. The egui shell draws it as a window;
+//! the Wry shell shows `web_dialog` in its pop-up (the webviews report the code, see modern.rs).
 use crate::patcher::external_patch::{self, Status};
 use eframe::egui;
+use serde_json::{Value, json};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{Receiver, Sender, channel};
@@ -90,17 +92,86 @@ fn label(status: Option<&Status>) -> &'static str {
     }
 }
 
+fn open_folder() {
+    let dir = external_patch::patches_dir();
+    let _ = std::fs::create_dir_all(&dir);
+    let _ = open::that(dir);
+}
+
 impl DevPatches {
-    pub fn render(&mut self, ctx: &egui::Context, cooked: &Path) {
+    pub fn toggle(&mut self, cooked: &Path) {
+        self.shown = !self.shown;
+        let _ = std::fs::create_dir_all(external_patch::patches_dir());
+        if self.shown {
+            let _ = std::fs::write(marker(), b"");
+            self.refresh(cooked);
+        } else {
+            let _ = std::fs::remove_file(marker());
+        }
+    }
+
+    /// The Wry shell's pop-up, None while hidden.
+    pub fn web_dialog(&self) -> Option<Value> {
+        if !self.shown {
+            return None;
+        }
+        let mut lines = vec![
+            format!("Patch files: {}", external_patch::patches_dir().display()),
+            "Rocket League has to be closed to apply or remove a patch.".to_owned(),
+        ];
+        if self.ids.is_empty() {
+            lines.push("No .lua files in the folder yet.".to_owned());
+        }
+        let rows: Vec<Value> = self
+            .ids
+            .iter()
+            .map(|id| {
+                json!({"name": id, "status": label(self.statuses.get(id)), "actions": [
+                    {"key": format!("apply:{id}"), "label": "Apply", "disabled": self.busy},
+                    {"key": format!("remove:{id}"), "label": "Remove", "disabled": self.busy},
+                ]})
+            })
+            .collect();
+        Some(json!({
+            "id": "dev-patches",
+            "title": "Dev patches",
+            "lines": lines,
+            "rows": rows,
+            "log": self.log,
+            "toggle": {"label": "Apply when a file is saved", "checked": self.auto},
+            "buttons": [
+                {"key": "folder", "label": "Open folder", "close": false},
+                {"key": "refresh", "label": "Refresh status", "close": false},
+                {"key": "dismiss", "label": "Close", "close": true},
+            ],
+        }))
+    }
+
+    /// A button or the toggle of `web_dialog`.
+    pub fn web_action(&mut self, key: &str, cooked: &Path) {
+        match key.split_once(':') {
+            Some(("apply", id)) if !self.busy && self.ids.iter().any(|i| i == id) => self.apply(cooked, id),
+            Some(("remove", id)) if !self.busy && self.ids.iter().any(|i| i == id) => self.remove(cooked, id),
+            _ => match key {
+                "folder" => open_folder(),
+                "refresh" if !self.busy => self.refresh(cooked),
+                "on" => self.auto = true,
+                "off" => self.auto = false,
+                "dismiss" => self.hide(),
+                _ => {}
+            },
+        }
+    }
+
+    fn hide(&mut self) {
+        self.shown = false;
+        let _ = std::fs::remove_file(marker());
+    }
+
+    /// Runs every frame. `window` draws the egui window, off under the Wry shell.
+    pub fn render(&mut self, ctx: &egui::Context, cooked: &Path, window: bool) {
         if code_entered(ctx) {
-            self.shown = !self.shown;
-            let _ = std::fs::create_dir_all(external_patch::patches_dir());
-            if self.shown {
-                let _ = std::fs::write(marker(), b"");
-                self.refresh(cooked);
-            } else {
-                let _ = std::fs::remove_file(marker());
-            }
+            self.toggle(cooked);
         }
         if !self.shown {
             return;
@@ -117,14 +188,16 @@ impl DevPatches {
             self.ids = external_patch::available();
             self.auto_apply(cooked);
         }
+        ctx.request_repaint_after(Duration::from_millis(500));
+        if !window {
+            return;
+        }
         let mut open = true;
         egui::Window::new("Dev patches").id(egui::Id::new("dev_patches_window")).open(&mut open).default_width(520.0).show(ctx, |ui| {
             ui.label(format!("Patch files: {}", external_patch::patches_dir().display()));
             ui.horizontal(|ui| {
                 if ui.button("Open folder").clicked() {
-                    let dir = external_patch::patches_dir();
-                    let _ = std::fs::create_dir_all(&dir);
-                    let _ = open::that(dir);
+                    open_folder();
                 }
                 if ui.add_enabled(!self.busy, egui::Button::new("Refresh status")).clicked() {
                     self.refresh(cooked);
@@ -156,10 +229,8 @@ impl DevPatches {
             });
         });
         if !open {
-            self.shown = false;
-            let _ = std::fs::remove_file(marker());
+            self.hide();
         }
-        ctx.request_repaint_after(Duration::from_millis(500));
     }
 
     fn spawn(&mut self, work: impl FnOnce(&Sender<Msg>) + Send + 'static) {

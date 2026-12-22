@@ -84,6 +84,7 @@ pub fn restore_group(
             super::celebration::restore(&cooked, &backups)?;
             super::bots_freeplay::restore(&cooked, &backups)?;
             super::freeplay_checkpoint::restore(&cooked)?;
+            super::queue_both::restore(&cooked)?;
             super::startup_music::restore(&cooked, &backups)?;
             super::goal_block::restore(&cooked)?;
             super::direct_connect::restore(&cooked)?;
@@ -197,6 +198,7 @@ pub fn remove_for_lite(
         step("Celebration", super::celebration::restore(&cooked, &backups).map(drop));
         step("Freeplay bots", super::bots_freeplay::restore(&cooked, &backups).map(drop));
         step("Freeplay checkpoint", super::freeplay_checkpoint::restore(&cooked).map(drop));
+        step("Casual and competitive queue", super::queue_both::restore(&cooked).map(drop));
         step("Startup music", super::startup_music::restore(&cooked, &backups).map(drop));
         step("Goal block", super::goal_block::restore(&cooked).map(drop));
         step("Direct connect", super::direct_connect::restore(&cooked).map(drop));

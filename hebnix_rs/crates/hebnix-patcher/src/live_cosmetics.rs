@@ -5,6 +5,12 @@ mod game_mods;
 mod movies;
 mod boost_movie;
 mod decal_slots;
+mod bag_input;
+mod vanity_textures;
+mod colour_rows;
+pub use colour_rows::colour_sections;
+pub use vanity_textures::{set_vanity_image, Vanity};
+pub use bag_input::{bag_capture_start, bag_capturing, bag_clear_binding};
 pub use lifecycle::{start, cleanup_after_exit, reinstall_async, uninstall_async, legacy_claims};
 pub use runtime::LOADOUT_MAGIC;
 use serde::{Deserialize, Serialize};
@@ -44,6 +50,44 @@ pub struct Alignment {
     pub camber: f32,
     pub vertical: f32,
     pub lateral: f32,
+}
+/// Second alignment the car eases into while the Bagged Suspension toggle is on.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct Bagged {
+    pub enabled: bool,
+    pub camber: f32,
+    pub lateral: f32,
+    /// How far the body drops at each end. Never negative: bags only go down.
+    pub front: f32,
+    pub rear: f32,
+    /// Time to get fully down or back up.
+    pub seconds: f32,
+    /// Rocket League key name, empty for none.
+    pub key: String,
+    /// Controller button without the XboxTypeS_ prefix, empty for none.
+    pub pad: String,
+}
+impl Default for Bagged {
+    fn default() -> Self { Self { enabled: false, camber: 0., lateral: 0., front: 6., rear: 6., seconds: 2., key: "H".into(), pad: String::new() } }
+}
+pub const BAG_MAX_DROP: f32 = 15.;
+pub const BAG_SECONDS: std::ops::RangeInclusive<f32> = 0.5..=8.;
+impl Bagged {
+    fn valid(&self) -> bool {
+        let within = |value: f32, min: f32, max: f32| value.is_finite() && (min..=max).contains(&value);
+        within(self.camber, -30., 30.) && within(self.lateral, -15., 15.)
+            && within(self.front, 0., BAG_MAX_DROP) && within(self.rear, 0., BAG_MAX_DROP)
+            && within(self.seconds, *BAG_SECONDS.start(), *BAG_SECONDS.end())
+            && (self.key.is_empty() || super::forfeit_command::KEYS.contains(&self.key.as_str()))
+            && (self.pad.is_empty() || super::forfeit_command::PAD_BUTTONS.iter().any(|(name, _)| *name == self.pad))
+    }
+    /// Camber and track width flip sign like the normal alignment.
+    fn encode(&self) -> String {
+        format!("HbxLive.bag.enabled={}\nHbxLive.bag.active={}\nHbxLive.bag.camber={}\nHbxLive.bag.lateral={}\nHbxLive.bag.front={}\nHbxLive.bag.rear={}\nHbxLive.bag.deep={}\nHbxLive.bag.rate={}\n",
+            u8::from(self.enabled), u8::from(self.enabled && bag_input::ACTIVE.load(std::sync::atomic::Ordering::Relaxed)),
+            -self.camber, -self.lateral, self.front, self.rear, self.front.max(self.rear), 1. / self.seconds)
+    }
 }
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
@@ -126,8 +170,12 @@ pub struct Settings {
     pub ball_texture: Option<String>,
     /// Background texture of a private HUD pack; all four layers share its root.
     pub boost_meter_texture: Option<String>,
+    /// Custom art drawn over the equipped player banner and avatar border.
+    pub banner_texture: Option<String>,
+    pub border_texture: Option<String>,
     pub player_name: String,
     pub alignment: Alignment,
+    pub bagged: Bagged,
     /// Zero means leave the game's original scale untouched.
     pub goal_explosion_scale: f32,
     pub primary: Paint,
@@ -180,6 +228,7 @@ impl Settings {
         for (value, limit) in [(self.alignment.camber, 30.), (self.alignment.vertical, 15.), (self.alignment.lateral, 15.)] {
             if !value.is_finite() || value.abs() > limit { return Err("Live alignment is outside its slider limits".into()); }
         }
+        if !self.bagged.valid() { return Err("Bagged suspension values are outside their limits".into()); }
         if !self.goal_explosion_scale.is_finite() || (self.goal_explosion_scale != 0. && !(0.1..=10.).contains(&self.goal_explosion_scale)) {
             return Err("Goal explosion scale must be default or between 0.1 and 10".into());
         }
@@ -194,6 +243,7 @@ impl Settings {
         // UI camber/track-width directions oppose the game's wheel-bone axes.
         // Translate on write so existing installed hooks get the correction live.
         let mut text = format!("\nHbxLive.version=1\nHbxLive.camber={}\nHbxLive.vertical={}\nHbxLive.lateral={}\n", -self.alignment.camber, self.alignment.vertical, -self.alignment.lateral);
+        text.push_str(&self.bagged.encode());
         let mut lookups = std::collections::BTreeMap::new();
         for (original, revision) in &self.decal_assets {
             if !valid_decal_path(original) || !valid_decal_path(revision) {
@@ -233,6 +283,13 @@ impl Settings {
         } else {
             for layer in ["Background", "Fill", "FillTintablePortion", "Glow"] {
                 text.push_str(&format!("HbxLive.boost-meter.{layer}=0\n"));
+            }
+        }
+        // The decal-asset prefix is read back as text by the installed getter.
+        for (key, texture) in [("banner", &self.banner_texture), ("avatar_border", &self.border_texture)] {
+            if let Some(path) = texture {
+                if !valid_decal_path(path) { return Err("Invalid live banner or border texture path".into()); }
+                text.push_str(&format!("HbxLive.decal-asset.VANITY-{key}={path}\n"));
             }
         }
         text.push_str(&format!("HbxLive.player-name={}\n", self.player_name));
@@ -319,7 +376,7 @@ pub fn snapshot() -> serde_json::Value {
     let running = hebnix_sdk::process::is_rocket_league_running();
     let paints: Vec<_> = super::painted_swap::item_paints().into_iter()
         .map(|(id, name, rgb)| serde_json::json!({"id": id, "name": name, "rgb": rgb})).collect();
-    serde_json::json!({"settings": values(), "paints": paints, "rainbow_keys": RAINBOW_KEYS, "max_gradient_stops": MAX_GRADIENT_STOPS, "default_rainbow_speed": DEFAULT_RAINBOW_SPEED,
+    serde_json::json!({"settings": values(), "paints": paints, "bag_capturing": bag_capturing(), "rainbow_keys": RAINBOW_KEYS, "max_gradient_stops": MAX_GRADIENT_STOPS, "default_rainbow_speed": DEFAULT_RAINBOW_SPEED,
         "status": STATUS.lock().map(|s| s.clone()).unwrap_or_default(), "running": running,
         "runtime": if running { runtime_report() } else { serde_json::Value::Null }})
 }
@@ -457,6 +514,12 @@ pub fn forget_decal(cooked: &Path, original: Option<&str>) -> Result<(), String>
     if settings.decal_assets.len() == before { return Ok(()); }
     write_settings(cooked, settings)
 }
+pub fn vanity_image_on(kind: Vanity) -> bool {
+    let s = values();
+    match kind { Vanity::Banner => s.banner_texture.is_some(), Vanity::Border => s.border_texture.is_some() }
+}
+/// Installs or updates the in-game hooks now, or once Rocket League closes.
+pub fn update_hooks() { lifecycle::reconcile_async(); }
 pub fn has_live_decal(original: &str) -> bool {
     values().decal_assets.keys().any(|key| key.eq_ignore_ascii_case(original))
 }
@@ -702,6 +765,8 @@ pub fn update(cooked: &Path, mut settings: Settings) -> Result<(), String> {
     let current = values();
     settings.ball_texture = current.ball_texture;
     settings.boost_meter_texture = current.boost_meter_texture;
+    settings.banner_texture = current.banner_texture;
+    settings.border_texture = current.border_texture;
     settings.decal_assets = current.decal_assets;
     settings.decal_aliases = current.decal_aliases;
     settings.decal_product_ids = current.decal_product_ids;
@@ -714,6 +779,8 @@ fn write_settings(cooked: &Path, mut settings: Settings) -> Result<(), String> {
     settings.flip_reset.rainbow = false;
     settings.validate()?;
     for value in [&mut settings.alignment.camber, &mut settings.alignment.vertical, &mut settings.alignment.lateral] { *value = (*value * 2.).round() / 2.; }
+    let bagged = &mut settings.bagged;
+    for value in [&mut bagged.camber, &mut bagged.lateral, &mut bagged.front, &mut bagged.rear, &mut bagged.seconds] { *value = (*value * 2.).round() / 2.; }
     let text = settings.encode()?;
     let parent = cooked.parent().ok_or("Invalid game directory")?;
     if !cooked.is_dir() { return Err("Select the Rocket League installation first".into()); }
@@ -724,6 +791,39 @@ fn write_settings(cooked: &Path, mut settings: Settings) -> Result<(), String> {
     Ok(())
 }
 
+pub const BAG_HINT: &str = "With Hebnix running, press your key or button in a menu or match to ease down to these settings, and again to return to the normal alignment above. Wheels stay on the ground while the body lowers and tilts.";
+/// The Bagged Suspension settings, for both egui layouts. Returns whether anything changed.
+pub fn bagged_controls(ui: &mut eframe::egui::Ui, bag: &mut Bagged) -> bool {
+    use eframe::egui;
+    let mut changed = false;
+    ui.strong("Bagged Suspension");
+    ui.label(BAG_HINT);
+    changed |= ui.checkbox(&mut bag.enabled, "Enable Bagged Suspension").changed();
+    for (label, value, min, max) in [("Bagged camber", &mut bag.camber, -30., 30.), ("Bagged track width", &mut bag.lateral, -15., 15.),
+        ("Front drop", &mut bag.front, 0., BAG_MAX_DROP), ("Rear drop", &mut bag.rear, 0., BAG_MAX_DROP),
+        ("Transition seconds", &mut bag.seconds, *BAG_SECONDS.start(), *BAG_SECONDS.end())] {
+        changed |= ui.add(egui::Slider::new(value, min..=max).step_by(0.5).text(label)).changed();
+    }
+    ui.horizontal(|ui| {
+        ui.label("Toggle");
+        if bag_capturing() {
+            ui.spinner();
+            ui.label("Press a key or controller button...");
+            ui.ctx().request_repaint_after(std::time::Duration::from_millis(100));
+            return;
+        }
+        let pad = if bag.pad.is_empty() { String::new() } else { format!("Controller {}", bag.pad) };
+        let bound = [bag.key.clone(), pad].into_iter().filter(|name| !name.is_empty()).collect::<Vec<_>>().join(" / ");
+        if bound.is_empty() { ui.weak("None"); } else { ui.strong(bound); }
+        if ui.button("Set key").clicked() { bag_capture_start(ui.ctx()); }
+        if ui.add_enabled(!bag.key.is_empty() || !bag.pad.is_empty(), egui::Button::new("Clear")).clicked() {
+            bag.key.clear();
+            bag.pad.clear();
+            changed = true;
+        }
+    });
+    changed
+}
 pub fn render(ui: &mut eframe::egui::Ui, cooked: &Path, alignment: bool) {
     let mut settings = values();
     let mut changed = false;
@@ -735,34 +835,19 @@ pub fn render(ui: &mut eframe::egui::Ui, cooked: &Path, alignment: bool) {
             changed |= ui.add(eframe::egui::Slider::new(&mut settings.alignment.vertical, -15.0..=15.0).step_by(0.5).text("Up / Down")).changed();
             changed |= ui.add(eframe::egui::Slider::new(&mut settings.alignment.lateral, -15.0..=15.0).step_by(0.5).text("Track width")).changed();
             if ui.button("Reset alignment").clicked() { settings.alignment = Alignment::default(); changed = true; }
+            ui.separator();
+            changed |= bagged_controls(ui, &mut settings.bagged);
         } else {
-            ui.strong("Car Colours");
-            for (label, paint) in [("Primary paint", &mut settings.primary), ("Secondary paint", &mut settings.secondary), ("Body / trim", &mut settings.trim), ("Decal", &mut settings.decal), ("Wheels", &mut settings.wheels),
-                // ("Antenna", &mut settings.antenna),
-                ("Topper", &mut settings.topper), ("Boost", &mut settings.boost), ("Trail", &mut settings.trail), ("Goal explosion", &mut settings.goal_explosion), ("Flip reset", &mut settings.flip_reset), ("Player banner", &mut settings.banner), ("Avatar border", &mut settings.avatar_border), ("Heatseeker ball", &mut settings.heatseeker)] {
-                if label == "Boost" { ui.separator(); ui.strong("Effects"); }
-                if label == "Player banner" { ui.separator(); ui.strong("Player Colours"); }
-                if label == "Heatseeker ball" { ui.separator(); ui.strong("Heatseeker Ball"); }
-                ui.horizontal(|ui| {
-                    changed |= ui.checkbox(&mut paint.enabled, label).changed();
-                    ui.add_enabled_ui(!paint.rainbow, |ui| { changed |= ui.color_edit_button_srgb(&mut paint.rgb).changed(); });
-                    // Rainbow only applies to an enabled paint, so ticking it enables the paint too.
-                    if matches!(label, "Goal explosion" | "Boost" | "Trail" | "Flip reset") {
-                        // Rainbow goal explosions are disabled: repeated FX setup stutters.
-                        paint.rainbow = false;
-                    } else if ui.checkbox(&mut paint.rainbow, "Rainbow").changed() { paint.enabled |= paint.rainbow; changed = true; }
-                });
-                if label == "Goal explosion" { ui.label(eframe::egui::RichText::new("Only in game").small().weak()); }
-            }
+            changed |= colour_sections(ui, &mut settings, None);
         }
         if !alignment {
             changed |= ui.checkbox(&mut settings.stadium.enabled, "Stadium team colours").changed();
             if settings.stadium.enabled {
                 ui.horizontal(|ui| {
                     ui.label("Blue");
-                    changed |= ui.color_edit_button_srgb(&mut settings.stadium.blue).changed();
+                    changed |= crate::colour_picker::button(ui, &mut settings.stadium.blue).changed();
                     ui.label("Orange");
-                    changed |= ui.color_edit_button_srgb(&mut settings.stadium.orange).changed();
+                    changed |= crate::colour_picker::button(ui, &mut settings.stadium.orange).changed();
                 });
             }
             changed |= ui.checkbox(&mut settings.hud.enabled, "HUD team colours").changed();
@@ -771,9 +856,9 @@ pub fn render(ui: &mut eframe::egui::Ui, cooked: &Path, alignment: bool) {
                 ui.add_enabled_ui(!settings.hud_matches_stadium, |ui| {
                     ui.horizontal(|ui| {
                         ui.label("Blue");
-                        changed |= ui.color_edit_button_srgb(&mut settings.hud.blue).changed();
+                        changed |= crate::colour_picker::button(ui, &mut settings.hud.blue).changed();
                         ui.label("Orange");
-                        changed |= ui.color_edit_button_srgb(&mut settings.hud.orange).changed();
+                        changed |= crate::colour_picker::button(ui, &mut settings.hud.orange).changed();
                     });
                 });
             }
@@ -793,4 +878,22 @@ pub fn render_goal_explosion(ui: &mut eframe::egui::Ui, cooked: &Path) {
     }
     ui.label("Default preserves the game's original scale. Changes apply to the next goal explosion.");
     if changed { if let Err(error) = update(cooked, settings) { status(error); } }
+}
+
+#[cfg(test)]
+mod bagged_tests {
+    use super::*;
+
+    #[test]
+    fn bags_only_lower_and_old_preferences_still_load() {
+        let mut settings: Settings = serde_json::from_str("{}").unwrap();
+        assert!(!settings.bagged.enabled);
+        settings.bagged = Bagged { enabled: true, front: 10., rear: 0., ..Bagged::default() };
+        let text = settings.encode().unwrap();
+        assert!(text.contains("HbxLive.bag.enabled=1\n") && text.contains("HbxLive.bag.active=0\n"));
+        // The deeper end sets how far both travel.
+        assert!(text.contains("HbxLive.bag.deep=10\n"));
+        settings.bagged.front = -1.;
+        assert!(settings.encode().is_err());
+    }
 }

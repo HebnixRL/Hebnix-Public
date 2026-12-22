@@ -11,6 +11,7 @@ studio-swap-presets = Swap Presets
 nav-player-name = Player Name
 nav-titles = Titles
 nav-profile-pictures = Profile Pictures
+nav-banner-border = Banner & Border
 nav-installed = Installed
 nav-browse = Browse
 nav-auto-upload = Auto Save & Upload
@@ -46,7 +47,7 @@ nav-player-banners = Player Banners
 nav-settings-appearance = Appearance
 nav-files-folders = Files & Folders
 
-nav-swapper = Swapper
+nav-swapper = Items
 nav-colours = Colours
 nav-active = Active
 studio-tools = Tools

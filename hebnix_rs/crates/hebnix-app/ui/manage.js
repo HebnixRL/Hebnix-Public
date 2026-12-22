@@ -1728,6 +1728,39 @@ function titles() {
   }
 }
 
+function bannerBorder() {
+  const set = (key, kind = null, id = null) => send({ type: "banner_border", key, value: { kind, id } });
+  const intro = element("div", "d-flex justify-content-between align-items-center gap-2 mb-3");
+  intro.append(element("p", "mb-0", "Replaces the art of whichever banner or border you have equipped. Only you see it."),
+    button("Update", () => set("update"), state.busy));
+  rows.append(intro);
+  const columns = element("div", "live-columns");
+  for (const section of state.sections) {
+    const box = panel();
+    box.append(element("h2", "h6", section.name), element("p", "small text-body-secondary", section.hint),
+      button("Import picture…", () => set("import", section.kind), state.busy),
+      button("Revert to Default", () => set("off", section.kind), state.busy || !section.on));
+    const gallery = element("div", "profile-gallery mt-3");
+    gallery.classList.toggle("banner-gallery", section.kind === "banner");
+    for (const entry of section.rows) {
+      const tile = element("div", "profile-tile");
+      const active = entry.id === section.active;
+      const apply = button("", () => set("apply", section.kind, entry.id), state.busy, active ? "primary" : "outline-secondary");
+      apply.setAttribute("aria-label", active ? "Apply current picture again" : "Use picture");
+      const picture = element("img", "");
+      picture.src = entry.image;
+      picture.alt = "";
+      apply.append(picture);
+      tile.append(apply, icon("×", "Remove from recent pictures", () => set("remove", section.kind, entry.id), state.busy));
+      gallery.append(tile);
+    }
+    box.append(gallery);
+    columns.append(box);
+  }
+  rows.append(columns);
+  if (state.status || state.busy) rows.append(element("p", state.error ? "text-warning" : "text-body-secondary", state.status || "Working…"));
+}
+
 function profilePictures() {
   const intro = element("p", "", "Choose a picture to share with other Hebnix players.");
   const hint = element("p", "small text-body-secondary mb-2", "Click a picture under Recent pictures to upload it as your avatar.");
@@ -3807,6 +3840,56 @@ function liveColourRow(key, label, settings, save) {
   return wrapper;
 }
 
+// A second alignment the car eases into while the toggle is on. Height only goes down.
+function baggedControls(settings, save) {
+  const bag = settings.bagged;
+  const wrapper = element("div");
+  wrapper.append(element("h3", "h6 mb-3", "Bagged Suspension"),
+    element("p", "small text-body-secondary", "With Hebnix running, press your key or button in a menu or match to ease down to these settings, and again to return to the normal alignment above. Wheels stay on the ground while the body lowers and tilts."));
+  const row = (label, control) => {
+    const line = element("label", "appearance-row");
+    control.setAttribute("aria-label", label);
+    line.append(element("span", "", label), control);
+    wrapper.append(line);
+  };
+  const enabled = element("input", "form-check-input");
+  enabled.type = "checkbox";
+  enabled.checked = bag.enabled;
+  enabled.addEventListener("change", () => { bag.enabled = enabled.checked; save(); });
+  row("Enable", enabled);
+  for (const [key, label, min, max, unit] of [["camber", "Camber", -30, 30, "°"], ["lateral", "Track width", -15, 15, ""],
+    ["front", "Front drop", 0, 15, ""], ["rear", "Rear drop", 0, 15, ""], ["seconds", "Transition", 0.5, 8, " s"]]) {
+    const controls = element("div", "live-alignment-controls");
+    const slider = element("input", "form-range");
+    const output = element("output", "small text-nowrap");
+    slider.type = "range";
+    slider.min = min; slider.max = max; slider.step = "0.5";
+    slider.value = bag[key];
+    slider.setAttribute("aria-label", "Bagged " + label.toLowerCase());
+    output.textContent = slider.value + unit;
+    slider.addEventListener("input", () => { bag[key] = Number(slider.value); output.textContent = slider.value + unit; save(); });
+    controls.append(slider, output);
+    const line = element("label", "appearance-row");
+    line.append(element("span", "", label), controls);
+    wrapper.append(line);
+  }
+  // One binding, a key or a controller button. Hebnix listens for the press.
+  const bound = [bag.key, bag.pad && "Controller " + bag.pad].filter(Boolean).join(" / ");
+  const controls = element("div", "d-flex gap-2 align-items-center");
+  const set = element("button", "btn btn-sm btn-outline-secondary", state.live.bag_capturing ? "Press a key or button..." : "Set key");
+  const clear = element("button", "btn btn-sm btn-outline-secondary", "Clear");
+  set.type = clear.type = "button";
+  set.disabled = state.live.bag_capturing;
+  clear.disabled = state.live.bag_capturing || !bound;
+  set.addEventListener("click", () => send({type: "bag_binding", clear: false}));
+  clear.addEventListener("click", () => send({type: "bag_binding", clear: true}));
+  controls.append(element("span", "small", bound || "None"), set, clear);
+  const line = element("div", "appearance-row");
+  line.append(element("span", "", "Toggle"), controls);
+  wrapper.append(line);
+  return wrapper;
+}
+
 function liveCosmeticEditor(kind, settings = structuredClone(state.live.settings), scheduleSave) {
   const section = panel();
   section.classList.add("live-cosmetics");
@@ -3840,6 +3923,7 @@ function liveCosmeticEditor(kind, settings = structuredClone(state.live.settings
       save();
       document.activeElement?.blur();
     }));
+    section.append(element("hr", "my-4"), baggedControls(settings, save));
   } else {
     for (const [key, label] of [["primary", "Primary paint"], ["secondary", "Secondary paint"], ["trim", "Body / trim"], ["decal", "Decal"], ["wheels", "Wheels"],
       // ["antenna", "Antenna"],
@@ -4862,6 +4946,7 @@ function renderContent() {
   if (state.page === "plugin-settings") return pluginSettings();
   if (state.page === "player-rank") return playerRank();
   if (state.page === "profile-pictures") return profilePictures();
+  if (state.page === "banner-border") return bannerBorder();
   if (state.page === "titles") return titles();
   if (state.page === "preset-creator") return presetCreator();
   if (state.page === "loadouts") {

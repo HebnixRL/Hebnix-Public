@@ -814,7 +814,7 @@ impl HebnixApp {
             ui.horizontal(|ui| {
                 ui.label("Text colour");
                 *changed |= ui
-                    .color_edit_button_srgb(&mut self.spoofer_title_color)
+                    .scope(|ui| crate::patcher::colour_picker::button(ui, &mut self.spoofer_title_color)).inner
                     .changed();
                 egui::ComboBox::from_id_salt("title_add_symbol")
                     .selected_text("Add Symbol")
@@ -858,7 +858,7 @@ impl HebnixApp {
                 *changed |= ui.checkbox(&mut self.spoofer_title_glow, "Glow").changed();
                 *changed |= ui
                     .add_enabled_ui(self.spoofer_title_glow, |ui| {
-                        ui.color_edit_button_srgb(&mut self.spoofer_title_glow_color)
+                        crate::patcher::colour_picker::button(ui, &mut self.spoofer_title_glow_color)
                             .on_hover_text("Glow colour")
                     })
                     .inner

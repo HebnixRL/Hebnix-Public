@@ -158,6 +158,7 @@ enum NavigationMessage {
     PanelAdvanced { enabled: bool },
     DialogReady,
     Dialog { id: String, key: String },
+    DevPatches,
     DismissHeader,
     Header {
         action: HeaderAction,
@@ -249,6 +250,7 @@ pub enum Action {
     AboutLink(AboutLink),
     Header(HeaderAction),
     Dialog { id: String, key: String },
+    DevPatches,
     Tracker(TrackerAction),
     BrowseMaps(crate::ui::workshop::BrowseMapsAction),
     Arena(crate::ui::workshop::background_changer::ArenaAction),
@@ -358,6 +360,8 @@ pub enum ManageAction {
     WheelSelect { index: usize },
     WheelApply { settings: Option<crate::patcher::wheel_alignment::Settings>, remove: Option<String> },
     LiveCosmetics { settings: crate::patcher::live_cosmetics::Settings },
+    BagBinding { clear: bool },
+    BannerBorder { key: String, value: serde_json::Value },
     MenuMap { action: crate::ui::workshop::WebMapAction },
     Multiplayer { action: crate::ui::workshop::MultiplayerAction },
     Titles { action: TitlesAction },
@@ -846,6 +850,20 @@ impl Navigation {
     window.ipc.postMessage('{"type":"onboarding"}');
   }
 }, true);"#)
+            // and the Dev patches code: Ctrl + up, up, down, down, left, right, left, right
+            .with_initialization_script(r#"(() => {
+  const code = ["ArrowUp", "ArrowUp", "ArrowDown", "ArrowDown", "ArrowLeft", "ArrowRight", "ArrowLeft", "ArrowRight"];
+  let step = 0;
+  document.addEventListener("keydown", event => {
+    if (!event.ctrlKey || event.repeat || event.key === "Control") return;
+    // a repeated Up keeps the progress of "up, up"
+    step = event.key === code[step] ? step + 1 : event.key === "ArrowUp" ? Math.min(Math.max(step, 1), 2) : 0;
+    if (step === code.length) {
+      step = 0;
+      window.ipc.postMessage('{"type":"dev_patches"}');
+    }
+  }, true);
+})();"#)
             .with_initialization_script(include_str!("../../../hebnix-app/ui/controller.js"))
             .with_initialization_script(include_str!("../../../hebnix-app/ui/colour-picker.js"))
             .with_initialization_script(include_str!("../../../hebnix-app/ui/preview-requests.js"))
@@ -1124,6 +1142,7 @@ impl Navigation {
                 Ok(NavigationMessage::Dialog { id, key }) if self.dialog.as_ref().is_some_and(|dialog| dialog.shown) => {
                     actions.push(Action::Dialog { id, key });
                 }
+                Ok(NavigationMessage::DevPatches) => actions.push(Action::DevPatches),
                 Ok(NavigationMessage::Ready) => {
                     if !self.ready {
                         tracing::info!("Modern UI web navigation loaded");

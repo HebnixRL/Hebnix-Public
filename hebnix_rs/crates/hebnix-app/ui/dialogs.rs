@@ -443,6 +443,10 @@ impl HebnixApp {
                 &buttons,
             ));
         }
+        // last, so it never covers a prompt that needs an answer; the egui shell has its own window
+        if !self.egui_shell() {
+            return self.dev_patches.web_dialog();
+        }
         None
     }
 
@@ -458,6 +462,10 @@ impl HebnixApp {
             return;
         }
         match (id, key) {
+            ("dev-patches", key) => {
+                let cooked = self.swapper_cooked_path();
+                self.dev_patches.web_action(key, &cooked);
+            }
             ("update", "primary") if !self.update_downloading => {
                 if let Some(info) = self.update_info.clone() {
                     self.start_app_update(info, ctx);

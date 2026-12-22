@@ -696,6 +696,7 @@ enum SpooferSubTab {
     Username,
     Titles,
     ProfilePictures,
+    BannerBorder,
     Scoreboard,
     TitleRank,
     Friends,
@@ -931,6 +932,7 @@ pub struct HebnixApp {
     spoofer_title_glow_color: [u8; 3],
     title_editor: titles::TitleEditorState,
     profile_pictures: crate::profile_pictures::State,
+    banner_border: crate::banner_border::State,
     scoreboard: crate::scoreboard::State,
     menu_textures: menu_textures::MenuTextureState,
     spoofer_title_target: Option<String>,
@@ -967,6 +969,7 @@ pub struct HebnixApp {
     celebration: crate::patcher::celebration::State,
     bots_freeplay: crate::patcher::bots_freeplay::State,
     freeplay_checkpoint: crate::patcher::freeplay_checkpoint::State,
+    queue_both: crate::patcher::queue_both::State,
     startup_music: crate::patcher::startup_music::State,
     hebnix_settings: crate::patcher::hebnix_settings::State,
     menu_access: crate::patcher::menu_access::State,
@@ -1641,6 +1644,7 @@ impl HebnixApp {
             spoofer_title_glow_color: spoofer_title_glow_color.unwrap_or(spoofer_title_color),
             title_editor,
             profile_pictures: crate::profile_pictures::State::new(&base_dir),
+            banner_border: crate::banner_border::State::new(&base_dir),
             scoreboard: Default::default(),
             menu_textures: Default::default(),
             spoofer_title_target,
@@ -1676,6 +1680,7 @@ impl HebnixApp {
             celebration: Default::default(),
             bots_freeplay: Default::default(),
             freeplay_checkpoint: Default::default(),
+            queue_both: Default::default(),
             startup_music: Default::default(),
             hebnix_settings: Default::default(),
             menu_access: Default::default(),
@@ -1893,6 +1898,7 @@ impl HebnixApp {
         || self.freeplay.patch_busy()
         || self.replay_history_patch.busy()
         || self.profile_pictures.feature_busy()
+        || self.banner_border.busy()
         || crate::patcher::live_cosmetics::busy()
     }
 
@@ -1913,7 +1919,7 @@ impl HebnixApp {
             }
             Tab::Freeplay if self.freeplay_page == FreeplayPage::Checkpoint => id == "freeplay-checkpoint",
             Tab::GameMods => match self.match_tools_page {
-                MatchToolsPage::MatchSetup => matches!(id, "forfeit" | "instant-suite" | "menu-access" | "font-glyphs" | "hebnix-settings"),
+                MatchToolsPage::MatchSetup => matches!(id, "forfeit" | "instant-suite" | "queue-casual-competitive" | "menu-access" | "font-glyphs" | "hebnix-settings"),
                 MatchToolsPage::Chat => matches!(id, "chat-export" | "chat-paste" | "chat-test"),
                 MatchToolsPage::LanHosting => id == "lan-commands",
             },
@@ -1946,6 +1952,14 @@ impl HebnixApp {
                             if self.instant_suite.render(ui, &cooked_pc, &backups_dir, &mut self.config.game_mods) {
                                 self.save_config();
                             }
+                        });
+                    });
+                    ui.add_space(8.0);
+                }
+                if self.game_mod_visible("queue-casual-competitive") {
+                    crate::i18n::layout::bordered_panel(ui, |ui| {
+                        ui.add_enabled_ui(!locked || self.queue_both.busy(), |ui| {
+                            self.queue_both.render(ui, &cooked_pc);
                         });
                     });
                     ui.add_space(8.0);
@@ -2944,6 +2958,10 @@ impl HebnixApp {
                     self.handle_modern_console(action, ctx);
                 }
                 Action::Dialog { id, key } => self.handle_global_dialog(&id, &key, ctx),
+                Action::DevPatches => {
+                    let cooked = self.swapper_cooked_path();
+                    self.dev_patches.toggle(&cooked);
+                }
                 Action::PanelBack if self.panel.active => self.panel.pending_back = true,
                 Action::PanelSelect { index } if self.panel.active && self.panel.page.is_none()
                     && index < self.panel_pages().len() => self.panel.page = Some(index),
@@ -3264,6 +3282,7 @@ impl HebnixApp {
                     SpooferSubTab::Username,
                     SpooferSubTab::Titles,
                     SpooferSubTab::ProfilePictures,
+                    SpooferSubTab::BannerBorder,
                     SpooferSubTab::Scoreboard,
                     SpooferSubTab::TitleRank,
                     SpooferSubTab::Friends,
@@ -5449,6 +5468,19 @@ impl HebnixApp {
         has_discovered
     }
 
+    fn render_banner_border(&mut self, ui: &mut egui::Ui) {
+        let data = self.banner_border.web_snapshot();
+        let mut actions = Vec::new();
+        egui::ScrollArea::vertical()
+            .id_salt("banner_border_page")
+            .show(ui, |ui| Self::egui_banner_border(ui, &data, &mut actions));
+        let cooked = self.swapper_cooked_path();
+        for action in actions {
+            let key = action["key"].as_str().unwrap_or_default().to_owned();
+            self.banner_border.web_action(&cooked, &key, &action["value"], ui.ctx());
+        }
+    }
+
     fn render_spoofer_tab(&mut self, ui: &mut egui::Ui, modern_navigation: bool) {
         if modern_navigation && self.render_modern_manager(ui) {
             return;
@@ -5463,6 +5495,7 @@ impl HebnixApp {
                                 (SpooferSubTab::Username, t("nav-player-name")),
                                 (SpooferSubTab::Titles, t("nav-titles")),
                                 (SpooferSubTab::ProfilePictures, t("nav-profile-pictures")),
+                                (SpooferSubTab::BannerBorder, t("nav-banner-border")),
                                 (SpooferSubTab::Scoreboard, t("nav-scoreboard")),
                                 (SpooferSubTab::TitleRank, t("spoofer-rank")),
                                 (SpooferSubTab::Friends, t("spoofer-friends")),
@@ -5490,6 +5523,10 @@ impl HebnixApp {
                     self.render_name_page(ui);
                     return;
                 }
+                if self.spoofer_subtab == SpooferSubTab::BannerBorder {
+                    self.render_banner_border(ui);
+                    return;
+                }
                 egui::ScrollArea::vertical()
                     .id_salt("spoofer_settings_view")
                     .auto_shrink([false, false])
@@ -5506,6 +5543,7 @@ impl HebnixApp {
                             }
                         }
                         SpooferSubTab::ProfilePictures => unreachable!("Profile pictures uses its own page"),
+                        SpooferSubTab::BannerBorder => unreachable!("Banner and border use their own page"),
 
                         SpooferSubTab::Friends => {
                             crate::i18n::layout::bordered_panel(ui, |ui| {
@@ -9720,6 +9758,7 @@ impl eframe::App for HebnixApp {
             self.workshop.startup_sync(&self.config.settings.rl_path, ctx);
             self.scoreboard.tick(ctx, std::path::Path::new(&self.config.settings.rl_path), &self.config.scoreboard, self.last_rl_open);
             self.profile_pictures.tick(ctx, std::path::Path::new(&self.config.settings.rl_path));
+            self.banner_border.tick(ctx);
         self.poll_font_download(ctx);
         } else {
             crate::patcher::instant_suite::suspend(&cooked);
@@ -10014,7 +10053,7 @@ impl eframe::App for HebnixApp {
             // outside the egui-only block: the code and the window work in the modern shell too
             {
                 let cooked = PathBuf::from(&self.config.settings.rl_path).join("TAGame").join("CookedPCConsole");
-                self.dev_patches.render(ctx, &cooked);
+                self.dev_patches.render(ctx, &cooked, !wry_ui || self.egui_shell());
             }
             #[cfg(target_os = "linux")]
             self.render_appimage_banner(ctx);

@@ -2,7 +2,7 @@
 use super::super::{script_patch::{Script, function_payload}, upk_package::UpkPackage};
 use super::super::slot_ledger::{LIVE_COSMETICS, Ledger, is_hebnix_name, referenced_names};
 // Bump whenever generated hooks or their Game Mods/scoreboard dependencies change.
-pub const REVISION: u32 = 128;
+pub const REVISION: u32 = 134;
 #[path = "inventory.rs"]
 mod inventory;
 #[path = "loadouts.rs"]
@@ -20,6 +20,8 @@ mod decals;
 mod balls;
 #[path = "boost_textures.rs"]
 mod boost_textures;
+#[path = "bagged.rs"]
+mod bagged;
 // ECastToken values, distinct from the game's remapped expression tokens.
 const STRING_TO_FLOAT: u8 = 0x4c;
 const FLOAT_TO_STRING: u8 = 0x55;
@@ -524,6 +526,14 @@ fn checked_jumps(script: &Script, base: usize) -> R<Vec<(usize, usize)>> {
                 },
                 0x57 => {
                     match self.take(1)?[0] {
+                        4 => { // native array Find(value), as used on PressedKeys
+                            self.expr(depth + 1)?; self.take(1)?;
+                            let skip = u16::from_le_bytes(self.take(2)?.try_into().unwrap()) as usize;
+                            let start = self.position(); self.expr(depth + 1)?;
+                            if self.take(1)? != [0x16] || self.position() - start != skip {
+                                return Err("Native array find memory size mismatch".into());
+                            }
+                        },
                         0 => { self.take(1)?; self.expr(depth + 1)?; self.expr(depth + 1)?; },
                         1 => self.expr(depth + 1)?,
                         5 => {
@@ -586,7 +596,10 @@ fn wheel(p: &UpkPackage, base: usize) -> R<Script> {
     let mut body = Script::new();
     for i in 0..4 {
         let array = element(i, var(p, 0x01, "CarMeshComponent_TA.WheelControls")?);
-        let roll = member(p, "CarMeshComponent_TA.WheelSkelControlSet", "RollControl", array.clone(), false)?;
+        // The offset goes on a bone above the spinning one, so the brake caliper
+        // follows the wheel: the steering bone in front, the suspension bone behind.
+        let carrier = if i < 2 { "SteerControl" } else { "TranslationControl" };
+        let carrier = member(p, "CarMeshComponent_TA.WheelSkelControlSet", carrier, array.clone(), false)?;
         let translation = member(p, "CarMeshComponent_TA.WheelSkelControlSet", "TranslationControl", array, false)?;
         let sign = if i % 2 == 0 { 1. } else { -1. };
         let mut rotate = set_bool(p, translation.clone(), "Engine.SkelControlSingleBone.bApplyRotation", true)?;
@@ -594,10 +607,10 @@ fn wheel(p: &UpkPackage, base: usize) -> R<Script> {
         rotate.append(&assign(field(p, translation.clone(), "Engine.SkelControlSingleBone.BoneRotationSpace")?, raw(&[0x24, 2])));
         let rotation = field(p, translation.clone(), "Engine.SkelControlSingleBone.BoneRotation")?;
         rotate.append(&assign(member(p, "Core.Object.Rotator", "Roll", rotation, true)?, cast(0x44, native(0xab, &[value(p, "camber", -30., 30.)?, float(sign * 65536. / 360.)]))));
-        let mut move_wheel = assign(field(p, roll.clone(), "Engine.SkelControlSingleBone.BoneTranslationSpace")?, raw(&[0x24, 2]));
-        move_wheel.append(&set_bool(p, roll.clone(), "Engine.SkelControlSingleBone.bApplyTranslation", true)?);
-        move_wheel.append(&set_bool(p, roll.clone(), "Engine.SkelControlSingleBone.bAddTranslation", true)?);
-        let pos = field(p, roll.clone(), "Engine.SkelControlSingleBone.BoneTranslation")?;
+        let mut move_wheel = assign(field(p, carrier.clone(), "Engine.SkelControlSingleBone.BoneTranslationSpace")?, raw(&[0x24, 2]));
+        move_wheel.append(&set_bool(p, carrier.clone(), "Engine.SkelControlSingleBone.bApplyTranslation", true)?);
+        move_wheel.append(&set_bool(p, carrier.clone(), "Engine.SkelControlSingleBone.bAddTranslation", true)?);
+        let pos = field(p, carrier.clone(), "Engine.SkelControlSingleBone.BoneTranslation")?;
         move_wheel.append(&assign(member(p, "Core.Object.Vector", "Y", pos.clone(), true)?, native(0xab, &[value(p, "lateral", -15., 15.)?, float(sign)])));
         move_wheel.append(&assign(member(p, "Core.Object.Vector", "Z", pos, true)?, value(p, "vertical", -15., 15.)?));
         let mut count = raw(&[0x57, 1]); count.append(&var(p, 0x01, "CarMeshComponent_TA.WheelControls")?);
@@ -605,7 +618,7 @@ fn wheel(p: &UpkPackage, base: usize) -> R<Script> {
         let at = base + 3 + condition.mem_size() + body.mem_size();
         let inner = at + 3 + present.mem_size();
         let mut update = guard(inner, native(0xce, &[translation, raw(&[0x2a])]), rotate)?;
-        update.append(&guard(inner + update.mem_size(), native(0xce, &[roll, raw(&[0x2a])]), move_wheel)?);
+        update.append(&guard(inner + update.mem_size(), native(0xce, &[carrier, raw(&[0x2a])]), move_wheel)?);
         body.append(&guard(at, present, update)?);
     }
     guard(base, condition, body)
@@ -969,7 +982,7 @@ fn tick_ready(p: &UpkPackage, base: usize, menu: bool, _report: &std::path::Path
     let mut body = guard(base, native(0xb0, &[time.clone(), native(0xaf, &[next.clone(), float(1.)])]), reset)?;
     let section = (|| -> R<Script> {
     let condition = native(0xb1, &[time.clone(), next]);
-    let mut poll = context(p, saved(p)?, set_self(p, "HbxLiveNextRead", cast(FLOAT_TO_STRING, native(0xae, &[time, float(if menu { 0.25 } else { 0.5 })])))?, None)?;
+    let mut poll = context(p, saved(p)?, set_self(p, "HbxLiveNextRead", cast(FLOAT_TO_STRING, native(0xae, &[time, float(0.2)])))?, None)?;
     let mut refresh = raw(&[0x0e]); refresh.object(obj(p, "UISavedValues_TA.Get.ReturnValue")?).append(&get(p, "HbxLive.refresh")?);
     poll.append(&refresh);
     let quit = native(0xcc, &[get(p, "HbxControl.quit")?, text("1")]);
@@ -1153,6 +1166,16 @@ fn tick_ready(p: &UpkPackage, base: usize, menu: bool, _report: &std::path::Path
     guard(base + body.mem_size(), ready, fast)
     })();
     fits(&mut body, section, "animation pass")?;
+    // After the alignment refresh above, which puts the wheels back to normal.
+    // Splitscreen ticks once per player: only the first one moves the clock.
+    {
+        let section = (|| -> R<Script> {
+            let engine = static_call(p, "Engine.Engine", call(p, "Engine.Engine.GetEngine", &[])?, Some("Engine.Engine.GetEngine.ReturnValue"))?;
+            let first = field(p, element(0, field(p, engine, "Engine.Engine.GamePlayers")?), "Engine.Player.Actor")?;
+            guard(base + body.mem_size(), object_eq(&[raw(&[0x17]), first]), run_contains(p, bagged::RUN)?)
+        })();
+        fits(&mut body, section, "bagged suspension")?;
+    }
     Ok(body)
 }
 // Keep wheel iteration in its own dispatch branch. Both controller tick
@@ -1318,6 +1341,7 @@ pub fn generate_with_paths(p: &UpkPackage, settings: &std::path::Path, report: &
     contains.append(&gradients(p, contains.mem_size())?);
     let loadout_directory = report.parent().ok_or("Missing loadout runtime directory")?.join("loadouts");
     contains.append(&loadouts::dispatch(p, contains.mem_size(), &loadout_directory)?);
+    contains.append(&bagged::dispatch(p, contains.mem_size())?);
     out.push(("UISavedValues_TA.Contains".into(), prefix_original(p, "UISavedValues_TA.Contains", contains)?));
     for path in ["Ball_TA.Reset", "Ball_TA.PostBeginPlay", "Ball_TA.SetBallMesh"] {
         out.push((path.into(), append_original(p, path, |base| balls::actor_ready(p, base))?));

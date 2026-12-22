@@ -52,6 +52,7 @@ mod veryimportantfile;
 mod patch_core {
     pub use crate::patcher::patch_core::*;
 }
+mod banner_border;
 mod profile_pictures;
 mod scoreboard;
 mod runtime_assets;

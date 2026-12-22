@@ -4659,7 +4659,7 @@ fn build_ui_table(lua: &Lua, host: Rc<HostCtx>) -> mlua::Result<Table> {
                     let changed = with_current_ui(|ui| {
                         ui.horizontal(|ui| {
                             ui.label(&label);
-                            ui.color_edit_button_srgb(&mut rgb).changed()
+                            crate::patcher::colour_picker::button(ui, &mut rgb).changed()
                         })
                         .inner
                     })
