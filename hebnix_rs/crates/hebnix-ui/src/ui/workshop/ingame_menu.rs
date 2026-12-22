@@ -476,10 +476,29 @@ fn host_lan(cooked: &Path, map: &WorkshopMap, advertised: &[(usize, String)]) ->
         crate::toast::report(KEY, "[Workshop] Checking the map...", Some(0.05 + done * 0.6), false);
     })
     .ok_or("could not read the map file")?;
-    step("Reserving a LAN slot...", 0.7);
-    let slot = super::hosted::start_lease(&id, advertised)?;
-    step(&format!("Linking the map into {slot}..."), 0.8);
-    let copy = crate::patcher::workshop_slots::host(cooked, &map.path, &map.title, &slot, KEY)?;
+    // a slot the game has loaded can't be overwritten, so lease another one
+    let mut tried = advertised.to_vec();
+    let copy = loop {
+        step("Reserving a LAN slot...", 0.7);
+        let slot = super::hosted::start_lease(&id, &tried)?;
+        step(&format!("Linking the map into {slot}..."), 0.8);
+        match crate::patcher::workshop_slots::host(cooked, &map.path, &map.title, &slot, KEY) {
+            Ok(copy) => break copy,
+            Err(error) if error.contains("in use by the game") => {
+                let Some(number) = super::hosted::slot_number(&slot) else { return Err(error) };
+                // the same slot handed back would loop forever
+                if tried.iter().any(|(n, id)| *n == number && id.is_empty()) {
+                    super::hosted::drop_lease_now();
+                    return Err(error);
+                }
+                tracing::warn!("lan host: {error}, trying another slot");
+                super::hosted::drop_lease_now();
+                // an empty map id never matches, so start_lease avoids the slot
+                tried.push((number, String::new()));
+            }
+            Err(error) => return Err(error),
+        }
+    };
     step("Starting the match...", 1.0);
     let host = workshop_menu::host_path(cooked);
     let text = format!(

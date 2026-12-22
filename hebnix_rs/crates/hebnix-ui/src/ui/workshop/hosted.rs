@@ -57,7 +57,7 @@ pub fn advertised(offers: &[PeerOffer]) -> Vec<(usize, String)> {
         .collect()
 }
 
-fn slot_number(package: &str) -> Option<usize> {
+pub(super) fn slot_number(package: &str) -> Option<usize> {
     workshop_slots::is_slot(package).then(|| package.strip_prefix("hbx_slot")?.parse().ok()).flatten()
 }
 
@@ -118,6 +118,14 @@ pub fn start_lease(map_id: &str, advertised: &[(usize, String)]) -> Result<Strin
     *LEASE.lock().unwrap_or_else(|e| e.into_inner()) =
         Some(Lease { map_id: map_id.to_string(), slot, started: now, renewed: now });
     Ok(slot_name(slot))
+}
+
+/// Give the lease up and wait for the directory, so the next `start_lease` for the
+/// same map is handed another slot instead of this one back.
+pub fn drop_lease_now() {
+    if let Some(lease) = LEASE.lock().unwrap_or_else(|e| e.into_inner()).take() {
+        crate::multiplayer_lan::release_slot(&node_id(), &lease.map_id);
+    }
 }
 
 /// Give the lease up, as when hosting could not start.
