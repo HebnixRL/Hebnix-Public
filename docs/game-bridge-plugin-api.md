@@ -81,6 +81,22 @@ have seen `get` return.
 These need the Freeplay patch (Workshop Maps). Loading a map while connected to
 an online match leaves that match.
 
+## Training packs
+
+```lua
+hebnix.stats_send("LoadReplay", { TrainingCode = "XXXX-XXXX-XXXX-XXXX" })
+```
+
+This opens a custom training pack from its code, from any menu, the way Play in
+the Training Browser does: the game downloads the pack, saves it and starts it.
+The game answers with `"TrainingPackLaunch"`, `{Accepted}`, once it has taken
+the code. No answer within a second means the patch isn't in the game. A wrong
+code or an online error shows the game's own message after that answer.
+
+It uses `hebnix.stats_send`, so it needs neither Chat functions nor the Extended
+Plugin API. The patch goes in with Live Cosmetics. Loading a pack while in a
+match leaves that match, so check `hebnix.in_match()` first.
+
 ## Ball
 
 | Call | What it does |

@@ -61,6 +61,7 @@ pub mod freeplay_checkpoint;
 pub mod queue_both;
 pub mod goal_block;
 pub mod direct_connect;
+pub mod load_training_pack;
 pub mod training_patch;
 pub mod patch_queue;
 pub mod hebnix_settings;
