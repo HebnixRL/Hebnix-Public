@@ -1956,14 +1956,15 @@ impl HebnixApp {
                     });
                     ui.add_space(8.0);
                 }
-                if self.game_mod_visible("queue-casual-competitive") {
-                    crate::i18n::layout::bordered_panel(ui, |ui| {
-                        ui.add_enabled_ui(!locked || self.queue_both.busy(), |ui| {
-                            self.queue_both.render(ui, &cooked_pc);
-                        });
-                    });
-                    ui.add_space(8.0);
-                }
+                // Hidden for now: queueing both ships as the queue-both dev patch.
+                // if self.game_mod_visible("queue-casual-competitive") {
+                //     crate::i18n::layout::bordered_panel(ui, |ui| {
+                //         ui.add_enabled_ui(!locked || self.queue_both.busy(), |ui| {
+                //             self.queue_both.render(ui, &cooked_pc);
+                //         });
+                //     });
+                //     ui.add_space(8.0);
+                // }
                 if self.game_mod_visible("chat-paste") {
                     crate::i18n::layout::bordered_panel(ui, |ui| {
                         ui.add_enabled_ui(!locked || self.chat_paste.busy(), |ui| {

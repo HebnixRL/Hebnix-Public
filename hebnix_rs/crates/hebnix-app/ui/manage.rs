@@ -537,7 +537,7 @@ impl HebnixApp {
             self.chat_paste.web_snapshot(ctx, &backups, &cooked, |error| self.console.write(format!("[Chat Paste] {error}"))),
             self.chat_test.web_snapshot(&cooked, &self.ws_stats),
             self.instant_suite.web_snapshot(&cooked, cfg),
-            self.queue_both.web_snapshot(ctx, &cooked),
+            // self.queue_both.web_snapshot(ctx, &cooked),
             self.celebration.web_snapshot(ctx, &backups, &cfg.celebration_key, &cfg.celebration_pad),
             self.bots_freeplay.web_snapshot(ctx, &backups, &cfg.bots_freeplay_key, &cfg.bots_freeplay_pad),
             self.freeplay_checkpoint.web_snapshot(ctx, &cooked, cfg, self.config.settings.live_cosmetics_enabled),
@@ -598,7 +598,7 @@ impl HebnixApp {
                 "menu-access" => { self.menu_access.set_enabled(&cooked, &backups, enabled); return; }
                 "font-glyphs" => { self.font_glyphs.set_enabled(&cooked, &backups, enabled); return; }
                 "freeplay-checkpoint" => { self.freeplay_checkpoint.set_enabled(&cooked, enabled); return; }
-                "queue-casual-competitive" => { self.queue_both.set_enabled(&cooked, enabled); return; }
+                // "queue-casual-competitive" => { self.queue_both.set_enabled(&cooked, enabled); return; }
                 "hebnix-settings" => { self.hebnix_settings.set_enabled(&cooked, enabled); return; }
                 "chat-paste" => {
                     let rules = self.title_rules();

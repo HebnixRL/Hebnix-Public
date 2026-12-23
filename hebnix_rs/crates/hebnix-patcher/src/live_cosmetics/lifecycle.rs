@@ -474,7 +474,6 @@ pub fn reconcile_async() {
                     took("Freeplay restart");
                     optional("External patches", super::super::external_patch::reapply_all(&cooked));
                     optional("Freeplay checkpoint", super::super::freeplay_checkpoint::reapply(&cooked));
-                    optional("Casual and competitive queue", super::super::queue_both::reapply(&cooked));
                     optional("Goal block", super::super::goal_block::reapply(&cooked));
                     optional("Direct connect", super::super::direct_connect::reapply(&cooked));
                     optional("Training", super::super::training_patch::reapply(&cooked));
