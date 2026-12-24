@@ -11,6 +11,14 @@ use wry::{
 };
 
 
+/// A static, because a plain include_bytes! ended up in the exe twice.
+macro_rules! web_file {
+    ($file:literal) => {{
+        static FILE: &[u8] = include_bytes!(concat!("../../../hebnix-app/ui/", $file));
+        Cow::Borrowed(FILE)
+    }};
+}
+
 fn rank_asset(path: &str) -> Option<(&'static str, Cow<'static, [u8]>)> {
     const PLAYLISTS: [&[u8]; 10] = [
         include_bytes!("../../../hebnix-app/assets/ingame-rank/Playlists/0.png"),
@@ -891,93 +899,93 @@ impl Navigation {
                     match (request.method(), request.uri().path()) {
                         (&Method::GET, "/index.html") => Some((
                             "text/html; charset=utf-8",
-                            Cow::Borrowed(include_bytes!("../../../hebnix-app/ui/index.html")),
+                            web_file!("index.html"),
                         )),
                         (&Method::GET, "/bootstrap.min.css") => Some((
                             "text/css; charset=utf-8",
-                            Cow::Borrowed(include_bytes!("../../../hebnix-app/ui/bootstrap.min.css")),
+                            web_file!("bootstrap.min.css"),
                         )),
                         (&Method::GET, "/styles.css") => Some((
                             "text/css; charset=utf-8",
-                            Cow::Borrowed(include_bytes!("../../../hebnix-app/ui/styles.css")),
+                            web_file!("styles.css"),
                         )),
                         (&Method::GET, "/about.html") => Some((
                             "text/html; charset=utf-8",
-                            Cow::Borrowed(include_bytes!("../../../hebnix-app/ui/about.html")),
+                            web_file!("about.html"),
                         )),
                         (&Method::GET, "/about.js") => Some((
                             "text/javascript; charset=utf-8",
-                            Cow::Borrowed(include_bytes!("../../../hebnix-app/ui/about.js")),
+                            web_file!("about.js"),
                         )),
                         (&Method::GET, "/replay-upload.html") => Some((
                             "text/html; charset=utf-8",
-                            Cow::Borrowed(include_bytes!("../../../hebnix-app/ui/replay-upload.html")),
+                            web_file!("replay-upload.html"),
                         )),
                         (&Method::GET, "/replay-upload.js") => Some((
                             "text/javascript; charset=utf-8",
-                            Cow::Borrowed(include_bytes!("../../../hebnix-app/ui/replay-upload.js")),
+                            web_file!("replay-upload.js"),
                         )),
                         (&Method::GET, "/bot-detection.html") => Some((
                             "text/html; charset=utf-8",
-                            Cow::Borrowed(include_bytes!("../../../hebnix-app/ui/bot-detection.html")),
+                            web_file!("bot-detection.html"),
                         )),
                         (&Method::GET, "/bot-detection.js") => Some((
                             "text/javascript; charset=utf-8",
-                            Cow::Borrowed(include_bytes!("../../../hebnix-app/ui/bot-detection.js")),
+                            web_file!("bot-detection.js"),
                         )),
                         (&Method::GET, "/console.html") => Some((
                             "text/html; charset=utf-8",
-                            Cow::Borrowed(include_bytes!("../../../hebnix-app/ui/console.html")),
+                            web_file!("console.html"),
                         )),
                         (&Method::GET, "/console.js") => Some((
                             "text/javascript; charset=utf-8",
-                            Cow::Borrowed(include_bytes!("../../../hebnix-app/ui/console.js")),
+                            web_file!("console.js"),
                         )),
                         (&Method::GET, "/swapper.html") => Some((
                             "text/html; charset=utf-8",
-                            Cow::Borrowed(include_bytes!("../../../hebnix-app/ui/swapper.html")),
+                            web_file!("swapper.html"),
                         )),
                         (&Method::GET, "/swapper.js") => Some((
                             "text/javascript; charset=utf-8",
-                            Cow::Borrowed(include_bytes!("../../../hebnix-app/ui/swapper.js")),
+                            web_file!("swapper.js"),
                         )),
                         (&Method::GET, "/header.html") => Some((
                             "text/html; charset=utf-8",
-                            Cow::Borrowed(include_bytes!("../../../hebnix-app/ui/header.html")),
+                            web_file!("header.html"),
                         )),
                         (&Method::GET, "/header.js") => Some((
                             "text/javascript; charset=utf-8",
-                            Cow::Borrowed(include_bytes!("../../../hebnix-app/ui/header.js")),
+                            web_file!("header.js"),
                         )),
                         (&Method::GET, "/dialog.html") => Some((
-                            "text/html; charset=utf-8", Cow::Borrowed(include_bytes!("../../../hebnix-app/ui/dialog.html")),
+                            "text/html; charset=utf-8", web_file!("dialog.html"),
                         )),
                         (&Method::GET, "/dialog.js") => Some((
-                            "text/javascript; charset=utf-8", Cow::Borrowed(include_bytes!("../../../hebnix-app/ui/dialog.js")),
+                            "text/javascript; charset=utf-8", web_file!("dialog.js"),
                         )),
                         (&Method::GET, "/tracker.html") => Some((
                             "text/html; charset=utf-8",
-                            Cow::Borrowed(include_bytes!("../../../hebnix-app/ui/tracker.html")),
+                            web_file!("tracker.html"),
                         )),
                         (&Method::GET, "/tracker.js") => Some((
                             "text/javascript; charset=utf-8",
-                            Cow::Borrowed(include_bytes!("../../../hebnix-app/ui/tracker.js")),
+                            web_file!("tracker.js"),
                         )),
                         (&Method::GET, "/live-match.html") => Some((
                             "text/html; charset=utf-8",
-                            Cow::Borrowed(include_bytes!("../../../hebnix-app/ui/live-match.html")),
+                            web_file!("live-match.html"),
                         )),
                         (&Method::GET, "/live-match.js") => Some((
                             "text/javascript; charset=utf-8",
-                            Cow::Borrowed(include_bytes!("../../../hebnix-app/ui/live-match.js")),
+                            web_file!("live-match.js"),
                         )),
                         (&Method::GET, "/browse-maps.html") => Some((
                             "text/html; charset=utf-8",
-                            Cow::Borrowed(include_bytes!("../../../hebnix-app/ui/browse-maps.html")),
+                            web_file!("browse-maps.html"),
                         )),
                         (&Method::GET, "/browse-maps.js") => Some((
                             "text/javascript; charset=utf-8",
-                            Cow::Borrowed(include_bytes!("../../../hebnix-app/ui/browse-maps.js")),
+                            web_file!("browse-maps.js"),
                         )),
                         (&Method::GET, "/tracker-logo.png") => Some((
                             "image/png",
@@ -992,19 +1000,19 @@ impl Navigation {
                             Cow::Borrowed(include_bytes!("../../../hebnix-app/assets/notification-bell.svg")),
                         )),
                         (&Method::GET, "/arena-editor.html") => Some((
-                            "text/html; charset=utf-8", Cow::Borrowed(include_bytes!("../../../hebnix-app/ui/arena-editor.html")),
+                            "text/html; charset=utf-8", web_file!("arena-editor.html"),
                         )),
                         (&Method::GET, "/arena-editor.js") => Some((
-                            "text/javascript; charset=utf-8", Cow::Borrowed(include_bytes!("../../../hebnix-app/ui/arena-editor.js")),
+                            "text/javascript; charset=utf-8", web_file!("arena-editor.js"),
                         )),
                         (&Method::GET, "/manage.html") => Some((
-                            "text/html; charset=utf-8", Cow::Borrowed(include_bytes!("../../../hebnix-app/ui/manage.html")),
+                            "text/html; charset=utf-8", web_file!("manage.html"),
                         )),
                         (&Method::GET, "/patch-progress.js") => Some((
-                            "text/javascript; charset=utf-8", Cow::Borrowed(include_bytes!("../../../hebnix-app/ui/patch-progress.js")),
+                            "text/javascript; charset=utf-8", web_file!("patch-progress.js"),
                         )),
                         (&Method::GET, "/manage.js") => Some((
-                            "text/javascript; charset=utf-8", Cow::Borrowed(include_bytes!("../../../hebnix-app/ui/manage.js")),
+                            "text/javascript; charset=utf-8", web_file!("manage.js"),
                         )),
                         (&Method::GET, "/theme-font") => crate::theme::web_font(&font_ctx).and_then(|font| font.bytes)
                             .map(|bytes| ("font/ttf", Cow::Owned(bytes.as_ref().clone()))),

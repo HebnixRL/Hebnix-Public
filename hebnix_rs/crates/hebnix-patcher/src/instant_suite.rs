@@ -24,7 +24,7 @@ const PACKAGE: &str = "GFX_WinnerMenu_SF.upk";
 const MOVIE: Movie = Movie {
     package: PACKAGE,
     export: "GFX_WinnerMenu.WinnerMenu",
-    patched: include_bytes!("../../hebnix-app/assets/instant-suite/winner_menu_ui.swf"),
+    patched: &super::packed_movies::WINNER_MENU,
     marker: "hbx",
 };
 
@@ -324,7 +324,7 @@ pub fn enable(cooked: &Path, backups: &Path) -> Result<(), String> {
     let desired = if installed.is_none() && !is_vanilla {
         let original = MOVIE.recover_original(cooked, backups, &live)
             .ok_or("No matching original winner code is available to install the Instant Suite hook.")?;
-        let edited = super::title_patcher::movie::apply_template(&current, &original, MOVIE.patched)?
+        let edited = super::title_patcher::movie::apply_template(&current, &original, &MOVIE.patched.bytes())?
             .ok_or("The winner code block could not be located in the installed menu.")?;
         let (_, upgraded) = edit_hook(&edited, true)?;
         Some(upgraded.unwrap_or(edited))

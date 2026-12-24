@@ -58,8 +58,10 @@ capture = ["dep:egui"]
 default = [
     "fragile-send-sync-non-atomic-wasm",
     "macos-window-resize-jitter-fix",
-    "wgpu/default",
-    "wgpu/webgl",
+    "wgpu/std",
+    "wgpu/parking_lot",
+    "wgpu/wgpu-core",
+    "wgpu/dx12",
 ]
 fragile-send-sync-non-atomic-wasm = ["wgpu/fragile-send-sync-non-atomic-wasm"]
 macos-window-resize-jitter-fix = ["wgpu/metal"]

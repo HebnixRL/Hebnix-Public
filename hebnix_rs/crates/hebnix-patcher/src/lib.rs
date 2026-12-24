@@ -43,6 +43,7 @@ pub mod item_name;
 pub mod menu_map;
 pub mod workshop_menu;
 pub mod workshop_menu_ui;
+mod packed_movies;
 pub mod painted_swap;
 pub mod patch_core;
 pub mod rl_font;

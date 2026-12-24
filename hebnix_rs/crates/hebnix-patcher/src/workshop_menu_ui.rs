@@ -12,7 +12,7 @@ pub(super) struct Movie {
     pub(super) package: &'static str,
     pub(super) export: &'static str,
     /// the patched movie, built from the vanilla one (see assets/*/README.md)
-    pub(super) patched: &'static [u8],
+    pub(super) patched: &'static super::packed_movies::Packed,
     /// a name only Hebnix's ActionScript uses, which marks an edited movie
     pub(super) marker: &'static str,
 }
@@ -22,13 +22,13 @@ const MOVIES: [Movie; 2] = [
     Movie {
         package: "GFX_WorkshopMenu_SF.upk",
         export: "GFX_WorkshopMenu.WorkshopMenu",
-        patched: include_bytes!("../../hebnix-app/assets/workshop-menu/workshop_menu_ui.swf"),
+        patched: &super::packed_movies::WORKSHOP_MENU,
         marker: "hbx",
     },
     Movie {
         package: "GFX_ServerBrowserMenu_SF.upk",
         export: "GFX_ServerBrowserMenu.ServerBrowserMenu",
-        patched: include_bytes!("../../hebnix-app/assets/lan-browser/lan_browser_ui.swf"),
+        patched: &super::packed_movies::LAN_BROWSER,
         marker: "hbx",
     },
 ];
@@ -123,7 +123,7 @@ impl Movie {
     /// Whether Hebnix's code in the movie is exactly this build's.
     pub(super) fn current(&self, swf: &[u8]) -> bool {
         let split = super::title_patcher::movie::split;
-        let (Ok((live, _)), Ok((wanted, _))) = (split(swf), split(self.patched)) else {
+        let (Ok((live, _)), Ok((wanted, _))) = (split(swf), split(&self.patched.bytes())) else {
             return false;
         };
         wanted.iter().filter(|block| self.marked(block)).all(|block| live.contains(block))
@@ -134,12 +134,13 @@ impl Movie {
     /// movie does not. A game update that adds to the menu fails this.
     pub(super) fn original(&self, swf: &[u8]) -> bool {
         use super::title_patcher::movie::{split, strings};
-        let (Ok((_, shell)), Ok((_, wanted))) = (split(swf), split(self.patched)) else {
+        let patched = self.patched.bytes();
+        let (Ok((_, shell)), Ok((_, wanted))) = (split(swf), split(&patched)) else {
             return false;
         };
         shell == wanted
             && !self.ours(swf)
-            && strings(swf).ok().zip(strings(self.patched).ok())
+            && strings(swf).ok().zip(strings(&patched).ok())
                 .is_some_and(|(live, patched)| live.is_subset(&patched))
     }
 
@@ -209,7 +210,7 @@ impl Movie {
     }
 
     pub(super) fn remove_from_movie(&self, current: &[u8], vanilla: &[u8]) -> Result<Option<Vec<u8>>, String> {
-        super::title_patcher::movie::apply_template(current, self.patched, vanilla)
+        super::title_patcher::movie::apply_template(current, &self.patched.bytes(), vanilla)
     }
 
     /// one marker per movie, so one movie's check can't vouch for the other's backup
@@ -252,7 +253,7 @@ impl Movie {
     /// Recover only the movie, keeping the live package's other exports.
     pub(super) fn apply(&self, cooked: &Path, backups: &Path) -> Result<(), String> {
         let live = game_path::resolve(cooked, self.package);
-        let desired = self.patched;
+        let desired = &self.patched.bytes()[..];
         let backup = self.backup_path(backups);
         let mut upk = UpkPackage::load(&live)?;
         let current = self.movie(&upk)?;

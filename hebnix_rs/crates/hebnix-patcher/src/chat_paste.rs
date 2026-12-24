@@ -16,7 +16,7 @@ const PACKAGE: &str = "GFX_Hud_SF.upk";
 const MOVIE: Movie = Movie {
     package: PACKAGE,
     export: "GFX_Hud.HUD",
-    patched: include_bytes!("../../hebnix-app/assets/chat-paste/chat_paste_ui.swf"),
+    patched: &super::packed_movies::CHAT_PASTE,
     marker: "hbxPaste",
 };
 
@@ -88,8 +88,9 @@ fn patch_with_rules(cooked: &Path, backups: &Path, rules: &[TitleOverride]) -> R
             .ok_or("No compatible HUD baseline is available for Chat Paste.")?;
         std::fs::create_dir_all(saved.parent().unwrap_or(backups)).map_err(|e| e.to_string())?;
         super::upk_history::replace(&saved, &original)?;
+        let patched = MOVIE.patched.bytes();
         let edit = |raw: &[u8]| {
-            title_patcher::movie::apply_template(raw, &original, MOVIE.patched)
+            title_patcher::movie::apply_template(raw, &original, &patched)
                 .map(|movie| movie.map(|movie| (movie, 1)))
         };
         let result = (|| {
@@ -111,7 +112,7 @@ fn patch_with_rules(cooked: &Path, backups: &Path, rules: &[TitleOverride]) -> R
         std::fs::create_dir_all(saved.parent().unwrap_or(backups)).map_err(|e| e.to_string())?;
         std::fs::write(&saved, &current).map_err(|e| e.to_string())?;
     }
-    if let Err(error) = install(cooked, &before, &mut upk, MOVIE.patched) {
+    if let Err(error) = install(cooked, &before, &mut upk, &MOVIE.patched.bytes()) {
         if !had_backup && MOVIE.original(&current) {
             let _ = std::fs::remove_file(&saved);
         }
@@ -151,13 +152,14 @@ fn unpatch_with_rules(cooked: &Path, backups: &Path, rules: &[TitleOverride]) ->
         if !MOVIE.original(&vanilla) {
             return Err("The saved Chat Paste baseline failed verification.".into());
         }
-        if same(&current, MOVIE.patched) || (MOVIE.earlier_build(&current, Some(&vanilla)) && !has_title_code(&current)) {
+        let patched = MOVIE.patched.bytes();
+        if same(&current, &patched) || (MOVIE.earlier_build(&current, Some(&vanilla)) && !has_title_code(&current)) {
             install(cooked, &before, &mut upk, &vanilla)?;
         } else {
             let index = usize::try_from(upk.find_object(MOVIE.export).ok_or("HUD movie is missing")? - 1)
                 .map_err(|_| "Invalid HUD movie export")?;
             let edit = |raw: &[u8]| {
-                title_patcher::movie::apply_template(raw, MOVIE.patched, &vanilla)
+                title_patcher::movie::apply_template(raw, &patched, &vanilla)
                     .map(|movie| movie.map(|movie| (movie, 1)))
             };
             if !title_patcher::rebase_hud_movie(

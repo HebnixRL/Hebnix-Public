@@ -22,7 +22,7 @@ use windows::Win32::Media::Multimedia::{
 // devices fall back to gilrs' raw/positional layout instead of the real one.
 // pulled fresh from https://github.com/mdqinc/SDL_GameControllerDB
 // (zlib licensed) - update this file periodically for newly released pads.
-const GAME_CONTROLLER_DB: &str = include_str!("../../assets/gamecontrollerdb.txt");
+const GAME_CONTROLLER_DB: &str = include_str!(concat!(env!("OUT_DIR"), "/gamecontrollerdb.txt"));
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Layout {
