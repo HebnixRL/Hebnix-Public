@@ -6,7 +6,6 @@ use aes::{
     cipher::{BlockDecrypt, BlockEncrypt, KeyInit, generic_array::GenericArray},
 };
 use serde::{Deserialize, Serialize};
-use sha2::{Digest, Sha256};
 use std::{
     fs,
     path::{Path, PathBuf},
@@ -37,8 +36,6 @@ pub struct Patch {
 
 #[derive(Clone, Default, Serialize, Deserialize)]
 pub struct Manifest {
-    original_hash: String,
-    patched_hash: String,
     pub patches: Vec<Patch>,
 }
 
@@ -75,10 +72,6 @@ pub fn load(backups: &Path, file: &str) -> Result<Manifest, String> {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Manifest::default()),
         Err(e) => Err(e.to_string()),
     }
-}
-
-fn hash(bytes: &[u8]) -> String {
-    hex::encode(Sha256::digest(bytes))
 }
 
 fn crypt(bytes: &[u8], key: &[u8; 32], encrypt: bool) -> Result<Vec<u8>, String> {
@@ -255,13 +248,9 @@ pub(super) fn retire_replaced(cooked: &Path, backups: &Path, to: &Path) -> Resul
     Ok(())
 }
 
-fn snapshot(backups: &Path, file: &str, manifest: &Manifest) -> Result<Vec<u8>, String> {
-    let bytes = fs::read(directory(backups, file)?.join("original.bin"))
-        .map_err(|e| format!("Item-name backup unavailable: {e}"))?;
-    if hash(&bytes) != manifest.original_hash {
-        return Err("Item-name backup has changed; restore cancelled".into());
-    }
-    Ok(bytes)
+fn snapshot(backups: &Path, file: &str) -> Result<Vec<u8>, String> {
+    fs::read(directory(backups, file)?.join("original.bin"))
+        .map_err(|e| format!("Item-name backup unavailable: {e}"))
 }
 
 pub fn catalog(
@@ -274,8 +263,9 @@ pub fn catalog(
     let original = if manifest.patches.is_empty() {
         live
     } else {
-        check_live(&live, &manifest)?;
-        snapshot(backups, file, &manifest)?
+        let original = snapshot(backups, file)?;
+        check_live(&live, &original, &manifest)?;
+        original
     };
     let (plain, _) = decode(&original)?;
     let labels = parse(&plain)?
@@ -287,8 +277,9 @@ pub fn catalog(
     Ok((labels, manifest))
 }
 
-fn check_live(live: &[u8], manifest: &Manifest) -> Result<(), String> {
-    if !manifest.patches.is_empty() && hash(live) != manifest.patched_hash {
+/// The installed localization must be the backup with exactly the recorded names.
+fn check_live(live: &[u8], original: &[u8], manifest: &Manifest) -> Result<(), String> {
+    if !manifest.patches.is_empty() && rebuild(original, &manifest.patches).map_or(true, |ours| ours != live) {
         return Err("Localization was changed by another patch or game update. Refresh or undo that change before renaming or restoring.".into());
     }
     Ok(())
@@ -408,7 +399,7 @@ pub fn workshop_description(cooked: &Path, backups: &Path, on: bool) -> Result<(
 /// values still owned by our manifest. External edits become part of the baseline.
 fn restore_changed_workshop(cooked: &Path, backups: &Path, file: &str, live: &[u8], mut manifest: Manifest) -> Result<(), String> {
     let dir = directory(backups, file)?;
-    let previous_original = snapshot(backups, file, &manifest)?;
+    let previous_original = snapshot(backups, file)?;
     let labels = parse(&decode(live)?.0)?.0;
     let originals = parse(&decode(&previous_original)?.0)?.0;
     let mut inverse = Vec::new();
@@ -429,8 +420,6 @@ fn restore_changed_workshop(cooked: &Path, backups: &Path, file: &str, live: &[u
     let original = rebuild(live, &inverse)?;
     let after = rebuild(&original, &remaining)?;
     manifest.patches = remaining;
-    manifest.original_hash = hash(&original);
-    manifest.patched_hash = hash(&after);
     let saved = serde_json::to_vec_pretty(&manifest).map_err(|error| error.to_string())?;
     atomic_write(&dir.join("original.bin"), &original)?;
     let result = atomic_write(&cooked.join(file), &after)
@@ -475,16 +464,16 @@ fn edit(
         if !manifest.patches.iter().any(|patch| patch.section == WORKSHOP_SECTION && patch.field == WORKSHOP_FIELD) {
             return Ok(());
         }
-        if check_live(&live, &manifest).is_err() {
+        if snapshot(backups, file).and_then(|original| check_live(&live, &original, &manifest)).is_err() {
             return restore_changed_workshop(cooked, backups, file, &live, manifest);
         }
     }
-    check_live(&live, &manifest)?;
     let original = if manifest.patches.is_empty() {
         live.clone()
     } else {
-        snapshot(backups, file, &manifest)?
+        snapshot(backups, file)?
     };
+    check_live(&live, &original, &manifest)?;
     let (plain, _) = decode(&original)?;
     let labels = parse(&plain)?.0;
     let was_empty = manifest.patches.is_empty();
@@ -534,9 +523,7 @@ fn edit(
     let after = rebuild(&original, &manifest.patches)?;
     if was_empty {
         atomic_write(&dir.join("original.bin"), &original)?;
-        manifest.original_hash = hash(&original);
     }
-    manifest.patched_hash = hash(&after);
     let saved = serde_json::to_vec_pretty(&manifest).map_err(|e| e.to_string())?;
     atomic_write(&cooked.join(file), &after)?;
     if let Err(error) = atomic_write(&dir.join("patches.json"), &saved) {

@@ -269,8 +269,33 @@ fn rewrite_layout(
     Ok(Some((output, changed)))
 }
 
+/// The movie's ActionScript blocks, and the movie with them taken out.
+pub fn split(raw: &[u8]) -> Result<(Vec<Vec<u8>>, Vec<u8>)> {
+    let mut blocks = Vec::new();
+    let without = rewrite_layout(raw, &mut |_, data| {
+        blocks.push(data.to_vec());
+        Ok(Some((Vec::new(), 1)))
+    }, None)?
+    .map_or_else(|| raw.to_vec(), |(movie, _)| movie);
+    // the file length in the header counts the blocks' tags, so it is left out
+    let mut shell = without;
+    if shell.len() >= 8 && !matches!(&shell[..3], b"CFX" | b"CWS") {
+        shell.drain(..8);
+    }
+    Ok((blocks, shell))
+}
+
+/// Every string the movie's ActionScript names.
+pub fn strings(raw: &[u8]) -> Result<std::collections::HashSet<String>> {
+    let mut strings = std::collections::HashSet::new();
+    for block in split(raw)?.0 {
+        strings.extend(abc::strings(&block)?);
+    }
+    Ok(strings)
+}
+
 /// True when any ABC block of the movie carries a Titles edit.
-pub(super) fn has_title_patch(raw: &[u8]) -> Result<bool> {
+pub fn has_title_patch(raw: &[u8]) -> Result<bool> {
     let mut found = false;
     rewrite_blocks(raw, &mut |_, data| {
         found |= abc::has_title_marker(data)?;

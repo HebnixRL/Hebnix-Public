@@ -14,9 +14,9 @@ pub fn prepare(cooked: &Path, file: &str, baseline: Option<&[u8]>) -> R<(String,
     let entry = &package.exports[index];
     let before = package.image[entry.serial_offset..entry.serial_offset + entry.serial_size].to_vec();
     let descriptor = if file == FILES[0].0 {
-        Movie { package: FILES[0].0, export: FILES[0].1, patched: include_bytes!("../../../hebnix-app/assets/chat-paste/chat_paste_ui.swf"), vanilla: "2ff1feb78cd58b0732b0906e4f7a4bbb14bdf7441223d8972a8ec14741d561f8" }
+        Movie { package: FILES[0].0, export: FILES[0].1, patched: include_bytes!("../../../hebnix-app/assets/chat-paste/chat_paste_ui.swf"), marker: "hbxPaste" }
     } else {
-        Movie { package: FILES[1].0, export: FILES[1].1, patched: include_bytes!("../../../hebnix-app/assets/instant-suite/winner_menu_ui.swf"), vanilla: "28f28cd0d1f94f3d4926a381a903514b4b14d69b90ad73a1676cd1b19cf60069" }
+        Movie { package: FILES[1].0, export: FILES[1].1, patched: include_bytes!("../../../hebnix-app/assets/instant-suite/winner_menu_ui.swf"), marker: "hbx" }
     };
     let current = descriptor.movie(&package)?;
     let (contains_hook, mut desired) = if file == FILES[0].0 {
@@ -29,7 +29,7 @@ pub fn prepare(cooked: &Path, file: &str, baseline: Option<&[u8]>) -> R<(String,
         (found.get(), current.clone())
     };
     if !contains_hook {
-        if crate::workshop_menu_ui::digest(&current) == descriptor.vanilla { desired = descriptor.patched.to_vec(); }
+        if descriptor.original(&current) { desired = descriptor.patched.to_vec(); }
         else {
             let original = descriptor.recover_original(cooked, &cooked.join("Backups"), &package).ok_or("Cannot identify the original movie for live Game Mods")?;
             desired = if file == FILES[0].0 { movie::install_chat_paste(&current, &original, descriptor.patched)? }
@@ -52,7 +52,7 @@ pub fn prepare(cooked: &Path, file: &str, baseline: Option<&[u8]>) -> R<(String,
 /// were verified or updated, or the package was restored from a clean backup.
 pub fn holds_live_code(package: &UpkPackage, file: &str) -> R<bool> {
     let (file, path) = FILES.iter().find(|(name, _)| *name == file).copied().ok_or("Unknown live movie")?;
-    let current = Movie { package: file, export: path, patched: &[], vanilla: "" }.movie(package)?;
+    let current = Movie { package: file, export: path, patched: &[], marker: "hbx" }.movie(package)?;
     let hud = file == FILES[0].0;
     let found = std::cell::Cell::new(false);
     movie::rewrite(&current, &|data| {
@@ -68,7 +68,7 @@ pub fn rebase_owned(
     package: &mut UpkPackage, file: &str, before: &[u8], after: &[u8],
 ) -> R<(Vec<u8>, Vec<u8>)> {
     let (file, path) = FILES.iter().find(|(name, _)| *name == file).copied().ok_or("Unknown live movie")?;
-    let descriptor = Movie { package: file, export: path, patched: &[], vanilla: "" };
+    let descriptor = Movie { package: file, export: path, patched: &[], marker: "hbx" };
     let index = package.find_object(path).filter(|i| *i > 0).ok_or("Missing live movie export")? as usize - 1;
     let entry = &package.exports[index];
     let current = package.image[entry.serial_offset..entry.serial_offset + entry.serial_size].to_vec();

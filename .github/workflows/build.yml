@@ -28,7 +28,9 @@ jobs:
       - name: cache cargo
         uses: Swatinem/rust-cache@v2
         with:
-          workspaces: hebnix_rs -> target
+          workspaces: |
+            hebnix_rs -> target
+            tools/i18n-validator -> tools/i18n-validator/target
 
       - name: check translations
         run: cargo run --locked --manifest-path tools/i18n-validator/Cargo.toml -- .
@@ -69,7 +71,9 @@ jobs:
       - name: cache cargo
         uses: Swatinem/rust-cache@v2
         with:
-          workspaces: hebnix_rs -> target
+          workspaces: |
+            hebnix_rs -> target
+            tools/i18n-validator -> tools/i18n-validator/target
 
       - name: check translations
         run: cargo run --locked --manifest-path tools/i18n-validator/Cargo.toml -- .

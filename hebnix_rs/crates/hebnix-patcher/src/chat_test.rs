@@ -57,8 +57,17 @@ const REPLAY_KEYS: [(&str, &str); 10] = [
     ("Boost", "HbxLive.replay-boost"), ("JumpPad", "HbxLive.replay-pad-jump"),
     ("BoostPad", "HbxLive.replay-pad-boost"), ("HandbrakePad", "HbxLive.replay-pad-handbrake"),
 ];
-/// The bridge commands that only read or draw, so they answer whenever installed.
-const OPEN_PREFIXES: [&str; 3] = [PREDICT_PREFIX, PATH_PREFIX, SHOW_PREFIX];
+/// `HebnixPartyInvite` {Player}: invite a Network friend, by the game's text for their
+/// platform and ID. The game makes a party first when there is none.
+const INVITE: &str = "HebnixPartyInvite";
+const INVITE_PREFIX: &str = "{\"Command\":\"HebnixPartyInvite\",\"Data\":";
+/// The game function that turns that text into a player. Names ignore case in the game,
+/// and this spelling gives the live patch a slot of its own: Profile Pictures gives its
+/// own back when it is turned off.
+pub const PLAYER_FROM_TEXT: &str = "StringToUniqueNetID";
+/// The bridge commands that answer whenever installed: ones that only read or draw, and
+/// the invite, which only Hebnix's Network sends.
+const OPEN_PREFIXES: [&str; 4] = [PREDICT_PREFIX, PATH_PREFIX, SHOW_PREFIX, INVITE_PREFIX];
 /// Player chat commands, by channel, and the chat box function each calls.
 const SAY: [(&str, &str); 3] = [
     ("HebnixSayAll", "SendGlobalChatMessage"),
@@ -595,13 +604,18 @@ fn bridge_blocks(upk: &UpkPackage, bridge: Bridge) -> Result<Vec<(&'static str, 
 
 /// Which shape the bridge builds: 0 is the seventh group, ball prediction only,
 /// 1 the ball path too, 2 the first ball path hook, which sent every predicted point.
-static VARIANT: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(1);
-fn with_path() -> bool { VARIANT.load(std::sync::atomic::Ordering::SeqCst) > 0 }
+/// Per thread: `installed` checks the package in the background while an install builds it.
+/// Shared, two overlapping checks could leave it at 0, and installs then wrote groups
+/// without the ball path (see `remove_blocks_at_tail`).
+fn with_path() -> bool { VARIANT.get() > 0 }
 fn as_variant<T>(variant: u8, build: impl FnOnce() -> T) -> T {
-    let before = VARIANT.swap(variant, std::sync::atomic::Ordering::SeqCst);
+    let before = VARIANT.replace(variant);
     let out = build();
-    VARIANT.store(before, std::sync::atomic::Ordering::SeqCst);
+    VARIANT.set(before);
     out
+}
+thread_local! {
+    static VARIANT: std::cell::Cell<u8> = const { std::cell::Cell::new(1) };
 }
 
 /// `GameEvent_Soccar_TA(exporter.CurrentGameEvent).GameBalls`: its length and first ball.
@@ -710,7 +724,7 @@ fn path_section(upk: &UpkPackage, base: usize) -> Result<Script, String> {
     asm.here(top);
     asm.jump_unless(done, &parts.more());
     // the HUD's path can have predicted further into the same array: stop at the seconds asked for
-    if VARIANT.load(std::sync::atomic::Ordering::SeqCst) != 2 {
+    if VARIANT.get() != 2 {
         let timestep = read(upk, parts.ball.clone(), "Ball_TA.PredictionTimestep")?;
         let wanted = native(0xaf, &[native(0xac, &[parts.seconds.clone(), timestep]), float(0.5)]);
         asm.jump_unless(done, &native(0xb0, &[parts.index.clone(), wanted]));
@@ -1059,16 +1073,24 @@ impl Paint<'_> {
 /// The start of GetZAngleFromLocation: when a HUD made the camera state, paint the list.
 /// The stock body still runs after it, on the changed parameters; DrawHUD drops its result.
 fn paint_hook(upk: &UpkPackage, base: usize) -> Result<Script, String> {
-    paint_with(upk, base, DRAW_RECORD, Images::Named, Inputs::Drawn)
+    paint_with(upk, base, DRAW_RECORD, Images::Named, Inputs::Bars)
 }
 
-/// Whether a paint hook draws K, S and B records.
+/// Whether a paint hook draws K, S, B and C records.
 #[derive(Clone, Copy, PartialEq)]
 enum Inputs {
     None,
     /// the first input hook, which drew the stick upside down (Pitch is positive pulled back)
     FlippedStick,
+    /// K, S and B only, before the camera stick
     Drawn,
+    /// the first camera stick, read from the player's input axes, which stay zero
+    CameraAxes,
+    /// the camera stick with its pitch upside down
+    CameraFlipped,
+    /// the camera stick, trigger bars that fill upward (see `input_section`)
+    Camera,
+    Bars,
 }
 
 /// How a paint hook draws I records.
@@ -1111,7 +1133,7 @@ fn paint_with(upk: &UpkPackage, base: usize, record: usize, images: Images, inpu
         image_section(&p, &mut asm, next, images == Images::Cast)?;
     }
     if inputs != Inputs::None {
-        input_section(&p, &mut asm, next, &hud, inputs == Inputs::FlippedStick)?;
+        input_section(&p, &mut asm, next, &hud, inputs)?;
     }
     asm.jump_unless(next, &p.kind("L")?);
     asm.add(&assign(p.counter("Y", true)?, float(0.0)));
@@ -1174,7 +1196,7 @@ fn image_section(p: &Paint, asm: &mut Asm, next: usize, name_cast: bool) -> Resu
 /// K, S and B records, drawn from the game's own input so a plugin's input display needs no
 /// Stats API round trip per change (see `DRAW_RECORD`). K reads `PlayerOwner.PlayerInput.PressedKeys`,
 /// S and B `PlayerController_TA(PlayerOwner).Car.Input`, and skip without a car. Other kinds fall through.
-fn input_section(p: &Paint, asm: &mut Asm, next: usize, hud: &Script, flipped: bool) -> Result<(), String> {
+fn input_section(p: &Paint, asm: &mut Asm, next: usize, hud: &Script, inputs: Inputs) -> Result<(), String> {
     let upk = p.upk;
     let none = || token(&[0x2a]);
     let owner = || read(upk, hud.clone(), "Engine.HUD.PlayerOwner");
@@ -1197,7 +1219,7 @@ fn input_section(p: &Paint, asm: &mut Asm, next: usize, hud: &Script, flipped: b
         asm.jump(next);
         Ok(())
     };
-    let (not_key, not_stick, not_bar) = (asm.label(), asm.label(), asm.label());
+    let (not_key, not_stick, not_bar, not_camera) = (asm.label(), asm.label(), asm.label(), asm.label());
 
     // PressedKeys.Find(name(Mid(List, f, g))) != -1
     asm.jump_unless(not_key, &p.kind("K")?);
@@ -1216,7 +1238,7 @@ fn input_section(p: &Paint, asm: &mut Asm, next: usize, hud: &Script, flipped: b
     asm.jump_unless(next, &native(0xce, &[owner()?, none()]));
     asm.jump_unless(next, &native(0xce, &[car()?, none()]));
     let x = native(0xae, &[p.value('a')?, native(0xab, &[car_input("Steer")?, p.number(46)?])]);
-    let y = native(if flipped { 0xaf } else { 0xae }, &[p.value('b')?, native(0xab, &[car_input("Pitch")?, p.number(46)?])]);
+    let y = native(if inputs == Inputs::FlippedStick { 0xaf } else { 0xae }, &[p.value('b')?, native(0xab, &[car_input("Pitch")?, p.number(46)?])]);
     draw(asm, x, y, p.value('c')?)?;
     asm.here(not_stick);
 
@@ -1228,8 +1250,66 @@ fn input_section(p: &Paint, asm: &mut Asm, next: usize, hud: &Script, flipped: b
     let forward = choice(native(0xb1, &[throttle()?, float(0.0)]), throttle()?, float(0.0))?;
     let reverse = choice(native(0xb0, &[throttle()?, float(0.0)]), native(0xaf, &[float(0.0), throttle()?]), float(0.0))?;
     let amount = choice(native(0xb1, &[p.number(46)?, float(0.5)]), forward, reverse)?;
-    draw(asm, p.value('a')?, p.value('b')?, native(0xab, &[p.value('c')?, amount]))?;
+    if inputs == Inputs::Bars {
+        // g: 0 left, 1 right, 2 left filling upward, 3 right filling upward
+        let g = || p.number(46);
+        let forward = || choice(native(0xb1, &[throttle()?, float(0.0)]), throttle()?, float(0.0));
+        let reverse = || choice(native(0xb0, &[throttle()?, float(0.0)]), native(0xaf, &[float(0.0), throttle()?]), float(0.0));
+        let side = choice(native(0xb1, &[g()?, float(2.5)]), forward()?, choice(native(0xb1, &[g()?, float(1.5)]), reverse()?,
+            choice(native(0xb1, &[g()?, float(0.5)]), forward()?, reverse()?)?)?)?;
+        asm.add(&assign(p.counter("Y", true)?, side));
+        let amount = || p.counter("Y", false);
+        let upward = || Ok::<_, String>(native(0xb1, &[g()?, float(1.5)]));
+        let x = p.value('a')?;
+        let y = choice(upward()?, native(0xaf, &[native(0xae, &[p.value('b')?, p.value('d')?]), native(0xab, &[p.value('d')?, amount()?])]), p.value('b')?)?;
+        let w = choice(upward()?, p.value('c')?, native(0xab, &[p.value('c')?, amount()?]))?;
+        let h = choice(upward()?, native(0xab, &[p.value('d')?, amount()?]), p.value('d')?)?;
+        asm.add(&p.canvas("SetPos", &[x, y, native_nothing()])?);
+        asm.add(&p.canvas("DrawRect", &[w, h, native_nothing()])?);
+        asm.jump(next);
+    } else {
+        draw(asm, p.value('a')?, p.value('b')?, native(0xab, &[p.value('c')?, amount]))?;
+    }
     asm.here(not_bar);
+
+    if inputs == Inputs::CameraAxes {
+        asm.jump_unless(not_camera, &p.kind("C")?);
+        asm.jump_unless(next, &native(0xce, &[owner()?, none()]));
+        asm.jump_unless(next, &native(0xce, &[input()?, none()]));
+        let swivel = |name: &str| -> Result<Script, String> {
+            let mut player_input = field(upk, 0x2e, "PlayerInput_TA")?;
+            player_input.append(&input()?);
+            read(upk, player_input, &format!("PlayerInput_TA.{name}"))
+        };
+        let across = native(0xaf, &[swivel("aTurnRight")?, swivel("aTurnLeft")?]);
+        let down = native(0xaf, &[swivel("aLookDown")?, read(upk, input()?, "Engine.PlayerInput.aLookUp")?]);
+        let x = native(0xae, &[p.value('a')?, native(0xab, &[across, p.number(46)?])]);
+        let y = native(0xae, &[p.value('b')?, native(0xab, &[down, p.number(46)?])]);
+        draw(asm, x, y, p.value('c')?)?;
+        asm.here(not_camera);
+    }
+    // (a + Yaw * g, b - Pitch * g): the camera swivel the game has made of the right stick, as
+    // CameraSettingsActor_TA's bytes (127 centred), -1 to 1; pitch is positive up
+    if matches!(inputs, Inputs::Camera | Inputs::CameraFlipped | Inputs::Bars) {
+        asm.jump_unless(not_camera, &p.kind("C")?);
+        asm.jump_unless(next, &native(0xce, &[owner()?, none()]));
+        let pri = || {
+            let mut controller = field(upk, 0x2e, "PlayerController_TA")?;
+            controller.append(&owner()?);
+            read(upk, controller, "PlayerController_TA.PRI")
+        };
+        let camera = || read(upk, pri()?, "PRI_TA.PersistentCamera");
+        asm.jump_unless(next, &native(0xce, &[pri()?, none()]));
+        asm.jump_unless(next, &native(0xce, &[camera()?, none()]));
+        let swivel = |name: &str| -> Result<Script, String> {
+            let byte = cast(0x3c, read(upk, camera()?, &format!("CameraSettingsActor_TA.{name}"))?);
+            Ok(native(0xac, &[native(0xaf, &[byte, float(127.0)]), float(127.0)]))
+        };
+        let x = native(0xae, &[p.value('a')?, native(0xab, &[swivel("CameraYaw")?, p.number(46)?])]);
+        let y = native(if inputs == Inputs::CameraFlipped { 0xae } else { 0xaf }, &[p.value('b')?, native(0xab, &[swivel("CameraPitch")?, p.number(46)?])]);
+        draw(asm, x, y, p.value('c')?)?;
+        asm.here(not_camera);
+    }
     Ok(())
 }
 
@@ -1259,7 +1339,30 @@ fn say_body(upk: &UpkPackage, function: &str) -> Result<Script, String> {
 /// The chat, popup, notice, button notice and player chat blocks, each behind
 /// the live Game Mod flag, so Chat Functions turn on and off in a running game.
 fn live_group(upk: &UpkPackage, base: usize) -> Result<Script, String> {
+    let mut blocks = live_blocks(upk, true, Some(Bridge::Current), true)?;
+    blocks.extend(invite_block(upk)?);
+    gated(upk, base, blocks)
+}
+
+/// The group from before `HebnixPartyInvite`. Kept so it comes off.
+fn live_group_v11(upk: &UpkPackage, base: usize) -> Result<Script, String> {
     gated(upk, base, live_blocks(upk, true, Some(Bridge::Current), true)?)
+}
+
+fn player_from_text(upk: &UpkPackage) -> Option<usize> { upk.names.iter().position(|name| name == PLAYER_FROM_TEXT) }
+
+/// None until the live patch has claimed `PLAYER_FROM_TEXT`.
+fn invite_block(upk: &UpkPackage) -> Result<Option<(String, Script)>, String> {
+    let Some(name) = player_from_text(upk) else { return Ok(None) };
+    let mut convert = token(&[0x1b]);
+    convert.name(name as i32).append(&data_string(upk, "Player")?).raw(&[0x16]);
+    let player = class_call(upk, "ProjectX.Online_X", convert, "PlayerVanity_TA.PlayerID")?;
+    Ok(Some((INVITE_PREFIX.to_owned(), data_call(upk, "GFxData_PartyInvite_TA", "InviteToPartySilent", &[player], false, true)?)))
+}
+
+/// Ask the running game to invite a player to the party. `player` is `Platform|ID|0`.
+pub fn invite_to_party(socket: &WsStatsClient, player: &str) -> Result<(), String> {
+    send_bridge(socket, INVITE, serde_json::json!({ "Player": player }))
 }
 
 /// The public build's group: the game drawn overlay, no ball. Kept so it comes off.
@@ -1267,11 +1370,11 @@ fn live_group_public(upk: &UpkPackage, base: usize) -> Result<Script, String> {
     gated(upk, base, live_blocks(upk, true, Some(Bridge::Answers), true)?)
 }
 
-/// The group from before `HebnixInputEvents`, which Rocket League has until Chat Test
-/// installs again. Kept so it comes off.
+/// The group from before `HebnixInputEvents`, so before `HebnixReplayInput` too. Rocket
+/// League has it until Chat Test installs again. Kept so it comes off.
 fn live_group_v9(upk: &UpkPackage, base: usize) -> Result<Script, String> {
     let mut blocks = live_blocks(upk, true, Some(Bridge::Current), true)?;
-    blocks.retain(|(name, _)| !name.contains(INPUT_EVENTS));
+    blocks.retain(|(name, _)| !name.contains(INPUT_EVENTS) && !name.contains(REPLAY_INPUT));
     gated(upk, base, blocks)
 }
 
@@ -1401,8 +1504,53 @@ pub fn remove_popups_at_tail(upk: &mut UpkPackage) -> Result<bool, String> {
 }
 
 pub fn remove_live_at_tail(upk: &mut UpkPackage) -> Result<bool, String> {
-    Ok(remove_at_tail(upk, live_group)? || remove_at_tail(upk, live_group_v10)? || remove_at_tail(upk, live_group_v9)? || remove_at_tail(upk, live_group_public)? || remove_at_tail(upk, live_group_v8)? || remove_at_tail(upk, live_group_v7)? || remove_at_tail(upk, live_group_v6)? || remove_at_tail(upk, live_group_v5)? || remove_at_tail(upk, live_group_v4)? || remove_at_tail(upk, live_group_v3)? || remove_at_tail(upk, live_group_v2)?
-        || remove_at_tail(upk, live_group_v1)?)
+    Ok(remove_at_tail(upk, live_group)? || remove_at_tail(upk, live_group_v11)? || remove_at_tail(upk, live_group_v10)? || remove_at_tail(upk, live_group_v9)? || remove_at_tail(upk, live_group_public)? || remove_at_tail(upk, live_group_v8)? || remove_at_tail(upk, live_group_v7)? || remove_at_tail(upk, live_group_v6)? || remove_at_tail(upk, live_group_v5)? || remove_at_tail(upk, live_group_v4)? || remove_at_tail(upk, live_group_v3)? || remove_at_tail(upk, live_group_v2)?
+        || remove_at_tail(upk, live_group_v1)? || remove_blocks_at_tail(upk)?)
+}
+
+/// Take live blocks off the end one at a time, for a group whose set of blocks no release
+/// meant to write. Each must still match byte for byte what Hebnix builds for its place.
+fn remove_blocks_at_tail(upk: &mut UpkPackage) -> Result<bool, String> {
+    let (_, mut script) = payload(upk)?;
+    if !script.bytes().ends_with(END) {
+        return Ok(false);
+    }
+    let mut known = vec![(PREFIX.to_owned(), chat_body(upk, Format::PlainNotification)?)];
+    for bridge in [Bridge::Current, Bridge::Answers, Bridge::BareSend, Bridge::Log] {
+        known.extend(live_blocks(upk, true, Some(bridge), bridge == Bridge::Current)?);
+    }
+    known.extend(invite_block(upk)?);
+    let known = known
+        .into_iter()
+        .map(|block| gated(upk, 0, vec![block.clone()]).map(|probe| (block, probe)))
+        .collect::<Result<Vec<_>, _>>()?;
+    let mut removed = false;
+    'next: loop {
+        for (block, probe) in &known {
+            let (Some(start), Some(base)) = (
+                script.len().checked_sub(END.len() + probe.len()),
+                script.mem_size().checked_sub(END.len() + probe.mem_size()),
+            ) else {
+                continue;
+            };
+            // everything up to the prefix is the same wherever the block sits, bar the jump
+            let same = 3..3 + block.0.len();
+            if script.bytes()[start..][same.clone()] != probe.bytes()[same] {
+                continue;
+            }
+            let hook = gated(upk, base, vec![block.clone()])?;
+            if script.bytes()[start..start + hook.len()] == *hook.bytes() {
+                script.cut(start, hook.len(), hook.refs());
+                removed = true;
+                continue 'next;
+            }
+        }
+        break;
+    }
+    if removed {
+        replace_script(upk, COMMAND, &script)?;
+    }
+    Ok(removed)
 }
 
 fn function_script(upk: &UpkPackage, path: &str) -> Result<Script, String> {
@@ -1437,8 +1585,8 @@ const HOOKS: [(&str, Hook, At); 4] = [
 /// seventh group's prediction, the first ball path's, the ball path alone in DrawHUD,
 /// the public build's DrawHUD hook, the first paint hook, before images, the first
 /// image hook, which crashed the game, the paint hook before input records, and the first
-/// input hook, whose stick was upside down.
-const OLD_HOOKS: [(&str, Hook, At); 8] = [
+/// input hook, whose stick was upside down, and the one before the camera stick.
+const OLD_HOOKS: [(&str, Hook, At); 12] = [
     (PREDICT_FUNCTION, predict_hook_v7, At::Tail),
     (PREDICT_FUNCTION, predict_hook_v8, At::Tail),
     (DRAW_FUNCTION, ball_draw_hook, At::Tail),
@@ -1447,6 +1595,10 @@ const OLD_HOOKS: [(&str, Hook, At); 8] = [
     (PAINT_FUNCTION, paint_hook_v2, At::Start(PAINT_STOCK.0, PAINT_STOCK.1)),
     (PAINT_FUNCTION, paint_hook_v3, At::Start(PAINT_STOCK.0, PAINT_STOCK.1)),
     (PAINT_FUNCTION, paint_hook_v4, At::Start(PAINT_STOCK.0, PAINT_STOCK.1)),
+    (PAINT_FUNCTION, paint_hook_v5, At::Start(PAINT_STOCK.0, PAINT_STOCK.1)),
+    (PAINT_FUNCTION, paint_hook_v6, At::Start(PAINT_STOCK.0, PAINT_STOCK.1)),
+    (PAINT_FUNCTION, paint_hook_v7, At::Start(PAINT_STOCK.0, PAINT_STOCK.1)),
+    (PAINT_FUNCTION, paint_hook_v8, At::Start(PAINT_STOCK.0, PAINT_STOCK.1)),
 ];
 
 fn paint_hook_v1(upk: &UpkPackage, base: usize) -> Result<Script, String> {
@@ -1459,6 +1611,22 @@ fn paint_hook_v2(upk: &UpkPackage, base: usize) -> Result<Script, String> {
 
 fn paint_hook_v3(upk: &UpkPackage, base: usize) -> Result<Script, String> {
     paint_with(upk, base, DRAW_RECORD, Images::Named, Inputs::None)
+}
+
+fn paint_hook_v8(upk: &UpkPackage, base: usize) -> Result<Script, String> {
+    paint_with(upk, base, DRAW_RECORD, Images::Named, Inputs::Camera)
+}
+
+fn paint_hook_v7(upk: &UpkPackage, base: usize) -> Result<Script, String> {
+    paint_with(upk, base, DRAW_RECORD, Images::Named, Inputs::CameraFlipped)
+}
+
+fn paint_hook_v6(upk: &UpkPackage, base: usize) -> Result<Script, String> {
+    paint_with(upk, base, DRAW_RECORD, Images::Named, Inputs::CameraAxes)
+}
+
+fn paint_hook_v5(upk: &UpkPackage, base: usize) -> Result<Script, String> {
+    paint_with(upk, base, DRAW_RECORD, Images::Named, Inputs::Drawn)
 }
 
 fn paint_hook_v4(upk: &UpkPackage, base: usize) -> Result<Script, String> {
@@ -1575,7 +1743,7 @@ fn all_hooks(upk: &UpkPackage, present: bool) -> Result<bool, String> {
 fn current(upk: &UpkPackage) -> Result<bool, String> {
     let (_, script) = payload(upk)?;
     let has = |needle: &[u8]| script.bytes().windows(needle.len()).any(|part| part == needle);
-    Ok(live_present(&script) && !has(OLD_LABEL) && has(BUTTONS_PREFIX.as_bytes()) && has(SAY[0].0.as_bytes()) && bridge_markers(upk)?.iter().all(|marker| has(marker))
+    Ok((player_from_text(upk).is_none() || has(INVITE_PREFIX.as_bytes())) && live_present(&script) && !has(OLD_LABEL) && has(BUTTONS_PREFIX.as_bytes()) && has(SAY[0].0.as_bytes()) && bridge_markers(upk)?.iter().all(|marker| has(marker))
         && has(DRAW_NAME.as_bytes()) && has(SHOW_PREFIX.as_bytes()) && has(INPUT_EVENTS.as_bytes()) && has(REPLAY_INPUT.as_bytes()) && all_hooks(upk, true)? && !old_hooks_left(upk)?)
 }
 
@@ -1675,9 +1843,16 @@ pub fn enabled() -> bool {
 
 /// Whether TAGame.upk has the current live group and click hook, read straight from the file.
 pub fn present_in(cooked: &Path) -> bool {
-    UpkPackage::load(&super::game_path::resolve(cooked, "TAGame.upk"))
-        .is_ok_and(|upk| current(&upk).unwrap_or(false))
+    let upk = UpkPackage::load(&super::game_path::resolve(cooked, "TAGame.upk"));
+    INVITES.store(upk.as_ref().is_ok_and(|upk| player_from_text(upk).is_some()), std::sync::atomic::Ordering::Relaxed);
+    upk.is_ok_and(|upk| current(&upk).unwrap_or(false))
 }
+
+/// Whether the file `present_in` last read has the name party invites need.
+static INVITES: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Whether the game can take `HebnixPartyInvite`.
+pub fn invites_installed(cooked: &Path) -> bool { installed(cooked) && INVITES.load(std::sync::atomic::Ordering::Relaxed) }
 
 /// `present_in`, remembered per file version. Loading the package takes seconds,
 /// so a new version is read on another thread and counts as missing until then.
@@ -1971,5 +2146,33 @@ impl State {
         if !self.status.is_empty() {
             ui.label(&self.status);
         }
+    }
+}
+
+#[cfg(test)]
+mod invite_tests {
+    use super::*;
+    use crate::slot_ledger::{LIVE_COSMETICS, Ledger, referenced_names};
+
+    /// Needs a stock install: set HEBNIX_TEST_COOKED to the CookedPCConsole folder.
+    /// Works in memory. HEBNIX_TEST_DUMP names a file to write the result to.
+    #[test]
+    fn invite_goes_on_and_comes_off() {
+        let Ok(cooked) = std::env::var("HEBNIX_TEST_COOKED") else { return };
+        let mut upk = UpkPackage::load(&Path::new(&cooked).join("TAGame.upk")).unwrap();
+        // An app from before invites left its own group behind.
+        edit(&mut upk, true).unwrap();
+        assert!(current(&upk).unwrap() && invite_block(&upk).unwrap().is_none());
+        let names = Ledger::default().plan_names(&upk.names, &referenced_names(&upk), LIVE_COSMETICS, &[PLAYER_FROM_TEXT], 24).unwrap();
+        upk.rename_names_same_size(&names).unwrap();
+        assert!(!current(&upk).unwrap(), "the group without invites passes as current");
+        assert!(edit(&mut upk, true).unwrap());
+        let mut upk = UpkPackage::from_bytes(upk.repacked_fast().unwrap()).unwrap();
+        assert!(current(&upk).unwrap());
+        assert!(!edit(&mut upk, true).unwrap());
+        if let Ok(path) = std::env::var("HEBNIX_TEST_DUMP") { std::fs::write(path, upk.repacked_fast().unwrap()).unwrap(); }
+        assert!(edit(&mut upk, false).unwrap());
+        assert!(absent(&upk).unwrap());
+        assert!(!payload(&upk).unwrap().1.bytes().windows(INVITE.len()).any(|part| part == INVITE.as_bytes()));
     }
 }

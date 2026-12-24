@@ -14,7 +14,7 @@ cd "$(dirname "${BASH_SOURCE[0]}")/.."
 for f in Cargo.toml crates/hebnix-sdk/Cargo.toml crates/hebnix-app/Cargo.toml; do
     sed -i "0,/^version = \"[^\"]*\"/s//version = \"$V\"/" "$f"
 done
-for f in crates/hebnix-app/Cargo.toml crates/hebnix-kit/Cargo.toml crates/hebnix-patcher/Cargo.toml; do
+for f in crates/hebnix-app/Cargo.toml crates/hebnix-kit/Cargo.toml crates/hebnix-patcher/Cargo.toml crates/hebnix-overlay/Cargo.toml crates/hebnix-lan/Cargo.toml crates/hebnix-ui/Cargo.toml; do
     sed -i "s/\(hebnix-sdk = { version = \"\)[^\"]*\"/\1$V\"/" "$f"
 done
 sed -i "s/\(pub const APP_VERSION: &str = \"\)[^\"]*\"/\1$V\"/" crates/hebnix-app/src/app.rs

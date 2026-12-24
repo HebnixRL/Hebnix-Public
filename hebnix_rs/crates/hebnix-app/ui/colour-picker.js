@@ -75,7 +75,10 @@
       update();
     }));
     [hue, ...axes].forEach(slider => slider.addEventListener('change', commit));
-    document.body.append(panel);
+    // Everything outside an open modal is behind it and can't be clicked, so the picker
+    // goes inside; as a popover it is neither covered nor cut off by the modal.
+    (input.closest('dialog[open]') || document.body).append(panel);
+    if (panel.showPopover) { panel.popover = 'manual'; panel.showPopover(); }
     active = { panel, input, commit };
     render();
     const anchor = input.getBoundingClientRect(), bounds = panel.getBoundingClientRect();

@@ -120,7 +120,7 @@ fn colour_button(ui: &mut egui::Ui, table: &mut toml::Table, path: &[&str], fall
         .unwrap_or(fallback);
     let [r, g, b, a] = current.to_srgba_unmultiplied();
     let mut rgb = [r, g, b];
-    let changed = ui.color_edit_button_srgb(&mut rgb).changed();
+    let changed = crate::patcher::colour_picker::button(ui, &mut rgb).changed();
     if changed {
         let [r, g, b] = rgb;
         let hex = if a == 255 { format!("#{r:02X}{g:02X}{b:02X}") } else { format!("#{r:02X}{g:02X}{b:02X}{a:02X}") };

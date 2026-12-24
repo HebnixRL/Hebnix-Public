@@ -150,6 +150,8 @@ pub struct SettingsCfg {
     pub fullscreen_override: bool,
     /// the game draws plugin overlays in every window mode and the overlay window stays off
     pub game_drawn_always: bool,
+    /// the shortest wait between game-drawn overlay lists, in ms
+    pub game_drawn_interval_ms: u32,
     pub suppress_statsapi_rate_warning: bool,
     pub allow_draw_on_hebnix_focus: bool,
     pub toast_position: crate::toast::ToastPos,
@@ -237,6 +239,7 @@ impl Default for SettingsCfg {
             suppress_left_alerts: false,
             fullscreen_override: false,
             game_drawn_always: false,
+            game_drawn_interval_ms: 66,
             suppress_statsapi_rate_warning: false,
             allow_draw_on_hebnix_focus: true,
             toast_position: Default::default(),
@@ -395,12 +398,18 @@ pub struct ReplayUploadCfg {
     pub save_locally: bool,
     /// Empty uses the Steam/Epic replay directory detected for this installation.
     pub save_directory: String,
-    pub provider: String,
+    /// ballchasing.com API key.
     pub api_key: String,
     #[serde(default = "default_replay_naming_template")]
     pub naming_template: String,
     pub visibility: String,
     pub group_id: String,
+    pub fiftyfifty_enabled: bool,
+    pub fiftyfifty_api_key: String,
+    pub fiftyfifty_group_id: String,
+    /// Address of the fiftyfifty site. Empty uses the built-in one; the site is
+    /// a beta and may move.
+    pub fiftyfifty_url: String,
     pub debug_logging: bool,
 }
 
@@ -415,7 +424,7 @@ fn default_replay_naming_template() -> String {
 
 impl ReplayUploadCfg {
     pub fn enabled(&self) -> bool {
-        self.upload_enabled || self.save_locally
+        self.upload_enabled || self.fiftyfifty_enabled || self.save_locally
     }
 }
 
@@ -425,11 +434,14 @@ impl Default for ReplayUploadCfg {
             upload_enabled: false,
             save_locally: false,
             save_directory: String::new(),
-            provider: "ballchasing.com".to_string(),
             api_key: String::new(),
             naming_template: default_replay_naming_template(),
             visibility: "private".to_string(),
             group_id: String::new(),
+            fiftyfifty_enabled: false,
+            fiftyfifty_api_key: String::new(),
+            fiftyfifty_group_id: String::new(),
+            fiftyfifty_url: String::new(),
             debug_logging: false,
         }
     }

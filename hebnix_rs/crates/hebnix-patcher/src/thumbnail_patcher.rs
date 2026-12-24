@@ -4,7 +4,6 @@ use super::{backup_guard, cosmetic_thumbnail, upk_package::UpkPackage};
 use base64::{Engine, engine::general_purpose::STANDARD};
 use image::{DynamicImage, RgbaImage};
 use serde::{Deserialize, Serialize};
-use sha2::{Digest, Sha256};
 use std::{fs, path::Path};
 
 const EDGE: u32 = 512;
@@ -26,8 +25,6 @@ impl Patch {
 #[derive(Clone, Serialize, Deserialize)]
 pub struct Package {
     pub file: String,
-    original_hash: String,
-    patched_hash: String,
     pub patches: Vec<Patch>,
 }
 
@@ -81,10 +78,6 @@ fn load_from(store: &Path) -> Result<Manifest, String> {
         store.join(&name).is_file() || !backup_guard::was_retired(store, Path::new(&name))
     });
     Ok(manifest)
-}
-
-fn hash(bytes: &[u8]) -> String {
-    hex::encode(Sha256::digest(bytes))
 }
 
 /// Fit without stretching or cropping; centre the result on a transparent square.
@@ -152,16 +145,22 @@ fn replace_file(path: &Path, bytes: &[u8]) -> Result<(), String> {
 }
 
 fn snapshot(store: &Path, package: &Package) -> Result<Vec<u8>, String> {
-    let bytes = fs::read(store.join(format!("{}.bak", package.file)))
-        .map_err(|e| format!("Original thumbnail backup is unavailable: {e}"))?;
-    if hash(&bytes) != package.original_hash {
-        return Err("Original thumbnail backup has changed; restore was cancelled.".into());
-    }
-    Ok(bytes)
+    fs::read(store.join(format!("{}.bak", package.file)))
+        .map_err(|e| format!("Original thumbnail backup is unavailable: {e}"))
 }
 
-fn check_live(bytes: &[u8], package: &Package) -> Result<(), String> {
-    if hash(bytes) != package.patched_hash {
+/// The copy of the package as last written with its thumbnails.
+fn installed_path(store: &Path, file: &str) -> std::path::PathBuf {
+    store.join(format!("{file}.installed"))
+}
+
+fn check_live(store: &Path, bytes: &[u8], package: &Package) -> Result<(), String> {
+    // an older record kept no copy, so its textures are baked again to compare
+    let installed = match fs::read(installed_path(store, &package.file)) {
+        Ok(installed) => installed,
+        Err(_) => rebuilt(store, package)?,
+    };
+    if bytes != installed {
         return Err(format!(
             "{} was changed by another patch. Undo that change before editing or restoring its thumbnails.",
             package.file
@@ -204,6 +203,7 @@ fn commit(
     manifest: &Manifest,
 ) -> Result<(), String> {
     let saved = serde_json::to_vec(manifest).map_err(|e| e.to_string())?;
+    replace_file(&installed_path(store, file), after)?;
     replace_file(&cooked.join(file), after)?;
     if let Err(error) = replace_file(&store.join("patches.json"), &saved) {
         if let Err(rollback) = replace_file(&cooked.join(file), before) {
@@ -277,13 +277,11 @@ fn apply_at(
         .iter()
         .find(|p| p.file.eq_ignore_ascii_case(file))
     {
-        check_live(&live, existing)?;
+        check_live(store, &live, existing)?;
         existing.clone()
     } else {
         Package {
             file: file.into(),
-            original_hash: hash(&live),
-            patched_hash: hash(&live),
             patches: Vec::new(),
         }
     };
@@ -308,7 +306,6 @@ fn apply_at(
         .retain(|p| !patches.iter().any(|new| new.export == p.export));
     package.patches.extend(patches);
     let after = rebuilt(store, &package)?;
-    package.patched_hash = hash(&after);
     manifest
         .packages
         .retain(|p| !p.file.eq_ignore_ascii_case(file));
@@ -351,13 +348,12 @@ fn restore_in(
         .ok_or("Thumbnail patch is no longer active")?;
     let package = &mut manifest.packages[index];
     let live = fs::read(cooked.join(&package.file)).map_err(|e| e.to_string())?;
-    check_live(&live, package)?;
+    check_live(store, &live, package)?;
     if !package.patches.iter().any(|p| exports.contains(&p.export)) {
         return Err("Thumbnail patch is no longer active".into());
     }
     package.patches.retain(|p| !exports.contains(&p.export));
     let after = rebuilt(store, package)?;
-    package.patched_hash = hash(&after);
     if package.patches.is_empty() {
         manifest.packages.remove(index);
     }
@@ -378,7 +374,7 @@ fn restore_all_in(cooked: &Path, backups: &Path, store: &Path) -> Result<Manifes
     let mut manifest = load_from(store)?;
     for package in manifest.packages.clone() {
         let live = fs::read(cooked.join(&package.file)).map_err(|e| e.to_string())?;
-        check_live(&live, &package)?;
+        check_live(store, &live, &package)?;
         let original = snapshot(store, &package)?;
         manifest.packages.retain(|p| p.file != package.file);
         commit(cooked, store, &package.file, &live, &original, &manifest)?;

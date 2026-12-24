@@ -76,6 +76,8 @@ struct Session {
     reassert_todo: Vec<String>,
     /// Whether this session's presets got their spawned items back after delivery.
     reequipped: bool,
+    /// Whether this Hebnix connected to a login that may already have its items back.
+    resumed: bool,
     /// Whether every spawned item has been delivered this session.
     delivered_all: bool,
     /// Spawned instances the presets need back, delivered first (lowercase IDs).
@@ -99,6 +101,15 @@ fn reequip(base: &Path) {
     });
 }
 
+/// Checks the presets the game left when it closed, before its session files are removed:
+/// Hebnix itself has exited, and those files say which launch wrote the saves.
+pub fn check_closed_presets(base: &Path) {
+    match super::reequip::run(base) {
+        Ok(count) => tracing::info!(count, "items: presets checked after the game closed"),
+        Err(error) => tracing::warn!("items: re-equip check failed: {error}"),
+    }
+}
+
 /// Set when the live re-equip failed (say, a match started), so the next idle poll tries again.
 static REEQUIP_FAILED: AtomicBool = AtomicBool::new(false);
 
@@ -112,11 +123,12 @@ pub fn session_has_items(scope: &str) -> bool {
 static RUNNING_REEQUIP: AtomicBool = AtomicBool::new(false);
 
 /// Equips remembered spawned items again in the running game, off the heartbeat thread.
-fn reequip_live(base: &Path, scope: &str) {
+fn reequip_live(base: &Path, scope: &str, token: &str, resumed: bool) {
     if RUNNING_REEQUIP.swap(true, Ordering::AcqRel) { return; }
     let (base, scope) = (base.to_owned(), scope.to_owned());
+    let launch = super::reequip::launch(token).to_owned();
     std::thread::spawn(move || {
-        match super::reequip::run_live(&base, &scope) {
+        match super::reequip::run_live(&base, &scope, &launch, resumed) {
             Ok(0) => {},
             Ok(count) => tracing::info!(count, "items: spawned items equipped again in game after login"),
             Err(error) => {
@@ -368,7 +380,7 @@ impl Cleaner {
                 *state = Some(Session { base: base.clone(), pid: 0, observed: SystemTime::now(), token: String::new(),
                     scope: String::new(), delivered: BTreeSet::new(), failed: BTreeSet::new(), late: BTreeMap::new(), pending: None, error: None, probed: false, ruled: BTreeSet::new(), rules_idle: None,
                     checked: Instant::now(), connected: Instant::now(), status: status.clone(),
-                    reassert_todo: Vec::new(), reequipped: false, delivered_all: false, needed: None });
+                    reassert_todo: Vec::new(), reequipped: false, resumed: false, delivered_all: false, needed: None });
             }
             return status;
         };
@@ -378,7 +390,7 @@ impl Cleaner {
                 token: String::new(), scope: String::new(), delivered: BTreeSet::new(), failed: BTreeSet::new(), late: BTreeMap::new(), pending: None,
                 error: None, probed: false, ruled: BTreeSet::new(), rules_idle: None, checked: Instant::now() - Duration::from_secs(1), connected: Instant::now(),
                 status: Status::unavailable("Waiting for the game's inventory inbox"),
-                reassert_todo: Vec::new(), reequipped: false, delivered_all: false, needed: None });
+                reassert_todo: Vec::new(), reequipped: false, resumed: false, delivered_all: false, needed: None });
         }
         let session = state.as_mut().unwrap();
         if session.checked.elapsed() < POLL { return session.status.clone(); }
@@ -419,6 +431,7 @@ impl Cleaner {
             // the probe round-trip that would otherwise delay it.
             let game = |t: &str| t.split_once('#').map_or(t.to_owned(), |(g, _)| g.to_owned());
             let resync = !session.token.is_empty() && session.scope == scope && game(&session.token) == game(token);
+            if !resync { session.resumed = session.token.is_empty(); }
             session.token = token.into(); session.scope = scope.into();
             session.connected = Instant::now();
             session.delivered.clear(); session.failed.clear(); session.late.clear(); session.pending = None; session.error = None;
@@ -537,7 +550,7 @@ impl Cleaner {
         if !session.reequipped && !IN_MATCH.load(Ordering::Acquire)
             && !registry.active.iter().any(|(id, item)| waiting(id, item) && needed.contains(&id.to_ascii_lowercase())) {
             session.reequipped = true;
-            reequip_live(base, &session.scope);
+            reequip_live(base, &session.scope, &session.token, session.resumed);
         }
         if let Some((id, item)) = registry.active.iter().filter(|(id, item)| waiting(id, item))
             .min_by_key(|(id, _)| !needed.contains(&id.to_ascii_lowercase())) {
@@ -565,7 +578,7 @@ impl Cleaner {
         if REEQUIP_FAILED.swap(false, Ordering::AcqRel) { session.reequipped = false; }
         if !session.reequipped {
             session.reequipped = true;
-            reequip_live(base, &session.scope);
+            reequip_live(base, &session.scope, &session.token, session.resumed);
         }
         // Display rules for save-file items the game session does not have yet.
         if session.rules_idle.is_none_or(|idle| idle.elapsed() >= Duration::from_secs(5)) {

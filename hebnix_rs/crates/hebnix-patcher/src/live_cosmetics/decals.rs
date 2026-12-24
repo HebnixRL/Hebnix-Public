@@ -94,7 +94,9 @@ pub(super) fn preview_tick(p: &UpkPackage, base: usize) -> R<Script> {
     let available = settings_ready(p)?;
     let inner_base = base + 3 + available.mem_size();
     let time = field(p, var(p, 0x01, "Engine.Actor.WorldInfo")?, "Engine.WorldInfo.RealTimeSeconds")?;
-    let mut prefix = set(p, "HbxDecalTime", cast(FLOAT_TO_STRING, time.clone()))?;
+    // A preview can tick before the controller does, so it starts the session too.
+    let mut prefix = saved_keys::start(p)?;
+    prefix.append(&set(p, "HbxDecalTime", cast(FLOAT_TO_STRING, time.clone()))?);
     let body_base = inner_base + prefix.mem_size();
     let ready = items::choose(flag(p, "decal-assets.enabled")?,
         items::choose(not_null(mesh.clone()), local, raw(&[0x28]))?, raw(&[0x28]))?;
@@ -104,6 +106,7 @@ pub(super) fn preview_tick(p: &UpkPackage, base: usize) -> R<Script> {
     let due = items::choose(native(0xb1, &[time.clone(), next.clone()]), raw(&[0x27]),
         native(0xb0, &[time.clone(), native(0xaf, &[next, float(1.)])]))?;
     let mut body = set_dynamic(p, key, cast(FLOAT_TO_STRING, native(0xae, &[time, float(0.1)])))?;
+    body.append(&saved_keys::track(p, raw(&[0x17]))?);
     body.append(&dispatch(p, mesh)?);
     prefix.append(&guard(body_base, ready, guard(start, due, body)?)?);
     guard(base, available, prefix)
@@ -127,6 +130,7 @@ pub(super) fn refresh(p: &UpkPackage, base: usize, mesh: Script) -> R<Script> {
     let changed = native(0xc0, &[actual.clone(), get_dynamic(p, current_key.clone())?]);
     let mut capture = set_dynamic(p, origin_key.clone(), actual.clone())?;
     capture.append(&set_dynamic(p, current_key.clone(), actual.clone())?);
+    capture.append(&saved_keys::track(p, mesh.clone())?);
     let mut s = guard(start, changed, capture)?;
     s.append(&set_dynamic(p, request_key, query)?);
     let available = has_path(request.clone())?;

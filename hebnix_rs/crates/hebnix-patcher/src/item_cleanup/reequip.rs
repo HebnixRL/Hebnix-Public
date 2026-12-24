@@ -5,7 +5,11 @@
 //! cannot find for a stock item. While the game is closed, compare each preset
 //! with the spawned items it held at the previous check. When every remembered
 //! spawned slot of a team loadout now holds a stock item, which is what the strip
-//! does and a manual change rarely does, equip the spawned items again.
+//! does, equip the spawned items again.
+//!
+//! A player who unequips the only spawned item of a preset leaves the same save as
+//! the strip does. So each game launch is recorded once its presets have their items
+//! back (`settled`): from then on, what the player leaves equipped is kept.
 use super::{save_cleanup, store};
 use hebnix_sdk::save_file::loadout_code::Preset;
 use hebnix_sdk::save_file::loadout_edit::{self, Edit};
@@ -44,6 +48,18 @@ struct Memory {
     /// Account ID to the spawned paint finishes its presets equip.
     #[serde(default)]
     finishes: BTreeMap<String, Vec<Finish>>,
+    /// Account ID to the game launch whose presets got their spawned items back.
+    #[serde(default)]
+    settled: BTreeMap<String, String>,
+}
+
+/// The game launch in a session token; the suffix after `#` changes at every inventory sync.
+pub(super) fn launch(token: &str) -> &str { token.split_once('#').map_or(token, |(launch, _)| launch) }
+
+/// The last launch that connected to the inventory, whether or not Hebnix was running.
+fn last_launch(base: &Path) -> Option<String> {
+    let frame = std::fs::read_to_string(super::delivery::folder(base).join("heartbeat.ini")).ok()?;
+    frame.lines().nth(1).map(|token| launch(token).to_owned()).filter(|launch| !launch.is_empty())
 }
 
 fn memory_path(base: &Path) -> PathBuf { base.join("state/live-cosmetics/equipped-spawned.json") }
@@ -227,9 +243,23 @@ pub(super) fn needed(base: &Path, scope: &str) -> BTreeSet<String> {
 
 /// Run once a game session has all its spawned items. The login check strips them from
 /// presets before they arrive, so equip the remembered ones, and spawned paint finishes,
-/// again in game. Returns the slot count.
-pub(super) fn run_live(base: &Path, scope: &str) -> Result<usize, String> {
+/// again in game. Returns the slot count. `resumed` is a Hebnix that connected to a game
+/// already running: if that launch has its items back, the presets are the player's.
+pub(super) fn run_live(base: &Path, scope: &str, launch: &str, resumed: bool) -> Result<usize, String> {
     let account = scope.split('|').nth(1).ok_or("Invalid account scope")?.to_ascii_lowercase();
+    let mut memory = read_memory(base);
+    if resumed && memory.settled.get(&account).is_some_and(|settled| settled == launch) { return Ok(0); }
+    // A new login strips the presets again, so an earlier mark no longer holds.
+    if memory.settled.remove(&account).is_some() { write_memory(base, &memory)?; }
+    let count = equip_remembered(base, scope, &account)?;
+    let mut memory = read_memory(base);
+    memory.schema_version = SCHEMA;
+    memory.settled.insert(account, launch.to_owned());
+    write_memory(base, &memory)?;
+    Ok(count)
+}
+
+fn equip_remembered(base: &Path, scope: &str, account: &str) -> Result<usize, String> {
     let registry = store::load(base)?;
     let spawned: BTreeSet<String> = registry.active.iter()
         .filter(|(id, item)| item.scope.eq_ignore_ascii_case(scope) && !registry.tombstones.contains(*id) && item.product.get("DeliveryError").is_none())
@@ -244,13 +274,13 @@ pub(super) fn run_live(base: &Path, scope: &str) -> Result<usize, String> {
         }
     }
     let mut memory = read_memory(base);
-    let remembered: Vec<Slot> = memory.accounts.remove(&account).unwrap_or_default()
+    let remembered: Vec<Slot> = memory.accounts.remove(account).unwrap_or_default()
         .into_iter().filter(|slot| spawned.contains(&slot.instance)).collect();
-    let remembered_finishes: Vec<Finish> = memory.finishes.remove(&account).unwrap_or_default()
+    let remembered_finishes: Vec<Finish> = memory.finishes.remove(account).unwrap_or_default()
         .into_iter().filter(|finish| finish_instances.contains_key(&finish.product)).collect();
     if remembered.is_empty() && remembered_finishes.is_empty() { return Ok(0); }
     // The save from the last close names the presets; the game doesn't reorder them at login.
-    let mut paths: Vec<PathBuf> = save_cleanup::save_files()?.into_iter().filter(|path| self::account(path).as_ref() == Some(&account)).collect();
+    let mut paths: Vec<PathBuf> = save_cleanup::save_files()?.into_iter().filter(|path| self::account(path).as_deref() == Some(account)).collect();
     paths.sort_by_key(|path| std::fs::metadata(path).and_then(|meta| meta.modified()).ok());
     let save = paths.last().ok_or("No save file for the connected account")?;
     let presets = read_save(save)?.presets;
@@ -272,6 +302,68 @@ pub(super) fn run_live(base: &Path, scope: &str) -> Result<usize, String> {
     Ok(count)
 }
 
+/// What to remember for an account from its newest save. A stripped group whose items
+/// are not in the save yet stays remembered for a later check, unless the presets are
+/// the player's own (`trusted`); anything the player changed by hand is forgotten.
+fn remaining(save: &Save, spawned: &BTreeSet<String>, products: &BTreeSet<i32>, remembered: &[Slot], finishes: &[Finish], trusted: bool) -> (Vec<Slot>, Vec<Finish>) {
+    let mut current = spawned_slots(save, spawned);
+    let mut current_finishes = spawned_finishes(save, products);
+    if trusted { return (current, current_finishes); }
+    for slot in remembered {
+        let Some(position) = locate(&save.presets, &slot.preset, slot.position) else { continue };
+        if equipped(&save.presets[position], slot.team, slot.slot).is_none() && !save.owned.contains(&slot.instance)
+            && !current.iter().any(|known| known.instance == slot.instance && known.team == slot.team && known.slot == slot.slot) {
+            current.push(Slot { position, ..slot.clone() });
+        }
+    }
+    for remembered in finishes {
+        let Some(position) = locate(&save.presets, &remembered.preset, remembered.position) else { continue };
+        let preset = &save.presets[position];
+        let reset = finish(preset, remembered.team, remembered.accent)
+            .is_some_and(|current| current != remembered.product && !save.products.contains(&current));
+        if reset && !save.products.contains(&remembered.product)
+            && !current_finishes.iter().any(|known| known.team == remembered.team && known.accent == remembered.accent && known.position == position) {
+            current_finishes.push(Finish { position, ..remembered.clone() });
+        }
+    }
+    (current, current_finishes)
+}
+
+/// The presets in a save, to compare a closed-game edit with.
+pub(super) fn presets(path: &Path) -> Result<Vec<Preset>, String> { Ok(read_save(path)?.presets) }
+
+/// Applies slot changes made on the preset at `position` to what is remembered for it.
+fn update_slots(slots: &mut Vec<Slot>, finishes: &mut Vec<Finish>, before: &[Preset], position: usize,
+    changes: &[(usize, usize, u64, u64)], spawned: &BTreeSet<String>) {
+    let Some(preset) = before.get(position) else { return };
+    for &(team, slot, upper, lower) in changes {
+        slots.retain(|known| (known.team, known.slot) != (team, slot) || locate(before, &known.preset, known.position) != Some(position));
+        finishes.retain(|known| (known.team, if known.accent { 12 } else { 7 }) != (team, slot)
+            || locate(before, &known.preset, known.position) != Some(position));
+        let instance = hex(upper, lower);
+        if spawned.contains(&instance) { slots.push(Slot { preset: preset.name.clone(), position, team, slot, instance }); }
+    }
+}
+
+/// After an edit made with the game closed: remembers the slots it changed as they are
+/// now, so the next login doesn't put the old items back. `before` holds the presets
+/// as they were; a renamed preset is moved to its new name by `rename_preset`.
+pub(super) fn remember_edit(save: &Path, before: &[Preset], edit: &Edit) -> Result<(), String> {
+    let (Edit::Equip { position, changes } | Edit::Update { position, changes, .. }) = edit else { return Ok(()) };
+    let Some(account) = account(save).filter(|_| !changes.is_empty()) else { return Ok(()) };
+    let Some(scope) = scope(&account) else { return Ok(()) };
+    let base = crate::config::base_dir();
+    let registry = store::load(&base)?;
+    let spawned: BTreeSet<String> = registry.active.iter()
+        .filter(|(id, item)| item.scope.eq_ignore_ascii_case(&scope) && !registry.tombstones.contains(*id))
+        .map(|(id, _)| id.to_ascii_lowercase()).collect();
+    let mut memory = read_memory(&base);
+    memory.schema_version = SCHEMA;
+    update_slots(memory.accounts.entry(account.clone()).or_default(), memory.finishes.entry(account).or_default(),
+        before, *position, changes, &spawned);
+    write_memory(&base, &memory)
+}
+
 /// Run while Rocket League is closed. Returns how many slots were re-equipped.
 pub(super) fn run(base: &Path) -> Result<usize, String> {
     if hebnix_sdk::process::detector::rocket_league_running_checked()? { return Ok(0); }
@@ -282,6 +374,9 @@ pub(super) fn run(base: &Path) -> Result<usize, String> {
         if let Some(account) = account(&path) { by_account.entry(account).or_default().push(path); }
     }
     let mut memory = read_memory(base);
+    let last_launch = last_launch(base);
+    // Each mark counts for one check: after it, what is remembered is what is equipped.
+    let settled = std::mem::take(&mut memory.settled);
     let mut repaired = 0;
     for (account, mut paths) in by_account {
         let Some(scope) = scope(&account) else { continue };
@@ -300,15 +395,18 @@ pub(super) fn run(base: &Path) -> Result<usize, String> {
             .into_iter().filter(|slot| spawned.contains(&slot.instance)).collect();
         let remembered_finishes: Vec<Finish> = memory.finishes.get(&account).cloned().unwrap_or_default()
             .into_iter().filter(|finish| spawned_finish_products.contains(&finish.product)).collect();
-        for path in &paths {
+        // The launch that wrote these saves had its items back, so a missing one was
+        // taken off by the player.
+        let trusted = last_launch.is_some() && settled.get(&account) == last_launch.as_ref();
+        for path in paths.iter().filter(|_| !trusted) {
             let save = read_save(path)?;
             for (position, repair) in stripped(&save, &remembered, &remembered_finishes) {
                 let count = repair.slots.len() + repair.finishes.len();
                 if !repair.slots.is_empty() {
-                    save_cleanup::apply_loadout_edit(path, &Edit::Equip { position, changes: repair.slots })?;
+                    save_cleanup::edit_closed(path, &Edit::Equip { position, changes: repair.slots })?;
                 }
                 if !repair.finishes.is_empty() {
-                    save_cleanup::apply_loadout_edit(path, &Edit::Finishes { position, changes: repair.finishes })?;
+                    save_cleanup::edit_closed(path, &Edit::Finishes { position, changes: repair.finishes })?;
                 }
                 tracing::info!(save = %path.display(), position, count, "items: re-equipped spawned items stripped by the game");
                 repaired += count;
@@ -316,27 +414,7 @@ pub(super) fn run(base: &Path) -> Result<usize, String> {
         }
         let Some(newest) = paths.last() else { continue };
         let save = read_save(newest)?;
-        let mut current = spawned_slots(&save, &spawned);
-        // A stripped group whose items are not in the save yet stays remembered
-        // for a later check; anything the player changed by hand is forgotten.
-        for slot in &remembered {
-            let Some(position) = locate(&save.presets, &slot.preset, slot.position) else { continue };
-            if equipped(&save.presets[position], slot.team, slot.slot).is_none() && !save.owned.contains(&slot.instance)
-                && !current.iter().any(|known| known.instance == slot.instance && known.team == slot.team && known.slot == slot.slot) {
-                current.push(Slot { position, ..slot.clone() });
-            }
-        }
-        let mut current_finishes = spawned_finishes(&save, &spawned_finish_products);
-        for remembered in &remembered_finishes {
-            let Some(position) = locate(&save.presets, &remembered.preset, remembered.position) else { continue };
-            let preset = &save.presets[position];
-            let reset = finish(preset, remembered.team, remembered.accent)
-                .is_some_and(|current| current != remembered.product && !save.products.contains(&current));
-            if reset && !save.products.contains(&remembered.product)
-                && !current_finishes.iter().any(|known| known.team == remembered.team && known.accent == remembered.accent && known.position == position) {
-                current_finishes.push(Finish { position, ..remembered.clone() });
-            }
-        }
+        let (current, current_finishes) = remaining(&save, &spawned, &spawned_finish_products, &remembered, &remembered_finishes, trusted);
         memory.accounts.insert(account.clone(), current);
         memory.finishes.insert(account, current_finishes);
     }

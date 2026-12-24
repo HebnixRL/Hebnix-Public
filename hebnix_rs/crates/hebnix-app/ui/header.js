@@ -1,11 +1,17 @@
 const field = (id) => document.getElementById(id);
 const send = (action) => window.ipc.postMessage(JSON.stringify({ type: "header", action }));
-const body = field("panel-body");
+// Where the open panel is drawn: the Network tab moves it into the part that scrolls.
+let body = field("panel-body");
+let networkScroll = null;
+let networkPlace = 0;
 let state = null;
 let signature = "";
 let notificationFilter = "";
 let networkTab = "friends";
 let codeDraft = "";
+let usernameDraft = "";
+let addBy = "username";
+let requestsSent = 0;
 let confirmation = null;
 const openDetails = new Set();
 const selectedRanks = new Map();
@@ -106,18 +112,27 @@ function updateOpen(key, open) {
 let friendQuery = "";
 let searchFocus = false;
 const activeLinks = new Map();
+// Kept between redraws, so pictures don't blink and cards only slide open once.
+const avatarImages = new Map();
+let shownDetails = new Set();
+let drawnDetails = new Set();
 const PLATFORMS = { steam: "Steam", epic: "Epic", psn: "PlayStation", xbox: "Xbox", switch: "Switch" };
 
 function avatar(player, large = false) {
   const wrap = element("span", "net-avatar" + (large ? " large" : ""));
   if (player.avatar) {
-    const image = element("img", "");
-    image.src = player.avatar; image.alt = ""; image.draggable = false;
+    let image = avatarImages.get(player.id);
+    if (image?.dataset.source !== player.avatar || image.isConnected) {
+      image = element("img", "");
+      image.dataset.source = player.avatar;
+      image.src = player.avatar; image.alt = ""; image.draggable = false; image.decoding = "sync";
+      avatarImages.set(player.id, image);
+    }
     wrap.append(image);
   } else {
     let hue = 0;
     for (const char of player.name) hue = (hue * 31 + char.codePointAt(0)) % 360;
-    wrap.style.background = "hsl(" + hue + " 38% 32%)";
+    wrap.style.setProperty("--net-tint", "hsl(" + hue + " 38% 32%)");
     wrap.textContent = (Array.from(player.name.trim())[0] || "?").toUpperCase();
   }
   if (player.status === "accepted") wrap.append(element("i", "net-dot" + (player.online ? " on" : "")));
@@ -133,6 +148,16 @@ function networkSubtitle(player) {
 function networkActions(player) {
   const data = state.network;
   const controls = element("div", "net-actions");
+  if (player.status === "accepted" && player.links.length) {
+    const link = activeLink(player);
+    const invite = button("Invite to party", () => network({ type: "invite", id: player.id, index: link.index }),
+      !data.enabled || !!data.invite_blocked, "btn btn-sm btn-primary");
+    // A disabled button shows no tooltip of its own.
+    const wrap = element("span", "");
+    wrap.title = data.invite_blocked || "Invite " + (link.name || player.name) + " to your Rocket League party";
+    wrap.append(invite);
+    controls.append(wrap);
+  }
   const operations = player.status === "accepted" ? [["remove", "Remove"], ["block", "Block"]]
     : player.status === "blocked" ? [["unblock", "Unblock"]]
     : player.direction === "incoming" ? [["accept", "Accept"], ["deny", "Deny"], ["block", "Block"]] : [["block", "Block"]];
@@ -151,6 +176,12 @@ function networkActions(player) {
   return controls;
 }
 
+function activeLink(player) {
+  // The first is the one they are online with. A pick lasts until that changes.
+  const picked = activeLinks.get(player.id);
+  return picked?.first === player.links[0].key && player.links.find(item => item.key === picked.key) || player.links[0];
+}
+
 function networkStats(player) {
   const links = player.links;
   const box = element("div", "net-stats");
@@ -158,14 +189,13 @@ function networkStats(player) {
     box.append(element("p", "net-muted", "No game accounts linked yet."));
     return box;
   }
-  const wanted = activeLinks.get(player.id);
-  const link = links.find(item => item.index === wanted) || links[0];
+  const link = activeLink(player);
   if (links.length > 1) {
     const chips = element("div", "net-chips");
     chips.setAttribute("role", "tablist");
     links.forEach(item => {
       const platform = PLATFORMS[item.platform] || item.platform;
-      const chip = button(item.name || platform, () => { activeLinks.set(player.id, item.index); renderPanel(); requestRanks(); }, false, "net-chip");
+      const chip = button(item.name || platform, () => { activeLinks.set(player.id, { key: item.key, first: links[0].key }); renderPanel(); requestRanks(); }, false, "net-chip");
       chip.title = platform;
       chip.classList.toggle("active", item === link);
       chip.setAttribute("aria-pressed", String(item === link));
@@ -207,7 +237,8 @@ function networkPlayer(player, always = false) {
   card.append(head);
   if (always) card.append(networkActions(player));
   else if (open) {
-    const detail = element("div", "net-detail");
+    const detail = element("div", "net-detail" + (shownDetails.has(key) ? "" : " net-opening"));
+    drawnDetails.add(key);
     detail.append(networkStats(player), networkActions(player));
     card.append(detail);
   }
@@ -218,8 +249,7 @@ function requestRanks() {
   if (state?.panel !== "network" || networkTab !== "friends" || !state.network?.enabled) return;
   for (const player of state.network.players) {
     if (player.status !== "accepted" || !openDetails.has("friend:" + player.id) || !player.links.length) continue;
-    const wanted = activeLinks.get(player.id);
-    const link = player.links.find(item => item.index === wanted) || player.links[0];
+    const link = activeLink(player);
     if (!link.loaded) { network({ type: "ranks", id: player.id, index: link.index }); return; }
   }
 }
@@ -280,19 +310,41 @@ function requestsTab(data) {
 }
 
 function addTab(data) {
+  if (requestsSent !== data.requests_sent) { requestsSent = data.requests_sent; codeDraft = ""; usernameDraft = ""; }
   body.append(element("h6", "net-group", "Add a friend"));
+  const seg = element("div", "net-segment mb-2");
+  [["username", "Discord username"], ["code", "Friend code"]].forEach(([value, label]) => {
+    const choice = button(label, () => { addBy = value; renderPanel(); body.querySelector("input")?.focus(); }, false, "net-seg");
+    choice.classList.toggle("active", addBy === value);
+    choice.setAttribute("aria-pressed", String(addBy === value));
+    seg.append(choice);
+  });
+  body.append(seg);
+  const byName = addBy === "username";
+  const ready = () => data.enabled && (byName ? /^@?(?!.*\.\.)[a-z0-9._]{2,32}$/i.test(usernameDraft.trim()) : codeDraft.length === 8);
   const row = element("div", "d-flex gap-2");
-  const input = element("input", "form-control form-control-sm net-code");
-  input.maxLength = 8; input.value = codeDraft; input.placeholder = "FRIEND CODE";
-  input.setAttribute("aria-label", "Friend code"); input.autocomplete = "off"; input.spellcheck = false;
-  const submit = button("Send", () => { network({ type: "add", code: codeDraft }); codeDraft = ""; input.value = ""; submit.disabled = true; }, !data.enabled || codeDraft.length !== 8, "btn btn-sm btn-primary px-3");
+  const input = element("input", "form-control form-control-sm" + (byName ? "" : " net-code"));
+  input.maxLength = byName ? 33 : 8; input.value = byName ? usernameDraft : codeDraft;
+  input.placeholder = byName ? "username" : "FRIEND CODE";
+  input.setAttribute("aria-label", byName ? "Discord username" : "Friend code"); input.autocomplete = "off"; input.spellcheck = false;
+  // The draft stays until the request is accepted, so a typo can be corrected.
+  const submit = button("Send", () => {
+    network(byName ? { type: "add_username", username: usernameDraft.trim() } : { type: "add", code: codeDraft });
+    submit.disabled = true;
+  }, !ready(), "btn btn-sm btn-primary px-3");
   input.addEventListener("input", () => {
-    codeDraft = input.value.replace(/[^a-z0-9]/gi, "").toUpperCase();
-    input.value = codeDraft; submit.disabled = !data.enabled || codeDraft.length !== 8;
+    if (byName) usernameDraft = input.value;
+    else { codeDraft = input.value.replace(/[^a-z0-9]/gi, "").toUpperCase(); input.value = codeDraft; }
+    submit.disabled = !ready();
   });
   input.addEventListener("keydown", event => { if (event.key === "Enter" && !submit.disabled) submit.click(); });
   row.append(input, submit);
-  body.append(row, element("h6", "net-group mt-4", "Your friend code"));
+  body.append(row);
+  if (byName) {
+    body.append(element("p", "net-muted mt-2", "Their @username, not their display name. They need to have signed in to Hebnix Network."));
+    return;
+  }
+  body.append(element("h6", "net-group mt-4", "Your friend code"));
   if (data.friend_code) {
     const mine = element("div", "net-mine");
     mine.append(element("span", "net-mine-code", data.friend_code));
@@ -318,34 +370,35 @@ function settingsTab(data) {
       seg.append(choice);
     });
     body.append(seg);
-    const row = element("label", "net-switch", "Show me to everyone online");
-    const input = element("input", "form-check-input");
-    input.type = "checkbox"; input.checked = data.presence === "everyone"; input.setAttribute("role", "switch");
-    input.disabled = !data.enabled || data.presence === "offline";
-    input.addEventListener("change", () => network({ type: "presence", value: input.checked ? "everyone" : "friends" }));
-    row.append(input); body.append(row);
+    // Hidden for now: the live server does not take "everyone" yet.
+    // const row = element("label", "net-switch", "Show me to everyone online");
+    // const input = element("input", "form-check-input");
+    // input.type = "checkbox"; input.checked = data.presence === "everyone"; input.setAttribute("role", "switch");
+    // input.disabled = !data.enabled || data.presence === "offline";
+    // input.addEventListener("change", () => network({ type: "presence", value: input.checked ? "everyone" : "friends" }));
+    // row.append(input); body.append(row);
   } else if (data.signed_in) body.append(button(data.busy ? "Loading settings…" : "Load Network settings", () => network({ type: "load_settings" }), !data.enabled));
   else body.append(element("p", "net-muted", "Sign in to control who sees you online."));
   body.append(element("h6", "net-group mt-4", "Notifications"));
-  [["hide_match_users", "Don’t notify about Hebnix users in game"], ["hide_presence", "Hide all presence notifications"]].forEach(([key, label]) => {
+  [["hide_match_users", "Don’t notify about Hebnix users in game"], ["hide_presence", "Hide all presence notifications"], ["hide_titles", "Don’t share spawned titles with Hebnix users in game"]].forEach(([key, label]) => {
     const row = element("label", "net-switch", label);
     const input = element("input", "form-check-input");
     input.type = "checkbox"; input.checked = data[key]; input.setAttribute("role", "switch");
-    input.addEventListener("change", () => network({ type: "notifications", hide_match_users: key === "hide_match_users" ? input.checked : data.hide_match_users, hide_presence: key === "hide_presence" ? input.checked : data.hide_presence }));
+    input.addEventListener("change", () => network({ type: "notifications", hide_match_users: key === "hide_match_users" ? input.checked : data.hide_match_users, hide_presence: key === "hide_presence" ? input.checked : data.hide_presence, hide_titles: key === "hide_titles" ? input.checked : data.hide_titles }));
     row.append(input); body.append(row);
   });
   if (data.signed_in) {
     body.append(element("h6", "net-group mt-4", "Linked Rocket League accounts"));
-    if (!data.links) body.append(button(data.busy ? "Loading accountsâ€¦" : "Show linked accounts", () => network({ type: "load_settings" }), !data.enabled));
+    if (!data.links) body.append(button(data.busy ? "Loading accounts…" : "Show linked accounts", () => network({ type: "load_settings" }), !data.enabled));
     else if (!data.links.length) body.append(element("p", "net-muted", "No accounts are linked."));
     (data.links || []).forEach(link => {
-      const row = element("div", "net-switch", link.name + " Â· " + link.platform);
+      const row = element("div", "net-switch", link.name + " · " + (PLATFORMS[link.platform] || link.platform));
       row.append(button("Unlink", () => network({ type: "unlink", platform: link.platform, platform_id: link.platformId }), !data.enabled, "btn btn-sm btn-outline-danger"));
       body.append(row);
     });
     (data.unlinked || []).forEach(key => {
       const row = element("div", "net-switch net-muted", "Unlinked: " + key);
-      row.append(button("Link again", () => network({ type: "relink", key }), !data.enabled, "btn btn-sm btn-outline-secondary"));
+      row.append(button("Link", () => network({ type: "relink", key }), !data.enabled, "btn btn-sm btn-outline-secondary"));
       body.append(row);
     });
     body.append(element("h6", "net-group mt-4", "Account"));
@@ -372,7 +425,17 @@ function networkPanel() {
     tab.setAttribute("aria-pressed", String(value === networkTab));
     tabs.append(tab);
   });
-  body.append(tabs);
+  // The tabs stay put; each redraw keeps the place in the same tab.
+  const scroll = element("div", "network-scroll");
+  scroll.dataset.tab = networkTab;
+  const place = networkScroll?.dataset.tab === networkTab ? networkPlace : 0;
+  body.append(tabs, scroll);
+  body = networkScroll = scroll;
+  drawNetworkTab(data);
+  scroll.scrollTop = place;
+}
+
+function drawNetworkTab(data) {
   if (data.error) body.append(element("p", "net-error", data.error));
   if (networkTab === "settings") return settingsTab(data);
   if (!data.signed_in) {
@@ -386,14 +449,20 @@ function networkPanel() {
   if (networkTab === "pending") return requestsTab(data);
   friendsTab(data);
   if (data.online_count != null) {
-    body.append(element("h6", "net-group mt-4", "Online now Â· " + data.online_count));
+    body.append(element("h6", "net-group mt-4", "Online now · " + data.online_count));
     if (!data.community.length) body.append(element("p", "net-muted", "Only players who choose to be shown to everyone are listed."));
     data.community.forEach(name => body.append(element("div", "net-switch", name)));
   }
 }
 
 function renderPanel() {
+  shownDetails = drawnDetails; drawnDetails = new Set();
+  // Read before the old content goes, as an element that has been removed forgets it.
+  const place = networkScroll?.scrollTop || 0;
+  body = field("panel-body");
   body.replaceChildren();
+  if (state.panel !== "network") networkScroll = null;
+  else if (networkScroll) networkPlace = place;
   if (state.panel === "settings") {
     const data = state.inventory;
     const row = element("div", "d-flex align-items-center gap-2 mb-3");

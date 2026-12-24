@@ -184,12 +184,8 @@ pub fn controls(ui: &mut eframe::egui::Ui, paint: &mut SwapPaint) {
             hex = formatted;
         }
         ui.horizontal(|ui| {
-            let mut color = egui::Color32::from_rgb(rgb[0], rgb[1], rgb[2]);
-            let response = egui::color_picker::color_edit_button_srgba(
-                ui,
-                &mut color,
-                egui::color_picker::Alpha::Opaque,
-            );
+            let mut color = rgb;
+            let response = crate::colour_picker::button(ui, &mut color);
             // Outline default with a slash so its uncoloured state remains clear,
             // while retaining the same fully clickable picker hitbox.
             if *paint == SwapPaint::Default {
@@ -221,7 +217,7 @@ pub fn controls(ui: &mut eframe::egui::Ui, paint: &mut SwapPaint) {
                 );
             }
             if response.changed() {
-                let changed = [color.r(), color.g(), color.b()];
+                let changed = color;
                 if changed != rgb || *paint == SwapPaint::Default {
                     *paint = SwapPaint::Custom(changed);
                     hex = format!("#{:02X}{:02X}{:02X}", changed[0], changed[1], changed[2]);

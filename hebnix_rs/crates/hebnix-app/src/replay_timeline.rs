@@ -11,24 +11,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-#[derive(Deserialize)]
-#[serde(tag = "type", rename_all = "snake_case")]
-pub(crate) enum WebAction {
-    Detect,
-    Capture,
-    Clear,
-    CancelScan,
-    RetryScan,
-    Toggle,
-    Scrub { frame: i64 },
-    AddKey,
-    PickKey { frame: i64 },
-    DeleteKey,
-    AddCommand { index: usize },
-    RemoveCommand { index: usize },
-    CommandValue { index: usize, value: serde_json::Value },
-    View { zoom: f64, start: f64 },
-}
+pub(crate) use crate::web_actions::ReplayWebAction as WebAction;
 
 #[derive(Clone, Serialize, Deserialize)]
 enum Command {

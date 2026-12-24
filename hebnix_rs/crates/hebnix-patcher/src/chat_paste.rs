@@ -7,7 +7,7 @@
 //! restore. The boost patcher rebuilds the package from its backup and calls
 //! `reapply`.
 use super::upk_package::UpkPackage;
-use super::workshop_menu_ui::{Movie, digest};
+use super::workshop_menu_ui::{Movie, same};
 use std::path::{Path, PathBuf};
 use super::title_patcher::{self, TitleOverride};
 
@@ -17,24 +17,11 @@ const MOVIE: Movie = Movie {
     package: PACKAGE,
     export: "GFX_Hud.HUD",
     patched: include_bytes!("../../hebnix-app/assets/chat-paste/chat_paste_ui.swf"),
-    vanilla: "2ff1feb78cd58b0732b0906e4f7a4bbb14bdf7441223d8972a8ec14741d561f8",
+    marker: "hbxPaste",
 };
 
-/// earlier builds of our movie, replaced or restored like the current one
-const EARLIER: [&str; 2] = [
-    "d442038ea61ecbe301e2c753a7f4420b57cd3da7ca9a5c3423f5975b8292bea6",
-    "7e465e940ce8a524bbcf1f53047b2bbf3e1e241759002bd170d029bd25c801ff",
-];
-
-fn has_hook(movie: &[u8]) -> bool {
-    let found = std::cell::Cell::new(false);
-    let _ = title_patcher::movie::rewrite(movie, &|data| {
-        if data.windows(8).any(|name| name == b"hbxPaste") {
-            found.set(true);
-        }
-        Ok(None)
-    });
-    found.get()
+fn has_title_code(movie: &[u8]) -> bool {
+    title_patcher::movie::has_title_patch(movie).unwrap_or(false)
 }
 
 fn saved_path(backups: &Path) -> PathBuf {
@@ -60,7 +47,7 @@ fn install(cooked: &Path, before: &[u8], upk: &mut UpkPackage, swf: &[u8]) -> Re
     let live = super::game_path::resolve(cooked, PACKAGE);
     let temp = cooked.join(format!("{PACKAGE}.paste.tmp"));
     let result = MOVIE.with_movie(upk, swf, &temp).and_then(|()| {
-        if digest(&MOVIE.movie(&UpkPackage::load(&temp)?)?) != digest(swf) {
+        if !same(&MOVIE.movie(&UpkPackage::load(&temp)?)?, swf) {
             return Err(format!("Staged {PACKAGE} failed validation"));
         }
         super::upk_history::install_linked_from(cooked, &live, before, &std::fs::read(&temp).map_err(|e| e.to_string())?, "Chat Paste")
@@ -78,7 +65,8 @@ fn patch_with_rules(cooked: &Path, backups: &Path, rules: &[TitleOverride]) -> R
     let current = MOVIE.movie(&upk)?;
     let saved = saved_path(backups);
     let had_backup = saved.is_file();
-    if digest(&current) == digest(MOVIE.patched) || (has_hook(&current) && !EARLIER.contains(&digest(&current).as_str())) {
+    let kept = std::fs::read(&saved).ok().filter(|swf| MOVIE.original(swf));
+    if MOVIE.ours(&current) && !MOVIE.earlier_build(&current, kept.as_deref()) {
         if !saved.is_file() {
             let original = MOVIE.recover_original(cooked, backups, &upk)
                 .ok_or("Chat Paste is already installed, but its restore baseline is missing.")?;
@@ -87,12 +75,12 @@ fn patch_with_rules(cooked: &Path, backups: &Path, rules: &[TitleOverride]) -> R
         }
         return Ok(());
     }
-    if EARLIER.contains(&digest(&current).as_str()) {
+    if MOVIE.ours(&current) {
         // an earlier build of ours: the vanilla movie is already saved
-        if std::fs::read(&saved).map(|swf| digest(&swf)).ok().as_deref() != Some(MOVIE.vanilla) {
+        if kept.is_none() {
             return Err("No clean copy of the HUD movie to update from. Verify the game files.".into());
         }
-    } else if digest(&current) != MOVIE.vanilla {
+    } else if !MOVIE.original(&current) {
         let index = usize::try_from(upk.find_object(MOVIE.export).ok_or("HUD movie is missing")? - 1)
             .map_err(|_| "Invalid HUD movie export")?;
         let existing = saved.is_file();
@@ -124,7 +112,7 @@ fn patch_with_rules(cooked: &Path, backups: &Path, rules: &[TitleOverride]) -> R
         std::fs::write(&saved, &current).map_err(|e| e.to_string())?;
     }
     if let Err(error) = install(cooked, &before, &mut upk, MOVIE.patched) {
-        if !had_backup && digest(&current) == MOVIE.vanilla {
+        if !had_backup && MOVIE.original(&current) {
             let _ = std::fs::remove_file(&saved);
         }
         return Err(error);
@@ -158,13 +146,12 @@ fn unpatch_with_rules(cooked: &Path, backups: &Path, rules: &[TitleOverride]) ->
     let before = std::fs::read(&live).map_err(|e| e.to_string())?;
     let mut upk = UpkPackage::from_bytes(before.clone())?;
     let current = MOVIE.movie(&upk)?;
-    let current_hash = digest(&current);
-    if has_hook(&current) || EARLIER.contains(&current_hash.as_str()) {
+    if MOVIE.ours(&current) {
         let vanilla = std::fs::read(saved_path(backups)).map_err(|e| e.to_string())?;
-        if digest(&vanilla) != MOVIE.vanilla {
+        if !MOVIE.original(&vanilla) {
             return Err("The saved Chat Paste baseline failed verification.".into());
         }
-        if current_hash == digest(MOVIE.patched) || EARLIER.contains(&current_hash.as_str()) {
+        if same(&current, MOVIE.patched) || (MOVIE.earlier_build(&current, Some(&vanilla)) && !has_title_code(&current)) {
             install(cooked, &before, &mut upk, &vanilla)?;
         } else {
             let index = usize::try_from(upk.find_object(MOVIE.export).ok_or("HUD movie is missing")? - 1)
@@ -186,7 +173,13 @@ fn unpatch_with_rules(cooked: &Path, backups: &Path, rules: &[TitleOverride]) ->
 
 /// Put the patch back after another feature rewrote GFX_Hud_SF.upk from a backup.
 pub fn reapply(cooked: &Path, backups: &Path) -> Result<(), String> {
-    if !enabled(backups) || MOVIE.status(cooked) {
+    if !enabled(backups) {
+        return Ok(());
+    }
+    let kept = std::fs::read(saved_path(backups)).ok().filter(|swf| MOVIE.original(swf));
+    let installed = UpkPackage::load(&super::game_path::resolve(cooked, PACKAGE))
+        .and_then(|upk| MOVIE.movie(&upk));
+    if installed.is_ok_and(|swf| MOVIE.ours(&swf) && !MOVIE.earlier_build(&swf, kept.as_deref())) {
         return Ok(());
     }
     ensure_closed()?;
@@ -200,11 +193,11 @@ pub(super) fn retain_recovery_backup(cooked: &Path, archive: &Path) -> Result<()
         return Ok(());
     }
     let movie = MOVIE.movie(&UpkPackage::load(&super::game_path::resolve(cooked, PACKAGE))?)?;
-    if !has_hook(&movie) && !EARLIER.contains(&digest(&movie).as_str()) {
+    if !MOVIE.ours(&movie) {
         return Ok(());
     }
     let bytes = std::fs::read(source).map_err(|error| error.to_string())?;
-    if digest(&bytes) != MOVIE.vanilla {
+    if !MOVIE.original(&bytes) {
         return Err("The archived Chat Paste baseline failed verification.".into());
     }
     std::fs::create_dir_all(saved.parent().unwrap()).map_err(|error| error.to_string())?;

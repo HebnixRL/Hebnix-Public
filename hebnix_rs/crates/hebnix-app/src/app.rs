@@ -1,4 +1,5 @@
 // crates/hebnix-app/src/app.rs
+mod console_complete;
 mod game_update;
 
 #[path = "../ui/routes.rs"]
@@ -63,7 +64,7 @@ use crate::ui::console::ConsoleState;
 use crate::ui::workshop::{ImageState, WorkshopState};
 use crate::winutil;
 
-pub const APP_VERSION: &str = "2.5.2";
+pub const APP_VERSION: &str = "2.5.3";
 
 /// draws toast cards on the overlay
 struct OverlayToastPainter;
@@ -566,6 +567,7 @@ impl FreeplayPage {
 enum LiveEditorPage {
     Colours,
     Wheels,
+    Lighting,
     GoalExplosion,
 }
 
@@ -586,6 +588,7 @@ enum ItemsMode {
     WheelAlignment,
     BallAppearance,
     GameColours,
+    CarLighting,
     ArenaBackgrounds,
     GoalExplosion,
     MenuTextures,
@@ -612,7 +615,7 @@ impl ItemsMode {
             Self::Swapper | Self::Recolour | Self::ItemsActive | Self::Presets => return None,
             Self::SpeedPatch => StudioSection::Appearance,
             Self::Patching | Self::ItemNames | Self::RocketCreate => StudioSection::CustomAssets,
-            Self::WheelAlignment | Self::BallAppearance | Self::GameColours | Self::ArenaBackgrounds | Self::GoalExplosion | Self::MenuTextures | Self::StartupMusic => StudioSection::Appearance,
+            Self::WheelAlignment | Self::BallAppearance | Self::GameColours | Self::CarLighting | Self::ArenaBackgrounds | Self::GoalExplosion | Self::MenuTextures | Self::StartupMusic => StudioSection::Appearance,
             Self::Manage => StudioSection::Active,
             Self::History => StudioSection::History,
         })
@@ -694,8 +697,10 @@ impl ActiveSettingsPage {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum SpooferSubTab {
     Username,
+    Status,
     Titles,
     ProfilePictures,
+    BannerBorder,
     Scoreboard,
     TitleRank,
     Friends,
@@ -806,6 +811,8 @@ pub struct HebnixApp {
     replays_subtab: ReplaysSubTab,
     replay_timeline: crate::replay_timeline::ReplayTimeline,
     input_recorder: crate::input_recorder::InputRecorder,
+    /// The newest `CameraChange`, as `camera_fields`: merged into every `InputChange` row.
+    camera_state: serde_json::Value,
     input_playback: crate::input_recorder::InputPlayback,
     /// The match GUID of the replay being watched, from its own Stats events.
     replay_match: String,
@@ -929,6 +936,7 @@ pub struct HebnixApp {
     spoofer_title_glow_color: [u8; 3],
     title_editor: titles::TitleEditorState,
     profile_pictures: crate::profile_pictures::State,
+    banner_border: crate::banner_border::State,
     scoreboard: crate::scoreboard::State,
     menu_textures: menu_textures::MenuTextureState,
     spoofer_title_target: Option<String>,
@@ -965,6 +973,7 @@ pub struct HebnixApp {
     celebration: crate::patcher::celebration::State,
     bots_freeplay: crate::patcher::bots_freeplay::State,
     freeplay_checkpoint: crate::patcher::freeplay_checkpoint::State,
+    queue_both: crate::patcher::queue_both::State,
     startup_music: crate::patcher::startup_music::State,
     hebnix_settings: crate::patcher::hebnix_settings::State,
     menu_access: crate::patcher::menu_access::State,
@@ -1241,16 +1250,27 @@ impl HebnixApp {
         if let Some(hk) = &mut hotkey {
             hk.rebind(&config.settings.hotkey);
         }
-        if let Some(hotkey) = &hotkey {
-            let tx = control_tx.clone();
-            let ctx = cc.egui_ctx.clone();
-            hotkey.listen(move || {
-                // a window minimized on Wayland gets no redraws, so the toggle
-                // below would never be handled until it is back
-                #[cfg(target_os = "linux")]
-                winutil::wake_minimized_main_window();
-                let _ = crate::ui_work::send_toggle_control(&tx, &ctx, AppMsg::ToggleVisibility);
-            });
+        let toggle_tx = control_tx.clone();
+        let toggle_ctx = cc.egui_ctx.clone();
+        let on_toggle = move || {
+            // a window minimized on Wayland gets no redraws, so the toggle
+            // below would never be handled until it is back
+            #[cfg(target_os = "linux")]
+            winutil::wake_minimized_main_window();
+            let queued = crate::ui_work::send_toggle_control(&toggle_tx, &toggle_ctx, AppMsg::ToggleVisibility);
+            tracing::info!(queued, "show/hide key pressed");
+        };
+        // Windows: RegisterHotKey, polling never saw the key while Rocket League had focus
+        #[cfg(target_os = "windows")]
+        {
+            winutil::set_toggle_action(on_toggle);
+            winutil::bind_toggle_key(&config.settings.hotkey);
+        }
+        #[cfg(not(target_os = "windows"))]
+        {
+            if let Some(hotkey) = &hotkey {
+                hotkey.listen(on_toggle);
+            }
         }
 
         // tags the live match for bot detection; the key is dropped while it is switched off
@@ -1523,6 +1543,7 @@ impl HebnixApp {
             replays_subtab: ReplaysSubTab::AutoUploadReplays,
             replay_timeline: crate::replay_timeline::ReplayTimeline::new(&base_dir, &cc.egui_ctx),
             input_recorder: Default::default(),
+            camera_state: serde_json::json!({}),
             input_playback: Default::default(),
             replay_match: String::new(),
             replay_input_sent: None,
@@ -1627,6 +1648,7 @@ impl HebnixApp {
             spoofer_title_glow_color: spoofer_title_glow_color.unwrap_or(spoofer_title_color),
             title_editor,
             profile_pictures: crate::profile_pictures::State::new(&base_dir),
+            banner_border: crate::banner_border::State::new(&base_dir),
             scoreboard: Default::default(),
             menu_textures: Default::default(),
             spoofer_title_target,
@@ -1662,6 +1684,7 @@ impl HebnixApp {
             celebration: Default::default(),
             bots_freeplay: Default::default(),
             freeplay_checkpoint: Default::default(),
+            queue_both: Default::default(),
             startup_music: Default::default(),
             hebnix_settings: Default::default(),
             menu_access: Default::default(),
@@ -1879,6 +1902,7 @@ impl HebnixApp {
         || self.freeplay.patch_busy()
         || self.replay_history_patch.busy()
         || self.profile_pictures.feature_busy()
+        || self.banner_border.busy()
         || crate::patcher::live_cosmetics::busy()
     }
 
@@ -1899,7 +1923,7 @@ impl HebnixApp {
             }
             Tab::Freeplay if self.freeplay_page == FreeplayPage::Checkpoint => id == "freeplay-checkpoint",
             Tab::GameMods => match self.match_tools_page {
-                MatchToolsPage::MatchSetup => matches!(id, "forfeit" | "instant-suite" | "menu-access" | "font-glyphs" | "hebnix-settings"),
+                MatchToolsPage::MatchSetup => matches!(id, "forfeit" | "instant-suite" | "queue-casual-competitive" | "menu-access" | "font-glyphs" | "hebnix-settings"),
                 MatchToolsPage::Chat => matches!(id, "chat-export" | "chat-paste" | "chat-test"),
                 MatchToolsPage::LanHosting => id == "lan-commands",
             },
@@ -1936,6 +1960,15 @@ impl HebnixApp {
                     });
                     ui.add_space(8.0);
                 }
+                // Hidden for now: queueing both ships as the queue-both dev patch.
+                // if self.game_mod_visible("queue-casual-competitive") {
+                //     crate::i18n::layout::bordered_panel(ui, |ui| {
+                //         ui.add_enabled_ui(!locked || self.queue_both.busy(), |ui| {
+                //             self.queue_both.render(ui, &cooked_pc);
+                //         });
+                //     });
+                //     ui.add_space(8.0);
+                // }
                 if self.game_mod_visible("chat-paste") {
                     crate::i18n::layout::bordered_panel(ui, |ui| {
                         ui.add_enabled_ui(!locked || self.chat_paste.busy(), |ui| {
@@ -2058,20 +2091,6 @@ impl HebnixApp {
             });
             ui.add_enabled_ui(self.config.replay_upload.upload_enabled, |ui| {
                 ui.horizontal_wrapped(|ui| {
-                    ui.label("Provider:");
-                    egui::ComboBox::from_id_salt("replay_upload_provider")
-                        .selected_text("ballchasing.com")
-                        .show_ui(ui, |ui| {
-                            config_changed |= ui
-                                .selectable_value(
-                                    &mut self.config.replay_upload.provider,
-                                    "ballchasing.com".to_string(),
-                                    "ballchasing.com",
-                                )
-                                .changed();
-                        });
-                });
-                ui.horizontal_wrapped(|ui| {
                     ui.label("API key:");
                     config_changed |= ui
                         .add(
@@ -2079,6 +2098,35 @@ impl HebnixApp {
                                 .password(true)
                                 .desired_width(ui.available_width()),
                         )
+                        .changed();
+                });
+            });
+            ui.add_enabled_ui(self.replay_history_patch.enabled(), |ui| {
+                config_changed |= ui
+                    .checkbox(
+                        &mut self.config.replay_upload.fiftyfifty_enabled,
+                        "Upload to fiftyfifty",
+                    )
+                    .on_hover_text("Replays uploaded to fiftyfifty are always public.")
+                    .changed();
+            });
+            ui.add_enabled_ui(self.config.replay_upload.fiftyfifty_enabled, |ui| {
+                ui.horizontal_wrapped(|ui| {
+                    ui.label("API key:");
+                    config_changed |= ui
+                        .add(
+                            egui::TextEdit::singleline(
+                                &mut self.config.replay_upload.fiftyfifty_api_key,
+                            )
+                            .password(true)
+                            .desired_width(ui.available_width()),
+                        )
+                        .changed();
+                });
+                ui.horizontal_wrapped(|ui| {
+                    ui.label("Group ID or link (optional):");
+                    config_changed |= ui
+                        .text_edit_singleline(&mut self.config.replay_upload.fiftyfifty_group_id)
                         .changed();
                 });
             });
@@ -2106,7 +2154,7 @@ impl HebnixApp {
             );
             ui.add_enabled_ui(self.config.replay_upload.upload_enabled, |ui| {
                 ui.horizontal_wrapped(|ui| {
-                    ui.label("Visibility:");
+                    ui.label("Ballchasing visibility:");
                     egui::ComboBox::from_id_salt("replay_upload_visibility")
                         .selected_text(&self.config.replay_upload.visibility)
                         .show_ui(ui, |ui| {
@@ -2122,7 +2170,7 @@ impl HebnixApp {
                         });
                 });
                 ui.horizontal_wrapped(|ui| {
-                    ui.label("Group ID (optional):");
+                    ui.label("Ballchasing group ID (optional):");
                     config_changed |= ui
                         .text_edit_singleline(&mut self.config.replay_upload.group_id)
                         .changed();
@@ -2159,6 +2207,19 @@ impl HebnixApp {
                     egui::Color32::YELLOW,
                     "Enter a ballchasing.com API key to upload replays.",
                 );
+            }
+            if self.config.replay_upload.fiftyfifty_enabled {
+                if self.config.replay_upload.fiftyfifty_api_key.trim().is_empty() {
+                    ui.colored_label(
+                        egui::Color32::YELLOW,
+                        "Enter a fiftyfifty API key to upload replays.",
+                    );
+                }
+                if let Err(error) = crate::auto_upload_replays::fiftyfifty_group(
+                    &self.config.replay_upload.fiftyfifty_group_id,
+                ) {
+                    ui.colored_label(egui::Color32::YELLOW, format!("fiftyfifty: {error}"));
+                }
             }
             self.auto_upload_replays.show_status(ui);
         });
@@ -2930,6 +2991,10 @@ impl HebnixApp {
                     self.handle_modern_console(action, ctx);
                 }
                 Action::Dialog { id, key } => self.handle_global_dialog(&id, &key, ctx),
+                Action::DevPatches => {
+                    let cooked = self.swapper_cooked_path();
+                    self.dev_patches.toggle(&cooked);
+                }
                 Action::PanelBack if self.panel.active => self.panel.pending_back = true,
                 Action::PanelSelect { index } if self.panel.active && self.panel.page.is_none()
                     && index < self.panel_pages().len() => self.panel.page = Some(index),
@@ -3104,6 +3169,7 @@ impl HebnixApp {
         }
         let rocket_league_had_focus =
             !hidden && hebnix_sdk::process::is_rocket_league_focused();
+        tracing::info!(hidden, rocket_league_had_focus, rl_window = ?hebnix_sdk::process::rocket_league_hwnd(), foreground_ours = winutil::foreground_window_is_ours(), "visibility focus state");
         // window_state::apply_window_visibility re-maximizes a window that was
         // maximized when hidden.
         let maximized = ctx.input(|i| i.viewport().maximized) == Some(true);
@@ -3249,9 +3315,11 @@ impl HebnixApp {
                     SpooferSubTab::Username,
                     SpooferSubTab::Titles,
                     SpooferSubTab::ProfilePictures,
+                    SpooferSubTab::BannerBorder,
                     SpooferSubTab::Scoreboard,
                     SpooferSubTab::TitleRank,
                     SpooferSubTab::Friends,
+                    SpooferSubTab::Status,
                 ],
                 &mut self.spoofer_subtab,
                 step,
@@ -3539,18 +3607,25 @@ impl HebnixApp {
                     let debug = self.config.replay_upload.debug_logging;
                     let message = if debug {
                         Some(match &result.result {
-                            Ok(Some(entry)) if entry.duplicate => format!(
-                                "[Replay Upload] match {} already exists at {}",
-                                entry.match_guid, entry.location
-                            ),
-                            Ok(Some(entry)) if entry.replay_id.is_empty() => format!(
-                                "[Replays] saved match {} locally to {}",
-                                entry.match_guid, entry.local_path
-                            ),
-                            Ok(Some(entry)) => format!(
-                                "[Replay Upload] uploaded match {} to {}",
-                                entry.match_guid, entry.location
-                            ),
+                            Ok(Some(entry)) => {
+                                let mut message = format!(
+                                    "[Replays] match {}: {}",
+                                    entry.match_guid,
+                                    crate::auto_upload_replays::replay_outcome(entry)
+                                );
+                                for detail in [
+                                    &entry.local_path,
+                                    &entry.location,
+                                    &entry.fiftyfifty_location,
+                                    &entry.warning,
+                                ] {
+                                    if !detail.is_empty() {
+                                        message.push_str(" · ");
+                                        message.push_str(&detail.replace('\n', " · "));
+                                    }
+                                }
+                                message
+                            }
                             Ok(None) => "[Replays] Replay history is up to date".into(),
                             Err(error) => format!(
                                 "[Replay Upload] match {} failed: {error}",
@@ -3655,7 +3730,10 @@ impl HebnixApp {
                         self.check_statsapi_rate();
                         self.check_web_port();
                     }
-                    self.workshop.resume_multiplayer(&self.tx, ctx);
+                    // the tailnet sidecar costs ~95 MB, so it only comes back with the game
+                    if rl_open {
+                        self.workshop.resume_multiplayer(&self.tx, ctx);
+                    }
                     if rl_state_changed || platform_changed {
                         self.workshop.refresh_launch_status(&self.tx, ctx);
                     }
@@ -4479,8 +4557,18 @@ impl HebnixApp {
                     .dispatch_simple("GameLeft", event.raw_data.clone());
             }
             "InputChange" => {
+                // the right stick and camera buttons ride along on every input row
+                let mut event = event;
+                crate::input_recorder::merge(&mut event.raw_data, &self.camera_state);
                 if !replay_event {
                     self.input_recorder.sample(&event.raw_data);
+                }
+                self.plugin_mgr.dispatch_game_event(&event);
+            }
+            "CameraChange" => {
+                self.camera_state = crate::input_recorder::camera_fields(&event.raw_data);
+                if !replay_event {
+                    self.input_recorder.sample_camera(&event.raw_data);
                 }
                 self.plugin_mgr.dispatch_game_event(&event);
             }
@@ -4493,6 +4581,11 @@ impl HebnixApp {
                 };
                 // what was pressed at this frame of the replay, for the overlay; sent only when it changes
                 let row = self.input_playback.at(&guid, frame);
+                // plugins get the row blended toward the next one on every frame; an empty payload clears it
+                let smooth = self.input_playback.smooth(&guid, frame);
+                if smooth.is_some() || self.replay_input_sent.is_some() {
+                    self.plugin_mgr.dispatch_simple("ReplayInput", smooth.unwrap_or_else(|| serde_json::json!({})));
+                }
                 if row != self.replay_input_sent {
                     self.push_replay_input(row.as_ref());
                     self.replay_input_sent = row;
@@ -4640,6 +4733,8 @@ impl HebnixApp {
             .as_mut()
             .map(|hk| hk.rebind(key_name))
             .unwrap_or(false);
+        #[cfg(target_os = "windows")]
+        let ok = ok && winutil::bind_toggle_key(key_name);
         if ok {
             self.config.settings.hotkey = key_name.to_string();
             self.save_config();
@@ -5027,7 +5122,7 @@ impl HebnixApp {
                     .write("  repatch              - retries failed item patches");
                 self.console.write("  repatch all          - reapplies all active item patches");
                 self.console.write("  find [category] <name|product id> - looks up items and their product IDs");
-                self.console.write("  spawn <product id> [paint 0-18]   - adds an item to the connected account inventory");
+                self.console.write("  spawn <product id> [paint 0-18] [rarity]   - adds an item to the connected account inventory");
                 self.console.write("  swap <category> <item> > <replaced item> - swaps an item (close Rocket League first)");
                 self.console.write("  swaps                - lists active swaps");
                 self.console.write("  unswap <number|all>  - restores a swap from the swaps list");
@@ -5280,11 +5375,18 @@ impl HebnixApp {
             }
             "spawn" => {
                 let Some(product) = parts.get(1).and_then(|p| p.parse::<i32>().ok()).filter(|p| *p > 0) else {
-                    return say(self, "Usage: spawn <product id> [paint 0-18]".into());
+                    return say(self, "Usage: spawn <product id> [paint 0-18] [rarity]".into());
                 };
                 let paint = match parts.get(2) {
                     None => 0,
                     Some(p) => match p.parse::<u8>() { Ok(p) if p <= 18 => p, _ => return say(self, "Paint must be 0 to 18.".into()) },
+                };
+                let quality = match parts.get(3..).filter(|words| !words.is_empty()).map(|words| words.join(" ")) {
+                    None => None,
+                    Some(name) => match crate::item_cleanup::quality_value(&name) {
+                        Some(value) => Some(value),
+                        None => return say(self, format!("Rarity must be one of: {}.", crate::item_cleanup::QUALITIES.map(|(_, name)| name).join(", "))),
+                    },
                 };
                 if !self.config.settings.live_cosmetics_enabled { return say(self, "Install Live Cosmetics on the Dashboard first.".into()); }
                 let native = self.spoofer_mgr.native_inventory_status();
@@ -5298,7 +5400,7 @@ impl HebnixApp {
                 let known = self.swapper.console_find(None, &product.to_string());
                 let label = known.first().map_or(format!("Product {product}"), |f| f.2.clone());
                 let finish = known.first().is_some_and(|f| f.0 == crate::swapper::SwapCategory::Finishes);
-                match self.spoofer_mgr.spawn_native_item(&save, product, paint, &label, finish) {
+                match self.spoofer_mgr.spawn_native_item(&save, product, paint, quality, &label, finish) {
                     Ok(_) => say(self, format!("Spawned {label} (product {product}, paint {paint}).")),
                     Err(error) => say(self, format!("Spawn failed: {error}")),
                 }
@@ -5337,7 +5439,7 @@ impl HebnixApp {
                 let cooked = self.swapper_cooked_path();
                 let active = self.swapper.console_active(&cooked);
                 let result = match parts.get(1).map(String::as_str) {
-                    Some("all") => self.swapper.restore_all_active(&cooked, &cooked.join("Backups"), &self.tx).map(|n| format!("Restored {n} swaps")),
+                    Some(arg) if arg.eq_ignore_ascii_case("all") => self.swapper.restore_all_active(&cooked, &cooked.join("Backups"), &self.tx).map(|n| format!("Restored {n} swaps")),
                     Some(n) => match n.parse::<usize>().ok().and_then(|n| n.checked_sub(1)).and_then(|i| active.get(i)) {
                         Some((key, ..)) => self.swapper.restore_web_active(&cooked, key),
                         None => Err("No swap with that number. Use swaps to list them.".into()),
@@ -5369,22 +5471,15 @@ impl HebnixApp {
         }
     }
 
-    fn console_plugin_names(&self) -> Vec<String> {
-        self.plugin_mgr
-            .plugins
-            .iter()
-            .map(|p| p.display_name().to_string())
-            .collect()
-    }
-
     fn render_console_tab(&mut self, ui: &mut egui::Ui, _modern_navigation: bool) {
         self.render_game_update_controls(ui);
         if _modern_navigation && self.render_modern_console(ui) {
             return;
         }
-        let plugin_names = self.console_plugin_names();
         let timestamps = self.config.settings.console_timestamps;
-        let submitted = self.console.render(ui, &plugin_names, timestamps);
+        let lite = crate::edition::is_lite();
+        let complete = |text: &str| console_complete::complete(text, &self.plugin_mgr, &self.swapper, lite);
+        let submitted = self.console.render(ui, &complete, timestamps);
         if let Some(cmd) = submitted {
             self.execute_command(cmd, ui.ctx());
         }
@@ -5414,6 +5509,19 @@ impl HebnixApp {
         has_discovered
     }
 
+    fn render_banner_border(&mut self, ui: &mut egui::Ui) {
+        let data = self.banner_border.web_snapshot();
+        let mut actions = Vec::new();
+        egui::ScrollArea::vertical()
+            .id_salt("banner_border_page")
+            .show(ui, |ui| Self::egui_banner_border(ui, &data, &mut actions));
+        let cooked = self.swapper_cooked_path();
+        for action in actions {
+            let key = action["key"].as_str().unwrap_or_default().to_owned();
+            self.banner_border.web_action(&cooked, &key, &action["value"], ui.ctx());
+        }
+    }
+
     fn render_spoofer_tab(&mut self, ui: &mut egui::Ui, modern_navigation: bool) {
         if modern_navigation && self.render_modern_manager(ui) {
             return;
@@ -5428,9 +5536,11 @@ impl HebnixApp {
                                 (SpooferSubTab::Username, t("nav-player-name")),
                                 (SpooferSubTab::Titles, t("nav-titles")),
                                 (SpooferSubTab::ProfilePictures, t("nav-profile-pictures")),
+                                (SpooferSubTab::BannerBorder, t("nav-banner-border")),
                                 (SpooferSubTab::Scoreboard, t("nav-scoreboard")),
                                 (SpooferSubTab::TitleRank, t("spoofer-rank")),
                                 (SpooferSubTab::Friends, t("spoofer-friends")),
+                                (SpooferSubTab::Status, t("nav-status")),
                             ];
                             for (value, label) in tabs {
                                 crate::i18n::layout::side_select(ui, &mut self.spoofer_subtab, value, label);
@@ -5455,6 +5565,10 @@ impl HebnixApp {
                     self.render_name_page(ui);
                     return;
                 }
+                if self.spoofer_subtab == SpooferSubTab::BannerBorder {
+                    self.render_banner_border(ui);
+                    return;
+                }
                 egui::ScrollArea::vertical()
                     .id_salt("spoofer_settings_view")
                     .auto_shrink([false, false])
@@ -5471,6 +5585,14 @@ impl HebnixApp {
                             }
                         }
                         SpooferSubTab::ProfilePictures => unreachable!("Profile pictures uses its own page"),
+                        SpooferSubTab::Status => {
+                            crate::i18n::layout::bordered_panel(ui, |ui| {
+                                if let Some(status) = crate::patcher::live_cosmetics::friend_status_controls(ui) {
+                                    self.save_friend_status(status);
+                                }
+                            });
+                        }
+                        SpooferSubTab::BannerBorder => unreachable!("Banner and border use their own page"),
 
                         SpooferSubTab::Friends => {
                             crate::i18n::layout::bordered_panel(ui, |ui| {
@@ -7795,6 +7917,8 @@ impl HebnixApp {
                 ("FoxyNoxy", Some("https://github.com/F0xyN0xy")),
                 ("·", None),
                 ("gtripoli", Some("https://github.com/geo242")),
+                ("·", None),
+                ("TOMOD4CHI", Some("https://github.com/TOMOD4CHI")),
             ]);
             ui.add_space(6.0);
             credits_row(ui, &[
@@ -9155,6 +9279,7 @@ impl HebnixApp {
             native::game_list_forget();
             return;
         }
+        native::set_game_interval(self.config.settings.game_drawn_interval_ms);
         let Some(list) = native::game_list_due(self.last_rl_open && self.game_drawn()) else { return };
         match crate::patcher::chat_test::send_bridge(&self.ws_stats, crate::patcher::chat_test::DRAW_NAME, serde_json::json!({ "List": list })) {
             Ok(()) => native::game_list_sent(list),
@@ -9584,6 +9709,8 @@ impl eframe::App for HebnixApp {
     }
 
     fn logic(&mut self, ctx: &egui::Context, _: &mut eframe::Frame) {
+        #[cfg(windows)]
+        self.trim_working_set_when_idle(ctx);
         // Controls must precede network, patch recovery and plugin polling:
         // a slow background task must not prevent the selected hotkey or tray
         // from delivering an already-queued visibility request.
@@ -9625,7 +9752,27 @@ impl eframe::App for HebnixApp {
         let engine_cooked=PathBuf::from(&self.config.settings.rl_path).join("TAGame").join("CookedPCConsole");
         self.swapper.refresh_engine_audio_ownership(ctx,&engine_cooked,&mut self.owned_inventory.ids);
         crate::visibility::poll(ctx);
+        // The game invites people itself, through a command Live Cosmetics patches in.
+        let invite_blocked = if !self.last_rl_open {
+            Some("Start Rocket League to invite friends to your party.")
+        } else if !self.network.has_friends() {
+            None
+        } else if !crate::patcher::chat_test::invites_installed(&engine_cooked) {
+            Some("Party invites need the latest Live Cosmetics patch. Turn on Live Cosmetics, then restart Rocket League.")
+        } else if !self.ws_stats.connected() {
+            Some("Waiting for Rocket League's Stats API.")
+        } else {
+            None
+        };
+        self.network.set_invite_blocked(invite_blocked);
         self.network.tick(ctx, &mut self.toasts, self.last_rl_open);
+        if let Some((name, player)) = self.network.take_invite() {
+            match crate::patcher::chat_test::invite_to_party(&self.ws_stats, &player) {
+                Ok(()) => self.toasts.push("hebnix-network", "Network", &format!("Inviting {name} to your party"), Default::default()),
+                Err(error) => self.network.invite_failed(error),
+            }
+        }
+        self.sync_live_titles();
         self.freeplay.poll_patch(ctx, &self.config.settings.rl_path);
         if self.quitting && crate::watchdog::has_live_handoff() {
             if !hebnix_sdk::process::is_rocket_league_running() {
@@ -9682,6 +9829,7 @@ impl eframe::App for HebnixApp {
             self.workshop.startup_sync(&self.config.settings.rl_path, ctx);
             self.scoreboard.tick(ctx, std::path::Path::new(&self.config.settings.rl_path), &self.config.scoreboard, self.last_rl_open);
             self.profile_pictures.tick(ctx, std::path::Path::new(&self.config.settings.rl_path));
+            self.banner_border.tick(ctx);
         self.poll_font_download(ctx);
         } else {
             crate::patcher::instant_suite::suspend(&cooked);
@@ -9976,7 +10124,7 @@ impl eframe::App for HebnixApp {
             // outside the egui-only block: the code and the window work in the modern shell too
             {
                 let cooked = PathBuf::from(&self.config.settings.rl_path).join("TAGame").join("CookedPCConsole");
-                self.dev_patches.render(ctx, &cooked);
+                self.dev_patches.render(ctx, &cooked, !wry_ui || self.egui_shell());
             }
             #[cfg(target_os = "linux")]
             self.render_appimage_banner(ctx);
@@ -10037,6 +10185,33 @@ impl eframe::App for HebnixApp {
 impl HebnixApp {
     /// What Hebnix Lite runs each pass: plugins, the overlay and live match data.
     /// Nothing here reads or writes the game's files.
+    /// A hidden Hebnix with the game closed keeps ~100 MB of GPU driver, UI and plugin pages
+    /// resident for nothing. Dropping them leaves only what the idle ticks touch again.
+    #[cfg(windows)]
+    fn trim_working_set_when_idle(&self, ctx: &egui::Context) {
+        use std::sync::Mutex;
+        use std::time::Instant;
+        static LAST: Mutex<Option<Instant>> = Mutex::new(None);
+        unsafe extern "system" {
+            fn GetCurrentProcess() -> *mut std::ffi::c_void;
+            fn K32EmptyWorkingSet(process: *mut std::ffi::c_void) -> i32;
+        }
+        let minimized = ctx.input(|i| i.viewport().minimized.unwrap_or(false));
+        if !(self.hidden || minimized) {
+            return;
+        }
+        // with the game open the overlay keeps touching pages, so trim less often
+        let every = Duration::from_secs(if self.last_rl_open { 60 } else { 20 });
+        let Ok(mut last) = LAST.lock() else { return };
+        if last.is_some_and(|at| at.elapsed() < every) {
+            return;
+        }
+        *last = Some(Instant::now());
+        self.workshop.trim_sidecar_memory();
+        // SAFETY: both calls only take the pseudo handle for this process
+        unsafe { K32EmptyWorkingSet(GetCurrentProcess()) };
+    }
+
     fn logic_lite(&mut self, ctx: &egui::Context) {
         crate::visibility::poll(ctx);
         #[cfg(target_os = "linux")]
@@ -10289,6 +10464,7 @@ impl HebnixApp {
                         StudioSection::Appearance => {
                             let mut pages = [
                                 (ItemsMode::GameColours, "nav-game-colours"),
+                                (ItemsMode::CarLighting, "nav-car-lighting"),
                                 (ItemsMode::BallAppearance, "nav-ball-shape"),
                                 (ItemsMode::WheelAlignment, "app-wheel-alignment"),
                                 (ItemsMode::SpeedPatch, "app-speed-patch"),
@@ -10821,6 +10997,8 @@ impl HebnixApp {
                             self.goal_explosion_volume.render(ui, &cooked_pc, &backups_dir);
                         });
                     });
+                } else if mode == ItemsMode::CarLighting {
+                    crate::patcher::live_cosmetics::render_car_lighting(ui, &cooked_pc);
                 } else if mode == ItemsMode::WheelAlignment {
                     crate::patcher::live_cosmetics::render(ui, &cooked_pc, true);
                 } else if mode == ItemsMode::BallAppearance {

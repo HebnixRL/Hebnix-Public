@@ -159,10 +159,13 @@ fn fill(position: usize, preset: &Preset) -> Result<Vec<LiveEdit>, String> {
 }
 
 /// The preset equipped in the running game, as the hook last reported it this session.
-pub fn equipped_preset() -> Option<String> {
+pub fn equipped_preset() -> Option<String> { reported("equipped.ini") }
+/// The ID of the title equipped in the running game, reported the same way.
+pub fn equipped_title() -> Option<String> { reported("title.ini").filter(|id| !id.is_empty() && id != "None") }
+fn reported(file: &str) -> Option<String> {
     let base = crate::config::base_dir();
     let (token, scope) = session(&base)?;
-    let frame = read_frame(&directory(&base).join("equipped.ini")).ok()?;
+    let frame = read_frame(&directory(&base).join(file)).ok()?;
     let name = frame.strip_prefix(&format!("{MAGIC}\n{token}\n{scope}\n"))?;
     Some(name.strip_suffix('\n').unwrap_or(name).to_owned())
 }

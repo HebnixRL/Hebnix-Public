@@ -429,7 +429,7 @@ pub fn set_options(game: &Path, options: Options) -> Result<(), String> {
     closed()?;
     let directory = cooked(game);
     let source = super::super::game_path::resolve(&directory, "TAGame.upk");
-    let digest = file_digest(&source)?;
+    let before = fs::read(&source).map_err(|e| e.to_string())?;
     let mut p = UpkPackage::load(&source)?;
     if !on && !p.names.iter().any(|s| PATCHED_SLOTS.contains(&s.as_str())) {
         return Ok(());
@@ -454,7 +454,7 @@ pub fn set_options(game: &Path, options: Options) -> Result<(), String> {
             return Err("Scoreboard staging verification failed".into());
         }
         closed()?;
-        if file_digest(&source)? != digest {
+        if !still_holds(&source, &before)? {
             return Err("TAGame.upk changed during staging. Try again.".into());
         }
         fs::rename(tmp, source).map_err(|e| e.to_string())?;

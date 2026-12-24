@@ -62,6 +62,33 @@ window.showDialog = data => {
     }
     body.append(row);
   }
+  for (const item of data.rows || []) {
+    const row = document.createElement("div");
+    row.className = "d-flex align-items-center gap-2 mb-2";
+    const name = document.createElement("strong");
+    name.className = "text-break";
+    name.textContent = item.name;
+    const status = document.createElement("span");
+    status.className = "text-body-secondary me-auto";
+    status.textContent = item.status;
+    row.append(name, status);
+    for (const action of item.actions) {
+      const node = document.createElement("button");
+      node.type = "button";
+      node.className = "btn btn-sm btn-outline-secondary";
+      node.textContent = action.label;
+      node.disabled = action.disabled;
+      node.addEventListener("click", () => submit(action.key));
+      row.append(node);
+    }
+    body.append(row);
+  }
+  for (const line of data.log || []) {
+    const row = document.createElement("p");
+    row.className = "small text-body-secondary mb-1 text-break";
+    row.textContent = line;
+    body.append(row);
+  }
   if (data.error) {
     const error = document.createElement("p");
     error.className = "text-danger mb-2";

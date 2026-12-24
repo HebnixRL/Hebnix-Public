@@ -1,0 +1,140 @@
+//! Serves small PNG thumbnails of catalogue banners on localhost for the game's Workshop
+//! menu. The game downloads every row's PreviewURL itself when the menu opens, and the raw
+//! banners (1080p, progressive JPEGs) were too much for it. Thumbnails are made
+//! on the first request (or ahead of time, see `warm`) and kept in the cache folder.
+
+use std::io::{Read, Write};
+use std::net::{TcpListener, TcpStream};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Mutex, Once, OnceLock};
+use std::time::Duration;
+
+pub use crate::hooks::PREVIEW_PORT as PORT;
+// the grid shows 16:9 previews about this size, and the engine keeps every row's texture in memory
+const WIDTH: u32 = 224;
+const HEIGHT: u32 = 126;
+
+/// the address the game downloads a map's preview from
+pub use crate::hooks::preview_url as url;
+
+static DIR: OnceLock<PathBuf> = OnceLock::new();
+/// one banner is fetched and shrunk at a time, so a menu opening on a cold cache is not a stampede
+static MAKING: Mutex<()> = Mutex::new(());
+
+/// Start serving, once per run. A busy port only costs the previews.
+pub fn start(cache_dir: &Path) {
+    static STARTED: Once = Once::new();
+    let dir = cache_dir.join("thumbs");
+    STARTED.call_once(move || {
+        let _ = std::fs::create_dir_all(&dir);
+        let _ = DIR.set(dir.clone());
+        warm();
+        let Ok(listener) = TcpListener::bind(("127.0.0.1", PORT)) else {
+            tracing::warn!("preview server: port {PORT} is busy");
+            return;
+        };
+        std::thread::spawn(move || {
+            for stream in listener.incoming().flatten() {
+                let dir = dir.clone();
+                std::thread::spawn(move || {
+                    let _ = serve(stream, &dir);
+                });
+            }
+        });
+    });
+}
+
+/// Make every catalogue thumbnail in the background so the menu finds them cached.
+pub fn warm() {
+    static RUNNING: AtomicBool = AtomicBool::new(false);
+    let Some(dir) = DIR.get().cloned() else { return };
+    if RUNNING.swap(true, Ordering::SeqCst) {
+        return;
+    }
+    std::thread::spawn(move || {
+        for id in crate::patcher::workshop_menu::downloadable_ids() {
+            let _ = thumbnail(&dir, &id);
+        }
+        RUNNING.store(false, Ordering::SeqCst);
+    });
+}
+
+/// Overlay images the game draws itself in exclusive fullscreen, by key (see
+/// `overlay::native`). Only registered files are served.
+static OVERLAY: Mutex<Option<std::collections::HashMap<String, PathBuf>>> = Mutex::new(None);
+
+/// The address the game downloads an overlay image from. `key` changes with the file.
+pub fn overlay_url(key: &str, path: &Path) -> String {
+    start(&crate::config::base_dir().join("plugins").join("cache").join(crate::map_name::WORKSHOP_PLUGIN_ID));
+    OVERLAY.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_with(Default::default).insert(key.to_owned(), path.to_owned());
+    format!("http://127.0.0.1:{PORT}/o/{key}.png")
+}
+
+/// The overlay image as a PNG, a gif's first frame.
+fn overlay_image(key: &str) -> Option<Vec<u8>> {
+    let path = OVERLAY.lock().unwrap_or_else(|e| e.into_inner()).as_ref()?.get(key)?.clone();
+    let frames = crate::overlay::gif::load(path.to_str()?)?;
+    let mut out = Vec::new();
+    image::DynamicImage::ImageRgba8(frames.images.into_iter().next()?)
+        .write_to(&mut std::io::Cursor::new(&mut out), image::ImageFormat::Png)
+        .ok()?;
+    Some(out)
+}
+
+fn serve(mut stream: TcpStream, dir: &Path) -> std::io::Result<()> {
+    stream.set_read_timeout(Some(Duration::from_secs(5)))?;
+    stream.set_write_timeout(Some(Duration::from_secs(10)))?;
+    let mut head = [0u8; 2048];
+    let n = stream.read(&mut head)?;
+    let request = String::from_utf8_lossy(&head[..n]);
+    let line = request.lines().next().unwrap_or("");
+    let id = |prefix: &str| {
+        line.strip_prefix(prefix)
+            .and_then(|rest| rest.split(".png").next())
+            .filter(|id| !id.is_empty() && id.len() < 32 && id.chars().all(|c| c.is_ascii_alphanumeric() || c == '_'))
+    };
+    let bytes = match id("GET /o/") {
+        Some(key) => overlay_image(key),
+        None => id("GET /p/").and_then(|id| thumbnail(dir, id)),
+    };
+    match bytes {
+        Some(bytes) => {
+            write!(stream, "HTTP/1.1 200 OK\r\nContent-Type: image/png\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", bytes.len())?;
+            stream.write_all(&bytes)
+        }
+        None => stream.write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"),
+    }
+}
+
+fn thumbnail(dir: &Path, id: &str) -> Option<Vec<u8>> {
+    let _making = MAKING.lock().unwrap_or_else(|e| e.into_inner());
+    let (banner, raw) = match crate::patcher::workshop_menu::downloadable_preview(id) {
+        Some(banner) => {
+            let raw = crate::image_cache::download(&banner).ok()?;
+            (banner, raw)
+        }
+        // an imported or peer-sent banner, kept beside the thumbs folder in the map cache
+        None => {
+            let file = crate::map_name::local_banner_file(dir.parent()?, id)?;
+            (file.to_string_lossy().into_owned(), std::fs::read(file).ok()?)
+        }
+    };
+    crate::image_cache::cached(&format!("game-map-v1|{banner}|{WIDTH}x{HEIGHT}"), ||
+        letterboxed(&raw).ok_or_else(|| "Cannot make map thumbnail".into())).ok()
+}
+
+/// the image fitted into a 16:9 frame whose spare edges are transparent, so the card's own
+/// colour shows there, as a PNG
+fn letterboxed(raw: &[u8]) -> Option<Vec<u8>> {
+    let image = image::load_from_memory(raw).ok()?;
+    let fitted = image.thumbnail(WIDTH, HEIGHT).to_rgba8();
+    let mut canvas = image::RgbaImage::new(WIDTH, HEIGHT);
+    let (x, y) = ((WIDTH - fitted.width()) / 2, (HEIGHT - fitted.height()) / 2);
+    image::imageops::overlay(&mut canvas, &fitted, i64::from(x), i64::from(y));
+    let mut out = Vec::new();
+    image::DynamicImage::ImageRgba8(canvas)
+        .write_to(&mut std::io::Cursor::new(&mut out), image::ImageFormat::Png)
+        .ok()?;
+    Some(out)
+}

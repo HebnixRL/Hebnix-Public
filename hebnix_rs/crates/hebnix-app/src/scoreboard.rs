@@ -505,6 +505,18 @@ impl State {
         });
         ui.add_space(8.0);
         bordered_panel(ui, |ui| {
+            ui.heading(t("scoreboard-club-tags"));
+            let current = crate::patcher::live_cosmetics::club_tags();
+            for (mode, key) in ["scoreboard-club-show", "scoreboard-club-hide-self", "scoreboard-club-hide-all"].into_iter().enumerate() {
+                if ui.radio(current == mode as u8, t(key)).clicked() && current != mode as u8 {
+                    if let Err(error) = crate::patcher::live_cosmetics::set_club_tags(&self.game, mode as u8) {
+                        self.status = error;
+                    }
+                }
+            }
+        });
+        ui.add_space(8.0);
+        bordered_panel(ui, |ui| {
             ui.heading(t("scoreboard-show-mmr"));
             ui.add_enabled(
                 ready,
@@ -573,6 +585,7 @@ impl State {
             "ready": self.operation.is_none() && !self.game.as_os_str().is_empty(),
             "loading": self.operation.is_some(), "status": self.status,
             "names": self.unanonymize, "mmr": self.show_mmr, "ignore": preferences.ignore_self,
+            "clubTags": crate::patcher::live_cosmetics::club_tags(),
             "source": match preferences.mmr_source {
                 ScoreboardMmrSource::Playlist => "playlist",
                 ScoreboardMmrSource::Gamemode => "gamemode",
@@ -585,6 +598,8 @@ impl State {
                 "enableMmr": t("scoreboard-enable-mmr"), "playlist": t("scoreboard-current-playlist"),
                 "gamemode": t("scoreboard-current-gamemode"), "manual": t("scoreboard-manual-selection"),
                 "choose": t("scoreboard-choose-mode"),
+                "club": t("scoreboard-club-tags"), "clubShow": t("scoreboard-club-show"),
+                "clubSelf": t("scoreboard-club-hide-self"), "clubAll": t("scoreboard-club-hide-all"),
             },
         })
     }
@@ -599,6 +614,14 @@ impl State {
         match key {
             "names" if ready => names = value.as_bool().unwrap_or(names),
             "mmr" if ready => mmr = value.as_bool().unwrap_or(mmr),
+            "club_tags" => {
+                if let Some(mode) = value.as_u64().filter(|mode| *mode <= 2) {
+                    if let Err(error) = crate::patcher::live_cosmetics::set_club_tags(&self.game, mode as u8) {
+                        self.status = error;
+                    }
+                }
+                return false;
+            }
             "ignore" => preferences.ignore_self = value.as_bool().unwrap_or(preferences.ignore_self),
             "source" => match value.as_str() {
                 Some("playlist") => preferences.mmr_source = ScoreboardMmrSource::Playlist,
