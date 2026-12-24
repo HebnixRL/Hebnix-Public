@@ -272,7 +272,14 @@ impl HebnixApp {
             buttons.push(ok());
             return Some(prompt("patch-error", "Hebnix".into(), vec![error.text.clone()], &buttons));
         }
-        let items = self.spoofer_mgr.item_status();
+        // asked every frame, and each answer reads the item files again
+        static ITEMS: std::sync::Mutex<Option<(std::time::Instant, crate::item_cleanup::ItemStatus)>> = std::sync::Mutex::new(None);
+        let mut known = ITEMS.lock().unwrap_or_else(|error| error.into_inner());
+        if known.as_ref().is_none_or(|(at, _)| at.elapsed() >= std::time::Duration::from_millis(250)) {
+            *known = Some((std::time::Instant::now(), self.spoofer_mgr.item_status()));
+        }
+        let items = known.as_ref().map(|(_, items)| items.clone())?;
+        drop(known);
         if items.clearing && !self.item_clear_prompt_dismissed {
             let mut model = prompt("clear-items", "Clear Items".into(), vec![
                 "Removes tracked instances from the most recently saved Rocket League account’s inventory, equipped loadouts and rotating save copies. Hebnix backs up the original saves first.".into(),

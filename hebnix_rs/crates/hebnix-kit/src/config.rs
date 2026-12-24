@@ -188,6 +188,8 @@ pub struct SettingsCfg {
     /// how often the overlay and plugins update while a plugin is reading the
     /// screen (fps). lower saves CPU on slower PCs
     pub overlay_refresh_fps: u32,
+    /// Draw the Hebnix window with the graphics card. Off takes about 50 MB less memory.
+    pub gpu_acceleration: bool,
     /// prefix console lines with the local time they were written
     pub console_timestamps: bool,
     /// The first-start edition and layout pickers were answered. A config saved before
@@ -263,6 +265,7 @@ impl Default for SettingsCfg {
             discord_custom_message: "Playing Rocket League".to_string(),
             p2p_file_sharing: true,
             overlay_refresh_fps: 30,
+            gpu_acceleration: false,
             console_timestamps: true,
             onboarded: true,
             edition: crate::edition::Edition::Full,

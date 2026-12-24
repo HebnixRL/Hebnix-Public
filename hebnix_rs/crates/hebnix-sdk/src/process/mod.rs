@@ -24,7 +24,7 @@ pub use detector::{
 };
 #[cfg(target_os = "windows")]
 pub use window::{
-    get_rocket_league_window_rect, is_cursor_inside_rl_window, is_rocket_league_focused,
+    focused_rocket_league_hwnd, get_rocket_league_window_rect, is_cursor_inside_rl_window, is_rocket_league_focused,
     rocket_league_hwnd, rocket_league_monitor_size,
 };
 

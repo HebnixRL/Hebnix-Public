@@ -880,6 +880,10 @@ pub struct HebnixApp {
     last_size: (u32, u32),
     overlay: crate::overlay::Overlay,
     native_overlay: crate::overlay::native::NativeOverlay,
+    /// whether the HEBNIX settings tab is applied, and when its receipts were last looked for
+    menu_mod_checked: Option<(std::time::Instant, bool)>,
+    /// when `ui()` last ran, see `rest_while_in_game`
+    ui_ran: std::time::Instant,
     network: network::Network,
     toasts: crate::toast::ToastCenter,
     toast_view: crate::ui::toasts::ToastView,
@@ -1596,6 +1600,8 @@ impl HebnixApp {
             last_size,
             overlay: crate::overlay::Overlay::new(),
             native_overlay: crate::overlay::native::NativeOverlay::new(),
+            menu_mod_checked: None,
+            ui_ran: std::time::Instant::now(),
             network: Default::default(),
             toasts: Default::default(),
             toast_view: Default::default(),
@@ -7294,6 +7300,8 @@ impl HebnixApp {
                                             t("system-suppress-left"),
                                             t("system-console-timestamps"),
                                             t("system-fullscreen-override"),
+                                            #[cfg(windows)]
+                                            t("system-gpu-acceleration"),
                                             t("system-allow-draw-focus"),
                                             t("system-limit-hotkey"),
                                             t("system-statsapi-rate"),
@@ -7454,6 +7462,22 @@ impl HebnixApp {
                                             .size(11.0)
                                             .color(egui::Color32::GRAY),
                                     );
+                                    #[cfg(windows)]
+                                    {
+                                        ui.horizontal(|ui| {
+                                            crate::i18n::layout::settings_label(ui, label_w, t("system-gpu-acceleration"));
+                                            let gpu = &mut self.config.settings.gpu_acceleration;
+                                            if ui.checkbox(gpu, "").changed() {
+                                                eframe::egui_wgpu::use_gpu(*gpu);
+                                                self.save_config();
+                                            }
+                                        });
+                                        ui.label(
+                                            egui::RichText::new(t("system-gpu-acceleration-note"))
+                                                .size(11.0)
+                                                .color(egui::Color32::GRAY),
+                                        );
+                                    }
                                     ui.horizontal(|ui| {
                                         crate::i18n::layout::settings_label(ui, label_w, t("system-allow-draw-focus"));
                                         if ui
@@ -9257,6 +9281,9 @@ impl HebnixApp {
             self.toasts.update(false);
             crate::overlay::set_webview_clickable(false);
             self.overlay.hide();
+            #[cfg(windows)]
+            self.native_overlay.release();
+            #[cfg(not(windows))]
             self.native_overlay.hide();
             self.overlay_rect = None;
             if let Some(webview) = &mut self.webview {
@@ -9740,7 +9767,11 @@ impl eframe::App for HebnixApp {
             self.plugin_mgr.dispatch_simple("NoticeButton", click);
         }
         // the HEBNIX settings tab only exists while the game mod or its dev patch is applied
-        if crate::patcher::hebnix_settings::enabled(&cooked) || crate::patcher::external_patch::recorded(&cooked, "hebnix-menu") {
+        let checked = self.menu_mod_checked.filter(|(at, _)| at.elapsed() < Duration::from_secs(1));
+        let (at, menu_mod) = checked.unwrap_or_else(|| (std::time::Instant::now(),
+            crate::patcher::hebnix_settings::enabled(&cooked) || crate::patcher::external_patch::recorded(&cooked, "hebnix-menu")));
+        self.menu_mod_checked = Some((at, menu_mod));
+        if menu_mod {
             crate::ingame_menu::watch(ctx);
             let app = crate::ingame_menu::Context { ctx, plugins: &mut self.plugin_mgr, config: &mut self.config, instant_suite: &mut self.instant_suite };
             if self.ingame_menu.tick(app, &cooked) {
@@ -9794,6 +9825,8 @@ impl eframe::App for HebnixApp {
         #[cfg(target_os = "linux")]
         self.track_window_geometry();
         self.run_plugins_and_overlay(ctx);
+        #[cfg(windows)]
+        self.rest_while_in_game(ctx);
     }
 
     fn clear_color(&self, _visuals: &egui::Visuals) -> [f32; 4] {
@@ -9804,6 +9837,7 @@ impl eframe::App for HebnixApp {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let ctx = &ui.ctx().clone();
         crate::visibility::note_ui_frame(ctx);
+        self.ui_ran = std::time::Instant::now();
         let modern_mode = self.modern_navigation.is_some() && !self.config.settings.legacy_ui;
         if let Some(navigation) = &mut self.modern_navigation {
             navigation.set_theme(&self.config.settings.theme, ctx);
@@ -10125,9 +10159,18 @@ impl HebnixApp {
         unsafe extern "system" {
             fn GetCurrentProcess() -> *mut std::ffi::c_void;
             fn K32EmptyWorkingSet(process: *mut std::ffi::c_void) -> i32;
+            fn HeapSetInformation(heap: *mut std::ffi::c_void, class: i32, info: *const u32, size: usize) -> i32;
         }
+        // Startup leaves ~200 MB resident. Trim it once when that work is over, even with the
+        // window open: waiting for the first minimize kept it for as long as the window stayed up.
+        static START: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
+        static STARTUP_TRIMMED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
         let minimized = ctx.input(|i| i.viewport().minimized.unwrap_or(false));
-        if !(self.hidden || minimized) {
+        let started = START.get_or_init(Instant::now).elapsed() >= Duration::from_secs(20)
+            && (crate::edition::is_lite() || !self.live_setup_pending)
+            && !crate::patcher::live_cosmetics::busy();
+        let after_startup = started && !STARTUP_TRIMMED.swap(true, std::sync::atomic::Ordering::Relaxed);
+        if !(self.hidden || minimized || after_startup) {
             return;
         }
         // with the game open the overlay keeps touching pages, so trim less often
@@ -10138,8 +10181,15 @@ impl HebnixApp {
         }
         *last = Some(Instant::now());
         self.workshop.trim_sidecar_memory();
-        // SAFETY: both calls only take the pseudo handle for this process
-        unsafe { K32EmptyWorkingSet(GetCurrentProcess()) };
+        // HeapOptimizeResources: every heap gives the free memory it is holding on to back
+        const OPTIMIZE_RESOURCES: i32 = 3;
+        let info: [u32; 2] = [1, 0]; // HEAP_OPTIMIZE_RESOURCES_INFORMATION, version 1
+        // SAFETY: no heap means all of them, and the others only take the pseudo handle for
+        // this process
+        unsafe {
+            HeapSetInformation(std::ptr::null_mut(), OPTIMIZE_RESOURCES, info.as_ptr(), size_of_val(&info));
+            K32EmptyWorkingSet(GetCurrentProcess())
+        };
     }
 
     fn logic_lite(&mut self, ctx: &egui::Context) {
@@ -10169,9 +10219,45 @@ impl HebnixApp {
         self.run_plugins_and_overlay(ctx);
     }
 
+    /// The game repaints Hebnix `overlay_refresh_fps` times a second for its plugins and overlay,
+    /// which only need `logic()`. While the game is in front, let `ui()` run less often: 5 times
+    /// a second, or once when the window is in the tray or all behind the game. The last frame stays on screen.
+    #[cfg(windows)]
+    fn rest_while_in_game(&self, ctx: &egui::Context) {
+        let window = crate::window_state::main_window();
+        let game = hebnix_sdk::process::focused_rocket_league_hwnd();
+        let every = match window.zip(game) {
+            _ if self.hidden => 1000,
+            Some((window, game)) if crate::window_state::covers(game, window) => 1000,
+            Some(_) => 200,
+            None => 0,
+        };
+        let covered = self.ui_ran.elapsed() < Duration::from_millis(every)
+            && crate::visibility::settled()
+            // a pass without `ui()` has nothing for a click or the controller panel to land on
+            && !ctx.input(|input| input.pointer.has_pointer())
+            && !self.panel.active
+            && !self.config.settings.cat_follows_mouse;
+        // patches/egui-winit reads this before the next pass
+        let id = egui::Id::new("hebnix covered window");
+        let resting = ctx.data(|data| data.get_temp::<isize>(id)).is_some();
+        match window.filter(|_| covered) {
+            Some(window) => {
+                ctx.data_mut(|data| data.insert_temp(id, window.0 as isize));
+            }
+            None => {
+                ctx.data_mut(|data| data.remove_temp::<isize>(id));
+            }
+        }
+        if resting && !covered {
+            ctx.request_repaint();
+        }
+    }
+
     /// Plugin ticks, plugin windows and the game overlay. Called from `logic()`
     /// because eframe skips `ui()` while the main window is minimized.
     fn run_plugins_and_overlay(&mut self, ctx: &egui::Context) {
+        let started = std::time::Instant::now();
         // the same screens that take over `ui()` also pause plugins
         if self.recovery_running()
             || self.maintenance_running
@@ -10218,7 +10304,10 @@ impl HebnixApp {
         let heartbeat = if self.toasts.showing() {
             Duration::from_millis(16)
         } else if fast {
-            Duration::from_millis(fast_ms)
+            // From the start of this pass, so the next plugin tick is due when it wakes. egui
+            // takes a predicted frame off every delay, which had this running at twice the rate.
+            let frame = Duration::from_secs_f32(ctx.input(|input| input.predicted_dt));
+            Duration::from_millis(fast_ms + 1).saturating_sub(started.elapsed()) + frame
         } else if self.hidden {
             Duration::from_secs(2)
         } else {

@@ -2,7 +2,7 @@
 use super::super::{script_patch::{Script, function_payload}, upk_package::UpkPackage};
 use super::super::slot_ledger::{LIVE_COSMETICS, Ledger, is_hebnix_name, referenced_names};
 // Bump whenever generated hooks or their Game Mods/scoreboard dependencies change.
-pub const REVISION: u32 = 134;
+pub const REVISION: u32 = 137;
 #[path = "inventory.rs"]
 mod inventory;
 #[path = "loadouts.rs"]
@@ -63,7 +63,11 @@ pub const TARGETS: &[&str] = &[
     "FXActor_Ball_TA.StartBallFadeIn",
     "GFxHUD_TA.Tick",
     "Loadout_TA.Validate",
+    SAVED_HELPER,
 ];
+/// A stock function nothing in the game calls, rewritten to return the settings object.
+/// The lookup takes 157 bytes inline, a call to this takes 33.
+const SAVED_HELPER: &str = "GameData_TA.GetCurrentMapData";
 type R<T> = Result<T, String>;
 /// Import records are just names: assembling a valid reference does not prove
 /// that the game can resolve it. Check the owning packages before installation.
@@ -96,7 +100,12 @@ pub(super) fn verify_dependencies(cooked: &std::path::Path) -> R<()> {
             ("MaterialInstanceConstant.GetVectorParameterValue", "Function"),
             ("MaterialInstanceConstant.GetVectorParameterValue.ReturnValue", "BoolProperty"),
             ("MaterialInstanceConstant.SetVectorParameterValue", "Function"),
+            ("MaterialInstanceConstant.SetFloatParameter", "Function"),
             ("MaterialInstance", "Class"), ("MaterialInstance.Parent", "ObjectProperty"),
+            ("MaterialInstance.VectorParameterValue", "ScriptStruct"), ("MaterialInstance.VectorParameterValue.ParameterName", "NameProperty"),
+            ("MaterialInstance.VectorParameterValue.ParameterValue", "StructProperty"),
+            ("MaterialInstance.ScalarParameterValue", "ScriptStruct"), ("MaterialInstance.ScalarParameterValue.ParameterName", "NameProperty"),
+            ("MaterialInstance.ScalarParameterValue.ParameterValue", "FloatProperty"),
             ("MaterialInstanceConstant.VectorParameterValues", "ArrayProperty"),
             ("MaterialInstanceConstant.ScalarParameterValues", "ArrayProperty"),
             ("MaterialInstanceConstant.TextureParameterValues", "ArrayProperty"),
@@ -158,6 +167,10 @@ thread_local! {
     static LOOP_SLOTS: std::cell::RefCell<std::collections::HashMap<String, usize>> = std::cell::RefCell::new(std::collections::HashMap::new());
     static OBJECTS: std::cell::RefCell<std::collections::HashMap<String, i32>> = std::cell::RefCell::new(std::collections::HashMap::new());
     static OWNER: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// Whether `saved` may call SAVED_HELPER. Only for hooks installed and removed together
+    /// with it: chat, scoreboard and Lua patches outlive it, and are recognised by building
+    /// their exact bytes again.
+    static USE_SAVED_HELPER: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 pub(super) fn raw(bytes: &[u8]) -> Script { Script::from_parts(bytes.to_vec(), 0) }
 fn obj(p: &UpkPackage, path: &str) -> R<i32> {
@@ -220,6 +233,18 @@ pub(super) fn member(p: &UpkPackage, structure: &str, name: &str, target: Script
 }
 pub(super) fn element(index: i32, array: Script) -> Script { let mut s = raw(&[0x57, 0, 0]); s.append(&int(index)).append(&array); s }
 fn saved(p: &UpkPackage) -> R<Script> {
+    if !USE_SAVED_HELPER.get() { return saved_inline(p); }
+    static_call(p, "GameData_TA", call(p, SAVED_HELPER, &[])?, Some("GameData_TA.GetCurrentMapData.ReturnValue"))
+}
+/// SAVED_HELPER with only `return <the settings object>;` and the stock ending in it.
+fn saved_helper(p: &UpkPackage) -> R<Vec<u8>> {
+    let mut script = ret(saved_inline(p)?);
+    script.append(&ret(var(p, 0x3a, "GameData_TA.GetCurrentMapData.ReturnValue")?)).raw(&[0x4c]);
+    validate(&script, 0)?;
+    let e = &p.exports[obj(p, SAVED_HELPER)? as usize - 1];
+    function_payload(&p.image[e.serial_offset..e.serial_offset + e.serial_size], &script)
+}
+fn saved_inline(p: &UpkPackage) -> R<Script> {
     let engine = static_call(p, "Engine.Engine", call(p, "Engine.Engine.GetEngine", &[])?, Some("Engine.Engine.GetEngine.ReturnValue"))?;
     let player = dynamic(p, "LocalPlayer_TA", element(0, field(p, engine, "Engine.Engine.GamePlayers")?))?;
     let manager = field(p, player, "LocalPlayer_TA.SaveGameManager")?;
@@ -651,6 +676,8 @@ fn materials(p: &UpkPackage, base: usize) -> R<Script> {
     // item reconciliation and native paint replay.
     // Paint replay lives in ApplyColorsToCar, once per change rather than once
     // per material callback. This callback only binds existing MICs.
+    let start = base + 3 + local.mem_size() + body.mem_size();
+    body.append(&decals::speed(p, start, var(p, 0x2b, "CarMeshComponentBase_TA.SetMaterialColors.MatInst")?)?);
     guard(base, local, body)
 }
 fn rgb(p: &UpkPackage, key: &str) -> R<Script> {
@@ -1048,8 +1075,7 @@ fn tick_ready(p: &UpkPackage, base: usize, menu: bool, _report: &std::path::Path
         poll.append(&guard(poll_base + poll.mem_size(), ready,
             context(p, ball, call(p, "Ball_God_TA.UpdateColor", &[])?, None)?)?);
     }
-    // Disabled: SetBind on PlayerInput crashes the game in the menu and in matches (RocketLeague.exe+0x368445).
-    let _ = super::game_mods::bindings;
+    if !menu { poll.append(&super::game_mods::store_keys(p, poll_base + poll.mem_size())?); }
     let maintenance_time = field(p, var(p, 0x01, "Engine.Actor.WorldInfo")?, "Engine.WorldInfo.RealTimeSeconds")?;
     poll.append(&set(p, "HbxRegistryTime", cast(FLOAT_TO_STRING, maintenance_time))?);
     let mut maintain = raw(&[0x0e]);
@@ -1059,6 +1085,10 @@ fn tick_ready(p: &UpkPackage, base: usize, menu: bool, _report: &std::path::Path
     guard(base + body.mem_size(), condition, poll)
     })();
     fits(&mut body, section, "settings poll")?;
+    if !menu {
+        let section = super::game_mods::key_presses(p, base + body.mem_size());
+        fits(&mut body, section, "Game Mod keys")?;
+    }
     // A shared file poll must not prevent other local controllers from updating
     // their own car. Each controller gets an independent cosmetic refresh clock.
     let render_key = native(0xf8, &[text("HbxRenderNext."), cast(0x56, raw(&[0x17]))]);
@@ -1255,6 +1285,12 @@ fn local_mesh(p: &UpkPackage, menu: bool) -> R<Script> {
 }
 
 pub fn generate_with_paths(p: &UpkPackage, settings: &std::path::Path, report: &std::path::Path) -> R<Vec<(String, Vec<u8>)>> {
+    USE_SAVED_HELPER.set(true);
+    let hooks = generate_hooks(p, settings, report);
+    USE_SAVED_HELPER.set(false);
+    hooks
+}
+fn generate_hooks(p: &UpkPackage, settings: &std::path::Path, report: &std::path::Path) -> R<Vec<(String, Vec<u8>)>> {
     LOOP_SLOTS.with(|slots| slots.borrow_mut().clear());
     OWNER.with(|owner| owner.set(p as *const UpkPackage as usize));
     OBJECTS.with(|c| {
@@ -1266,6 +1302,7 @@ pub fn generate_with_paths(p: &UpkPackage, settings: &std::path::Path, report: &
     });
     let control = report.parent().ok_or("Missing live-control directory")?.join("quit.request");
     let mut out = vec![(TARGETS[0].to_string(), getter(p, settings, &control)?)];
+    out.push((SAVED_HELPER.into(), saved_helper(p)?));
     // A PlayerTick too large for even the smallest hook keeps its stock code, so the
     // rest of Live Cosmetics still installs instead of failing on 16-bit branches.
     for (path, menu) in [(TARGETS[1], false), (TARGETS[2], true)] {

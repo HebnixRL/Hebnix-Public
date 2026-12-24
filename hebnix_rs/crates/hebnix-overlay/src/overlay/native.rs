@@ -705,6 +705,8 @@ fn recorded(rect: (i32, i32, i32, i32), draw_fn: impl FnOnce(f32, f32)) -> Vec<C
 
 /// the overlay window, whichever backend the machine supports
 pub enum NativeOverlay {
+    /// nothing drawn since the game opened: the graphics device is only made for a frame
+    Idle,
     Dcomp(dcomp::DcompOverlay),
     Gdi(gdi::GdiOverlay),
 }
@@ -722,6 +724,10 @@ thread_local! {
 
 impl NativeOverlay {
     pub fn new() -> Self {
+        NativeOverlay::Idle
+    }
+
+    fn create() -> Self {
         match dcomp::DcompOverlay::new() {
             Ok(o) => {
                 tracing::info!("game overlay: DirectComposition backend");
@@ -754,6 +760,10 @@ impl NativeOverlay {
             return;
         }
 
+        if matches!(self, NativeOverlay::Idle) {
+            *self = Self::create();
+        }
+
         let mut complete = true;
         let mut paint = |canvas: Canvas| {
             for cmd in &cmds {
@@ -761,6 +771,7 @@ impl NativeOverlay {
             }
         };
         match self {
+            NativeOverlay::Idle => {}
             NativeOverlay::Dcomp(o) => o.frame(rect, |canvas, _, _| paint(Canvas::D2d(canvas))),
             NativeOverlay::Gdi(o) => o.frame(rect, |hdc, _, _| paint(Canvas::Gdi(hdc))),
         }
@@ -790,13 +801,21 @@ impl NativeOverlay {
 
     fn is_visible(&self) -> bool {
         match self {
+            NativeOverlay::Idle => false,
             NativeOverlay::Dcomp(o) => o.is_visible(),
             NativeOverlay::Gdi(o) => o.is_visible(),
         }
     }
 
+    /// hide, and give the window and its graphics device back until the next frame
+    pub fn release(&mut self) {
+        self.hide();
+        *self = NativeOverlay::Idle;
+    }
+
     pub fn hide(&mut self) {
         match self {
+            NativeOverlay::Idle => {}
             NativeOverlay::Dcomp(o) => o.hide(),
             NativeOverlay::Gdi(o) => o.hide(),
         }

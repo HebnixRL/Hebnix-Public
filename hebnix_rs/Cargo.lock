@@ -1146,6 +1146,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "constify"
+version = "0.0.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "c3efe35846d8965e78e0e246153416055964610dc2b67ba0e162624dc44fc719"
+dependencies = [
+ "proc-macro2",
+ "quote",
+ "syn 2.0.118",
+]
+
+[[package]]
 name = "cookie"
 version = "0.18.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1725,15 +1736,22 @@ dependencies = [
 ]
 
 [[package]]
+name = "egui-cpu"
+version = "0.0.3"
+dependencies = [
+ "constify",
+ "egui",
+]
+
+[[package]]
 name = "egui-wgpu"
 version = "0.35.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "d2e6cfac0725563555fa4f91e9f799b9d7c6c5dd831fca6abc8234afc64b7a34"
 dependencies = [
  "ahash",
  "bytemuck",
  "document-features",
  "egui",
+ "egui-cpu",
  "epaint",
  "log",
  "profiling",
@@ -1741,6 +1759,7 @@ dependencies = [
  "type-map",
  "web-time",
  "wgpu",
+ "windows 0.62.2",
  "winit",
 ]
 

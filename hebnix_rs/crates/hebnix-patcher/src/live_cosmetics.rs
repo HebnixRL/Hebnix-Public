@@ -212,6 +212,8 @@ pub struct Settings {
     pub last_gradient: Vec<GradientStop>,
     /// Rainbow speed, 1 to 20. 0 is the default speed.
     pub rainbow_speed: u8,
+    /// Animation speed of the equipped decal as a multiple of its own. None leaves it alone.
+    pub decal_speed: Option<f32>,
 }
 /// The speed of the original six second rainbow.
 pub const DEFAULT_RAINBOW_SPEED: u8 = 5;
@@ -236,6 +238,9 @@ impl Settings {
             return Err("Custom rainbow is invalid".into());
         }
         if self.rainbow_speed > 20 { return Err("Rainbow speed must be between 1 and 20".into()); }
+        if self.decal_speed.is_some_and(|speed| !(crate::speed_patch::MIN_MULTIPLIER..=crate::speed_patch::MAX_MULTIPLIER).contains(&speed)) {
+            return Err("Decal speed must be between 0 and 20".into());
+        }
         Ok(())
     }
     fn encode(&self) -> Result<String, String> {
@@ -315,11 +320,13 @@ impl Settings {
         text.push_str(&format!("HbxLive.rainbow.any={}\n", u8::from(animated)));
         let speed = if self.rainbow_speed == 0 { DEFAULT_RAINBOW_SPEED } else { self.rainbow_speed };
         text.push_str(&format!("HbxLive.rainbow-speed={speed}\n"));
+        text.push_str(&format!("HbxLive.decal-speed.enabled={}\nHbxLive.decal-speed={}\n", u8::from(self.decal_speed.is_some()), self.decal_speed.unwrap_or(1.)));
         // Which car paints are on, one digit each. The game rebuilds the car's
         // materials once when this changes, so a paint set back to Default shows
         // its own colour again straight away instead of at the next garage visit.
+        // The last digit is the decal speed, which goes back to stock the same way.
         let mask: String = [&self.primary, &self.secondary, &self.trim, &self.decal, &self.wheels, &self.antenna, &self.topper]
-            .iter().map(|paint| if paint.enabled { '1' } else { '0' }).collect();
+            .iter().map(|paint| paint.enabled).chain([self.decal_speed.is_some()]).map(|on| if on { '1' } else { '0' }).collect();
         text.push_str(&format!("HbxLive.paints.mask={mask}\n"));
         let item_paints = [&self.trim, &self.wheels, &self.boost, &self.decal, &self.antenna, &self.topper, &self.trail, &self.goal_explosion];
         text.push_str(&format!("HbxLive.items.enabled={}\n", u8::from(item_paints.iter().any(|paint| paint.enabled))));

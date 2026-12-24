@@ -6,12 +6,13 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use crossbeam_channel::{Receiver, Sender};
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, RECT, WPARAM};
+use windows::Win32::Graphics::Dwm::{DWMWA_EXTENDED_FRAME_BOUNDS, DwmGetWindowAttribute};
 use windows::Win32::System::Com::{
     CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx, CoUninitialize,
 };
 use windows::Win32::UI::Shell::{ITaskbarList, TaskbarList};
 use windows::Win32::UI::WindowsAndMessaging::{
-    GWL_EXSTYLE, GetWindowLongW, GetWindowPlacement, GetWindowRect, IsIconic, IsWindow,
+    GW_HWNDPREV, GWL_EXSTYLE, GetWindow, GetWindowLongW, GetWindowPlacement, GetWindowRect, IsIconic, IsWindow,
     IsZoomed, LWA_ALPHA, PostMessageW, SWP_NOACTIVATE, SWP_NOSIZE, SWP_NOZORDER,
     SetLayeredWindowAttributes, SetWindowLongW, SetWindowPlacement, SetWindowPos,
     ShowWindowAsync, SW_RESTORE, SW_SHOWMAXIMIZED, WINDOWPLACEMENT, WINDOWPLACEMENT_FLAGS,
@@ -57,6 +58,33 @@ pub fn init(window: &impl HasWindowHandle) {
 pub fn main_window() -> Option<HWND> {
     let hwnd = HWND(*MAIN_WINDOW.get()? as *mut _);
     unsafe { IsWindow(Some(hwnd)).as_bool().then_some(hwnd) }
+}
+
+/// Whether `above`, a window that is not see-through, hides all of `window`.
+pub fn covers(above: HWND, window: HWND) -> bool {
+    let frame = |hwnd| {
+        let mut rect = RECT::default();
+        // without the invisible resize borders GetWindowRect counts
+        unsafe {
+            DwmGetWindowAttribute(hwnd, DWMWA_EXTENDED_FRAME_BOUNDS, (&raw mut rect).cast(), size_of::<RECT>() as u32)
+        }
+        .ok()
+        .map(|()| rect)
+    };
+    let (Some(over), Some(under)) = (frame(above), frame(window)) else {
+        return false;
+    };
+    if over.left > under.left || over.top > under.top || over.right < under.right || over.bottom < under.bottom {
+        return false;
+    }
+    let mut next = window;
+    while let Ok(higher) = unsafe { GetWindow(next, GW_HWNDPREV) } {
+        if higher == above {
+            return true;
+        }
+        next = higher;
+    }
+    false
 }
 
 /// Winit can replace extended styles when applying mouse passthrough. Reapply

@@ -23,6 +23,8 @@ strip = "none"
 # patched copy of egui-winit 0.35.0
 [patch.crates-io]
 egui-winit = { path = "patches/egui-winit" }
+# egui-wgpu 0.35.0 that draws the main window with Direct3D 11, see its src/d3d11.rs
+egui-wgpu = { path = "patches/egui-wgpu" }
 
 [workspace.dependencies]
 serde = { version = "1", features = ["derive"] }

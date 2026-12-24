@@ -1367,7 +1367,7 @@ impl WorkshopState {
             });
         }
         hosted::keep_lease(&cooked);
-        let downloader = crate::patcher::workshop_menu::downloader_on(&cooked);
+        let downloader = crate::patcher::workshop_menu::downloader_on_recently(&cooked);
         if downloader {
             crate::preview_server::start(&self.manager.cache_dir);
         }
@@ -1619,7 +1619,7 @@ impl WorkshopState {
             return;
         }
         let cooked = Path::new(rl_path).join("TAGame").join("CookedPCConsole");
-        if !cooked.is_dir() {
+        if !hebnix_kit::recent::is_dir(&cooked) {
             return;
         }
         self.ingame_menu.tick(&cooked, ctx);

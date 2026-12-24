@@ -3934,6 +3934,27 @@ function liveCosmeticEditor(kind, settings = structuredClone(state.live.settings
       if (key === "banner") section.append(element("hr", "my-4"), element("h3", "h6 mb-3", "Player Colours"));
       const row = liveColourRow(key, label, settings, save);
       section.append(row);
+      if (key === "decal") {
+        const line = element("div", "live-colour-row mb-3");
+        const name = element("label", "", "Decal speed");
+        const controls = element("div", "live-alignment-controls live-rainbow-speed live-decal-speed");
+        const slider = element("input", "form-range");
+        slider.type = "range"; slider.min = "0"; slider.max = "20"; slider.step = "0.25";
+        slider.id = "live-decal-speed";
+        slider.title = "Animated decals only. 1x is the decal's own speed.";
+        name.htmlFor = slider.id;
+        slider.value = String(settings.decal_speed ?? 1);
+        const output = element("output", "small text-nowrap", slider.value + "x");
+        slider.addEventListener("input", () => {
+          const speed = Number(slider.value);
+          settings.decal_speed = speed === 1 ? null : speed;
+          output.textContent = speed + "x";
+          save();
+        });
+        controls.append(slider, output);
+        line.append(name, controls);
+        section.append(line);
+      }
       if (key === "goal_explosion") {
         row.classList.remove("mb-3");
         section.append(element("p", "small text-body-secondary mt-1 mb-3", "Only in game"));

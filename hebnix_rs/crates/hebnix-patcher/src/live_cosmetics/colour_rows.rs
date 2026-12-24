@@ -15,7 +15,7 @@ pub fn colour_sections(ui: &mut Ui, settings: &mut Settings, heatseeker: Option<
         .map(|(id, name, rgb)| (id, name.to_string(), rgb)).collect();
     palette.sort_by(|a, b| a.1.cmp(&b.1));
     let mut changed = false;
-    let Settings { primary, secondary, trim, decal, wheels, topper, boost, trail, goal_explosion, flip_reset, banner, avatar_border, heatseeker: ball, last_gradient, rainbow_speed, .. } = settings;
+    let Settings { primary, secondary, trim, decal, wheels, topper, boost, trail, goal_explosion, flip_reset, banner, avatar_border, heatseeker: ball, last_gradient, rainbow_speed, decal_speed, .. } = settings;
     let sections: [(&str, Vec<(&str, &str, &mut Paint)>); 4] = [
         ("Car Colours", vec![("primary", "Primary paint", primary), ("secondary", "Secondary paint", secondary), ("trim", "Body / trim", trim), ("decal", "Decal", decal), ("wheels", "Wheels", wheels), ("topper", "Topper", topper)]),
         ("Effects", vec![("boost", "Boost", boost), ("trail", "Trail", trail), ("goal_explosion", "Goal explosion", goal_explosion), ("flip_reset", "Flip reset", flip_reset)]),
@@ -28,6 +28,7 @@ pub fn colour_sections(ui: &mut Ui, settings: &mut Settings, heatseeker: Option<
         if heatseeker != Some(true) { ui.strong(title); }
         for (key, label, paint) in rows {
             changed |= paint_row(ui, key, label, paint, last_gradient, &palette);
+            if key == "decal" { changed |= decal_speed_row(ui, decal_speed); }
             if key == "goal_explosion" { ui.label(egui::RichText::new("Only in game").small().weak()); }
         }
     }
@@ -42,6 +43,18 @@ pub fn colour_sections(ui: &mut Ui, settings: &mut Settings, heatseeker: Option<
             changed = true;
         }
     });
+    changed
+}
+
+fn decal_speed_row(ui: &mut Ui, decal_speed: &mut Option<f32>) -> bool {
+    use crate::speed_patch::{is_active, MAX_MULTIPLIER, MIN_MULTIPLIER};
+    let mut speed = decal_speed.unwrap_or(1.);
+    let changed = ui.horizontal(|ui| {
+        row_label(ui, "Decal speed");
+        ui.add(egui::Slider::new(&mut speed, MIN_MULTIPLIER..=MAX_MULTIPLIER).step_by(0.25).suffix("x"))
+            .on_hover_text("Animated decals only. 1x is the decal's own speed.").changed()
+    }).inner;
+    if changed { *decal_speed = is_active(speed).then_some(speed); }
     changed
 }
 

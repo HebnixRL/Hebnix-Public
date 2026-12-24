@@ -174,3 +174,59 @@ pub(super) fn refresh(p: &UpkPackage, base: usize, mesh: Script) -> R<Script> {
     s.append(&guard(at, condition, load)?);
     guard(base, valid, s)
 }
+
+/// Scale the equipped decal's own motion on this car's material. Values come from
+/// the parent material, which nothing live writes to, so repeats never compound.
+/// The parameter rules match `speed_patch`, which bakes a speed into the package.
+/// shortcut: a few decals set these per car body and get the parent's value, read
+/// ProductAsset_Skin_TA.GetSkinBodySettings if one of them looks wrong.
+pub(super) fn speed(p: &UpkPackage, base: usize, material: Script) -> R<Script> {
+    const STRUCTS: &str = "Engine.MaterialInstance";
+    let slot = field(p, var(p, 0x01, "CarMeshComponentBase_TA.BodyAsset")?, "ProductAsset_Body_TA.SkinMaterialIndex")?;
+    let ours = object_eq(&[call(p, "Engine.MeshComponent.GetMaterial", &[slot])?, material.clone()]);
+    let active = items::choose(flag(p, "decal-speed.enabled")?, ours, raw(&[0x28]))?;
+    let stock = dynamic(p, "Engine.MaterialInstanceConstant", field(p, material.clone(), "Engine.MaterialInstance.Parent")?)?;
+    let start = base + 3 + active.mem_size();
+    let scale = value(p, "decal-speed", crate::speed_patch::MIN_MULTIPLIER, crate::speed_patch::MAX_MULTIPLIER)?;
+    let length = |array: &Script| { let mut s = raw(&[0x57, 1]); s.append(array); s };
+    let at = |index: Script, array: &Script| { let mut s = raw(&[0x57, 0, 0]); s.append(&index).append(array); s };
+    let ends = |name: &Script, tail: &str| -> R<Script> {
+        Ok(native(0xcc, &[virtual_call(p, "Right", &[cast(0x57, name.clone()), int(tail.len() as i32)])?, text(tail)]))
+    };
+
+    let vectors = field(p, stock.clone(), "Engine.MaterialInstanceConstant.VectorParameterValues")?;
+    let mut body = boost::repeat(p, start, "HbxDecalSpeedVector", length(&vectors), |base, index| {
+        let kind = format!("{STRUCTS}.VectorParameterValue");
+        let entry = at(index, &vectors);
+        let name = member(p, &kind, "ParameterName", entry.clone(), false)?;
+        let stock = member(p, &kind, "ParameterValue", entry, false)?;
+        let panner = ends(&name, "Panner")?;
+        // Leave a still Transform alone: car bodies set their own tiling through these.
+        let square = |channel: &str| -> R<Script> {
+            let value = member(p, "Core.Object.LinearColor", channel, stock.clone(), false)?;
+            Ok(native(0xab, &[value.clone(), value]))
+        };
+        let moving = native(0xb1, &[native(0xae, &[square("B")?, square("A")?]), float(1e-12)]);
+        let matches = items::choose(panner.clone(), raw(&[0x27]), items::choose(ends(&name, "Transform")?, moving, raw(&[0x28]))?)?;
+        let channel = |channel: &str, scale: Script| -> R<Script> {
+            Ok(native(0xab, &[member(p, "Core.Object.LinearColor", channel, stock.clone(), false)?, scale]))
+        };
+        // A Transform is tiling in R and G and speed in B and A. A Panner is all speed.
+        let tiling = items::choose(panner, scale.clone(), float(1.))?;
+        let scaled = call(p, "Core.Object.MakeLinearColor", &[channel("R", tiling.clone())?, channel("G", tiling)?,
+            channel("B", scale.clone())?, channel("A", scale.clone())?])?;
+        guard(base, matches, context(p, material.clone(),
+            call(p, "Engine.MaterialInstanceConstant.SetVectorParameterValue", &[name, scaled])?, None)?)
+    })?;
+    let scalars = field(p, stock, "Engine.MaterialInstanceConstant.ScalarParameterValues")?;
+    body.append(&boost::repeat(p, start + body.mem_size(), "HbxDecalSpeedScalar", length(&scalars), |base, index| {
+        let kind = format!("{STRUCTS}.ScalarParameterValue");
+        let entry = at(index, &scalars);
+        let name = member(p, &kind, "ParameterName", entry.clone(), false)?;
+        let scaled = native(0xab, &[member(p, &kind, "ParameterValue", entry, false)?, scale.clone()]);
+        let matches = items::choose(ends(&name, "Spinner")?, raw(&[0x27]), ends(&name, "Spin")?)?;
+        guard(base, matches, context(p, material.clone(),
+            call(p, "Engine.MaterialInstanceConstant.SetFloatParameter", &[name, scaled])?, None)?)
+    })?);
+    guard(base, active, body)
+}

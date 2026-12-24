@@ -114,7 +114,7 @@ pub(super) fn open_troubleshooting() {
 
 /// Until Rocket League runs once, Hebnix may not know where it is installed.
 fn game_folder_unknown(rl_path: &str) -> bool {
-    !std::path::Path::new(rl_path).join("TAGame/CookedPCConsole").is_dir()
+    !hebnix_kit::recent::is_dir(&std::path::Path::new(rl_path).join("TAGame/CookedPCConsole"))
 }
 
 const OPEN_RL_NOTICE: &str = "Please open Rocket League while Hebnix is running";

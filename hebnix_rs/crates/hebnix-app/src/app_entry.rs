@@ -200,6 +200,8 @@ fn setup_panic_hook(base_dir: &std::path::Path) {
 }
 
 #[cfg(target_os = "windows")]
+/// Only `--safe-rendering`, or a machine without Direct3D 11, draws with these. Otherwise
+/// patches/egui-wgpu sees the DX12 composition setup and draws with Direct3D 11 itself.
 fn dcomp_wgpu_options() -> eframe::egui_wgpu::WgpuConfiguration {
     use eframe::wgpu;
 
@@ -216,9 +218,12 @@ fn dcomp_wgpu_options() -> eframe::egui_wgpu::WgpuConfiguration {
         // the default Performance hint reserves 128MB+ device and 64MB+ host blocks up front
         // for a UI that needs a few MB. MemoryUsage uses 8MB/4MB blocks.
         let base = std::sync::Arc::clone(&setup.device_descriptor);
-        setup.device_descriptor = std::sync::Arc::new(move |adapter| wgpu::DeviceDescriptor {
-            memory_hints: wgpu::MemoryHints::MemoryUsage,
-            ..base(adapter)
+        setup.device_descriptor = std::sync::Arc::new(move |adapter| {
+            let mut descriptor = base(adapter);
+            descriptor.memory_hints = wgpu::MemoryHints::MemoryUsage;
+            // each takes 32 bytes up front, and the default is a million of them
+            descriptor.required_limits.max_non_sampler_bindings = 65_536;
+            descriptor
         });
     }
     options
@@ -437,6 +442,7 @@ fn main() -> eframe::Result {
         ..Default::default()
     };
 
+    eframe::egui_wgpu::use_gpu(cfg.settings.gpu_acceleration);
     tracing::info!("starting main window renderer");
     let result = eframe::run_native(
         "Hebnix",

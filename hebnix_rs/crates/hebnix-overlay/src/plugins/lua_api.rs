@@ -1894,6 +1894,23 @@ pub fn install_api(lua: &Lua, host: Rc<HostCtx>) -> mlua::Result<()> {
         })?)?;
         hebnix.set("workshop", workshop)?;
     }
+    // hebnix.training.load(code)  open a custom training pack -> "TrainingPackLaunch" {Accepted}
+    // Needs the Load training pack patch. Allowed online like the maps above, and leaves the match too.
+    {
+        let training = lua.create_table()?;
+        let h = Rc::clone(&host);
+        training.set("load", lua.create_function(move |_, code: String| {
+            let shared = h.shared.borrow();
+            let socket = shared.local_chat_socket.as_ref().filter(|s| s.connected()).ok_or_else(|| {
+                mlua::Error::RuntimeError("Rocket League StatsAPI is disconnected.".into())
+            })?;
+            let command = crate::patcher::load_training_pack::open(&shared.cooked_pc, &code)
+                .map_err(mlua::Error::RuntimeError)?;
+            socket.send_command(command).map_err(|e| mlua::Error::RuntimeError(e.to_string()))?;
+            Ok(true)
+        })?)?;
+        hebnix.set("training", training)?;
+    }
     // Matchmaking, party and settings through the game's own menus. They need
     // Chat functions and Extended plugins on. Answers come back as on_game_event:
     //   hebnix.queue.start(playlist_id?)  queue that playlist, or what the Play menu has picked

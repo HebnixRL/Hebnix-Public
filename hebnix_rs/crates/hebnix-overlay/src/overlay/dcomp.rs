@@ -922,6 +922,7 @@ impl DcompOverlay {
 
 impl Drop for DcompOverlay {
     fn drop(&mut self) {
+        super::register_hwnd(HWND::default());
         unsafe {
             let _ = DestroyWindow(self.hwnd);
         }

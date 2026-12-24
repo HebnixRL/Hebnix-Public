@@ -593,14 +593,17 @@ fn bridge_blocks(upk: &UpkPackage, bridge: Bridge) -> Result<Vec<(&'static str, 
     Ok(blocks)
 }
 
-/// Which shape the bridge builds: 0 is the seventh group, ball prediction only,
-/// 1 the ball path too, 2 the first ball path hook, which sent every predicted point.
-static VARIANT: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(1);
-fn with_path() -> bool { VARIANT.load(std::sync::atomic::Ordering::SeqCst) > 0 }
+thread_local! {
+    /// Which shape the bridge builds: 0 is the seventh group, ball prediction only,
+    /// 1 the ball path too, 2 the first ball path hook, which sent every predicted point.
+    /// One per thread: `installed` checks the package on its own thread while an install builds.
+    static VARIANT: std::cell::Cell<u8> = const { std::cell::Cell::new(1) };
+}
+fn with_path() -> bool { VARIANT.get() > 0 }
 fn as_variant<T>(variant: u8, build: impl FnOnce() -> T) -> T {
-    let before = VARIANT.swap(variant, std::sync::atomic::Ordering::SeqCst);
+    let before = VARIANT.replace(variant);
     let out = build();
-    VARIANT.store(before, std::sync::atomic::Ordering::SeqCst);
+    VARIANT.set(before);
     out
 }
 
@@ -710,7 +713,7 @@ fn path_section(upk: &UpkPackage, base: usize) -> Result<Script, String> {
     asm.here(top);
     asm.jump_unless(done, &parts.more());
     // the HUD's path can have predicted further into the same array: stop at the seconds asked for
-    if VARIANT.load(std::sync::atomic::Ordering::SeqCst) != 2 {
+    if VARIANT.get() != 2 {
         let timestep = read(upk, parts.ball.clone(), "Ball_TA.PredictionTimestep")?;
         let wanted = native(0xaf, &[native(0xac, &[parts.seconds.clone(), timestep]), float(0.5)]);
         asm.jump_unless(done, &native(0xb0, &[parts.index.clone(), wanted]));
@@ -1581,28 +1584,31 @@ fn hook_at(upk: &UpkPackage, script: &Script, build: Hook, at: At) -> Result<Opt
     Ok((script.bytes().get(start..start + hook.len()) == Some(hook.bytes())).then_some((start, hook)))
 }
 
+/// Cut every hook of the function out of `script`, outermost first: true for each current
+/// one, false for each older one. More than one can be stacked. The current one is tried
+/// first, as its end can look like an old one.
+fn cut_hooks(upk: &UpkPackage, script: &mut Script, path: &str, build: Hook, at: At) -> Result<Vec<bool>, String> {
+    let mut found = Vec::new();
+    'cut: loop {
+        let old = OLD_HOOKS.into_iter().filter(|(old_path, ..)| *old_path == path).map(|(_, old, old_at)| (false, old, old_at));
+        for (is_current, hook, at) in std::iter::once((true, build, at)).chain(old) {
+            if let Some((start, hook)) = hook_at(upk, script, hook, at)? {
+                script.cut(start, hook.len(), hook.refs());
+                found.push(is_current);
+                continue 'cut;
+            }
+        }
+        return Ok(found);
+    }
+}
+
 /// All hooks or none: every function is checked before any is rewritten.
 fn edit_hooks(upk: &mut UpkPackage, on: bool) -> Result<bool, String> {
     let mut edits = Vec::new();
     for (path, build, at) in HOOKS {
         let mut script = function_script(upk, path)?;
-        // the current hook comes off first: an older one can sit under it, and its end
-        // can look like an old one
-        let had = match hook_at(upk, &script, build, at)? {
-            Some((start, hook)) => {
-                script.cut(start, hook.len(), hook.refs());
-                true
-            }
-            None => false,
-        };
-        let mut old_found = false;
-        for (old_path, old, old_at) in OLD_HOOKS {
-            if old_path == path && let Some((start, hook)) = hook_at(upk, &script, old, old_at)? {
-                script.cut(start, hook.len(), hook.refs());
-                old_found = true;
-            }
-        }
-        if had == on && !old_found {
+        let wanted: &[bool] = if on { &[true] } else { &[] };
+        if cut_hooks(upk, &mut script, path, build, at)? == wanted {
             continue;
         }
         if on {
@@ -1631,17 +1637,12 @@ fn edit_hooks(upk: &mut UpkPackage, on: bool) -> Result<bool, String> {
     Ok(!edits.is_empty())
 }
 
-/// Whether an older hook is left, under the current one or alone.
+/// Whether an older hook or a second copy of the current one is left.
 fn old_hooks_left(upk: &UpkPackage) -> Result<bool, String> {
     for (path, build, at) in HOOKS {
-        let mut script = function_script(upk, path)?;
-        if let Some((start, hook)) = hook_at(upk, &script, build, at)? {
-            script.cut(start, hook.len(), hook.refs());
-        }
-        for (old_path, old, old_at) in OLD_HOOKS {
-            if old_path == path && hook_at(upk, &script, old, old_at)?.is_some() {
-                return Ok(true);
-            }
+        let found = cut_hooks(upk, &mut function_script(upk, path)?, path, build, at)?;
+        if found.len() > 1 || found.contains(&false) {
+            return Ok(true);
         }
     }
     Ok(false)

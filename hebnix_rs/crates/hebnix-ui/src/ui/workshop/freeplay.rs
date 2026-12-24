@@ -22,6 +22,8 @@ pub struct State {
     session_check: Option<(Instant, SessionOrigin)>,
     patch_job: Option<std::sync::mpsc::Receiver<Result<bool, String>>>,
     package_stamp: Option<(u64, std::time::SystemTime)>,
+    /// when the package was last looked at, polling runs every frame
+    stamp_checked: Option<Instant>,
     patch_probe: Option<std::sync::mpsc::Receiver<bool>>,
     patch_ready: Option<bool>,
     pub training: super::training::State,
@@ -422,10 +424,14 @@ impl State {
             self.patch_ready = None;
         }
         if self.enabled && !self.patch_busy() {
-            let live = crate::patcher::game_path::resolve(&self.install, "TAGame.upk");
-            let stamp = std::fs::metadata(live)
-                .ok()
-                .and_then(|meta| Some((meta.len(), meta.modified().ok()?)));
+            let recent = self.stamp_checked.is_some_and(|at| at.elapsed() < Duration::from_secs(1));
+            let stamp = if recent && self.package_stamp.is_some() { self.package_stamp } else {
+                self.stamp_checked = Some(Instant::now());
+                let live = crate::patcher::game_path::resolve(&self.install, "TAGame.upk");
+                std::fs::metadata(live)
+                    .ok()
+                    .and_then(|meta| Some((meta.len(), meta.modified().ok()?)))
+            };
             if stamp != self.package_stamp {
                 self.package_stamp = stamp;
                 self.patch_ready = stamp.is_none().then_some(false);

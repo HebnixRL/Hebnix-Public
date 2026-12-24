@@ -183,40 +183,43 @@ fn choice(condition: Script, yes: Script, no: Script) -> R<Script> {
         .raw(&u16::try_from(no.mem_size()).map_err(|_| "Conditional overflow")?.to_le_bytes()).append(&no);
     Ok(code)
 }
-fn save(p: &UpkPackage, key: &str, value: Script) -> R<Script> {
-    // Use the same provider as runtime::get. The private getter is a safe
-    // receiver for Set once evaluated through its saved-object expression.
-    super::runtime::set(p, key, value)
+/// The Game Mods with a key: their `NetClientInputRate` number and settings id.
+const KEYED: [(i32, &str); 3] = [(1, "forfeit"), (2, "celebration"), (3, "bots-freeplay")];
+/// Copy each enabled mod's key and button out of the live settings when those change. A HbxLive
+/// read searches the whole settings text, too slow for `key_presses` to do every frame.
+pub fn store_keys(p: &UpkPackage, base: usize) -> R<Script> {
+    let generation = live_generation(p)?;
+    let changed = native(0xc0, &[get(p, "HbxKeysGeneration")?, generation.clone()]);
+    let mut store = set(p, "HbxKeysGeneration", generation)?;
+    for (slot, id) in KEYED { for kind in ["key", "pad"] {
+        // None is never pressed
+        let bound = choice(flag(p, &format!("mods.{id}"))?, get(p, &format!("HbxLive.bind.{id}.{kind}"))?, text("None"))?;
+        store.append(&set(p, &format!("HbxKey{slot}.{kind}"), bound)?);
+    }}
+    guard(base, changed, store)
 }
-pub fn bindings(p: &UpkPackage, base: usize) -> R<Script> {
-    let input = var(p, 0x01, "Engine.PlayerController.PlayerInput")?;
-    let mut script = Script::new();
-    let owner = cast(0x56, input.clone());
-    let changed_owner = native(0xc0, &[get(p, "HbxBindOwner")?, owner.clone()]);
-    let mut reset = Script::new();
-    for id in ["forfeit", "celebration", "bots-freeplay"] { for kind in ["key", "pad"] {
-        reset.append(&save(p, &format!("HbxBound.{id}.{kind}"), text(""))?);
-    }}
-    reset.append(&save(p, "HbxBindOwner", owner)?);
-    script.append(&guard(base, changed_owner, reset)?);
-    for (slot, id) in [(1, "forfeit"), (2, "celebration"), (3, "bots-freeplay")] { for kind in ["key", "pad"] {
-        let bound_key = format!("HbxBound.{id}.{kind}");
-        let command_key = format!("HbxPriorBind.{id}.{kind}");
-        let previous = get(p, &bound_key)?;
-        let wanted = choice(flag(p, &format!("mods.{id}"))?, get(p, &format!("HbxLive.bind.{id}.{kind}"))?, text(""))?;
-        let changed = native(0xc0, &[previous.clone(), wanted.clone()]);
-        let body_base = base + script.mem_size() + 3 + changed.mem_size();
-        let mut body = Script::new();
-        let restore = context(p, input.clone(), virtual_call(p, "SetBind", &[cast(0x60, previous.clone()), get(p, &command_key)?])?, None)?;
-        body.append(&guard(body_base, native(0xc0, &[previous, text("")]), restore)?);
-        let read = context(p, input.clone(), virtual_call(p, "GetBind", &[cast(0x60, wanted.clone())])?, Some("UISavedValues_TA.Get.ReturnValue"))?;
-        let mut apply = save(p, &command_key, read)?;
-        apply.append(&context(p, input.clone(), virtual_call(p, "SetBind", &[cast(0x60, wanted.clone()), text(&format!("NetClientInputRate {slot}"))])?, None)?);
-        body.append(&guard(body_base + body.mem_size(), native(0xc0, &[wanted.clone(), text("")]), apply)?);
-        body.append(&save(p, &bound_key, wanted)?);
-        script.append(&guard(base + script.mem_size(), changed, body)?);
-    }}
-    Ok(script)
+/// Every frame of a match: run a mod's command when its key or button goes down. The keys are read
+/// here because binding them with PlayerInput.SetBind crashes the game (RocketLeague.exe+0x368445).
+pub fn key_presses(p: &UpkPackage, base: usize) -> R<Script> {
+    let input = dynamic(p, "PlayerInput_TA", var(p, 0x01, "Engine.PlayerController.PlayerInput")?)?;
+    let pressed = |slot: i32, kind: &str| {
+        let key = cast(0x60, get(p, &format!("HbxKey{slot}.{kind}"))?);
+        context(p, input.clone(), call(p, "PlayerInput_TA.IsKeyPressed", &[key])?, Some("PlayerInput_TA.IsKeyPressed.ReturnValue"))
+    };
+    let ready = native(0xce, &[input.clone(), raw(&[0x2a])]);
+    let body_base = base + 3 + ready.mem_size();
+    let mut body = Script::new();
+    for (slot, _) in KEYED {
+        let state = format!("HbxKeyDown{slot}");
+        let down = choice(choice(pressed(slot, "key")?, raw(&[0x27]), pressed(slot, "pad")?)?, text("1"), text("0"))?;
+        let changed = native(0xc0, &[get(p, &state)?, down.clone()]);
+        let change_base = body_base + body.mem_size() + 3 + changed.mem_size();
+        let mut change = set(p, &state, down)?;
+        let went_down = native(0xcc, &[get(p, &state)?, text("1")]);
+        change.append(&guard(change_base + change.mem_size(), went_down, call(p, "PlayerController_TA.NetClientInputRate", &[int(slot)])?)?);
+        body.append(&guard(body_base + body.mem_size(), changed, change)?);
+    }
+    guard(base, ready, body)
 }
 pub fn prepare(p: &mut UpkPackage, backups: &Path) -> R<Vec<(String, Vec<u8>, Vec<u8>)>> {
     crate::instant_suite::edit_bridge(p, false)?;

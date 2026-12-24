@@ -1232,6 +1232,7 @@ input[type="checkbox"],input[type="radio"],input[type="range"] { accent-color:va
 .live-colour-row > label { margin-bottom: 0 !important; }
 .live-colour-row input[type="color"] { width: 3.5rem; }
 .live-rainbow-speed { grid-column: 2 / -1; grid-template-columns: minmax(0, 1fr) 3ch; padding: 0; }
+.live-decal-speed { grid-template-columns: minmax(0, 1fr) 6ch; }
 .live-colour-control { display: flex; align-items: center; min-height: calc(1.5em + .75rem + 2px); }
 .live-colour-swatch { display: block; width: 3.5rem; height: calc(1.5em + .75rem + 2px); padding: 0; border: var(--bs-border-width, 1px) solid var(--bs-border-color, #495057); border-radius: var(--bs-border-radius, .375rem); }
 button.live-colour-swatch { cursor: pointer; }

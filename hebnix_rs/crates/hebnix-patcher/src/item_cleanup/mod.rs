@@ -38,6 +38,7 @@ pub fn spawned_loadout_instances(save: &Path) -> Vec<(i32, u64, u64, i64)> {
         .collect()
 }
 
+#[derive(Clone)]
 pub struct ItemStatus {
     pub active: usize,
     pub legacy: usize,

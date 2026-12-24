@@ -1124,6 +1124,8 @@ impl HebnixApp {
             ("p2p", "system-p2p", cfg.p2p_file_sharing, "system-p2p-note"),
             ("left", "system-suppress-left", cfg.suppress_left_alerts, ""),
             ("fullscreen-override", "system-fullscreen-override", cfg.fullscreen_override, "system-fullscreen-override-note"),
+            #[cfg(windows)]
+            ("gpu", "system-gpu-acceleration", cfg.gpu_acceleration, "system-gpu-acceleration-note"),
             ("focus", "system-allow-draw-focus", cfg.allow_draw_on_hebnix_focus, ""),
             ("hotkey", "system-limit-hotkey", cfg.restrict_hotkey_to_hebnix_or_rocket_league, ""),
             ("rate", "system-statsapi-rate", !cfg.suppress_statsapi_rate_warning, "system-statsapi-note"),
@@ -1186,6 +1188,11 @@ impl HebnixApp {
             }
             "left" => cfg.suppress_left_alerts = enabled,
             "fullscreen-override" => cfg.fullscreen_override = enabled,
+            #[cfg(windows)]
+            "gpu" => {
+                cfg.gpu_acceleration = enabled;
+                eframe::egui_wgpu::use_gpu(enabled);
+            }
             "focus" => cfg.allow_draw_on_hebnix_focus = enabled,
             "hotkey" => cfg.restrict_hotkey_to_hebnix_or_rocket_league = enabled,
             "rate" => cfg.suppress_statsapi_rate_warning = !enabled,

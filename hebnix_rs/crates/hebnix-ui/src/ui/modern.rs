@@ -1434,15 +1434,25 @@ impl Navigation {
     fn apply_window_opacity(&self, ctx: &egui::Context) {
         use windows::Win32::UI::WindowsAndMessaging::{
             GetAncestor, GA_ROOT, GetWindowLongPtrW, SetWindowLongPtrW, GWL_EXSTYLE,
-            WS_EX_LAYERED, SetLayeredWindowAttributes, LWA_ALPHA,
+            WS_EX_LAYERED, GetLayeredWindowAttributes, SetLayeredWindowAttributes, LAYERED_WINDOW_ATTRIBUTES_FLAGS, LWA_ALPHA,
         };
         use windows::Win32::Foundation::COLORREF;
         let opacity = ctx.data_mut(|data| data.get_temp::<f32>(egui::Id::new("hebnix.theme.opacity"))).unwrap_or(1.0);
         unsafe {
             let window = GetAncestor(windows::Win32::Foundation::HWND(self.parent.0.get() as *mut core::ffi::c_void), GA_ROOT);
+            let alpha = (opacity.clamp(0.5, 1.0) * 255.0).round() as u8;
+            // Called every frame, and setting either has Windows compose the window again.
+            // Ask the window: hiding and showing it changes both behind our back.
             let style = GetWindowLongPtrW(window, GWL_EXSTYLE);
+            let (mut current, mut flags) = (0, LAYERED_WINDOW_ATTRIBUTES_FLAGS(0));
+            if style & WS_EX_LAYERED.0 as isize != 0
+                && GetLayeredWindowAttributes(window, None, Some(&mut current), Some(&mut flags)).is_ok()
+                && flags == LWA_ALPHA && current == alpha
+            {
+                return;
+            }
             SetWindowLongPtrW(window, GWL_EXSTYLE, style | WS_EX_LAYERED.0 as isize);
-            if let Err(error) = SetLayeredWindowAttributes(window, COLORREF(0), (opacity.clamp(0.5, 1.0) * 255.0).round() as u8, LWA_ALPHA) {
+            if let Err(error) = SetLayeredWindowAttributes(window, COLORREF(0), alpha, LWA_ALPHA) {
                 tracing::debug!(%error, "could not set Wry window opacity");
             }
         }

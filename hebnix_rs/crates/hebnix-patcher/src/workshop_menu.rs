@@ -128,6 +128,11 @@ pub fn downloader_on(cooked: &Path) -> bool {
     cooked.join("Backups").join(ENABLED).is_file()
 }
 
+/// `downloader_on` for a caller that asks every frame: at most a second old.
+pub fn downloader_on_recently(cooked: &Path) -> bool {
+    hebnix_kit::recent::is_file(&cooked.join("Backups").join(ENABLED))
+}
+
 struct Targets {
     class_flags: usize,
     config_name: usize,

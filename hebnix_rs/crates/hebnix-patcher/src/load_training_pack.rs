@@ -24,6 +24,19 @@ pub fn reapply(cooked: &Path) -> Result<(), String> {
     external_patch::reapply_with(cooked, ID, SOURCE, &[], true)
 }
 
+/// The command that opens the pack with `code`, for `hebnix.training.load`.
+pub fn open(cooked: &Path, code: &str) -> Result<hebnix_sdk::stats::WsCommand, String> {
+    let code = code.trim().to_ascii_uppercase();
+    let groups: Vec<&str> = code.split('-').collect();
+    if groups.len() != 4 || groups.iter().any(|g| g.len() != 4 || !g.bytes().all(|b| b.is_ascii_hexdigit())) {
+        return Err("a training pack code looks like XXXX-XXXX-XXXX-XXXX, with 0-9 and A-F".into());
+    }
+    if !external_patch::recorded(cooked, ID) {
+        return Err("The Load training pack patch isn't installed. Turn on Live Cosmetics, then close Rocket League so Hebnix can install it.".into());
+    }
+    hebnix_sdk::stats::WsCommand::with_data("LoadReplay", serde_json::json!({ "TrainingCode": code })).map_err(|e| e.to_string())
+}
+
 pub fn restore(cooked: &Path) -> Result<(), String> {
     external_patch::remove(cooked, ID).map(|_| ())
 }

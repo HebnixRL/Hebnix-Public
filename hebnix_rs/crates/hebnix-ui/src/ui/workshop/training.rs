@@ -87,6 +87,7 @@ fn write(path: &Path, text: &str) -> bool {
 fn listen(shared: Weak<Mutex<Shared>>) {
     let mut down: HashMap<String, bool> = HashMap::new();
     let mut hold_until: Option<(Shot, Instant)> = None;
+    // the game folder and text last written, so the folder is only looked at for a change
     let mut written: Option<(PathBuf, String)> = None;
     let mut session = (Instant::now() - Duration::from_secs(1), None);
     while let Some(shared) = shared.upgrade() {
@@ -143,17 +144,19 @@ fn listen(shared: Weak<Mutex<Shared>>) {
             Some(shot) if session.1 == Some(shot.mode) => payload(shot),
             _ => IDLE.to_string(),
         };
-        if let Some(path) = file_of(&cooked) {
-            let current = written.as_ref().is_some_and(|(p, t)| *p == path && *t == text);
-            // never make the file just to say there is nothing in it
-            if !current && (text != IDLE || path.is_file()) && write(&path, &text) {
-                written = Some((path, text));
+        let current = written.as_ref().is_some_and(|(c, t)| *c == cooked && *t == text);
+        if !current && let Some(path) = file_of(&cooked) {
+            // never make the file just to say there is nothing in it, and don't look for it again
+            if (text == IDLE && !path.is_file()) || write(&path, &text) {
+                written = Some((cooked, text));
             }
         }
         drop(shared);
-        std::thread::sleep(Duration::from_millis(10));
+        // shots only fire in the game, so there is nothing to catch while it is closed
+        let running = hebnix_sdk::process::is_rocket_league_running();
+        std::thread::sleep(Duration::from_millis(if running { 10 } else { 250 }));
     }
-    if let Some((path, _)) = written {
+    if let Some(path) = written.and_then(|(cooked, _)| file_of(&cooked)).filter(|path| path.is_file()) {
         write(&path, IDLE);
     }
 }

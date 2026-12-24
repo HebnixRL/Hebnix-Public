@@ -22,15 +22,10 @@ pub mod native;
 
 use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
 
-use windows::Win32::Foundation::{E_FAIL, HWND, LPARAM, LRESULT, RECT, WPARAM};
-use windows::Win32::Graphics::Direct3D::{D3D_DRIVER_TYPE_HARDWARE, D3D_DRIVER_TYPE_WARP};
-use windows::Win32::Graphics::Direct3D11::{
-    D3D11_CREATE_DEVICE_BGRA_SUPPORT, D3D11_SDK_VERSION, D3D11CreateDevice, ID3D11Device,
-};
+use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM};
 use windows::Win32::Graphics::DirectComposition::{
     DCompositionCreateDevice, IDCompositionDevice, IDCompositionTarget, IDCompositionVisual,
 };
-use windows::Win32::Graphics::Dxgi::IDXGIDevice;
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::WindowsAndMessaging::{
     CallNextHookEx, CreateWindowExW, DefWindowProcW, DestroyWindow, GetWindowRect, HWND_TOPMOST,
@@ -38,7 +33,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     SetWindowPos, ShowWindow, WNDCLASSW, WS_EX_LAYERED, WS_EX_NOACTIVATE,
     WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
 };
-use windows::core::{Interface, PCWSTR, Result};
+use windows::core::{PCWSTR, Result};
 
 const CLASS_NAME: &str = "HebnixDCompOverlayV1";
 
@@ -289,8 +284,6 @@ impl Overlay {
 struct Window {
     hwnd: HWND,
     last_rect: Option<(i32, i32, i32, i32)>,
-    #[allow(dead_code)]
-    d3d: ID3D11Device,
     dcomp_device: IDCompositionDevice,
     #[allow(dead_code)]
     dcomp_target: IDCompositionTarget,
@@ -306,38 +299,9 @@ impl Window {
             let hwnd = create_window()?;
             WEBVIEW_OVERLAY_HWND.store(hwnd.0 as isize, Ordering::Relaxed);
 
-            // D3D11 device (hardware, WARP fallback), BGRA for the composition surface
-            let mut device: Option<ID3D11Device> = None;
-            let flags = D3D11_CREATE_DEVICE_BGRA_SUPPORT;
-            let mut hr = D3D11CreateDevice(
-                None,
-                D3D_DRIVER_TYPE_HARDWARE,
-                Default::default(),
-                flags,
-                None,
-                D3D11_SDK_VERSION,
-                Some(&mut device),
-                None,
-                None,
-            );
-            if hr.is_err() {
-                hr = D3D11CreateDevice(
-                    None,
-                    D3D_DRIVER_TYPE_WARP,
-                    Default::default(),
-                    flags,
-                    None,
-                    D3D11_SDK_VERSION,
-                    Some(&mut device),
-                    None,
-                    None,
-                );
-            }
-            hr?;
-            let d3d = device.ok_or_else(|| windows::core::Error::from_hresult(E_FAIL))?;
-            let dxgi_device: IDXGIDevice = d3d.cast()?;
-
-            let dcomp_device: IDCompositionDevice = DCompositionCreateDevice(&dxgi_device)?;
+            // WebView2 brings its own surfaces, so these visuals need no graphics device.
+            // One would cost 14 to 50 MB in the driver.
+            let dcomp_device: IDCompositionDevice = DCompositionCreateDevice(None)?;
             let dcomp_target = dcomp_device.CreateTargetForHwnd(hwnd, true)?;
             let dcomp_root = dcomp_device.CreateVisual()?;
             let webview_visual = dcomp_device.CreateVisual()?;
@@ -346,7 +310,6 @@ impl Window {
             Ok(Self {
                 hwnd,
                 last_rect: None,
-                d3d,
                 dcomp_device,
                 dcomp_target,
                 dcomp_root,
