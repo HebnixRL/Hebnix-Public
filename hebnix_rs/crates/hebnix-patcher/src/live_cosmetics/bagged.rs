@@ -66,6 +66,15 @@ pub(super) fn dispatch(p: &UpkPackage, base: usize) -> R<Script> {
     guard(base, requested, body)
 }
 
+/// The match car's mesh, or `otherwise`. The menu's controller is not a match
+/// one, and reading a car from it logged a warning every frame.
+pub(super) fn match_car_mesh(p: &UpkPackage, actor: Script, otherwise: Script) -> R<Script> {
+    let controller = dynamic(p, "PlayerController_TA", actor)?;
+    let car = field(p, controller.clone(), "PlayerController_TA.Car")?;
+    let has_car = items::choose(present(controller), present(car.clone()), raw(&[0x28]))?;
+    items::choose(has_car, field(p, car, "Vehicle_TA.CarMesh")?, otherwise)
+}
+
 /// Move the progress towards the toggle and pose the car. `start` is where this code sits.
 fn update(p: &UpkPackage, start: usize) -> R<Script> {
     let mut body = Script::new();
@@ -96,10 +105,9 @@ fn update(p: &UpkPackage, start: usize) -> R<Script> {
     let active = items::choose(native(0xb1, &[number(p, "was")?, float(0.)]), raw(&[0x27]), native(0xb1, &[number(p, "p")?, float(0.)]))?;
     // The match car, or else the menu's preview of it. Its path is kept so the
     // many reads below stay short.
-    let car = field(p, dynamic(p, "PlayerController_TA", actor.clone())?, "PlayerController_TA.Car")?;
-    let preview = preview_actor_for(p, actor)?;
+    let preview = preview_actor_for(p, actor.clone())?;
     let shown = items::choose(present(preview.clone()), field(p, preview, "CarPreviewActor_TA.CarMesh")?, raw(&[0x2a]))?;
-    let shown = items::choose(present(car.clone()), field(p, car, "Vehicle_TA.CarMesh")?, shown)?;
+    let shown = match_car_mesh(p, actor, shown)?;
     let find = store(p, "path", call(p, "Core.Object.PathName", &[shown])?)?;
     body.append(&find);
     let mesh = dynamic(p, "CarMeshComponent_TA", call(p, "Core.Object.FindObject", &[

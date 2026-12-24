@@ -191,6 +191,7 @@ fn sweep(p: &UpkPackage, base: usize) -> R<Script> {
 mod tests {
     use super::*;
     use std::collections::{BTreeMap, BTreeSet};
+    const MATCH: &str = "Level.PlayerController_TA_0";
 
     #[derive(Clone, Debug, PartialEq)]
     enum V { Int(i32), Float(f32), Str(String), Bool(bool), Obj(Option<String>), Nothing }
@@ -205,7 +206,9 @@ mod tests {
     /// The game's side: its saved values, which objects exist, and the clock.
     struct Game<'a> { p: &'a UpkPackage, set: Script, clear: Script, values: Vec<(String, String)>, objects: BTreeSet<String>, session: String, booted: bool, time: f32, steps: usize,
         /// The file on disk, the last value returned, and text left in a return slot.
-        file: String, returned: V, leaked: usize }
+        file: String, returned: V, leaked: usize,
+        /// The player's controller and match car, and reads through a missing object.
+        controller: &'static str, car: Option<&'static str>, warnings: usize }
     /// One call of a generated script. Positions are in-memory ones, as in the game.
     struct Frame { code: Vec<u8>, at: usize, refs: Vec<usize>, key: String, value: String, idx: i32, slot: String }
     enum Flow { Next, Jump(usize), Return }
@@ -315,7 +318,9 @@ mod tests {
         fn field(&self, path: &str) -> V {
             match path.rsplit('.').next().unwrap() {
                 "GamePlayers" | "ReferencedObjects" | "WorldInfo" => V::Obj(Some(path.into())),
-                "Actor" => V::Obj(Some("Level.PlayerController_TA_0".into())),
+                "Actor" => V::Obj(Some(self.controller.into())),
+                "Car" => V::Obj(self.car.map(Into::into)),
+                "CarMesh" => V::Obj(Some("Level.Car.Mesh".into())),
                 "RealTimeSeconds" => V::Float(self.time),
                 "Label" => V::Str(self.session.clone()),
                 other => panic!("field {other} of {path}"),
@@ -333,9 +338,20 @@ mod tests {
                     "Idx" => V::Int(f.idx), "Key" => V::Str(f.key.clone()), "Value" => V::Str(f.value.clone()), "ReturnValue" => V::Str(f.slot.clone()),
                     other => panic!("local {other}"),
                 },
-                0x2e => { self.path(f); self.eval(f) },
+                0x2e => {
+                    let class = self.path(f);
+                    let value = self.eval(f);
+                    let fails = class == "PlayerController_TA" && !value.obj().is_some_and(|o| o.contains(".PlayerController_TA_"));
+                    if fails { V::Obj(None) } else { value }
+                },
                 0x5e => self.eval(f),
-                0x12 | 0x19 => { self.byte(f); self.eval(f); self.word(f); self.path(f); self.byte(f); self.eval(f) },
+                0x12 | 0x19 => {
+                    self.byte(f);
+                    let target = self.eval(f);
+                    self.word(f); self.path(f); self.byte(f);
+                    if target == V::Obj(None) { self.warnings += 1; self.skip(f); return V::Obj(None); }
+                    self.eval(f)
+                },
                 0x35 => {
                     assert_eq!(self.path(f), "_Types_TA.UISavedKeyValue.Key");
                     self.path(f); self.word(f);
@@ -418,7 +434,7 @@ mod tests {
         let (set, clear) = (listed(&p, 0).unwrap(), dispatch(&p, 0).unwrap());
         validate(&set, 0).unwrap();
         validate(&clear, 0).unwrap();
-        let mut game = Game { p: &p, set, clear, values: vec![], objects: BTreeSet::new(), session: "today".into(), booted: false, time: 0., steps: 0, file: String::new(), returned: V::Nothing, leaked: 0 };
+        let mut game = Game { p: &p, set, clear, values: vec![], objects: BTreeSet::new(), session: "today".into(), booted: false, time: 0., steps: 0, file: String::new(), returned: V::Nothing, leaked: 0, controller: MATCH, car: None, warnings: 0 };
 
         // An old session's leftovers, mixed with settings and the game's own values.
         for i in 0..700 {
@@ -490,7 +506,7 @@ mod tests {
         let lookup = settings_lookup(&p, 0, std::path::Path::new("live.ini"), std::path::Path::new("runtime.ini")).unwrap();
         validate(&lookup, 0).unwrap();
         let mut game = Game { p: &p, set: Script::new(), clear: Script::new(), values: vec![], objects: BTreeSet::new(), session: "today".into(),
-            booted: true, time: 0., steps: 0, file: String::new(), returned: V::Nothing, leaked: 0 };
+            booted: true, time: 0., steps: 0, file: String::new(), returned: V::Nothing, leaked: 0, controller: MATCH, car: None, warnings: 0 };
         let mut read = |file: Option<&str>, key: &str| {
             if let Some(file) = file { game.file = file.into(); }
             game.run(lookup.clone(), key, "");
@@ -510,6 +526,25 @@ mod tests {
         for broken in ["\nHbxLive.version=1\nHbxLive.camber=3\n", "something else entirely", ""] {
             read(Some(broken), "HbxLive.refresh");
             assert_eq!(read(None, "HbxLive.camber"), "0");
+        }
+    }
+
+    /// The menu has no match car. Looking for one there logged a warning every frame.
+    #[test]
+    fn no_match_car_is_no_warning() {
+        let Ok(cooked) = std::env::var("HEBNIX_TEST_COOKED") else { return };
+        let mut p = UpkPackage::load(&std::path::Path::new(&cooked).join("TAGame.upk")).unwrap();
+        prepare_names(&mut p, &mut Ledger::default()).unwrap();
+        prepare_imports(&mut p).unwrap();
+        let other = "CarMeshComponent_TA";
+        let mesh = bagged::match_car_mesh(&p, var(&p, 0x01, "Engine.Player.Actor").unwrap(), var(&p, 0x20, other).unwrap()).unwrap();
+        let mut game = Game { p: &p, set: Script::new(), clear: Script::new(), values: vec![], objects: BTreeSet::new(), session: "today".into(),
+            booted: true, time: 0., steps: 0, file: String::new(), returned: V::Nothing, leaked: 0, controller: MATCH, car: None, warnings: 0 };
+        for (controller, car, expected) in [("Level.PlayerController_Menu_TA_0", None, other), (MATCH, None, other), (MATCH, Some("Level.Car"), "Level.Car.Mesh")] {
+            (game.controller, game.car) = (controller, car);
+            game.run(ret(mesh.clone()), "", "");
+            assert_eq!(game.returned.obj(), Some(expected), "{controller} {car:?}");
+            assert_eq!(game.warnings, 0, "{controller} {car:?} logs a warning");
         }
     }
 }
