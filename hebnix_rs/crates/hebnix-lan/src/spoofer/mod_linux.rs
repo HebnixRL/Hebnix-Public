@@ -491,8 +491,8 @@ impl SpooferManager {
     pub fn spawn_native_title(&self, save: &std::path::Path, title: &str, label: &str, color: Option<&str>, glow: Option<&str>) -> Result<String, String> {
         self.item_cleanup.spawn_native_title(save, title, label, color, glow)
     }
-    pub fn spawn_native_item(&self, save: &std::path::Path, product: i32, paint: u8, label: &str, finish: bool) -> Result<String, String> {
-        self.item_cleanup.spawn_native_item(save, product, paint, label, finish)
+    pub fn spawn_native_item(&self, save: &std::path::Path, product: i32, paint: u8, quality: Option<&str>, label: &str, finish: bool) -> Result<String, String> {
+        self.item_cleanup.spawn_native_item(save, product, paint, quality, label, finish)
     }
     pub fn spawn_quiet_item(&self, save: &std::path::Path, product: i32, paint: u8, label: &str, finish: bool) -> Result<String, String> {
         self.item_cleanup.spawn_quiet_item(save, product, paint, label, finish)

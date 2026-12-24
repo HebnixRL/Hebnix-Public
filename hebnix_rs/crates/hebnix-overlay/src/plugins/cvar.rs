@@ -92,6 +92,23 @@ impl CvarRegistry {
         self.entries.get(name).map(|entry| entry.value.clone())
     }
 
+    pub fn names(&self) -> Vec<String> {
+        let mut names: Vec<_> = self.entries.keys().cloned().collect();
+        names.sort();
+        names
+    }
+
+    /// The registered cvar a typed name means: the exact name, else the only one
+    /// that differs just in case.
+    pub fn resolve(&self, typed: &str) -> Option<String> {
+        if self.entries.contains_key(typed) {
+            return Some(typed.to_string());
+        }
+        let mut found = self.entries.keys().filter(|name| name.eq_ignore_ascii_case(typed));
+        let name = found.next()?;
+        found.next().is_none().then(|| name.clone())
+    }
+
     pub fn unregister_owner(&mut self, owner: &str) {
         self.entries.retain(|_, entry| entry.owner != owner);
     }

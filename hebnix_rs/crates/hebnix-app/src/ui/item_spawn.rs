@@ -6,11 +6,13 @@ pub(super) struct SpawnPicker {
     source: String,
     scope: String,
     paint: usize,
+    /// A rarity value from `item_cleanup::QUALITIES`; empty keeps the item's own.
+    quality: &'static str,
     error: Option<String>,
 }
 
 impl HebnixApp {
-    pub(super) fn spawn_inventory_selection(&mut self, category: crate::swapper::SwapCategory, source: &str, paint: usize, scope: &str) -> Result<(), String> {
+    pub(super) fn spawn_inventory_selection(&mut self, category: crate::swapper::SwapCategory, source: &str, paint: usize, quality: Option<&str>, scope: &str) -> Result<(), String> {
         if !self.config.settings.live_cosmetics_enabled { return Err("Install Live Cosmetics on Dashboard before spawning items".into()); }
         let native = self.spoofer_mgr.native_inventory_status();
         if !native.ready || native.scope != scope { return Err("The game account or native inventory connection changed; reopen Spawn".into()); }
@@ -18,13 +20,13 @@ impl HebnixApp {
         if !self.catalogs_loaded || self.catalogs_loading { return Err("Wait for the item catalogue to load".into()); }
         let save = self.owned_inventory.selected_save().ok_or("Select the account to receive this item first")?;
         let (product, paint, label) = self.swapper.web_spawn_selection(category, source, paint)?;
-        self.spoofer_mgr.spawn_native_item(save, product, paint, &label, category == crate::swapper::SwapCategory::Finishes)?;
+        self.spoofer_mgr.spawn_native_item(save, product, paint, quality, &label, category == crate::swapper::SwapCategory::Finishes)?;
         Ok(())
     }
 
     pub(super) fn open_egui_spawn(&mut self, category: crate::swapper::SwapCategory, source: String) {
         self.egui_spawn_picker = Some(SpawnPicker { category, source,
-            scope: self.owned_inventory.selected_account_scope().unwrap_or_default(), paint: 0, error: None });
+            scope: self.owned_inventory.selected_account_scope().unwrap_or_default(), paint: 0, quality: "", error: None });
     }
 
     pub(super) fn render_egui_spawn(&mut self, ctx: &egui::Context) {
@@ -73,12 +75,18 @@ impl HebnixApp {
                         if position % 5 == 4 { ui.end_row(); }
                     }
                 });
+                egui::ComboBox::from_label("Rarity")
+                    .selected_text(crate::item_cleanup::QUALITIES.iter().find(|(value, _)| *value == picker.quality).map_or("Default", |(_, name)| *name))
+                    .show_ui(ui, |ui| {
+                        ui.selectable_value(&mut picker.quality, "", "Default");
+                        for (value, name) in crate::item_cleanup::QUALITIES { ui.selectable_value(&mut picker.quality, value, name); }
+                    });
                 if !ready { ui.label(if native.ready { "Select the account currently connected to Rocket League" } else { &native.message }); }
                 if let Some(error) = &picker.error { ui.colored_label(ui.visuals().error_fg_color, error); }
                 confirm = ui.add_enabled(ready, egui::Button::new("Spawn").fill(egui::Color32::from_rgb(30, 125, 70))).clicked();
             });
         if confirm {
-            match self.spawn_inventory_selection(picker.category, &picker.source, picker.paint, &picker.scope) {
+            match self.spawn_inventory_selection(picker.category, &picker.source, picker.paint, Some(picker.quality).filter(|quality| !quality.is_empty()), &picker.scope) {
                 Ok(()) => { self.owned_inventory.refresh_web(ctx, None); return; }
                 Err(error) => picker.error = Some(error),
             }

@@ -401,12 +401,18 @@ pub struct ReplayUploadCfg {
     pub save_locally: bool,
     /// Empty uses the Steam/Epic replay directory detected for this installation.
     pub save_directory: String,
-    pub provider: String,
+    /// ballchasing.com API key.
     pub api_key: String,
     #[serde(default = "default_replay_naming_template")]
     pub naming_template: String,
     pub visibility: String,
     pub group_id: String,
+    pub fiftyfifty_enabled: bool,
+    pub fiftyfifty_api_key: String,
+    pub fiftyfifty_group_id: String,
+    /// Address of the fiftyfifty site. Empty uses the built-in one; the site is
+    /// a beta and may move.
+    pub fiftyfifty_url: String,
     pub debug_logging: bool,
 }
 
@@ -421,7 +427,7 @@ fn default_replay_naming_template() -> String {
 
 impl ReplayUploadCfg {
     pub fn enabled(&self) -> bool {
-        self.upload_enabled || self.save_locally
+        self.upload_enabled || self.fiftyfifty_enabled || self.save_locally
     }
 }
 
@@ -431,11 +437,14 @@ impl Default for ReplayUploadCfg {
             upload_enabled: false,
             save_locally: false,
             save_directory: String::new(),
-            provider: "ballchasing.com".to_string(),
             api_key: String::new(),
             naming_template: default_replay_naming_template(),
             visibility: "private".to_string(),
             group_id: String::new(),
+            fiftyfifty_enabled: false,
+            fiftyfifty_api_key: String::new(),
+            fiftyfifty_group_id: String::new(),
+            fiftyfifty_url: String::new(),
             debug_logging: false,
         }
     }

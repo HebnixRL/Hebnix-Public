@@ -73,7 +73,6 @@ pub mod chat_test_cleanup;
 pub mod workshop_host;
 pub mod instant_suite;
 pub mod live_cosmetics;
-mod package_cache;
 pub mod title_icons;
 pub mod speed_patch;
 pub mod title_patcher;

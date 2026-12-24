@@ -7,6 +7,7 @@ pub(super) fn hex_color([r, g, b]: [u8; 3]) -> String {
 }
 
 #[derive(Clone, Default, Serialize, Deserialize)]
+#[serde(default)]
 pub(super) struct TitleEditorState {
     #[serde(skip)]
     spawn_status: String,
@@ -18,6 +19,11 @@ pub(super) struct TitleEditorState {
     spawn_filter: String,
     #[serde(skip)]
     spawn_selected: Option<String>,
+    #[serde(skip)]
+    next_sync: Option<std::time::Instant>,
+    custom: TitleDraft,
+    #[serde(skip)]
+    custom_open: bool,
     editing: Option<usize>,
     // An explicit switch saves the current draft. Returning to an entry restores it.
     drafts: Vec<(Option<usize>, TitleDraft)>,
@@ -42,6 +48,7 @@ struct LibraryCache {
 impl TitleEditorState {
     pub(super) fn leave_page(&mut self) {
         self.page_open = false;
+        self.custom_open = false;
     }
 
     pub(super) fn invalidate_catalog(&mut self) {
@@ -113,6 +120,12 @@ impl TitleEditorState {
             });
         }
         self.library_cache.as_ref().unwrap().indices.clone()
+    }
+}
+
+impl Default for TitleDraft {
+    fn default() -> Self {
+        Self { text: String::new(), color: [232; 3], glow: false, glow_color: [232; 3], target: None }
     }
 }
 
@@ -341,6 +354,13 @@ impl HebnixApp {
                 };
                 return;
             }
+            TitlesAction::SpawnCustom { text, rgb, glow, scope } => {
+                self.title_editor.spawn_status = match self.spawn_custom_title(&text, rgb, glow, &scope) {
+                    Ok(()) => String::new(),
+                    Err(error) => error,
+                };
+                return;
+            }
             TitlesAction::Reload if !self.catalogs_loading => { self.reload_catalogs(ctx); return; }
             TitlesAction::Account { id } => { self.owned_inventory.refresh_web(ctx, id.as_deref()); return; }
             TitlesAction::Owned { enabled } => self.title_editor.library_owned = enabled,
@@ -423,12 +443,105 @@ impl HebnixApp {
         Ok(())
     }
 
+    fn spawn_custom_title(&mut self, text: &str, color: [u8; 3], glow: Option<[u8; 3]>, scope: &str) -> Result<(), String> {
+        use crate::patcher::live_cosmetics;
+        if !self.config.settings.live_cosmetics_enabled { return Err("Install Live Cosmetics on Dashboard first".into()); }
+        let native = self.spoofer_mgr.native_inventory_status();
+        if !native.ready || native.scope != scope { return Err("The live inventory connection changed; try again".into()); }
+        if self.owned_inventory.selected_account_scope().as_deref() != Some(scope) {
+            return Err("Select the account currently connected to Rocket League".into());
+        }
+        let title = live_cosmetics::CustomTitle::new(text, color, glow).ok_or("Enter a title in plain English letters, numbers and symbols")?;
+        let save = self.owned_inventory.selected_save().ok_or("Select a Rocket League account first")?;
+        // The game has to know the title before the item that carries it arrives.
+        let mut titles = live_cosmetics::titles();
+        if !titles.own.contains(&title) { titles.own.insert(0, title.clone()); }
+        live_cosmetics::set_titles(&self.swapper_cooked_path(), titles)?;
+        self.spoofer_mgr.spawn_native_title(save, &title.id(), title.text(), Some(&title.color()), title.glow().as_deref())?;
+        Ok(())
+    }
+    /// Keeps the game told about spawned custom titles and other players' titles,
+    /// and tells Network which spawned title is equipped.
+    pub(super) fn sync_live_titles(&mut self) {
+        use crate::patcher::live_cosmetics::{self, CustomTitle, SharedTitle, Titles};
+        if !self.config.settings.live_cosmetics_enabled || !self.last_rl_open { return; }
+        if self.title_editor.next_sync.is_some_and(|next| next > std::time::Instant::now()) { return; }
+        self.title_editor.next_sync = Some(std::time::Instant::now() + std::time::Duration::from_secs(2));
+        let Ok(items) = self.spoofer_mgr.spawned_items() else { return };
+        let equipped = crate::item_cleanup::delivery::live_loadout::equipped_title();
+        let mut own: Vec<CustomTitle> = Vec::new();
+        let mut shown = None;
+        for item in &items {
+            let Some(id) = item["title_id"].as_str() else { continue };
+            let custom = CustomTitle::from_journal(&item["title"]);
+            if equipped.as_deref().is_some_and(|equipped| equipped.eq_ignore_ascii_case(id)) {
+                shown = Some(custom.clone().map_or_else(|| SharedTitle::Stock(id.to_owned()), SharedTitle::Custom));
+            }
+            if let Some(custom) = custom && !own.contains(&custom) { own.push(custom); }
+        }
+        // The equipped one first, in case there are too many.
+        if let Some(SharedTitle::Custom(title)) = &shown { own.sort_by_key(|other| other != title); }
+        self.network.set_local_title(shown.as_ref().map(SharedTitle::to_wire));
+        if let Err(error) = live_cosmetics::set_titles(&self.swapper_cooked_path(), Titles { own, shared: self.network.shared_titles() }) {
+            tracing::warn!("Cannot update live titles: {error}");
+        }
+    }
+
+    fn render_custom_title(&mut self, ctx: &egui::Context, ready: bool, scope: &str) {
+        if !self.title_editor.custom_open { return; }
+        let draft = &mut self.title_editor.custom;
+        let (mut close, mut spawn) = (false, false);
+        let modal = egui::Modal::new(egui::Id::new("custom_title")).show(ctx, |ui| {
+            ui.set_width(420.0_f32.min(ctx.content_rect().width() - 48.0));
+            ui.heading("Custom title");
+            ui.add_space(8.0);
+            let blank = draft.text.trim().is_empty();
+            egui::Frame::new().fill(Color32::from_rgb(16, 20, 29)).corner_radius(8).inner_margin(12).show(ui, |ui| {
+                title_text_layout(ui, if blank { "Your title" } else { &draft.text }, rgb(draft.color), draft.glow.then(|| rgb(draft.glow_color)),
+                    egui::vec2(ui.available_width(), 44.0), Some(2));
+            });
+            ui.add_space(8.0);
+            let max = crate::patcher::live_cosmetics::MAX_TITLE_LENGTH;
+            ui.horizontal(|ui| {
+                ui.strong("Text");
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| ui.weak(format!("{} / {max}", draft.text.chars().count())));
+            });
+            ui.add(egui::TextEdit::singleline(&mut draft.text).char_limit(max).hint_text("Type your title").desired_width(f32::INFINITY));
+            let plain = draft.text.bytes().all(|byte| matches!(byte, b' '..=b'~'));
+            ui.add_space(8.0);
+            ui.horizontal(|ui| {
+                ui.label("Text colour");
+                ui.color_edit_button_srgb(&mut draft.color);
+                ui.add_space(12.0);
+                ui.checkbox(&mut draft.glow, "Glow");
+                if draft.glow { ui.color_edit_button_srgb(&mut draft.glow_color); }
+            });
+            ui.add_space(8.0);
+            if !plain {
+                ui.colored_label(ui.visuals().warn_fg_color, "Use plain English letters, numbers and symbols only.");
+            } else if !ready {
+                ui.weak("Open Rocket League with Live Cosmetics installed to spawn this title.");
+            }
+            ui.separator();
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                spawn = ui.add_enabled(ready && plain && !blank, egui::Button::new("Spawn title")).clicked();
+                close = ui.button("Cancel").clicked();
+            });
+        });
+        let (text, color, glow) = (draft.text.clone(), draft.color, draft.glow.then_some(draft.glow_color));
+        if spawn {
+            self.title_editor.spawn_status = self.spawn_custom_title(&text, color, glow, scope).err().unwrap_or_default();
+        }
+        if spawn || close || modal.should_close() { self.title_editor.custom_open = false; }
+    }
+
     fn render_title_spawning(&mut self, ui: &mut egui::Ui) {
         self.owned_inventory.poll(ui.ctx());
         let native = self.spoofer_mgr.native_inventory_status();
         let ready = self.config.settings.live_cosmetics_enabled && native.ready && !self.catalogs_loading
             && self.owned_inventory.selected_account_scope().as_deref() == Some(native.scope.as_str());
-        ui.label("Select a title, then Spawn. Manage retained titles in Items > Active Spawned.");
+        self.render_custom_title(&ui.ctx().clone(), ready, &native.scope);
+        ui.label("Select a title, then Spawn, or make your own. Manage retained titles in Items > Active Spawned.");
         if ui.add(egui::TextEdit::singleline(&mut self.title_editor.spawn_filter).hint_text("Search titles")).changed() {
             self.title_editor.spawn_page = 0;
         }
@@ -447,14 +560,22 @@ impl HebnixApp {
         let tile_height = ((grid_height - 8.0 * (rows - 1) as f32) / rows as f32).max(1.0);
         let page_size = columns * rows;
         let query = self.title_editor.spawn_filter.trim().to_lowercase();
-        let titles: Vec<_> = self.title_catalog.iter().filter(|title|
-            title.text.to_lowercase().contains(&query) || title.id.to_lowercase().contains(&query)).collect();
+        // The custom title (None) always leads the first page, whatever the search.
+        let titles: Vec<_> = std::iter::once(None).chain(self.title_catalog.iter().filter(|title|
+            title.text.to_lowercase().contains(&query) || title.id.to_lowercase().contains(&query)).map(Some)).collect();
         let pages = titles.len().div_ceil(page_size).max(1);
         self.title_editor.spawn_page = self.title_editor.spawn_page.min(pages - 1);
         let width = ((area.width() - 8.0 * (columns - 1) as f32) / columns as f32).max(longest);
         egui::ScrollArea::both().max_height((footer.top() - area.top() - 8.0).max(0.0)).show(ui, |ui| {
             egui::Grid::new("title_spawn_tiles").spacing(egui::vec2(8.0, 8.0)).show(ui, |ui| {
                 for (index, title) in titles.iter().skip(self.title_editor.spawn_page * page_size).take(page_size).enumerate() {
+                    let Some(title) = title else {
+                        if ui.add_sized(egui::vec2(width, tile_height), egui::Button::new("+  Custom title").corner_radius(6)).clicked() {
+                            self.title_editor.custom_open = true;
+                        }
+                        if index % columns == columns - 1 { ui.end_row(); }
+                        continue;
+                    };
                     let selected = self.title_editor.spawn_selected.as_deref() == Some(title.id.as_str());
                     let fill = if selected { ui.visuals().selection.bg_fill } else { ui.visuals().faint_bg_color };
                     let tile = egui::Frame::new().fill(fill).corner_radius(6).show(ui, |ui| {
@@ -466,7 +587,7 @@ impl HebnixApp {
                     if index % columns == columns - 1 { ui.end_row(); }
                 }
             });
-            if titles.is_empty() { ui.label(if self.catalogs_loading { "Loading titles…" } else { "No matching titles." }); }
+            if titles.len() == 1 { ui.label(if self.catalogs_loading { "Loading titles…" } else { "No matching titles." }); }
         });
         ui.scope_builder(egui::UiBuilder::new().max_rect(footer), |ui| {
             ui.painter().rect_filled(footer, 0.0, ui.visuals().panel_fill);

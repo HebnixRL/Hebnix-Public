@@ -302,6 +302,18 @@ pub fn apply_loadout_edit(path: &Path, edit: &loadout_edit::Edit) -> Result<(), 
         // The game owns the save while it runs; Live Cosmetics makes the change in game.
         return super::delivery::live_loadout::apply(path, edit);
     }
+    let path = account_save(path)?;
+    let before = super::reequip::presets(&path);
+    edit_closed(&path, edit)?;
+    // The edit is saved: a failure here only means a spawned item may come back at login.
+    if let Err(error) = before.and_then(|before| super::reequip::remember_edit(&path, &before, edit)) {
+        tracing::warn!("items: cannot remember the edited preset: {error}");
+    }
+    Ok(())
+}
+
+/// Edits the save file itself, with the game closed.
+pub(super) fn edit_closed(path: &Path, edit: &loadout_edit::Edit) -> Result<(), String> {
     execute(&[account_save(path)?], "loadout", require_closed, |raw| {
         loadout_edit::plan(raw, edit)
     })?;

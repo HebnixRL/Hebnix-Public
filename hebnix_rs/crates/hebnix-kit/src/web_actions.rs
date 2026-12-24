@@ -10,8 +10,11 @@ pub enum NetworkWebAction {
     SignOut,
     LoadSettings,
     Presence { value: String },
-    Notifications { hide_match_users: bool, hide_presence: bool },
+    Notifications { hide_match_users: bool, hide_presence: bool, #[serde(default)] hide_titles: bool },
     Add { code: String },
+    AddUsername { username: String },
+    /// Invite the friend's account `index` to the party in Rocket League.
+    Invite { id: String, index: usize },
     Friend { id: String, operation: String },
     Ranks { id: String, index: usize },
     Unlink { platform: String, platform_id: String },

@@ -21,6 +21,7 @@ function openSpawnPicker() {
   spawnScope = state.spawn_scope || "";
   spawnPaint = 0;
   field("spawn-item-name").textContent = item.label;
+  options(field("spawn-rarity"), state.spawn_rarities || [], "", "Default");
   field("spawn-colour-name").textContent = "None";
   const paints = item.spawn_paintable ? (state.paint_swatches || []) : [];
   const none = { index: 0, label: "None", rgb: null };
@@ -236,7 +237,7 @@ field("spawn").addEventListener("click", openSpawnPicker);
 field("spawn-confirm").addEventListener("click", () => {
   if (!state?.spawn_ready || field("spawn-confirm").disabled || spawnSource !== sourceId) return;
   field("spawn-confirm").disabled = true;
-  send({ type: "spawn", source: spawnSource, paint: spawnPaint, scope: spawnScope });
+  send({ type: "spawn", source: spawnSource, paint: spawnPaint, quality: field("spawn-rarity").value, scope: spawnScope });
   field("spawn-dialog").close();
 });
 field("back").addEventListener("click", () => { choosingReplacement = false; page = 0; renderEditor(); });

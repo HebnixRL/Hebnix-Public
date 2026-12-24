@@ -3019,7 +3019,7 @@ dependencies = [
 
 [[package]]
 name = "hebnix-app"
-version = "2.5.2"
+version = "2.5.3"
 dependencies = [
  "ab_glyph",
  "aes 0.8.4",
@@ -3111,14 +3111,14 @@ dependencies = [
 
 [[package]]
 name = "hebnix-assets"
-version = "2.5.2"
+version = "2.5.3"
 dependencies = [
  "flate2",
 ]
 
 [[package]]
 name = "hebnix-kit"
-version = "2.5.2"
+version = "2.5.3"
 dependencies = [
  "ab_glyph",
  "aes 0.8.4",
@@ -3203,7 +3203,7 @@ dependencies = [
 
 [[package]]
 name = "hebnix-lan"
-version = "2.5.2"
+version = "2.5.3"
 dependencies = [
  "ab_glyph",
  "aes 0.8.4",
@@ -3304,7 +3304,7 @@ dependencies = [
 
 [[package]]
 name = "hebnix-overlay"
-version = "2.5.2"
+version = "2.5.3"
 dependencies = [
  "ab_glyph",
  "aes 0.8.4",
@@ -3391,7 +3391,7 @@ dependencies = [
 
 [[package]]
 name = "hebnix-patcher"
-version = "2.5.2"
+version = "2.5.3"
 dependencies = [
  "ab_glyph",
  "aes 0.8.4",
@@ -3476,7 +3476,7 @@ dependencies = [
 
 [[package]]
 name = "hebnix-sdk"
-version = "2.5.2"
+version = "2.5.3"
 dependencies = [
  "aes 0.8.4",
  "base64 0.21.7",
@@ -3504,7 +3504,7 @@ dependencies = [
 
 [[package]]
 name = "hebnix-ui"
-version = "2.5.2"
+version = "2.5.3"
 dependencies = [
  "ab_glyph",
  "aes 0.8.4",

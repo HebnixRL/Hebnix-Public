@@ -20,7 +20,8 @@
 //! `EQUIP` with 32 zeros empties an optional slot, as the garage does.
 //!
 //! Each menu poll also writes `loadouts/equipped.ini` (the header, then the
-//! equipped preset's name) when the equipped preset changes.
+//! equipped preset's name) when the equipped preset changes, and `loadouts/title.ini`
+//! (the header, then the equipped title's ID) when the title changes.
 use super::*;
 
 pub(super) const RUN: &str = "HbxLoadout.run";
@@ -29,6 +30,8 @@ pub const MAGIC: &str = "HBXL1";
 const CREATED: &str = "HbxLoadout.created";
 /// Saved value: the header and name last written to equipped.ini.
 const EQUIPPED: &str = "HbxLoadout.equipped";
+/// Saved value: the header and title ID last written to title.ini.
+const TITLE: &str = "HbxLoadout.title";
 /// Saved value: "1" while the poll runs from the main menu's PlayerTick.
 pub(super) const MENU: &str = "HbxLoadout.menu";
 const MAX_COMMAND: i32 = 2048;
@@ -58,7 +61,7 @@ fn player(p: &UpkPackage) -> R<Script> {
 }
 fn profile(p: &UpkPackage) -> R<Script> { field(p, player(p)?, "LocalPlayer_TA.Profile") }
 /// ProfileLoadoutSave is registered with the player's profile, as the title hook finds it.
-fn presets(p: &UpkPackage) -> R<Script> {
+pub(super) fn presets(p: &UpkPackage) -> R<Script> {
     let provider = field(p, profile(p)?, "Profile_TA.SaveObjectProvider")?;
     dynamic(p, "ProfileLoadoutSave_TA", context(p, provider,
         call(p, "Core.ObjectProvider.Get", &[var(p, 0x20, "ProfileLoadoutSave_TA")?])?, Some("Core.ObjectProvider.Get.ReturnValue"))?)
@@ -308,6 +311,19 @@ fn report_equipped(p: &UpkPackage, base: usize, header: Script, directory: &std:
     })
 }
 
+/// Writes title.ini when the equipped title, or the session, changed since the last write.
+fn report_title(p: &UpkPackage, base: usize, header: Script, directory: &std::path::Path) -> R<Script> {
+    let title = cast(0x57, field(p, presets(p)?, "ProfileLoadoutSave_TA.PlayerTitle")?);
+    let report = native(0xf8, &[native(0xf8, &[header, title]), text("\n")]);
+    let conditions = vec![nonnull(player(p)?), nonnull(profile(p)?), nonnull(presets(p)?), native(0xc0, &[report.clone(), value(p, TITLE)?])];
+    guarded(base, conditions, |_| {
+        let mut code = set_self(p, TITLE, report)?;
+        code.append(&discard(p, "Core.FileSystem.SaveStringToFile.ReturnValue", static_call(p, "Core.FileSystem",
+            call(p, "Core.FileSystem.SaveStringToFile", &[path_text(&directory.join("title.ini")), value(p, TITLE)?])?, None)?)?);
+        Ok(code)
+    })
+}
+
 /// Contains prefix for `HbxLoadout.run`. `directory` holds command.ini and ack.ini.
 pub(super) fn dispatch(p: &UpkPackage, base: usize, directory: &std::path::Path) -> R<Script> {
     let key = cast(0x57, var(p, 0x2b, "UISavedValues_TA.Contains.Key")?);
@@ -324,6 +340,7 @@ pub(super) fn dispatch(p: &UpkPackage, base: usize, directory: &std::path::Path)
     let at = start + body.mem_size();
     body.append(&guarded(at, vec![nonnull(holder(p)?), native(0x97, &[native(0xef, &[removal]), int(6)])], |at| {
         let mut code = report_equipped(p, at, header.clone(), directory)?;
+        code.append(&report_title(p, at + code.mem_size(), header.clone(), directory)?);
         code.append(&assign(buffer(p)?, text("")));
         code.append(&static_call(p, "Core.FileSystem", virtual_call(p, "LoadFileToString", &[path_text(&directory.join("command.ini")), buffer(p)?])?, None)?);
         let size = native(0xef, &[buffer(p)?]);

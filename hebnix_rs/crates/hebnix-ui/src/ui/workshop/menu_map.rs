@@ -88,9 +88,68 @@ pub struct MenuMapState {
     car_spots: Vec<CarSpot>,
     car_on: bool,
     car: CarTweak,
+    /// What the running game was last told, and when.
+    live_sent: Option<LiveValues>,
+    live_at: Option<std::time::Instant>,
 }
 
+/// The car and camera changes that are switched on.
+type LiveValues = (Option<CarTweak>, Vec<CameraTweak>);
+
+/// Dragging a value sends no more often than this.
+const LIVE_INTERVAL: std::time::Duration = std::time::Duration::from_millis(100);
+
 impl MenuMapState {
+    fn live_values(&self) -> LiveValues {
+        let cameras = if self.camera_on {
+            self.camera_tweaks.values().filter(|tweak| !tweak.is_noop()).cloned().collect()
+        } else {
+            Vec::new()
+        };
+        (self.car_on.then(|| self.car.clone()), cameras)
+    }
+
+    /// Hand the current values to Live Cosmetics, which moves the car and
+    /// cameras while Rocket League is at the main menu.
+    fn sync_live(&mut self, rl_path: &str, ctx: &egui::Context) {
+        use crate::patcher::live_cosmetics;
+        if !self.web_ready(rl_path) || !live_cosmetics::managed() {
+            return;
+        }
+        let values = self.live_values();
+        if self.live_sent.as_ref() == Some(&values) {
+            return;
+        }
+        if let Some(wait) = self.live_at.and_then(|at| LIVE_INTERVAL.checked_sub(at.elapsed())) {
+            ctx.request_repaint_after(wait);
+            return;
+        }
+        // The level already holds the changes applied with the map, and a running
+        // game keeps whatever it was last told, so both need the original back.
+        let mut restore: Vec<String> = Vec::new();
+        if let Some(active) = &self.active {
+            restore.extend(active.camera_tweaks().into_iter().map(|tweak| tweak.camera));
+            if active.car.is_some() {
+                restore.extend(self.car_spots.iter().map(|spot| spot.name.clone()));
+            }
+        }
+        if hebnix_sdk::process::is_rocket_league_running() {
+            restore.extend(live_cosmetics::menu_view().actors.into_iter().map(|actor| actor.name));
+        }
+        let (car, cameras) = values.clone();
+        let actors = menu_map::live_actors(&self.car_spots, &self.cameras, car.as_ref(), &cameras, &restore);
+        let cooked = Path::new(rl_path).join("TAGame").join("CookedPCConsole");
+        if let Err(error) = live_cosmetics::set_menu_view(&cooked, live_cosmetics::MenuView { car, cameras, actors }) {
+            self.status = error;
+        }
+        self.live_sent = Some(values);
+        self.live_at = Some(std::time::Instant::now());
+    }
+
+    fn live_note() -> String {
+        t(if crate::patcher::live_cosmetics::managed() { "menu-map-live-on" } else { "menu-map-live-off" })
+    }
+
     fn web_ready(&self, rl_path: &str) -> bool {
         !self.busy && self.scan.is_none() && !self.refresh_needed && !self.state_error
             && self.last_path.as_deref() == Some(rl_path)
@@ -100,6 +159,7 @@ impl MenuMapState {
         use serde_json::json;
         self.ensure_loaded(rl_path, ctx);
         self.poll_scan();
+        self.sync_live(rl_path, ctx);
         let ready = self.web_ready(rl_path);
         if self.workshop && !custom.iter().any(|map| map.id == self.selected_custom) {
             self.selected_custom = custom.first().map(|map| map.id.clone()).unwrap_or_default();
@@ -161,6 +221,7 @@ impl MenuMapState {
         json!({
             "page": "menu-map", "maps": maps, "car": car, "camera": camera, "labels": labels,
             "ready": ready, "busy": self.busy, "loading": self.scan.is_some(), "status": self.status,
+            "liveNote": Self::live_note(),
         })
     }
 
@@ -309,6 +370,17 @@ impl MenuMapState {
                 .map(|tweak| (tweak.camera.clone(), tweak))
                 .collect();
         }
+        // Live changes are newer than the ones applied with the map.
+        let live = crate::patcher::live_cosmetics::menu_view();
+        if crate::patcher::live_cosmetics::managed() && live != Default::default() {
+            self.car_on = live.car.is_some();
+            if let Some(car) = live.car { self.car = car; }
+            self.camera_on = !live.cameras.is_empty();
+            if self.camera_on {
+                self.camera_tweaks = live.cameras.into_iter().map(|tweak| (tweak.camera.clone(), tweak)).collect();
+            }
+        }
+        self.live_sent = None;
         let play = self.play_camera().map(|c| c.name.clone());
         if !self.cameras.iter().any(|c| c.name == self.camera_selected) {
             self.camera_selected = play
@@ -458,6 +530,7 @@ impl MenuMapState {
     ) {
         self.ensure_loaded(rl_path, ui.ctx());
         self.poll_scan();
+        self.sync_live(rl_path, ui.ctx());
         let loading = self.scan.is_some();
         let ready = !self.busy
             && !loading
@@ -632,6 +705,7 @@ impl MenuMapState {
     fn render_camera(&mut self, ui: &mut egui::Ui, ready: bool) {
         ui.collapsing(t("menu-map-camera-title"), |ui| {
             ui.small(t("menu-map-camera-description"));
+            ui.small(Self::live_note());
             if let Some(error) = &self.camera_error {
                 ui.label(error);
                 return;
@@ -791,6 +865,7 @@ impl MenuMapState {
     fn render_car(&mut self, ui: &mut egui::Ui, ready: bool) {
         ui.collapsing(t("menu-map-car-title"), |ui| {
             ui.small(t("menu-map-car-description"));
+            ui.small(Self::live_note());
             let Some(player) = self.car_spots.first() else {
                 ui.label(t("menu-map-car-none"));
                 return;

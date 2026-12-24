@@ -75,6 +75,7 @@ pub(super) fn subtabs(tab: Tab) -> &'static [(Subtab, &'static str)] {
             (Player(SpooferSubTab::Scoreboard), "nav-scoreboard"),
             (Player(SpooferSubTab::TitleRank), "spoofer-rank"),
             (Player(SpooferSubTab::Friends), "spoofer-friends"),
+            (Player(SpooferSubTab::Status), "nav-status"),
         ],
         Tab::Replays => &[
             (Replays(ReplaysSubTab::AutoUploadReplays), "nav-auto-upload"),
@@ -174,7 +175,11 @@ impl HebnixApp {
         if let Some(navigation) = self.modern_navigation.as_mut() {
             navigation.keep_content(None);
         }
+        let page = ui.available_rect_before_wrap();
         egui::CentralPanel::default().show(ui, |ui| {
+            if let Some(presentation) = crate::theme::presentation(ui.ctx()) {
+                presentation.paint_background(ui, page);
+            }
             bootstrap_scope(ui, |ui| match self.tab {
                 Tab::Home => self.render_home(ui, true),
                 Tab::Console => self.render_console_tab(ui, false),
@@ -735,6 +740,7 @@ impl HebnixApp {
             "inventory": self.owned_inventory.web_snapshot(),
             "paint": category.supports_recolour().then(|| crate::patcher::painted_swap::SwapPaint::ALL.map(|paint| paint.label())),
             "paint_swatches": paint_swatches,
+            "spawn_rarities": crate::item_cleanup::QUALITIES,
             "speed": self.swapper.speed_enabled,
             "game_running": self.last_rl_open,
             "status": self.modern_swapper_status(),
@@ -807,8 +813,8 @@ impl HebnixApp {
                     self.swapper_web_status = None;
                 }
             }
-            SwapperAction::Spawn { source, paint, scope } => {
-                let result = self.spawn_inventory_selection(category, &source, paint, &scope);
+            SwapperAction::Spawn { source, paint, quality, scope } => {
+                let result = self.spawn_inventory_selection(category, &source, paint, quality.as_deref().filter(|quality| !quality.is_empty()), &scope);
                 match result {
                     Ok(()) => self.swapper_web_status = None,
                     Err(error) => self.report_web_swap(Err(error)),
@@ -901,8 +907,9 @@ impl HebnixApp {
     pub(super) fn handle_modern_console(&mut self, action: ConsoleAction, ctx: &egui::Context) {
         match action {
             ConsoleAction::Draft { value } => {
-                let plugin_names = self.console_plugin_names();
-                self.console.edit_web_input(value, Some(&plugin_names));
+                let lite = crate::edition::is_lite();
+                let complete = |text: &str| super::console_complete::complete(text, &self.plugin_mgr, &self.swapper, lite);
+                self.console.edit_web_input(value, Some(&complete));
             }
             ConsoleAction::HistoryDraft { value } => self.console.edit_web_input(value, None),
             ConsoleAction::Submit { value } => {
@@ -930,6 +937,11 @@ impl HebnixApp {
                     "title": entry.title,
                     "warning": entry.warning,
                     "has_link": ballchasing_url(&entry.location).is_some(),
+                    "has_fiftyfifty_link": crate::auto_upload_replays::fiftyfifty_link(
+                        &entry.fiftyfifty_location,
+                        &settings.fiftyfifty_url,
+                    )
+                    .is_some(),
                     "outcome": crate::auto_upload_replays::replay_outcome(entry),
                 })
             })
@@ -942,11 +954,15 @@ impl HebnixApp {
             "patch_status": patch_status,
             "save_locally": settings.save_locally,
             "upload_enabled": settings.upload_enabled,
-            "provider": "ballchasing.com",
             "has_key": !settings.api_key.trim().is_empty(),
             "naming_template": settings.naming_template,
             "visibility": settings.visibility,
             "group_id": settings.group_id,
+            "fiftyfifty_enabled": settings.fiftyfifty_enabled,
+            "has_fiftyfifty_key": !settings.fiftyfifty_api_key.trim().is_empty(),
+            "fiftyfifty_group_id": settings.fiftyfifty_group_id,
+            "fiftyfifty_group_valid":
+                crate::auto_upload_replays::fiftyfifty_group(&settings.fiftyfifty_group_id).is_ok(),
             "debug_logging": settings.debug_logging,
             "status": status,
             "pending": pending,
@@ -995,11 +1011,26 @@ impl HebnixApp {
                 }
                 return;
             }
+            OpenFiftyfifty { guid } => {
+                if let Some(url) = self
+                    .auto_upload_replays
+                    .recent_history()
+                    .find(|entry| entry.match_guid == guid)
+                    .and_then(|entry| {
+                        crate::auto_upload_replays::fiftyfifty_link(
+                            &entry.fiftyfifty_location,
+                            &settings.fiftyfifty_url,
+                        )
+                    })
+                {
+                    if let Err(error) = open::that(url.as_str()) {
+                        tracing::warn!(%error, "could not open replay link");
+                    }
+                }
+                return;
+            }
             SaveLocally { value } if available => settings.save_locally = value,
             UploadEnabled { value } if available => settings.upload_enabled = value,
-            Provider { value } if settings.upload_enabled && value == "ballchasing.com" => {
-                settings.provider = value
-            }
             ApiKey { value } if settings.upload_enabled => settings.api_key = value,
             Visibility { value }
                 if settings.upload_enabled
@@ -1008,6 +1039,18 @@ impl HebnixApp {
                 settings.visibility = value
             }
             GroupId { value } if settings.upload_enabled => settings.group_id = value,
+            FiftyfiftyEnabled { value } if available => settings.fiftyfifty_enabled = value,
+            FiftyfiftyApiKey { value } if settings.fiftyfifty_enabled => {
+                settings.fiftyfifty_api_key = value.trim().to_string()
+            }
+            FiftyfiftyGroupId { value } if settings.fiftyfifty_enabled => {
+                // A pasted group address is stored as its ID; a mistake stays visible.
+                settings.fiftyfifty_group_id =
+                    match crate::auto_upload_replays::fiftyfifty_group(&value) {
+                        Ok(group) => group.unwrap_or_default(),
+                        Err(_) => value.trim().to_string(),
+                    }
+            }
             NamingTemplate { value } => settings.naming_template = value,
             DebugLogging { value } => settings.debug_logging = value,
             _ => return,

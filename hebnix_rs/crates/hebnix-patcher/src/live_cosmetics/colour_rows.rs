@@ -1,6 +1,6 @@
 //! Live colour rows for both egui layouts, matching the Wry page: a paint
 //! dropdown, Rainbow and Custom Rainbow, and the gradient editor.
-use super::{GradientStop, Paint, Settings, DEFAULT_RAINBOW_SPEED, MAX_GRADIENT_STOPS, RAINBOW_KEYS};
+use super::{GradientStop, Paint, Settings, DEFAULT_RAINBOW_SPEED, DEFAULT_LIGHT_STRENGTH, MAX_GRADIENT_STOPS, RAINBOW_KEYS, UNPAINTED_KEYS};
 use crate::colour_picker;
 use eframe::egui::{self, Color32, Pos2, Rect, Response, Sense, Stroke, Ui, Vec2};
 
@@ -9,26 +9,53 @@ type Palette = [(u8, String, [u8; 3])];
 const LABEL_WIDTH: f32 = 130.0;
 const SWATCH: Vec2 = Vec2::new(56.0, 22.0);
 
-/// Every live colour, or with `heatseeker` set, only that page's half.
-pub fn colour_sections(ui: &mut Ui, settings: &mut Settings, heatseeker: Option<bool>) -> bool {
+/// The page a group of live colours is shown on.
+#[derive(Clone, Copy, PartialEq)]
+pub enum ColourPage { Items, Lighting, Heatseeker }
+
+/// The live colours shown on `page`.
+pub fn colour_sections(ui: &mut Ui, settings: &mut Settings, page: ColourPage) -> bool {
     let mut palette: Vec<_> = crate::painted_swap::item_paints().into_iter()
         .map(|(id, name, rgb)| (id, name.to_string(), rgb)).collect();
     palette.sort_by(|a, b| a.1.cmp(&b.1));
     let mut changed = false;
-    let Settings { primary, secondary, trim, decal, wheels, topper, boost, trail, goal_explosion, flip_reset, banner, avatar_border, heatseeker: ball, last_gradient, rainbow_speed, decal_speed, .. } = settings;
-    let sections: [(&str, Vec<(&str, &str, &mut Paint)>); 4] = [
-        ("Car Colours", vec![("primary", "Primary paint", primary), ("secondary", "Secondary paint", secondary), ("trim", "Body / trim", trim), ("decal", "Decal", decal), ("wheels", "Wheels", wheels), ("topper", "Topper", topper)]),
-        ("Effects", vec![("boost", "Boost", boost), ("trail", "Trail", trail), ("goal_explosion", "Goal explosion", goal_explosion), ("flip_reset", "Flip reset", flip_reset)]),
-        ("Player Colours", vec![("banner", "Player banner", banner), ("avatar_border", "Avatar border", avatar_border)]),
-        ("Heatseeker Ball", vec![("heatseeker", "Heatseeker ball", ball)]),
+    let Settings { primary, secondary, trim, decal, wheels, topper, boost, trail, goal_explosion, flip_reset, banner, avatar_border, headlights, taillights, underglow, underglow_strength, underglow_pulse, headlights_strength, taillights_strength, heatseeker: ball, last_gradient, rainbow_speed, decal_speed, .. } = settings;
+    let sections: [(ColourPage, &str, Vec<(&str, &str, &mut Paint)>); 5] = [
+        (ColourPage::Items, "Car Colours", vec![("primary", "Primary paint", primary), ("secondary", "Secondary paint", secondary), ("trim", "Body / trim", trim), ("decal", "Decal", decal), ("wheels", "Wheels", wheels), ("topper", "Topper", topper)]),
+        (ColourPage::Lighting, "", vec![("headlights", "Headlights", headlights), ("taillights", "Taillights", taillights), ("underglow", "Underglow", underglow)]),
+        (ColourPage::Items, "Effects", vec![("boost", "Boost", boost), ("trail", "Trail", trail), ("goal_explosion", "Goal explosion", goal_explosion), ("flip_reset", "Flip reset", flip_reset)]),
+        (ColourPage::Items, "Player Colours", vec![("banner", "Player banner", banner), ("avatar_border", "Avatar border", avatar_border)]),
+        (ColourPage::Heatseeker, "", vec![("heatseeker", "Heatseeker ball", ball)]),
     ];
-    for (title, rows) in sections {
-        if heatseeker.is_some_and(|only| only != (title == "Heatseeker Ball")) { continue; }
+    for (on, title, rows) in sections {
+        if on != page { continue; }
         ui.add_space(8.0);
-        if heatseeker != Some(true) { ui.strong(title); }
+        if !title.is_empty() { ui.strong(title); }
         for (key, label, paint) in rows {
             changed |= paint_row(ui, key, label, paint, last_gradient, &palette);
             if key == "decal" { changed |= decal_speed_row(ui, decal_speed); }
+            let brightness = match key {
+                "headlights" => Some(("Headlight brightness", &mut *headlights_strength)),
+                "taillights" => Some(("Taillight brightness", &mut *taillights_strength)),
+                "underglow" => Some(("Underglow brightness", &mut *underglow_strength)),
+                _ => None,
+            };
+            if let Some((label, saved)) = brightness {
+                let mut strength = if *saved == 0 { DEFAULT_LIGHT_STRENGTH } else { *saved };
+                ui.horizontal(|ui| {
+                    row_label(ui, label);
+                    if ui.add(egui::Slider::new(&mut strength, 1..=20)).changed() {
+                        *saved = strength;
+                        changed = true;
+                    }
+                });
+            }
+            if key == "underglow" {
+                ui.horizontal(|ui| {
+                    row_label(ui, "Underglow pulse");
+                    changed |= ui.checkbox(underglow_pulse, "").on_hover_text("A ring keeps running outwards through the glow").changed();
+                });
+            }
             if key == "goal_explosion" { ui.label(egui::RichText::new("Only in game").small().weak()); }
         }
     }
@@ -66,17 +93,18 @@ fn row_label(ui: &mut Ui, label: &str) {
 }
 
 #[derive(Clone, Copy, PartialEq)]
-enum Mode { Default, Preset(u8), Custom, Rainbow, CustomRainbow }
+enum Mode { Actual, Unpainted, Preset(u8), Custom, Rainbow, CustomRainbow }
 
 fn mode_of(paint: &Paint, palette: &Palette) -> Mode {
-    if !paint.enabled { Mode::Default }
+    if !paint.enabled { if paint.unpainted { Mode::Unpainted } else { Mode::Actual } }
     else if paint.rainbow { if paint.gradient.len() >= 2 { Mode::CustomRainbow } else { Mode::Rainbow } }
     else if paint.preset != 0 && palette.iter().any(|(id, ..)| *id == paint.preset) { Mode::Preset(paint.preset) }
     else { Mode::Custom }
 }
 
 fn set_mode(paint: &mut Paint, mode: Mode, last_gradient: &mut Vec<GradientStop>, palette: &Palette) {
-    paint.enabled = mode != Mode::Default;
+    paint.enabled = !matches!(mode, Mode::Actual | Mode::Unpainted);
+    paint.unpainted = mode == Mode::Unpainted;
     paint.rainbow = matches!(mode, Mode::Rainbow | Mode::CustomRainbow);
     paint.preset = 0;
     if let Mode::Preset(id) = mode {
@@ -129,14 +157,19 @@ fn paint_row(ui: &mut Ui, key: &str, label: &str, paint: &mut Paint, last_gradie
         let before = mode_of(paint, palette);
         let mut mode = before;
         let name = |mode: Mode| match mode {
-            Mode::Default => "Default".to_owned(),
+            Mode::Actual if ["headlights", "taillights", "underglow"].contains(&key) => "Off".to_owned(),
+            Mode::Actual => "Actual item colour".to_owned(),
+            Mode::Unpainted => "Unpainted".to_owned(),
             Mode::Preset(id) => palette.iter().find(|(item, ..)| *item == id).map(|item| item.1.clone()).unwrap_or_default(),
             Mode::Custom => "Custom".to_owned(),
             Mode::Rainbow => "Rainbow".to_owned(),
             Mode::CustomRainbow => "Custom Rainbow".to_owned(),
         };
         egui::ComboBox::from_id_salt(("live_colour", key)).width(160.0).selected_text(name(mode)).show_ui(ui, |ui| {
-            ui.selectable_value(&mut mode, Mode::Default, name(Mode::Default));
+            ui.selectable_value(&mut mode, Mode::Actual, name(Mode::Actual));
+            if UNPAINTED_KEYS.contains(&key) {
+                ui.selectable_value(&mut mode, Mode::Unpainted, name(Mode::Unpainted));
+            }
             for (id, text, _) in palette {
                 ui.selectable_value(&mut mode, Mode::Preset(*id), text.as_str());
             }
@@ -154,7 +187,7 @@ fn paint_row(ui: &mut Ui, key: &str, label: &str, paint: &mut Paint, last_gradie
             changed = true;
         }
         match mode {
-            Mode::Default => {}
+            Mode::Actual | Mode::Unpainted => {}
             Mode::Custom => {
                 ui.scope(|ui| {
                     ui.spacing_mut().interact_size = SWATCH;
@@ -296,7 +329,7 @@ mod tests {
     fn modes_round_trip_and_every_row_draws() {
         let palette = [(3u8, "Crimson".to_string(), [200, 0, 0])];
         let mut settings = Settings::default();
-        for mode in [Mode::Preset(3), Mode::Custom, Mode::Rainbow, Mode::CustomRainbow, Mode::Default] {
+        for mode in [Mode::Preset(3), Mode::Custom, Mode::Rainbow, Mode::CustomRainbow, Mode::Unpainted, Mode::Actual] {
             set_mode(&mut settings.primary, mode, &mut settings.last_gradient, &palette);
             assert!(mode_of(&settings.primary, &palette) == mode);
         }
@@ -306,7 +339,9 @@ mod tests {
         ctx.data_mut(|d| d.insert_temp(egui::Id::new("live_gradient_open"), "primary".to_string()));
         let before = settings.primary.gradient.clone();
         for _ in 0..2 {
-            let _ = ctx.run_ui(Default::default(), |ui| { colour_sections(ui, &mut settings, None); });
+            let _ = ctx.run_ui(Default::default(), |ui| {
+                for page in [ColourPage::Items, ColourPage::Lighting, ColourPage::Heatseeker] { colour_sections(ui, &mut settings, page); }
+            });
         }
         assert!(settings.primary.gradient == before);
     }

@@ -218,6 +218,7 @@ pub enum AboutLink {
     Noxygalaxy,
     Foxynoxy,
     Geo242,
+    Tomod4chi,
     Neko,
     Oneko,
 }
@@ -233,6 +234,7 @@ impl AboutLink {
             Self::Noxygalaxy => "https://github.com/noxygalaxy",
             Self::Foxynoxy => "https://github.com/F0xyN0xy",
             Self::Geo242 => "https://github.com/geo242",
+            Self::Tomod4chi => "https://github.com/TOMOD4CHI",
             Self::Neko => "https://en.wikipedia.org/wiki/Neko_(software)",
             Self::Oneko => "https://github.com/adryd325/oneko.js",
         }
@@ -295,7 +297,8 @@ impl HeaderPanel {
     fn height(self, action_count: usize) -> f32 {
         match self {
             Self::Actions => HEADER_HEIGHT + 14.0 + 36.0 * action_count as f32,
-            Self::Notifications | Self::Network => 382.0,
+            Self::Notifications => 382.0,
+            Self::Network => 560.0,
             Self::Settings => 250.0,
         }
     }
@@ -403,6 +406,8 @@ pub enum ManageAction {
     FreeplayTraining { action: crate::ui::workshop::freeplay::TrainingAction },
     PlayerName { name: String, commit: bool },
     PlayerNameEnabled { enabled: bool },
+    /// The text friends see under your name in the game's friends list.
+    FriendStatus { status: crate::patcher::live_cosmetics::FriendStatus },
     FriendNamesEnabled { enabled: bool },
     FriendName { id: String, enabled: Option<bool>, name: Option<String> },
     RevertFriendNames,
@@ -442,6 +447,7 @@ impl ManageAction {
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum TitlesAction {
     Spawn { id: String, scope: String },
+    SpawnCustom { text: String, rgb: [u8; 3], glow: Option<[u8; 3]>, scope: String },
     Reload,
     Account { id: Option<String> },
     Owned { enabled: bool },
@@ -488,7 +494,7 @@ pub enum TrackerAction {
 #[derive(serde::Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum SwapperAction {
-    Spawn { source: String, paint: usize, scope: String },
+    Spawn { source: String, paint: usize, #[serde(default)] quality: Option<String>, scope: String },
     Category {
         index: usize,
     },
@@ -525,14 +531,17 @@ pub enum ReplayUploadAction {
     Enable { value: bool },
     SaveLocally { value: bool },
     UploadEnabled { value: bool },
-    Provider { value: String },
     ApiKey { value: String },
     NamingTemplate { value: String },
     Visibility { value: String },
     GroupId { value: String },
+    FiftyfiftyEnabled { value: bool },
+    FiftyfiftyApiKey { value: String },
+    FiftyfiftyGroupId { value: String },
     DebugLogging { value: bool },
     Check,
     Open { guid: String },
+    OpenFiftyfifty { guid: String },
 }
 
 #[derive(serde::Deserialize)]
@@ -999,6 +1008,8 @@ impl Navigation {
                         )),
                         (&Method::GET, "/theme-font") => crate::theme::web_font(&font_ctx).and_then(|font| font.bytes)
                             .map(|bytes| ("font/ttf", Cow::Owned(bytes.as_ref().clone()))),
+                        (&Method::GET, "/theme-background") => crate::theme::presentation(&font_ctx)
+                            .and_then(|theme| theme.web_background().map(|(_, mime, bytes)| (mime, Cow::Owned(bytes.to_vec())))),
                         (&Method::GET, "/navigation.js") => Some((
                             "text/javascript; charset=utf-8",
                             Cow::Owned(script.as_bytes().to_vec()),
@@ -1337,6 +1348,9 @@ impl Navigation {
             .header_panel
             .map_or(HEADER_HEIGHT, |panel| panel.height(action_count))
             * web_scale;
+        // a panel taller than the window would cut off its last rows
+        let window = ui.ctx().content_rect().height() * scale;
+        let height = height.min(window.max(HEADER_HEIGHT * web_scale));
         let rect = egui::Rect::from_min_size(
             ui.available_rect_before_wrap().min,
             egui::vec2(ui.available_width(), height / scale),
@@ -1424,6 +1438,7 @@ impl Navigation {
             "font": font.as_ref().map(|font| &font.family),
             "fontVersion": font.as_ref().map(|font| font.version.to_string()),
             "fontFile": font.as_ref().is_some_and(|font| font.bytes.is_some()),
+            "backgroundImage": presentation.as_ref().and_then(|p| p.web_background().map(|(version, ..)| version.to_owned())),
             "radius": visuals.window_corner_radius.nw,
             "padding": presentation.as_ref().map(|p| p.layout.content_padding),
             "navigation": presentation.as_ref().map(|p| (&p.components.navigation.surface, &p.components.navigation.selected, &p.components.navigation.text)),

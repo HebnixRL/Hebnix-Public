@@ -72,19 +72,8 @@ pub fn patch_error(line: &str) -> Option<PatchError> {
     Some(PatchError { text: format!("Failed - {rest}"), fixable: true })
 }
 
-const BASE_COMMANDS: [&str; 11] = [
-    "help",
-    "info",
-    "server",
-    "webview",
-    "plugin load ",
-    "plugin reload ",
-    "plugin unload ",
-    "plugins list",
-    "clear",
-    "quit",
-    "restart",
-];
+/// Command lines that continue what is typed.
+pub type Complete<'a> = &'a dyn Fn(&str) -> Vec<String>;
 
 /// longest prefix shared by every candidate
 fn common_prefix(items: &[String]) -> String {
@@ -172,37 +161,16 @@ impl ConsoleState {
             .join("\n")
     }
 
-    fn update_suggestions(&mut self, plugin_names: &[String]) {
-        self.suggestions.clear();
+    fn update_suggestions(&mut self, complete: Complete) {
+        self.suggestions = complete(&self.input);
         self.suggestion_index = None;
-        if self.input.is_empty() {
-            return;
-        }
-        for cmd in BASE_COMMANDS {
-            if cmd.starts_with(&self.input) {
-                self.suggestions.push(cmd.to_string());
-            }
-        }
-        if self.input.starts_with("plugin ") {
-            let parts: Vec<&str> = self.input.split(' ').collect();
-            if parts.len() >= 2 {
-                let action = parts[1];
-                for name in plugin_names {
-                    let full = format!("plugin {action} {name}");
-                    if full.starts_with(&self.input) && !self.suggestions.contains(&full) {
-                        self.suggestions.push(full);
-                    }
-                }
-            }
-        }
-        self.suggestions.truncate(5);
     }
 
-    pub fn edit_web_input(&mut self, value: String, plugin_names: Option<&[String]>) {
+    pub fn edit_web_input(&mut self, value: String, complete: Option<Complete>) {
         self.input = value;
         self.last_input = self.input.clone();
-        if let Some(plugin_names) = plugin_names {
-            self.update_suggestions(plugin_names);
+        if let Some(complete) = complete {
+            self.update_suggestions(complete);
         } else {
             self.suggestions.clear();
             self.suggestion_index = None;
@@ -229,7 +197,7 @@ impl ConsoleState {
     pub fn render(
         &mut self,
         ui: &mut egui::Ui,
-        plugin_names: &[String],
+        complete: Complete,
         timestamps: bool,
     ) -> Option<String> {
         let mut submitted: Option<String> = None;
@@ -313,7 +281,10 @@ impl ConsoleState {
 
             if tab && !self.suggestions.is_empty() {
                 let prefix = common_prefix(&self.suggestions);
-                apply_suggestion = if prefix.chars().count() > self.input.chars().count() {
+                // An item can match in the middle of its name, so what they share may not continue the input.
+                let extends = prefix.chars().count() > self.input.chars().count()
+                    && prefix.to_lowercase().starts_with(&self.input.to_lowercase());
+                apply_suggestion = if extends {
                     Some(prefix)
                 } else {
                     self.suggestions
@@ -403,8 +374,8 @@ impl ConsoleState {
         if let Some(s) = apply_suggestion {
             self.input = s;
             self.last_input = self.input.clone();
-            self.suggestions.clear();
-            self.suggestion_index = None;
+            // Straight on to what can follow it.
+            self.update_suggestions(complete);
             response.request_focus();
             // Move the cursor to the end of the applied suggestion.
             if let Some(mut state) = egui::TextEdit::load_state(ui.ctx(), input_id) {
@@ -418,7 +389,7 @@ impl ConsoleState {
 
         if self.input != self.last_input {
             self.last_input = self.input.clone();
-            self.update_suggestions(plugin_names);
+            self.update_suggestions(complete);
         }
 
         submitted

@@ -16,6 +16,13 @@ impl HebnixApp {
         }
     }
 
+    pub(super) fn save_friend_status(&mut self, status: crate::patcher::live_cosmetics::FriendStatus) {
+        let cooked = std::path::Path::new(&self.config.settings.rl_path).join("TAGame").join("CookedPCConsole");
+        if let Err(error) = crate::patcher::live_cosmetics::set_friend_status(&cooked, status) {
+            self.console.write(format!("[Status] Friends list status not saved: {error}"));
+        }
+    }
+
     pub(super) fn render_name_page(&mut self, ui: &mut egui::Ui) {
         let height_id = ui.make_persistent_id("name_content_height");
         egui::ScrollArea::vertical()

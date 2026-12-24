@@ -32,6 +32,8 @@ pub(super) const STUDIO_APPEARANCE: &[(super::ItemsMode, &str)] = &[
         "nav-menu-textures-experimental",
     ),
     (super::ItemsMode::StartupMusic, "nav-startup-music"),
+    // Last: the saved sidebar page is an index into this list.
+    (super::ItemsMode::CarLighting, "nav-car-lighting"),
 ];
 
 /// Whether a Cosmetics list shows `mode`: Rocket Create needs the Wry layout.
@@ -104,7 +106,7 @@ impl HebnixApp {
             Tab::Patcher => matches!(
                 self.items_mode,
                 super::ItemsMode::SpeedPatch | super::ItemsMode::GoalExplosion | super::ItemsMode::Manage | super::ItemsMode::WheelAlignment
-                    | super::ItemsMode::GameColours | super::ItemsMode::BallAppearance | super::ItemsMode::MenuTextures | super::ItemsMode::StartupMusic | super::ItemsMode::RocketCreate | super::ItemsMode::History
+                    | super::ItemsMode::GameColours | super::ItemsMode::CarLighting | super::ItemsMode::BallAppearance | super::ItemsMode::MenuTextures | super::ItemsMode::StartupMusic | super::ItemsMode::RocketCreate | super::ItemsMode::History
             ) || self.on_studio_asset_page(),
             Tab::Workshop => matches!(self.workshop.view, crate::ui::workshop::WorkshopView::InGameMenu | crate::ui::workshop::WorkshopView::Import | crate::ui::workshop::WorkshopView::Multiplayer | crate::ui::workshop::WorkshopView::MenuMap),
             Tab::Items => matches!(
@@ -170,6 +172,8 @@ impl HebnixApp {
                     self.colours.web_snapshot(self.items_mode == super::ItemsMode::BallAppearance, &backups)
                 } else if self.items_mode == super::ItemsMode::WheelAlignment {
                     self.web_live_editor(super::LiveEditorPage::Wheels)
+                } else if self.items_mode == super::ItemsMode::CarLighting {
+                    self.web_live_editor(super::LiveEditorPage::Lighting)
                 } else if self.items_mode == super::ItemsMode::GoalExplosion {
                     // scale is a Live Cosmetics setting, volume a package patch: one page,
                     // and only the scale section needs Live Cosmetics installed
@@ -347,6 +351,10 @@ impl HebnixApp {
                 let paint = item["paint"].as_i64().unwrap_or(0);
                 item["paint_label"] = json!(if paint == 0 { "None".to_owned() }
                     else { crate::patcher::painted_swap::factory_paint_label(paint) });
+                if let Some((_, rarity)) = item["quality"].as_str().and_then(|quality| crate::item_cleanup::QUALITIES.iter().find(|(value, _)| *value == quality)) {
+                    let paint = item["paint_label"].as_str().unwrap_or("None");
+                    item["paint_label"] = json!(if paint == "None" { (*rarity).to_owned() } else { format!("{paint}, {rarity}") });
+                }
                 if let Some(title_id) = item["title_id"].as_str() {
                     let title = self.title_catalog.iter().find(|title| title.id == title_id);
                     if title.is_some() || !item["title"].is_object() { item["title"] = json!({
@@ -412,6 +420,7 @@ impl HebnixApp {
         model["page"] = json!(match page {
             super::LiveEditorPage::Colours => "live-colours",
             super::LiveEditorPage::Wheels => "live-wheels",
+            super::LiveEditorPage::Lighting => "live-lighting",
             super::LiveEditorPage::GoalExplosion => "live-goal-explosion",
         });
         model["live"] = crate::patcher::live_cosmetics::snapshot();
@@ -419,7 +428,7 @@ impl HebnixApp {
     }
 
     fn on_live_colours_page(&self) -> bool {
-        self.tab == Tab::Patcher && matches!(self.items_mode, super::ItemsMode::WheelAlignment | super::ItemsMode::GameColours)
+        self.tab == Tab::Patcher && matches!(self.items_mode, super::ItemsMode::WheelAlignment | super::ItemsMode::GameColours | super::ItemsMode::CarLighting)
             || self.tab == Tab::Items && self.items_subtab == super::ItemsSubTab::Colours
     }
 
@@ -1390,6 +1399,13 @@ impl HebnixApp {
                 "page": "player-name", "name": self.spoofer_username, "enabled": self.spoofer_username_enabled,
                 "history": self.spoofer_username_history, "max": spoofer::MAX_NAME_LENGTH,
             }),
+            SpooferSubTab::Status => json!({
+                "page": "player-status",
+                "friendStatus": crate::patcher::live_cosmetics::friend_status(),
+                "statusMax": crate::patcher::live_cosmetics::MAX_STATUS_LENGTH,
+                "statusHint": crate::patcher::live_cosmetics::STATUS_HINT,
+                "statusLive": crate::patcher::live_cosmetics::managed(),
+            }),
             SpooferSubTab::Friends => {
                 self.sync_friend_names();
                 let mut rows: Vec<_> = self.spoofer_friends.iter().collect();
@@ -2024,6 +2040,11 @@ impl HebnixApp {
                 self.evaluate_proxies();
                 self.sync_live_player_name();
             }
+            ManageAction::FriendStatus { status }
+                if self.tab == Tab::Spoofer =>
+            {
+                self.save_friend_status(status);
+            }
             ManageAction::FriendNamesEnabled { enabled }
                 if self.tab == Tab::Spoofer && self.spoofer_subtab == SpooferSubTab::Friends =>
             {
@@ -2486,7 +2507,7 @@ impl HebnixApp {
             Tab::Patcher => matches!(
                 self.items_mode,
                 super::ItemsMode::SpeedPatch | super::ItemsMode::GoalExplosion | super::ItemsMode::Manage | super::ItemsMode::WheelAlignment
-                    | super::ItemsMode::GameColours | super::ItemsMode::BallAppearance
+                    | super::ItemsMode::GameColours | super::ItemsMode::CarLighting | super::ItemsMode::BallAppearance
                     | super::ItemsMode::MenuTextures | super::ItemsMode::StartupMusic | super::ItemsMode::History
             ) || self.on_studio_asset_page(),
             Tab::Workshop => matches!(self.workshop.view, crate::ui::workshop::WorkshopView::Import | crate::ui::workshop::WorkshopView::MenuMap | crate::ui::workshop::WorkshopView::InGameMenu | crate::ui::workshop::WorkshopView::Multiplayer),
@@ -2520,6 +2541,13 @@ impl HebnixApp {
         egui::ScrollArea::vertical().id_salt(("manage_page", page)).auto_shrink([false, false]).show(ui, |ui| {
             match page {
                 "player-name" => Self::egui_player_name(ui, data, &mut actions),
+                "player-status" => web_card(ui, |ui| {
+                    ui.vertical(|ui| {
+                        if let Some(status) = crate::patcher::live_cosmetics::friend_status_controls(ui) {
+                            actions.push(json!({ "type": "friend_status", "status": status }));
+                        }
+                    });
+                }),
                 "player-friends" => Self::egui_friends(ui, data, &mut actions),
                 "player-scoreboard" => Self::egui_scoreboard(ui, data, &mut actions),
                 "action-button" => Self::egui_action_buttons(ui, data, &mut actions),
@@ -2559,14 +2587,14 @@ impl HebnixApp {
                 "speed-patch" => Self::egui_speed_patch(ui, data, &mut actions),
                 "wheel-alignment" => Self::egui_wheel_alignment(ui, data, &mut actions),
                 "game-colours" => Self::egui_live_editor(ui, data, &mut actions),
-                "live-colours" | "live-wheels" | "live-goal-explosion" => {
+                "live-colours" | "live-wheels" | "live-lighting" | "live-goal-explosion" => {
                     if page == "live-colours" {
-                        // Stadium and HUD controls live in Visual Patches.
+                        // Stadium and HUD controls live in Cosmetics > Visual.
                         // one row: a bare right_to_left layout takes the page's whole height
                         ui.horizontal(|ui| {
                             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                                 open_palettes = ui.button("Game colours")
-                                    .on_hover_text("Cosmetics > Visual Patches > Game Colours")
+                                    .on_hover_text("Cosmetics > Visual > Game Colours")
                                     .clicked();
                             });
                         });
@@ -2604,7 +2632,7 @@ impl HebnixApp {
         handled
     }
 
-    /// Cosmetics > Visual Patches > Game Colours, picked the way the sidebar picks it.
+    /// Cosmetics > Visual > Game Colours, picked the way the sidebar picks it.
     fn open_game_colours(&mut self) {
         use super::modern_routes::{Subtab, subtabs};
         let tab = Tab::visible().iter().position(|tab| *tab == Tab::Patcher);
@@ -4297,6 +4325,7 @@ impl HebnixApp {
                 let car = &data["car"];
                 egui::CollapsingHeader::new(label("carTitle")).show(ui, |ui| {
                     web_muted(ui, &label("carDescription"));
+                    web_muted(ui, data["liveNote"].as_str().unwrap_or_default());
                     if !car.is_object() {
                         web_muted(ui, &label("carNone"));
                         return;
@@ -4332,6 +4361,7 @@ impl HebnixApp {
                 let camera = &data["camera"];
                 egui::CollapsingHeader::new(label("cameraTitle")).show(ui, |ui| {
                     web_muted(ui, &label("cameraDescription"));
+                    web_muted(ui, data["liveNote"].as_str().unwrap_or_default());
                     let rows = camera["rows"].as_array().cloned().unwrap_or_default();
                     if camera["error"].as_str().is_some_and(|text| !text.is_empty()) || rows.is_empty() {
                         web_muted(ui, camera["error"].as_str().filter(|text| !text.is_empty()).unwrap_or(&label("cameraNone")));
@@ -5383,7 +5413,12 @@ impl HebnixApp {
                 }
             }),
             _ => {
-                Self::egui_live_colours(ui, &mut settings, &mut changed, page == "game-colours");
+                use crate::patcher::live_cosmetics::ColourPage;
+                Self::egui_live_colours(ui, &mut settings, &mut changed, match page {
+                    "game-colours" => ColourPage::Heatseeker,
+                    "live-lighting" => ColourPage::Lighting,
+                    _ => ColourPage::Items,
+                });
                 let team_card = |ui: &mut egui::Ui, settings: &mut Value, changed: &mut bool, key: &str, title: &str| {
                     web_card(ui, |ui| {
                         web_heading(ui, title);
@@ -5421,16 +5456,20 @@ impl HebnixApp {
         ui.ctx().data_mut(|d| d.insert_temp(id, settings));
     }
 
-    fn egui_live_colours(ui: &mut egui::Ui, settings: &mut Value, changed: &mut bool, game_only: bool) {
-        use crate::patcher::live_cosmetics::{colour_sections, Settings};
+    fn egui_live_colours(ui: &mut egui::Ui, settings: &mut Value, changed: &mut bool, page: crate::patcher::live_cosmetics::ColourPage) {
+        use crate::patcher::live_cosmetics::{colour_sections, ColourPage, Settings};
         web_card(ui, |ui| {
-            web_heading(ui, if game_only { "Heatseeker Ball" } else { "Colours" });
+            web_heading(ui, match page {
+                ColourPage::Heatseeker => "Heatseeker Ball",
+                ColourPage::Lighting => "Car Lighting",
+                ColourPage::Items => "Colours",
+            });
             // Never fall back to defaults here: saving them would wipe the user's colours.
             let Ok(mut typed) = serde_json::from_value::<Settings>(settings.clone()) else {
                 web_muted(ui, "Starting…");
                 return;
             };
-            if colour_sections(ui, &mut typed, Some(game_only)) {
+            if colour_sections(ui, &mut typed, page) {
                 *settings = json!(typed);
                 *changed = true;
             }

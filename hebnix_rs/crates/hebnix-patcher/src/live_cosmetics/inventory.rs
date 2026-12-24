@@ -37,7 +37,7 @@ fn slot(p: &UpkPackage, index: i32) -> R<Script> { Ok(element(index, references(
 mod retained;
 #[path = "inventory_removal.rs"]
 mod removal;
-pub(super) use retained::{loadout_prefix, validate_prefix};
+pub(super) use retained::{loadout_prefix, replicated_prefix, validate_prefix};
 fn save_data(p: &UpkPackage) -> R<Script> {
     // Match the stock LocalPlayer getter (SaveGameManager.SaveData). SaveData
     // itself is not one of the objects registered in SaveObjectProvider.
@@ -289,6 +289,8 @@ pub(super) fn body(p: &UpkPackage, base: usize, directory: &std::path::Path) -> 
             Ok(code)
         })?;
         code.append(&ready);
+        // The command files were read into this function's return slot.
+        code.append(&release(&var(p, 0x2b, "GFxShell_TA.GetKeyForAction.ReturnValue")?));
         code.append(&ret(text("")));
         Ok(code)
     })

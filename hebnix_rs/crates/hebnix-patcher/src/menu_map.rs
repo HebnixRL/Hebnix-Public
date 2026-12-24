@@ -5,10 +5,9 @@ use super::{
     upk_package::{UpkPackage, strip},
 };
 use serde::{Deserialize, Serialize};
-use sha2::{Digest, Sha256};
 use std::collections::{HashSet, VecDeque};
 use std::fs;
-use std::io::{Read, Write};
+use std::io::Write;
 use std::path::{Path, PathBuf};
 
 const MENU: &str = "MENU_Main_p.upk";
@@ -25,7 +24,6 @@ pub struct Arena {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 struct MenuFile {
     name: String,
-    sha256: String,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -45,8 +43,6 @@ pub struct ActiveSwap {
     #[serde(default)]
     pub car: Option<CarTweak>,
     build: String,
-    original_sha256: String,
-    patched_sha256: String,
     files: Vec<MenuFile>,
 }
 
@@ -295,6 +291,61 @@ pub fn car_spots(cooked: &Path) -> Result<Vec<CarSpot>, String> {
     read_car_spots(&UpkPackage::load(&path)?)
 }
 
+/// Where the menu's actors belong with these changes, for the live hooks.
+/// `restore` names actors that were moved before, so ones no longer changed go
+/// back to where the original menu has them.
+pub fn live_actors(
+    spots: &[CarSpot],
+    cameras: &[MenuCamera],
+    car: Option<&CarTweak>,
+    tweaks: &[CameraTweak],
+    restore: &[String],
+) -> Vec<super::live_cosmetics::MenuActor> {
+    use super::live_cosmetics::MenuActor;
+    let units = |degrees: f32| (degrees * ROTATOR_PER_DEGREE).round() as i32;
+    let mut actors = Vec::new();
+    let car = car.filter(|tweak| !tweak.is_noop());
+    let pivot = spots.iter().find(|spot| spot.name == PLAYER_CAR).map(|spot| spot.location);
+    for spot in spots {
+        if car.is_none() && !restore.contains(&spot.name) {
+            continue;
+        }
+        let (mut location, mut yaw) = (spot.location, spot.yaw);
+        if let (Some(tweak), Some(pivot)) = (car, pivot) {
+            location = turned(spot.location, pivot, tweak);
+            yaw += tweak.yaw;
+        }
+        actors.push(MenuActor { name: spot.name.clone(), location, rotation: [0, units(yaw), 0], fov: 0.0 });
+    }
+    for camera in cameras {
+        let tweak = tweaks.iter().find(|tweak| tweak.camera == camera.name && !tweak.is_noop());
+        if tweak.is_none() && !restore.contains(&camera.name) {
+            continue;
+        }
+        let tweak = tweak.cloned().unwrap_or_default();
+        let [pitch, yaw, roll] = camera.rotation;
+        actors.push(MenuActor {
+            name: camera.name.clone(),
+            location: std::array::from_fn(|i| camera.location[i] + tweak.offset[i]),
+            rotation: [units(pitch + tweak.pitch), units(yaw + tweak.yaw), units(roll)],
+            fov: tweak.fov.or(camera.fov).unwrap_or(0.0),
+        });
+    }
+    actors
+}
+
+/// A car spot moved with the line-up, which turns around the player's car
+/// (UE yaw turns X towards Y).
+fn turned([x, y, z]: [f32; 3], pivot: [f32; 3], tweak: &CarTweak) -> [f32; 3] {
+    let (sin, cos) = tweak.yaw.to_radians().sin_cos();
+    let (dx, dy) = (x - pivot[0], y - pivot[1]);
+    [
+        pivot[0] + dx * cos - dy * sin + tweak.offset[0],
+        pivot[1] + dx * sin + dy * cos + tweak.offset[1],
+        z + tweak.offset[2],
+    ]
+}
+
 fn apply_car(menu: &mut UpkPackage, tweak: &CarTweak) -> Result<(), String> {
     let slots = car_slots(menu);
     let pivot = slots
@@ -303,16 +354,8 @@ fn apply_car(menu: &mut UpkPackage, tweak: &CarTweak) -> Result<(), String> {
         .map(|(_, at, _)| read_vector(menu, *at))
         .transpose()?
         .ok_or("This game version's menu has no car spot to move.")?;
-    let (sin, cos) = tweak.yaw.to_radians().sin_cos();
     for (_, location, rotation) in slots {
-        let [x, y, z] = read_vector(menu, location)?;
-        let (dx, dy) = (x - pivot[0], y - pivot[1]);
-        // Turn the line-up around the player's car (UE yaw turns X towards Y).
-        let moved = [
-            pivot[0] + dx * cos - dy * sin + tweak.offset[0],
-            pivot[1] + dx * sin + dy * cos + tweak.offset[1],
-            z + tweak.offset[2],
-        ];
+        let moved = turned(read_vector(menu, location)?, pivot, tweak);
         for (i, value) in moved.iter().enumerate() {
             menu.patch(location + i * 4, &value.to_le_bytes())?;
         }
@@ -458,21 +501,11 @@ pub fn installed_arenas(cooked: &Path) -> Result<Vec<Arena>, String> {
     Ok(arenas)
 }
 
-fn hash(path: &Path) -> Result<String, String> {
-    let mut file =
-        fs::File::open(path).map_err(|e| format!("Could not read {}: {e}", path.display()))?;
-    let mut digest = Sha256::new();
-    let mut buffer = [0u8; 65536];
-    loop {
-        let size = file.read(&mut buffer).map_err(|e| e.to_string())?;
-        if size == 0 {
-            break;
-        }
-        digest.update(&buffer[..size]);
-    }
-    Ok(hex::encode(digest.finalize()))
+/// Whether two files hold the same bytes.
+fn same_file(a: &Path, b: &Path) -> Result<bool, String> {
+    let read = |path: &Path| fs::read(path).map_err(|e| format!("Could not read {}: {e}", path.display()));
+    Ok(read(a)? == read(b)?)
 }
-
 fn owned_alias(name: &str) -> bool {
     name.strip_suffix(".upk")
         .and_then(|s| s.strip_prefix("HM"))
@@ -718,10 +751,7 @@ fn prepare(
         }
         let staged = output.join(format!("{i}.bin"));
         fs::copy(layer, &staged).map_err(|e| format!("Could not prepare the arena: {e}"))?;
-        files.push(MenuFile {
-            name: filename,
-            sha256: hash(&staged)?,
-        });
+        files.push(MenuFile { name: filename });
     }
     let path = output.join("patched.bin");
     menu.save(&path)?;
@@ -830,10 +860,9 @@ fn apply_layers(
     fs::create_dir(&state).map_err(|e| format!("Could not create the menu backup folder: {e}"))?;
     let prepared = (|| {
         let build = backup_guard::build_id(cooked)?;
-        let original_sha256 = hash(&menu(cooked))?;
         let files = prepare(cooked, layers, &tweaks, &state)?;
         fs::copy(menu(cooked), state.join(BACKUP)).map_err(|e| e.to_string())?;
-        if hash(&state.join(BACKUP))? != original_sha256 {
+        if !same_file(&state.join(BACKUP), &menu(cooked))? {
             return Err("The menu changed while preparing the backup.".into());
         }
         let manifest = ActiveSwap {
@@ -843,8 +872,6 @@ fn apply_layers(
             camera: None,
             car: tweaks.car,
             build,
-            original_sha256,
-            patched_sha256: hash(&state.join("patched.bin"))?,
             files,
         };
         // Persist the recovery record BEFORE copying anything into the game.
@@ -868,11 +895,11 @@ fn apply_layers(
             copy_new(&state.join(format!("{i}.bin")), &cooked.join(&file.name))?;
         }
         ensure_closed()?;
-        if hash(&menu(cooked))? != manifest.original_sha256 {
+        if !same_file(&menu(cooked), &state.join(BACKUP))? {
             return Err("The menu changed before the patch could be installed.".into());
         }
         replace_menu(&state.join("patched.bin"), cooked)?;
-        if hash(&menu(cooked))? != manifest.patched_sha256 {
+        if !same_file(&menu(cooked), &state.join("patched.bin"))? {
             return Err("Installed menu verification failed.".into());
         }
         Ok::<_, String>(())
@@ -897,17 +924,17 @@ enum RestoreAction {
     KeepCurrent,
 }
 
-fn restore_action(state: &ActiveSwap, build: &str, live: &str) -> Result<RestoreAction, String> {
-    if live == state.original_sha256 {
+fn restore_action(same_build: bool, is_original: bool, is_patched: bool) -> Result<RestoreAction, String> {
+    if is_original {
         return Ok(RestoreAction::KeepCurrent);
     }
-    if build != state.build {
-        if live != state.patched_sha256 {
+    if !same_build {
+        if !is_patched {
             return Ok(RestoreAction::KeepCurrent);
         }
         return Err("Rocket League was updated. Verify its game files in the launcher, then use Restore to clear the old menu map.".into());
     }
-    if live != state.patched_sha256 {
+    if !is_patched {
         return Err("The menu was changed by another tool. Verify its game files before restoring this backup.".into());
     }
     Ok(RestoreAction::Restore)
@@ -920,15 +947,15 @@ pub fn restore(cooked: &Path) -> Result<String, String> {
     };
     let state = state_dir(cooked);
     let action = restore_action(
-        &manifest,
-        &backup_guard::build_id(cooked)?,
-        &hash(&menu(cooked))?,
+        backup_guard::same_build(cooked, &manifest.build),
+        same_file(&menu(cooked), &state.join(BACKUP))?,
+        same_file(&menu(cooked), &state.join("patched.bin"))?,
     )?;
     // Check every owned file before restoring or removing anything. Missing
     // aliases are allowed so an interrupted installation can always be restored.
-    for file in &manifest.files {
+    for (i, file) in manifest.files.iter().enumerate() {
         let path = cooked.join(&file.name);
-        if path.exists() && hash(&path)? != file.sha256 {
+        if path.exists() && !same_file(&path, &state.join(format!("{i}.bin")))? {
             return Err(format!(
                 "{} changed outside Hebnix; it was left untouched.",
                 file.name
@@ -936,11 +963,8 @@ pub fn restore(cooked: &Path) -> Result<String, String> {
         }
     }
     if action == RestoreAction::Restore {
-        if hash(&state.join(BACKUP))? != manifest.original_sha256 {
-            return Err("The original menu backup failed verification.".into());
-        }
         replace_menu(&state.join(BACKUP), cooked)?;
-        if hash(&menu(cooked))? != manifest.original_sha256 {
+        if !same_file(&menu(cooked), &state.join(BACKUP))? {
             return Err("Restored menu verification failed.".into());
         }
     }

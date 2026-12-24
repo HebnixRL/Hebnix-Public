@@ -40,14 +40,15 @@ pub(super) fn dispatch(p: &UpkPackage, base: usize) -> R<Script> {
     let key = cast(0x57, var(p, 0x2b, "UISavedValues_TA.Contains.Key")?);
     let requested = native(0xcc, &[key, text(RUN)]);
     let start = base + 3 + requested.mem_size();
-    let mut body = Script::new();
+    // This key runs once per frame, so other per-frame work starts from it too.
+    let mut body = menu_view::trigger(p)?;
 
     // A new game session starts at normal height.
     let session = items::control_session(p)?;
     let mut reset = store(p, "p", text("0"))?;
     for name in ["path", "gen"] { reset.append(&store(p, name, text(""))?); }
     reset.append(&store(p, "session", session.clone())?);
-    body.append(&guard(start, native(0xc0, &[own(p, "session")?, session]), reset)?);
+    body.append(&guard(start + body.mem_size(), native(0xc0, &[own(p, "session")?, session]), reset)?);
 
     let generation = get_self(p, text("HbxLiveGeneration"))?;
     let stale = native(0xc0, &[generation.clone(), own(p, "gen")?]);

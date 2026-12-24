@@ -404,7 +404,7 @@ impl LoadoutsPanel {
             &[("count", code.blue.items.len().to_string().into())],
         );
         if code.blue.colors.is_some() {
-            summary.push_str(&format!(" Â· {}", t("loadouts-bakkes-colours")));
+            summary.push_str(&format!(" · {}", t("loadouts-bakkes-colours")));
         }
         ui.label(summary);
         if self.names.is_empty() {
@@ -877,10 +877,10 @@ impl LoadoutsPanel {
                     ui.add_space(6.0);
                     ui.label(t("loadouts-move-position"));
                     egui::ComboBox::from_id_salt("loadout-move-position")
-                        .selected_text(format!("{} Â· {}", *destination, self.names[*destination - 1]))
+                        .selected_text(format!("{} · {}", *destination, self.names[*destination - 1]))
                         .show_ui(ui, |ui| {
                             for (index, name) in self.names.iter().enumerate() {
-                                ui.selectable_value(destination, index + 1, format!("{} Â· {}", index + 1, name));
+                                ui.selectable_value(destination, index + 1, format!("{} · {}", index + 1, name));
                             }
                         });
                     ui.weak(t_args("loadouts-move-total", &[("count", self.names.len().into())]));

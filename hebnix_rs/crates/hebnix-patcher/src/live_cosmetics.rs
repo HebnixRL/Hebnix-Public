@@ -8,7 +8,9 @@ mod decal_slots;
 mod bag_input;
 mod vanity_textures;
 mod colour_rows;
-pub use colour_rows::colour_sections;
+mod custom_titles;
+pub use custom_titles::{clean_title, set_titles, titles, CustomTitle, SharedTitle, Titles, MAX_TITLE_LENGTH};
+pub use colour_rows::{colour_sections, ColourPage};
 pub use vanity_textures::{set_vanity_image, Vanity};
 pub use bag_input::{bag_capture_start, bag_capturing, bag_clear_binding};
 pub use lifecycle::{start, cleanup_after_exit, reinstall_async, uninstall_async, legacy_claims};
@@ -99,9 +101,11 @@ pub struct Paint {
     pub preset: u8,
     /// Custom rainbow stops. Only used while `rainbow` is set.
     pub gradient: Vec<GradientStop>,
+    /// Show the equipped item without its paint. Only used while not enabled.
+    pub unpainted: bool,
 }
 impl Default for Paint {
-    fn default() -> Self { Self { enabled: false, rgb: [255; 3], rainbow: false, preset: 0, gradient: Vec::new() } }
+    fn default() -> Self { Self { enabled: false, rgb: [255; 3], rainbow: false, preset: 0, gradient: Vec::new(), unpainted: false } }
 }
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
@@ -117,7 +121,9 @@ pub const MAX_GRADIENT_STOPS: usize = 16;
 /// Evenly spaced samples written for the game; the last one blends back to the first.
 pub const GRADIENT_SAMPLES: usize = 16;
 /// Paints whose live colour can animate. The others rebuild FX state when repainted.
-pub const RAINBOW_KEYS: [&str; 10] = ["primary", "secondary", "trim", "decal", "wheels", "antenna", "topper", "banner", "avatar_border", "heatseeker"];
+pub const RAINBOW_KEYS: [&str; 13] = ["primary", "secondary", "trim", "decal", "wheels", "antenna", "topper", "banner", "avatar_border", "heatseeker", "headlights", "taillights", "underglow"];
+/// Paints that belong to an equipped item, so the item can be shown unpainted.
+pub const UNPAINTED_KEYS: [&str; 7] = ["trim", "decal", "wheels", "topper", "boost", "trail", "goal_explosion"];
 fn valid_gradient(stops: &[GradientStop]) -> bool {
     stops.len() <= MAX_GRADIENT_STOPS && stops.iter().all(|stop| stop.at.is_finite() && (0. ..=1.).contains(&stop.at))
 }
@@ -158,9 +164,70 @@ pub struct TeamColours { pub enabled: bool, pub blue: [u8; 3], pub orange: [u8; 
 impl Default for TeamColours {
     fn default() -> Self { Self { enabled: false, blue: [25, 115, 255], orange: [195, 100, 25] } }
 }
+/// An actor of the menu level and where it should stand. Absolute, so the game
+/// can apply it any number of times and turning a change off just publishes the
+/// original again.
+#[derive(Clone, Default, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct MenuActor {
+    pub name: String,
+    pub location: [f32; 3],
+    /// Pitch, yaw, roll in Unreal rotator units.
+    pub rotation: [i32; 3],
+    /// Field of view for a camera, 0 to leave it alone.
+    pub fov: f32,
+}
+/// The Menu Map page's car and camera changes, applied while the game runs.
+#[derive(Clone, Default, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct MenuView {
+    pub car: Option<super::menu_map::CarTweak>,
+    pub cameras: Vec<super::menu_map::CameraTweak>,
+    pub actors: Vec<MenuActor>,
+}
+/// 4 car spots and every menu camera, with room to spare.
+pub const MAX_MENU_ACTORS: usize = 24;
+impl MenuView {
+    fn valid(&self) -> bool {
+        self.actors.len() <= MAX_MENU_ACTORS && self.actors.iter().all(|actor| {
+            !actor.name.is_empty() && actor.name.len() <= 64 && actor.name.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'_')
+                && actor.location.iter().all(|v| v.is_finite() && v.abs() < 1e6)
+                && actor.rotation.iter().all(|v| v.unsigned_abs() < 1 << 24)
+                && (actor.fov == 0. || (10. ..=170.).contains(&actor.fov))
+        })
+    }
+    /// One fixed-width line per actor: seven numbers, then the name.
+    fn encode(&self) -> String {
+        let mut text = format!("HbxLive.menu-actors={}\n", self.actors.len());
+        for (i, actor) in self.actors.iter().enumerate() {
+            text.push_str(&format!("HbxLive.decal-asset.MENU-{i}="));
+            for value in actor.location { text.push_str(&format!("{value:012.3}")); }
+            for value in actor.rotation { text.push_str(&format!("{value:012}")); }
+            text.push_str(&format!("{:012.3}{}\n", actor.fov, actor.name));
+        }
+        text
+    }
+}
+/// What friends see under your name in the friends list.
+#[derive(Clone, Default, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct FriendStatus {
+    pub enabled: bool,
+    pub menu: String,
+    /// Shown in matches. `{status}` becomes the game's own text, score included.
+    pub game: String,
+}
+pub const MAX_STATUS_LENGTH: usize = 60;
+/// The settings file is read as plain ASCII, one value per line.
+fn clean_status(text: &str) -> String {
+    let text: String = text.chars().filter(|c| c.is_ascii_graphic() || *c == ' ').collect();
+    text.trim().chars().take(MAX_STATUS_LENGTH).collect::<String>().trim_end().to_owned()
+}
 #[derive(Clone, Default, Debug, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Settings {
+    pub menu_view: MenuView,
+    pub friend_status: FriendStatus,
     /// Original catalog asset -> immutable cooked revision used by the live hook.
     pub decal_assets: std::collections::BTreeMap<String, String>,
     /// Runtime PathName -> catalog identity, including the previous live slot.
@@ -192,6 +259,20 @@ pub struct Settings {
     pub flip_reset: Paint,
     pub banner: Paint,
     pub avatar_border: Paint,
+    pub headlights: Paint,
+    pub taillights: Paint,
+    /// Lamp brightness, 1 to 20. 0 is the default.
+    pub headlights_strength: u8,
+    pub taillights_strength: u8,
+    /// A glow on the ground around the car. Experimental.
+    pub underglow: Paint,
+    /// Underglow brightness, 1 to 20. 0 is the default.
+    pub underglow_strength: u8,
+    /// A ring that keeps running outwards through the underglow.
+    pub underglow_pulse: bool,
+    /// Custom and shared titles, set while Hebnix runs.
+    #[serde(skip)]
+    pub titles: Titles,
     pub scoreboard_mmr: bool,
     pub scoreboard_names: bool,
     /// Club tags on the scoreboard: 0 shown, 1 hidden for you, 2 hidden for everyone.
@@ -217,9 +298,11 @@ pub struct Settings {
 }
 /// The speed of the original six second rainbow.
 pub const DEFAULT_RAINBOW_SPEED: u8 = 5;
+/// Of the underglow and both lamps.
+pub const DEFAULT_LIGHT_STRENGTH: u8 = 5;
 impl Settings {
-    fn paints(&self) -> [(&'static str, &Paint); 14] {
-        [("primary", &self.primary), ("secondary", &self.secondary), ("heatseeker", &self.heatseeker), ("trim", &self.trim), ("wheels", &self.wheels), ("boost", &self.boost), ("decal", &self.decal), ("antenna", &self.antenna), ("topper", &self.topper), ("trail", &self.trail), ("goal_explosion", &self.goal_explosion), ("flip_reset", &self.flip_reset), ("banner", &self.banner), ("avatar_border", &self.avatar_border)]
+    fn paints(&self) -> [(&'static str, &Paint); 17] {
+        [("primary", &self.primary), ("secondary", &self.secondary), ("heatseeker", &self.heatseeker), ("trim", &self.trim), ("wheels", &self.wheels), ("boost", &self.boost), ("decal", &self.decal), ("antenna", &self.antenna), ("topper", &self.topper), ("trail", &self.trail), ("goal_explosion", &self.goal_explosion), ("flip_reset", &self.flip_reset), ("banner", &self.banner), ("avatar_border", &self.avatar_border), ("headlights", &self.headlights), ("taillights", &self.taillights), ("underglow", &self.underglow)]
     }
     fn validate(&self) -> Result<(), String> {
         if self.player_name.chars().count() > crate::config::MAX_NAME_LENGTH
@@ -237,10 +320,15 @@ impl Settings {
         if !valid_gradient(&self.last_gradient) || self.paints().iter().any(|(_, paint)| !valid_gradient(&paint.gradient)) {
             return Err("Custom rainbow is invalid".into());
         }
+        if !self.menu_view.valid() { return Err("Live menu positions are outside their limits".into()); }
+        if [&self.friend_status.menu, &self.friend_status.game].into_iter().any(|text| *text != clean_status(text)) {
+            return Err("Friends list status is invalid".into());
+        }
         if self.rainbow_speed > 20 { return Err("Rainbow speed must be between 1 and 20".into()); }
         if self.decal_speed.is_some_and(|speed| !(crate::speed_patch::MIN_MULTIPLIER..=crate::speed_patch::MAX_MULTIPLIER).contains(&speed)) {
             return Err("Decal speed must be between 0 and 20".into());
         }
+        if [self.underglow_strength, self.headlights_strength, self.taillights_strength].iter().any(|v| *v > 20) { return Err("Light brightness must be between 1 and 20".into()); }
         Ok(())
     }
     fn encode(&self) -> Result<String, String> {
@@ -249,6 +337,21 @@ impl Settings {
         // Translate on write so existing installed hooks get the correction live.
         let mut text = format!("\nHbxLive.version=1\nHbxLive.camber={}\nHbxLive.vertical={}\nHbxLive.lateral={}\n", -self.alignment.camber, self.alignment.vertical, -self.alignment.lateral);
         text.push_str(&self.bagged.encode());
+        text.push_str(&self.menu_view.encode());
+        text.push_str(&self.titles.encode());
+        let strength = |set: u8| f32::from(if set == 0 { DEFAULT_LIGHT_STRENGTH } else { set });
+        // Each scales its colour. The ground glow is added to what is under it, so it needs far less.
+        text.push_str(&format!("HbxLive.underglow.strength={}\n", channel_text(strength(self.underglow_strength) * 0.12)));
+        if self.underglow_pulse { text.push_str("HbxLive.underglow.pulse=1\n"); }
+        // Squared, as the eye sees steps that way. The offsets make 1 the dimmest useful
+        // setting of each lamp: 0.16 times the colour for headlights, 1 times for taillights.
+        for (key, set, offset) in [("headlights", self.headlights_strength, 1.), ("taillights", self.taillights_strength, 4.)] {
+            text.push_str(&format!("HbxLive.{key}.strength={}\n", channel_text(((strength(set) + offset) / 5.).powi(2))));
+        }
+        // The decal-asset prefix is read back as text by the installed getter.
+        for (key, status) in [("MENU", &self.friend_status.menu), ("GAME", &self.friend_status.game)] {
+            if self.friend_status.enabled && !status.is_empty() { text.push_str(&format!("HbxLive.decal-asset.STATUS-{key}={status}\n")); }
+        }
         let mut lookups = std::collections::BTreeMap::new();
         for (original, revision) in &self.decal_assets {
             if !valid_decal_path(original) || !valid_decal_path(revision) {
@@ -301,6 +404,8 @@ impl Settings {
         text.push_str(&format!("HbxLive.goal-explosion.enabled={}\nHbxLive.goal-explosion.scale={}\n", u8::from(self.goal_explosion_scale != 0.), self.goal_explosion_scale));
         for (key, paint) in self.paints() {
             text.push_str(&format!("HbxLive.{key}.enabled={}\n", u8::from(paint.enabled)));
+            let unpainted = !paint.enabled && paint.unpainted && UNPAINTED_KEYS.contains(&key);
+            text.push_str(&format!("HbxLive.{key}.unpainted={}\n", u8::from(unpainted)));
             // Goal FX rebuild particle state when repainted. Keep rainbow disabled.
             // A switched-off paint never animates, whatever its saved rainbow state.
             let rainbow = paint.enabled && paint.rainbow && RAINBOW_KEYS.contains(&key);
@@ -312,7 +417,7 @@ impl Settings {
                 // Material parameters use linear RGB.
                 let srgb = value as f32 / 255.;
                 let value = if srgb <= 0.04045 { srgb / 12.92 } else { ((srgb + 0.055) / 1.055).powf(2.4) };
-                text.push_str(&format!("HbxLive.{key}.{channel}={value:.7}\n"));
+                text.push_str(&format!("HbxLive.{key}.{channel}={}\n", channel_text(value)));
             }
         }
         // The hook skips its per-tick rainbow step entirely when nothing animates.
@@ -325,15 +430,16 @@ impl Settings {
         // materials once when this changes, so a paint set back to Default shows
         // its own colour again straight away instead of at the next garage visit.
         // The last digit is the decal speed, which goes back to stock the same way.
-        let mask: String = [&self.primary, &self.secondary, &self.trim, &self.decal, &self.wheels, &self.antenna, &self.topper]
-            .iter().map(|paint| paint.enabled).chain([self.decal_speed.is_some()]).map(|on| if on { '1' } else { '0' }).collect();
+        let mask: String = [&self.primary, &self.secondary, &self.trim, &self.decal, &self.wheels, &self.antenna, &self.topper, &self.headlights, &self.taillights]
+            .iter().map(|paint| if paint.enabled { '1' } else if paint.unpainted { '2' } else { '0' })
+            .chain([if self.decal_speed.is_some() { '1' } else { '0' }]).collect();
         text.push_str(&format!("HbxLive.paints.mask={mask}\n"));
         let item_paints = [&self.trim, &self.wheels, &self.boost, &self.decal, &self.antenna, &self.topper, &self.trail, &self.goal_explosion];
         text.push_str(&format!("HbxLive.items.enabled={}\n", u8::from(item_paints.iter().any(|paint| paint.enabled))));
         // Wheel/boost/UI animation have dedicated update paths. Only these
         // colours need the car's native material iterator to keep running.
         let material_paints = [&self.primary, &self.secondary, &self.trim, &self.decal,
-            &self.antenna, &self.topper];
+            &self.antenna, &self.topper, &self.headlights, &self.taillights];
         text.push_str(&format!("HbxLive.materials.animated={}\n", u8::from(material_paints.iter().any(|paint| paint.enabled && paint.rainbow))));
         let matched_hud;
         let hud = if self.hud_matches_stadium {
@@ -346,7 +452,7 @@ impl Settings {
                 for (channel, value) in ["r", "g", "b"].into_iter().zip(rgb) {
                     let srgb = value as f32 / 255.;
                     let value = if srgb <= 0.04045 { srgb / 12.92 } else { ((srgb + 0.055) / 1.055).powf(2.4) };
-                    text.push_str(&format!("HbxLive.{key}.{team}.{channel}={value:.7}\n"));
+                    text.push_str(&format!("HbxLive.{key}.{team}.{channel}={}\n", channel_text(value)));
                 }
             }
         }
@@ -364,9 +470,31 @@ impl Settings {
         text.push_str(&format!("HbxLive.goal-block.marker={}\n", u8::from(self.goal_marker)));
         text.push_str(&format!("HbxLive.scoreboard.mmr={}\nHbxLive.scoreboard.names={}\nHbxLive.scoreboard.club-self={}\nHbxLive.scoreboard.club-all={}\nHbxLive.end=1\n",
             u8::from(self.scoreboard_mmr), u8::from(self.scoreboard_names), u8::from(self.club_tags == 1), u8::from(self.club_tags >= 2)));
-        if text.len() > 8192 { return Err("Live cosmetic settings exceed the runtime file limit".into()); }
+        let text = compact(&text);
+        // Other players' titles are the first thing to go when the file is full.
+        if text.len() > MAX_FILE && !self.titles.shared.is_empty() {
+            let mut smaller = self.clone();
+            smaller.titles.shared.clear();
+            return smaller.encode();
+        }
+        if text.len() > MAX_FILE { return Err("Live cosmetic settings exceed the runtime file limit".into()); }
         Ok(text)
     }
+}
+/// Longest settings file the installed getter accepts.
+const MAX_FILE: usize = 16384;
+/// Drops settings that are zero: the getter reads a missing key as "0". Values
+/// that are text stay, whatever they say.
+fn compact(text: &str) -> String {
+    text.split_inclusive('\n').filter(|line| {
+        let Some((key, value)) = line.trim_end().split_once('=') else { return true; };
+        key.starts_with("HbxLive.decal-asset.") || key == "HbxLive.player-name" || !matches!(value, "0" | "-0")
+    }).collect()
+}
+/// A colour channel for the game, without trailing zeros.
+fn channel_text(value: f32) -> String {
+    let text = format!("{value:.7}");
+    text.trim_end_matches('0').trim_end_matches('.').to_owned()
 }
 fn preferences() -> PathBuf { crate::config::base_dir().join("live-cosmetics.json") }
 fn values() -> Settings {
@@ -383,7 +511,7 @@ pub fn snapshot() -> serde_json::Value {
     let running = hebnix_sdk::process::is_rocket_league_running();
     let paints: Vec<_> = super::painted_swap::item_paints().into_iter()
         .map(|(id, name, rgb)| serde_json::json!({"id": id, "name": name, "rgb": rgb})).collect();
-    serde_json::json!({"settings": values(), "paints": paints, "bag_capturing": bag_capturing(), "rainbow_keys": RAINBOW_KEYS, "max_gradient_stops": MAX_GRADIENT_STOPS, "default_rainbow_speed": DEFAULT_RAINBOW_SPEED,
+    serde_json::json!({"settings": values(), "paints": paints, "bag_capturing": bag_capturing(), "rainbow_keys": RAINBOW_KEYS, "unpainted_keys": UNPAINTED_KEYS, "max_gradient_stops": MAX_GRADIENT_STOPS, "default_rainbow_speed": DEFAULT_RAINBOW_SPEED, "default_light_strength": DEFAULT_LIGHT_STRENGTH,
         "status": STATUS.lock().map(|s| s.clone()).unwrap_or_default(), "running": running,
         "runtime": if running { runtime_report() } else { serde_json::Value::Null }})
 }
@@ -777,6 +905,26 @@ pub fn update(cooked: &Path, mut settings: Settings) -> Result<(), String> {
     settings.decal_assets = current.decal_assets;
     settings.decal_aliases = current.decal_aliases;
     settings.decal_product_ids = current.decal_product_ids;
+    settings.menu_view = current.menu_view;
+    settings.friend_status = current.friend_status;
+    settings.titles = current.titles;
+    write_settings(cooked, settings)
+}
+pub fn menu_view() -> MenuView { values().menu_view }
+pub fn set_menu_view(cooked: &Path, view: MenuView) -> Result<(), String> {
+    let _write = SETTINGS_WRITE.lock().map_err(|e| e.to_string())?;
+    let mut settings = values();
+    if settings.menu_view == view { return Ok(()); }
+    settings.menu_view = view;
+    write_settings(cooked, settings)
+}
+pub fn friend_status() -> FriendStatus { values().friend_status }
+pub fn set_friend_status(cooked: &Path, status: FriendStatus) -> Result<(), String> {
+    let _write = SETTINGS_WRITE.lock().map_err(|e| e.to_string())?;
+    let mut settings = values();
+    let status = FriendStatus { enabled: status.enabled, menu: clean_status(&status.menu), game: clean_status(&status.game) };
+    if settings.friend_status == status { return Ok(()); }
+    settings.friend_status = status;
     write_settings(cooked, settings)
 }
 fn write_settings(cooked: &Path, mut settings: Settings) -> Result<(), String> {
@@ -796,6 +944,32 @@ fn write_settings(cooked: &Path, mut settings: Settings) -> Result<(), String> {
     super::upk_history::replace(&parent.join(FILE), text.as_bytes())?;
     *SETTINGS.lock().map_err(|e| e.to_string())? = Some(settings);
     Ok(())
+}
+
+pub const STATUS_HINT: &str = "Changes the text friends see under your name in Rocket League's friends list. Leave a box empty to keep the game's own text. In a match, {status} is replaced by the game's text, such as the mode and score.";
+/// The friends list status settings, for both egui layouts. Returns the settings to save.
+pub fn friend_status_controls(ui: &mut eframe::egui::Ui) -> Option<FriendStatus> {
+    use eframe::egui;
+    let saved = friend_status();
+    let mut next = saved.clone();
+    let mut done = false;
+    ui.strong("Friends list status");
+    ui.label(STATUS_HINT);
+    if !managed() { ui.label("Turn on Live Cosmetics on the Dashboard to use this."); }
+    done |= ui.checkbox(&mut next.enabled, "Use my own status").changed();
+    for (label, value) in [("At the menu", &mut next.menu), ("In a match", &mut next.game)] {
+        ui.label(label);
+        let id = egui::Id::new(("friend_status", label));
+        let mut draft: String = ui.data(|d| d.get_temp(id)).unwrap_or_else(|| value.clone());
+        let response = ui.add(egui::TextEdit::singleline(&mut draft).char_limit(MAX_STATUS_LENGTH).desired_width(f32::INFINITY));
+        if response.has_focus() {
+            ui.data_mut(|d| d.insert_temp(id, draft));
+        } else {
+            ui.data_mut(|d| d.remove::<String>(id));
+            if response.lost_focus() { *value = draft; done = true; }
+        }
+    }
+    (done && next != saved).then_some(next)
 }
 
 pub const BAG_HINT: &str = "With Hebnix running, press your key or button in a menu or match to ease down to these settings, and again to return to the normal alignment above. Wheels stay on the ground while the body lowers and tilts.";
@@ -845,7 +1019,8 @@ pub fn render(ui: &mut eframe::egui::Ui, cooked: &Path, alignment: bool) {
             ui.separator();
             changed |= bagged_controls(ui, &mut settings.bagged);
         } else {
-            changed |= colour_sections(ui, &mut settings, None);
+            changed |= colour_sections(ui, &mut settings, ColourPage::Items);
+            changed |= colour_sections(ui, &mut settings, ColourPage::Heatseeker);
         }
         if !alignment {
             changed |= ui.checkbox(&mut settings.stadium.enabled, "Stadium team colours").changed();
@@ -875,6 +1050,16 @@ pub fn render(ui: &mut eframe::egui::Ui, cooked: &Path, alignment: bool) {
 }
 
 
+/// Headlights, taillights and underglow, for the classic layout.
+pub fn render_car_lighting(ui: &mut eframe::egui::Ui, cooked: &Path) {
+    let mut settings = values();
+    let changed = ui.group(|ui| {
+        ui.strong("Car Lighting");
+        colour_sections(ui, &mut settings, ColourPage::Lighting)
+    }).inner;
+    if changed { if let Err(error) = update(cooked, settings) { status(error); } }
+}
+
 pub fn render_goal_explosion(ui: &mut eframe::egui::Ui, cooked: &Path) {
     let mut settings = values();
     let mut enabled = settings.goal_explosion_scale != 0.;
@@ -897,7 +1082,7 @@ mod bagged_tests {
         assert!(!settings.bagged.enabled);
         settings.bagged = Bagged { enabled: true, front: 10., rear: 0., ..Bagged::default() };
         let text = settings.encode().unwrap();
-        assert!(text.contains("HbxLive.bag.enabled=1\n") && text.contains("HbxLive.bag.active=0\n"));
+        assert!(text.contains("HbxLive.bag.enabled=1\n") && !text.contains("HbxLive.bag.active="));
         // The deeper end sets how far both travel.
         assert!(text.contains("HbxLive.bag.deep=10\n"));
         settings.bagged.front = -1.;

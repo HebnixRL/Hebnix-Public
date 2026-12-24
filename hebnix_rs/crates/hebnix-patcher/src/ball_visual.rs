@@ -425,15 +425,11 @@ pub struct SavedSwap {
 #[derive(Clone, serde::Serialize, serde::Deserialize)]
 struct SavedMesh {
     file: String,
-    before: String,
-    after: String,
-    package_before: String,
+    /// The whole package as it was when the swap was prepared; not saved.
+    #[serde(skip)]
+    package_before: Vec<u8>,
     #[serde(default)]
     textures: Vec<SavedTexture>,
-}
-fn hash(bytes: &[u8]) -> String {
-    use sha2::{Digest, Sha256};
-    hex::encode(Sha256::digest(bytes))
 }
 fn state_dir(backups: &Path) -> std::path::PathBuf {
     backups.join("ball_visual_swaps")
@@ -480,6 +476,17 @@ fn payload(p: &UpkPackage, name: &str) -> Result<Vec<u8>, String> {
 }
 fn mesh_backup(backups: &Path, source: usize, file: &str) -> std::path::PathBuf {
     state_dir(backups).join(format!("{source}-{file}.mesh"))
+}
+/// The copy of what a swap wrote, beside the copy of what it replaced.
+fn written(backup: &Path) -> std::path::PathBuf {
+    let mut name = backup.as_os_str().to_owned();
+    name.push(".new");
+    name.into()
+}
+/// Whether `current` is still the original or what the swap wrote. Older swaps
+/// kept no copy of what they wrote, so theirs are restored as they stand.
+fn still_ours(current: &[u8], original: &[u8], backup: &Path) -> bool {
+    current == original || std::fs::read(written(backup)).map_or(true, |ours| current == ours)
 }
 fn selection(source: usize, donor: usize) -> Result<(), String> {
     if source >= BALLS.len() || donor >= BALLS.len() {
@@ -532,9 +539,6 @@ pub fn apply_with_colours(
             {
                 let old = std::fs::read(mesh_backup(backups, donor, &f.file))
                     .map_err(|e| e.to_string())?;
-                if hash(&old) != f.before {
-                    return Err("Donor backup checksum failed".into());
-                }
                 let e = mesh_export(&dp, BALLS[donor].1)?.table_index;
                 dp.replace_export_payload(e, &old)?;
             }
@@ -557,7 +561,7 @@ pub fn apply_with_colours(
             if super::menu_map::owns(cooked, &file) {
                 continue;
             }
-            let package_before = hash(&std::fs::read(entry.path()).map_err(|e| e.to_string())?);
+            let package_before = std::fs::read(entry.path()).map_err(|e| e.to_string())?;
             let p = UpkPackage::load(&entry.path()).map_err(|e| format!("{file}: {e}"))?;
             let Ok(original) = payload(&p, BALLS[source].1) else {
                 continue;
@@ -580,10 +584,10 @@ pub fn apply_with_colours(
             let after = payload(&UpkPackage::load(&staged)?, BALLS[source].1)?;
             std::fs::write(mesh_backup(backups, source, &file), &original)
                 .map_err(|e| e.to_string())?;
+            std::fs::write(written(&mesh_backup(backups, source, &file)), &after)
+                .map_err(|e| e.to_string())?;
             files.push(SavedMesh {
                 file,
-                before: hash(&original),
-                after: hash(&after),
                 package_before,
                 textures,
             });
@@ -602,14 +606,16 @@ pub fn apply_with_colours(
         save_state(backups, &swaps)?;
         for f in &files {
             let live = crate::game_path::resolve(&cooked, &f.file);
-            if hash(&std::fs::read(&live).map_err(|e| e.to_string())?) != f.package_before {
+            if std::fs::read(&live).map_err(|e| e.to_string())? != f.package_before {
                 return Err(format!(
                     "{} changed during staging; Restore to recover",
                     f.file
                 ));
             }
             let current = UpkPackage::load(&live)?;
-            if hash(&payload(&current, BALLS[source].1)?) != f.before {
+            let original = std::fs::read(mesh_backup(backups, source, &f.file))
+                .map_err(|e| e.to_string())?;
+            if payload(&current, BALLS[source].1)? != original {
                 return Err(format!(
                     "{} changed while preparing the swap; Restore to recover",
                     f.file
@@ -658,13 +664,10 @@ pub fn restore(cooked: &Path, backups: &Path, source: usize) -> Result<(), Strin
     for f in &swap.files {
         let old =
             std::fs::read(mesh_backup(backups, source, &f.file)).map_err(|e| e.to_string())?;
-        if hash(&old) != f.before {
-            return Err("Ball backup checksum failed".into());
-        }
         let p = UpkPackage::load(&crate::game_path::resolve(&cooked, &f.file))?;
         validate_textures(&p, backups, source, f)?;
-        let current = hash(&payload(&p, BALLS[source].1)?);
-        if current != f.before && current != f.after {
+        let current = payload(&p, BALLS[source].1)?;
+        if !still_ours(&current, &old, &mesh_backup(backups, source, &f.file)) {
             return Err(format!(
                 "{} ball mesh changed since this swap. Restore stopped to preserve newer changes.",
                 f.file
@@ -674,11 +677,11 @@ pub fn restore(cooked: &Path, backups: &Path, source: usize) -> Result<(), Strin
     for f in &swap.files {
         let live = crate::game_path::resolve(&cooked, &f.file);
         let mut p = UpkPackage::load(&live)?;
-        if hash(&payload(&p, BALLS[source].1)?) == f.before && f.textures.is_empty() {
-            continue;
-        }
         let original =
             std::fs::read(mesh_backup(backups, source, &f.file)).map_err(|e| e.to_string())?;
+        if payload(&p, BALLS[source].1)? == original && f.textures.is_empty() {
+            continue;
+        }
         let index = mesh_export(&p, BALLS[source].1)?.table_index;
         p.replace_export_payload(index, &original)?;
         validate_textures(&p, backups, source, f)?;
@@ -692,13 +695,13 @@ pub fn restore(cooked: &Path, backups: &Path, source: usize) -> Result<(), Strin
         let check = UpkPackage::load(&temp)?;
         for texture in &f.textures {
             let e = &check.exports[texture.index];
-            if hash(&check.image[e.serial_offset..e.serial_offset + e.serial_size])
-                != texture.before
-            {
+            let saved = std::fs::read(texture_backup(backups, source, &f.file, texture.index))
+                .map_err(|e| e.to_string())?;
+            if check.image[e.serial_offset..e.serial_offset + e.serial_size] != saved[..] {
                 return Err("Restored colour texture failed validation".into());
             }
         }
-        if hash(&payload(&check, BALLS[source].1)?) != f.before {
+        if payload(&check, BALLS[source].1)? != original {
             return Err("Restored mesh failed validation".into());
         }
         let result = super::upk_history::install_copy(cooked, &temp, &live, "Restore ball appearance");
@@ -713,8 +716,6 @@ pub fn restore(cooked: &Path, backups: &Path, source: usize) -> Result<(), Strin
 struct SavedTexture {
     index: usize,
     name: String,
-    before: String,
-    after: String,
 }
 fn texture_backup(backups: &Path, source: usize, file: &str, index: usize) -> std::path::PathBuf {
     state_dir(backups).join(format!("{source}-{file}-{index}.texture"))
@@ -810,13 +811,12 @@ fn merge_colours(
         let bytes = super::cosmetic_thumbnail::bake_texture(&p, &e, pixels)
             .map_err(|error| format!("{file}: {name}: {error}"))?;
         let before = &originals[e.table_index];
-        std::fs::write(texture_backup(backups, source, file, e.table_index), before)
-            .map_err(|e| e.to_string())?;
+        let backup = texture_backup(backups, source, file, e.table_index);
+        std::fs::write(&backup, before).map_err(|e| e.to_string())?;
+        std::fs::write(written(&backup), &bytes).map_err(|e| e.to_string())?;
         changed.push(SavedTexture {
             index: e.table_index,
             name: name.into(),
-            before: hash(before),
-            after: hash(&bytes),
         });
         p.replace_export_payload(e.table_index, &bytes)?;
     }
@@ -825,7 +825,7 @@ fn merge_colours(
     for e in &check.exports {
         let bytes = &check.image[e.serial_offset..e.serial_offset + e.serial_size];
         if let Some(t) = changed.iter().find(|t| t.index == e.table_index) {
-            if hash(bytes) != t.after {
+            if std::fs::read(written(&texture_backup(backups, source, file, t.index))).map_or(true, |ours| ours != bytes) {
                 return Err("Colour texture round-trip failed".into());
             }
             // Must decode from package alone, without any TFC files.
@@ -853,11 +853,8 @@ fn validate_textures(
         }
         let bytes = std::fs::read(texture_backup(backups, source, &file.file, t.index))
             .map_err(|e| e.to_string())?;
-        if hash(&bytes) != t.before {
-            return Err("Colour texture backup checksum failed".into());
-        }
-        let current = hash(&p.image[e.serial_offset..e.serial_offset + e.serial_size]);
-        if current != t.before && current != t.after {
+        let current = &p.image[e.serial_offset..e.serial_offset + e.serial_size];
+        if !still_ours(current, &bytes, &texture_backup(backups, source, &file.file, t.index)) {
             return Err(format!(
                 "{}: {} changed after this swap; restore stopped to preserve it",
                 file.file, t.name

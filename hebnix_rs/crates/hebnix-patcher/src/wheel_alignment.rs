@@ -3,7 +3,6 @@ use super::upk_package::{UpkPackage, strip};
 use crate::i18n::{t, t_args};
 use eframe::egui;
 use serde::{Deserialize, Serialize};
-use sha2::{Digest, Sha256};
 use std::{
     fs,
     path::{Path, PathBuf},
@@ -58,14 +57,9 @@ impl Settings {
 #[derive(Serialize, Deserialize)]
 struct Record {
     version: u32,
-    baseline_hash: String,
-    installed_hash: String,
     settings: Settings,
     #[serde(default)]
     adjustments: u64,
-}
-fn hash(bytes: &[u8]) -> String {
-    hex::encode(Sha256::digest(bytes))
 }
 fn read(path: &Path) -> Result<Vec<u8>, String> {
     fs::read(path).map_err(|e| format!("{}: {e}", path.display()))
@@ -249,13 +243,33 @@ pub(super) fn live_settings(
     let dir = record_dir(cooked, file);
     let record: Record =
         serde_json::from_slice(&fs::read(dir.join("alignment.json")).ok()?).ok()?;
-    if record.version != 1 || record.installed_hash != hash(current) {
+    if record.version != 1 {
         return None;
     }
     let baseline = fs::read(dir.join("baseline.upk.bak"))
         .or_else(|_| fs::read(dir.join("baseline.upk")))
         .ok()?;
-    (hash(&baseline) == record.baseline_hash).then_some((baseline, record.settings))
+    is_installed(&dir, &baseline, record.settings, current).then_some((baseline, record.settings))
+}
+
+/// Whether `current` is what alignment last left in the package: the baseline
+/// when nothing is set, otherwise the copy of what was written. A record from an
+/// older release has no copy, so its settings are built again and compared.
+fn is_installed(dir: &Path, baseline: &[u8], settings: Settings, current: &[u8]) -> bool {
+    if settings == Settings::default() {
+        return current == baseline;
+    }
+    if let Ok(installed) = fs::read(dir.join("installed.upk.bak")) {
+        return current == installed;
+    }
+    let source = dir.join("rebuild-source.upk.bak");
+    let stage = dir.join(format!("rebuild-{}.upk.bak", rand::random::<u64>()));
+    let rebuilt = fs::write(&source, baseline).ok()
+        .and_then(|()| build(&source, &stage, settings).ok())
+        .and_then(|_| fs::read(&stage).ok());
+    let _ = fs::remove_file(source);
+    let _ = fs::remove_file(stage);
+    rebuilt.as_deref() == Some(current)
 }
 
 fn package_file(dir: &Path, name: &str) -> Result<PathBuf, String> {
@@ -386,7 +400,6 @@ pub(super) fn transaction(
     migrate_legacy_package_files(cooked)?;
     let live = crate::game_path::resolve(&cooked, file);
     let current = read(&live)?;
-    let current_hash = hash(&current);
     let dir = record_dir(cooked, file);
     if action != TransactionAction::RevertAndForget
         && let Some(mut recipe) = super::upk_history::current_recipe(cooked, &live)?
@@ -421,14 +434,14 @@ pub(super) fn transaction(
     let mut record = if metadata.exists() {
         let mut r: Record = serde_json::from_slice(&read(&metadata)?)
             .map_err(|e| format!("Invalid alignment backup: {e}"))?;
-        if r.version != 1 || hash(&read(&baseline)?) != r.baseline_hash {
+        if r.version != 1 {
             return Err("Alignment backup failed validation".into());
         }
-        if current_hash == r.baseline_hash {
+        let kept = read(&baseline)?;
+        if current == kept {
             // Verify Game Files or a history restore put the baseline back.
-            r.installed_hash = current_hash.clone();
             r.settings = Settings::default();
-        } else if current_hash != r.installed_hash {
+        } else if !is_installed(&dir, &kept, r.settings, &current) {
             // The record is stale: something else wrote this package since. Keeping it
             // would block every later action, so drop it instead of refusing forever.
             if action == TransactionAction::Revert {
@@ -467,8 +480,6 @@ pub(super) fn transaction(
         write(&baseline, &current)?;
         let r = Record {
             version: 1,
-            baseline_hash: current_hash.clone(),
-            installed_hash: current_hash.clone(),
             settings: Settings::default(),
             adjustments: 0,
         };
@@ -489,10 +500,9 @@ pub(super) fn transaction(
         }
     };
     ensure_closed()?;
-    if hash(&read(&live)?) != current_hash {
+    if read(&live)? != current {
         return Err("Package changed while preparing alignment; installation cancelled".into());
     }
-    record.installed_hash = hash(&desired);
     record.settings = if action != TransactionAction::Apply {
         Settings::default()
     } else {
@@ -518,9 +528,10 @@ pub(super) fn transaction(
     // Save the exact immediately preceding state as an additional recovery copy.
     write(&previous, &current)?;
     if let Err(error) = (|| {
+        write(&dir.join("installed.upk.bak"), &desired)?;
         write(&live, &desired)?;
-        if hash(&read(&live)?) != record.installed_hash {
-            return Err("Installed hash mismatch".into());
+        if read(&live)? != desired {
+            return Err("The installed package does not match what was written".into());
         }
         write_record(&metadata, &next)?;
         super::upk_history::record(
@@ -634,13 +645,9 @@ impl WheelAlignmentState {
                 }
                 if let Ok(bytes) = read(&entry.path().join("alignment.json")) {
                     if let Ok(r) = serde_json::from_slice::<Record>(&bytes) {
-                        if r.version == 1
-                            && (r.adjustments > 0
-                                || r.settings != Settings::default()
-                                || r.installed_hash != r.baseline_hash)
-                        {
+                        if r.version == 1 && (r.adjustments > 0 || r.settings != Settings::default()) {
                             self.edited
-                                .push((file, r.installed_hash == r.baseline_hash));
+                                .push((file, r.settings == Settings::default()));
                         }
                     }
                 }

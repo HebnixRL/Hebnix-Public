@@ -507,8 +507,17 @@ impl PluginManager {
         }
     }
 
+    pub fn cvar_names(&self) -> Vec<String> {
+        self.shared.borrow().cvars.names()
+    }
+
     pub fn execute_cvar_command(&self, raw: &str) -> String {
-        match parse_console_command(raw) {
+        let known = |typed: String| self.shared.borrow().cvars.resolve(&typed).unwrap_or(typed);
+        let command = parse_console_command(raw).map(|command| match command {
+            ConsoleCvarCommand::Get { name } => ConsoleCvarCommand::Get { name: known(name) },
+            ConsoleCvarCommand::Set { name, value } => ConsoleCvarCommand::Set { name: known(name), value },
+        });
+        match command {
             Ok(ConsoleCvarCommand::Get { name }) => match self.shared.borrow().cvars.get(&name) {
                 None => format!("[Console] Cvar '{name}' has not been registered by a plugin."),
                 Some(None) => format!("[Console] {name} is unset."),

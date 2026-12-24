@@ -55,7 +55,12 @@ pub(super) fn paint_route(p: &UpkPackage) -> R<Vec<u8>> {
     // before applying the live paint doubles material/FX rebuilds per frame.
     let live_replay = choose(native(0xcc, &[get(p, "HbxNativePaintReplay")?, text("1")]),
         choose(not_null(args[0].clone()), enabled(p, asset_domain(p, args[3].clone())?)?, raw(&[0x28]))?, raw(&[0x28]))?;
-    let restore = choose(not_null(args[1].clone()), native(0x81, &[live_replay]), raw(&[0x28]))?;
+    // "Unpainted" skips the factory paint on the local car only.
+    let local = choose(settings_ready(p)?, raw(&[0x2d]).append(&var(p, 0x01, "CarMeshComponentBase_TA.bLocalPlayer")?).clone(), raw(&[0x28]))?;
+    let unpainted = native(0xcc, &[lookup(p, asset_domain(p, args[3].clone())?, ".unpainted")?, text("1")]);
+    let strip = choose(local, choose(not_null(args[3].clone()), unpainted, raw(&[0x28]))?, raw(&[0x28]))?;
+    let keep = choose(live_replay, raw(&[0x28]), native(0x81, &[strip]))?;
+    let restore = choose(not_null(args[1].clone()), keep, raw(&[0x28]))?;
     let mut script = guard(0, restore, original)?;
     script.append(&paint(p, script.mem_size())?).append(&ret(raw(&[0x0b]))).raw(&[0x4c]);
     validate(&script, 0)?;
@@ -432,7 +437,7 @@ fn bool_field(p: &UpkPackage, target: Script, property: &str) -> R<Script> {
     value.append(&var(p, 0x01, property)?);
     context(p, target, value, Some(property))
 }
-fn dead(p: &UpkPackage, value: Script) -> R<Script> {
+pub(super) fn dead(p: &UpkPackage, value: Script) -> R<Script> {
     choose(not_null(value.clone()), context(p, value, call(p, "Core.Object.IsPendingKill", &[])?, Some("Core.Object.IsPendingKill.ReturnValue"))?, raw(&[0x27]))
 }
 
@@ -495,6 +500,7 @@ fn capture_arguments(p: &UpkPackage, base: usize, asset: Script, target: Script,
     let product = context(p, asset.clone(), call(p, "ProductAsset_TA.GetProduct", &[])?, Some("ProductAsset_TA.GetProduct.ReturnValue"))?;
     let slot = field(p, product, "ProductTemplate_TA.Slot")?;
     let seen = join(join(join(text("HbxNativePaint.Index."), cast(0x56, target.clone())), text(".")), cast(0x56, slot.clone()));
+    let tracked = target.clone();
     let refs = references(p)?;
     let mut body = set(p, "HbxNativeRootSlot", get_dynamic(p, seen.clone())?)?;
     let current = element_at(native(0x93, &[number(p, "HbxNativeRootSlot")?, int(1)]), refs.clone());
@@ -568,6 +574,7 @@ fn capture_arguments(p: &UpkPackage, base: usize, asset: Script, target: Script,
         store.append(&assign(field(p, callback.clone(), &format!("{PAINT_CLOSURE}.{name}"))?, value));
     }
     store.append(&set_dynamic(p, seen, get(p, "HbxNativeRootSlot")?)?);
+    store.append(&super::saved_keys::track(p, tracked)?);
     body.append(&guard(start + body.mem_size(), valid, store)?);
     prefix.append(&guard(outer_start + prefix.mem_size(), ready, body)?);
     guard(base, usable, prefix)
@@ -952,6 +959,7 @@ pub(super) fn vanity(p: &UpkPackage, base: usize) -> R<Script> {
         }
         capture.append(&set_dynamic(p, join(prefix.clone(), text(".ColorID")), cast(INT_TO_STRING, var(p, 0x01, "PlayerVanity_TA.ColorID")?))?);
         capture.append(&set_dynamic(p, marker.clone(), text("1"))?);
+        capture.append(&super::saved_keys::track(p, raw(&[0x17]))?);
         let mut apply = guard(at + part.mem_size() + 3 + active.mem_size(), native(0x81, &[cached.clone()]), capture)?;
         let rgb = call(p, "Core.Object.LinearColorToColor", &[paint_rgb(p, key)?])?;
         apply.append(&assign(var(p, 0x01, "PlayerVanity_TA.ColorValue")?, rgb.clone()));
@@ -979,7 +987,9 @@ pub(super) fn vanity(p: &UpkPackage, base: usize) -> R<Script> {
     // Keep this here instead of serialising its colour in every controller tick.
     let external = native(0x81, &[local]);
     let key = join(vanity_prefix(p, raw(&[0x17]))?, text(".lastApplied"));
-    out.append(&guard(base + out.mem_size(), external, set_dynamic(p, key, text(""))?)?);
+    let mut forget = set_dynamic(p, key, text(""))?;
+    forget.append(&super::saved_keys::track(p, raw(&[0x17]))?);
+    out.append(&guard(base + out.mem_size(), external, forget)?);
     Ok(out)
 }
 
@@ -1078,8 +1088,7 @@ pub(super) fn goal(p: &UpkPackage, base: usize) -> R<Script> {
     let mesh = field(p, car, "Vehicle_TA.CarMesh")?;
     let valid = choose(not_null(fx.clone()), not_null(mesh.clone()), raw(&[0x28]))?;
     let start = base + 3 + local.mem_size() + 3 + valid.mem_size();
-    let mut save = set_dynamic(p, join(text("HbxGoalOwner."), cast(0x56, fx.clone())), cast(0x56, mesh.clone()))?;
-    save.append(&set(p, "HbxNativeForcedOwner", call(p, "Core.Object.PathName", &[mesh])?)?);
+    let mut save = set(p, "HbxNativeForcedOwner", call(p, "Core.Object.PathName", &[mesh])?)?;
     let data = var(p, 0x2b, "Ball_TA.InitExplosionFX.OnlineProduct")?;
     let attributes = member(p, "_Types_TA.ClientLoadoutOnlineProduct", "Attributes", data, false)?;
     let mut count = raw(&[0x57, 1]); count.append(&attributes);

@@ -1,4 +1,5 @@
 // crates/hebnix-app/src/app.rs
+mod console_complete;
 mod game_update;
 
 #[path = "../ui/routes.rs"]
@@ -63,7 +64,7 @@ use crate::ui::console::ConsoleState;
 use crate::ui::workshop::{ImageState, WorkshopState};
 use crate::winutil;
 
-pub const APP_VERSION: &str = "2.5.2";
+pub const APP_VERSION: &str = "2.5.3";
 
 /// draws toast cards on the overlay
 struct OverlayToastPainter;
@@ -566,6 +567,7 @@ impl FreeplayPage {
 enum LiveEditorPage {
     Colours,
     Wheels,
+    Lighting,
     GoalExplosion,
 }
 
@@ -586,6 +588,7 @@ enum ItemsMode {
     WheelAlignment,
     BallAppearance,
     GameColours,
+    CarLighting,
     ArenaBackgrounds,
     GoalExplosion,
     MenuTextures,
@@ -612,7 +615,7 @@ impl ItemsMode {
             Self::Swapper | Self::Recolour | Self::ItemsActive | Self::Presets => return None,
             Self::SpeedPatch => StudioSection::Appearance,
             Self::Patching | Self::ItemNames | Self::RocketCreate => StudioSection::CustomAssets,
-            Self::WheelAlignment | Self::BallAppearance | Self::GameColours | Self::ArenaBackgrounds | Self::GoalExplosion | Self::MenuTextures | Self::StartupMusic => StudioSection::Appearance,
+            Self::WheelAlignment | Self::BallAppearance | Self::GameColours | Self::CarLighting | Self::ArenaBackgrounds | Self::GoalExplosion | Self::MenuTextures | Self::StartupMusic => StudioSection::Appearance,
             Self::Manage => StudioSection::Active,
             Self::History => StudioSection::History,
         })
@@ -694,6 +697,7 @@ impl ActiveSettingsPage {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum SpooferSubTab {
     Username,
+    Status,
     Titles,
     ProfilePictures,
     BannerBorder,
@@ -2093,20 +2097,6 @@ impl HebnixApp {
             });
             ui.add_enabled_ui(self.config.replay_upload.upload_enabled, |ui| {
                 ui.horizontal_wrapped(|ui| {
-                    ui.label("Provider:");
-                    egui::ComboBox::from_id_salt("replay_upload_provider")
-                        .selected_text("ballchasing.com")
-                        .show_ui(ui, |ui| {
-                            config_changed |= ui
-                                .selectable_value(
-                                    &mut self.config.replay_upload.provider,
-                                    "ballchasing.com".to_string(),
-                                    "ballchasing.com",
-                                )
-                                .changed();
-                        });
-                });
-                ui.horizontal_wrapped(|ui| {
                     ui.label("API key:");
                     config_changed |= ui
                         .add(
@@ -2114,6 +2104,35 @@ impl HebnixApp {
                                 .password(true)
                                 .desired_width(ui.available_width()),
                         )
+                        .changed();
+                });
+            });
+            ui.add_enabled_ui(self.replay_history_patch.enabled(), |ui| {
+                config_changed |= ui
+                    .checkbox(
+                        &mut self.config.replay_upload.fiftyfifty_enabled,
+                        "Upload to fiftyfifty",
+                    )
+                    .on_hover_text("Replays uploaded to fiftyfifty are always public.")
+                    .changed();
+            });
+            ui.add_enabled_ui(self.config.replay_upload.fiftyfifty_enabled, |ui| {
+                ui.horizontal_wrapped(|ui| {
+                    ui.label("API key:");
+                    config_changed |= ui
+                        .add(
+                            egui::TextEdit::singleline(
+                                &mut self.config.replay_upload.fiftyfifty_api_key,
+                            )
+                            .password(true)
+                            .desired_width(ui.available_width()),
+                        )
+                        .changed();
+                });
+                ui.horizontal_wrapped(|ui| {
+                    ui.label("Group ID or link (optional):");
+                    config_changed |= ui
+                        .text_edit_singleline(&mut self.config.replay_upload.fiftyfifty_group_id)
                         .changed();
                 });
             });
@@ -2141,7 +2160,7 @@ impl HebnixApp {
             );
             ui.add_enabled_ui(self.config.replay_upload.upload_enabled, |ui| {
                 ui.horizontal_wrapped(|ui| {
-                    ui.label("Visibility:");
+                    ui.label("Ballchasing visibility:");
                     egui::ComboBox::from_id_salt("replay_upload_visibility")
                         .selected_text(&self.config.replay_upload.visibility)
                         .show_ui(ui, |ui| {
@@ -2157,7 +2176,7 @@ impl HebnixApp {
                         });
                 });
                 ui.horizontal_wrapped(|ui| {
-                    ui.label("Group ID (optional):");
+                    ui.label("Ballchasing group ID (optional):");
                     config_changed |= ui
                         .text_edit_singleline(&mut self.config.replay_upload.group_id)
                         .changed();
@@ -2194,6 +2213,19 @@ impl HebnixApp {
                     egui::Color32::YELLOW,
                     "Enter a ballchasing.com API key to upload replays.",
                 );
+            }
+            if self.config.replay_upload.fiftyfifty_enabled {
+                if self.config.replay_upload.fiftyfifty_api_key.trim().is_empty() {
+                    ui.colored_label(
+                        egui::Color32::YELLOW,
+                        "Enter a fiftyfifty API key to upload replays.",
+                    );
+                }
+                if let Err(error) = crate::auto_upload_replays::fiftyfifty_group(
+                    &self.config.replay_upload.fiftyfifty_group_id,
+                ) {
+                    ui.colored_label(egui::Color32::YELLOW, format!("fiftyfifty: {error}"));
+                }
             }
             self.auto_upload_replays.show_status(ui);
         });
@@ -3293,6 +3325,7 @@ impl HebnixApp {
                     SpooferSubTab::Scoreboard,
                     SpooferSubTab::TitleRank,
                     SpooferSubTab::Friends,
+                    SpooferSubTab::Status,
                 ],
                 &mut self.spoofer_subtab,
                 step,
@@ -3580,18 +3613,25 @@ impl HebnixApp {
                     let debug = self.config.replay_upload.debug_logging;
                     let message = if debug {
                         Some(match &result.result {
-                            Ok(Some(entry)) if entry.duplicate => format!(
-                                "[Replay Upload] match {} already exists at {}",
-                                entry.match_guid, entry.location
-                            ),
-                            Ok(Some(entry)) if entry.replay_id.is_empty() => format!(
-                                "[Replays] saved match {} locally to {}",
-                                entry.match_guid, entry.local_path
-                            ),
-                            Ok(Some(entry)) => format!(
-                                "[Replay Upload] uploaded match {} to {}",
-                                entry.match_guid, entry.location
-                            ),
+                            Ok(Some(entry)) => {
+                                let mut message = format!(
+                                    "[Replays] match {}: {}",
+                                    entry.match_guid,
+                                    crate::auto_upload_replays::replay_outcome(entry)
+                                );
+                                for detail in [
+                                    &entry.local_path,
+                                    &entry.location,
+                                    &entry.fiftyfifty_location,
+                                    &entry.warning,
+                                ] {
+                                    if !detail.is_empty() {
+                                        message.push_str(" · ");
+                                        message.push_str(&detail.replace('\n', " · "));
+                                    }
+                                }
+                                message
+                            }
                             Ok(None) => "[Replays] Replay history is up to date".into(),
                             Err(error) => format!(
                                 "[Replay Upload] match {} failed: {error}",
@@ -5088,7 +5128,7 @@ impl HebnixApp {
                     .write("  repatch              - retries failed item patches");
                 self.console.write("  repatch all          - reapplies all active item patches");
                 self.console.write("  find [category] <name|product id> - looks up items and their product IDs");
-                self.console.write("  spawn <product id> [paint 0-18]   - adds an item to the connected account inventory");
+                self.console.write("  spawn <product id> [paint 0-18] [rarity]   - adds an item to the connected account inventory");
                 self.console.write("  swap <category> <item> > <replaced item> - swaps an item (close Rocket League first)");
                 self.console.write("  swaps                - lists active swaps");
                 self.console.write("  unswap <number|all>  - restores a swap from the swaps list");
@@ -5341,11 +5381,18 @@ impl HebnixApp {
             }
             "spawn" => {
                 let Some(product) = parts.get(1).and_then(|p| p.parse::<i32>().ok()).filter(|p| *p > 0) else {
-                    return say(self, "Usage: spawn <product id> [paint 0-18]".into());
+                    return say(self, "Usage: spawn <product id> [paint 0-18] [rarity]".into());
                 };
                 let paint = match parts.get(2) {
                     None => 0,
                     Some(p) => match p.parse::<u8>() { Ok(p) if p <= 18 => p, _ => return say(self, "Paint must be 0 to 18.".into()) },
+                };
+                let quality = match parts.get(3..).filter(|words| !words.is_empty()).map(|words| words.join(" ")) {
+                    None => None,
+                    Some(name) => match crate::item_cleanup::quality_value(&name) {
+                        Some(value) => Some(value),
+                        None => return say(self, format!("Rarity must be one of: {}.", crate::item_cleanup::QUALITIES.map(|(_, name)| name).join(", "))),
+                    },
                 };
                 if !self.config.settings.live_cosmetics_enabled { return say(self, "Install Live Cosmetics on the Dashboard first.".into()); }
                 let native = self.spoofer_mgr.native_inventory_status();
@@ -5359,7 +5406,7 @@ impl HebnixApp {
                 let known = self.swapper.console_find(None, &product.to_string());
                 let label = known.first().map_or(format!("Product {product}"), |f| f.2.clone());
                 let finish = known.first().is_some_and(|f| f.0 == crate::swapper::SwapCategory::Finishes);
-                match self.spoofer_mgr.spawn_native_item(&save, product, paint, &label, finish) {
+                match self.spoofer_mgr.spawn_native_item(&save, product, paint, quality, &label, finish) {
                     Ok(_) => say(self, format!("Spawned {label} (product {product}, paint {paint}).")),
                     Err(error) => say(self, format!("Spawn failed: {error}")),
                 }
@@ -5398,7 +5445,7 @@ impl HebnixApp {
                 let cooked = self.swapper_cooked_path();
                 let active = self.swapper.console_active(&cooked);
                 let result = match parts.get(1).map(String::as_str) {
-                    Some("all") => self.swapper.restore_all_active(&cooked, &cooked.join("Backups"), &self.tx).map(|n| format!("Restored {n} swaps")),
+                    Some(arg) if arg.eq_ignore_ascii_case("all") => self.swapper.restore_all_active(&cooked, &cooked.join("Backups"), &self.tx).map(|n| format!("Restored {n} swaps")),
                     Some(n) => match n.parse::<usize>().ok().and_then(|n| n.checked_sub(1)).and_then(|i| active.get(i)) {
                         Some((key, ..)) => self.swapper.restore_web_active(&cooked, key),
                         None => Err("No swap with that number. Use swaps to list them.".into()),
@@ -5430,22 +5477,15 @@ impl HebnixApp {
         }
     }
 
-    fn console_plugin_names(&self) -> Vec<String> {
-        self.plugin_mgr
-            .plugins
-            .iter()
-            .map(|p| p.display_name().to_string())
-            .collect()
-    }
-
     fn render_console_tab(&mut self, ui: &mut egui::Ui, _modern_navigation: bool) {
         self.render_game_update_controls(ui);
         if _modern_navigation && self.render_modern_console(ui) {
             return;
         }
-        let plugin_names = self.console_plugin_names();
         let timestamps = self.config.settings.console_timestamps;
-        let submitted = self.console.render(ui, &plugin_names, timestamps);
+        let lite = crate::edition::is_lite();
+        let complete = |text: &str| console_complete::complete(text, &self.plugin_mgr, &self.swapper, lite);
+        let submitted = self.console.render(ui, &complete, timestamps);
         if let Some(cmd) = submitted {
             self.execute_command(cmd, ui.ctx());
         }
@@ -5506,6 +5546,7 @@ impl HebnixApp {
                                 (SpooferSubTab::Scoreboard, t("nav-scoreboard")),
                                 (SpooferSubTab::TitleRank, t("spoofer-rank")),
                                 (SpooferSubTab::Friends, t("spoofer-friends")),
+                                (SpooferSubTab::Status, t("nav-status")),
                             ];
                             for (value, label) in tabs {
                                 crate::i18n::layout::side_select(ui, &mut self.spoofer_subtab, value, label);
@@ -5550,6 +5591,13 @@ impl HebnixApp {
                             }
                         }
                         SpooferSubTab::ProfilePictures => unreachable!("Profile pictures uses its own page"),
+                        SpooferSubTab::Status => {
+                            crate::i18n::layout::bordered_panel(ui, |ui| {
+                                if let Some(status) = crate::patcher::live_cosmetics::friend_status_controls(ui) {
+                                    self.save_friend_status(status);
+                                }
+                            });
+                        }
                         SpooferSubTab::BannerBorder => unreachable!("Banner and border use their own page"),
 
                         SpooferSubTab::Friends => {
@@ -7893,6 +7941,8 @@ impl HebnixApp {
                 ("FoxyNoxy", Some("https://github.com/F0xyN0xy")),
                 ("·", None),
                 ("gtripoli", Some("https://github.com/geo242")),
+                ("·", None),
+                ("TOMOD4CHI", Some("https://github.com/TOMOD4CHI")),
             ]);
             ui.add_space(6.0);
             credits_row(ui, &[
@@ -9729,7 +9779,27 @@ impl eframe::App for HebnixApp {
         let engine_cooked=PathBuf::from(&self.config.settings.rl_path).join("TAGame").join("CookedPCConsole");
         self.swapper.refresh_engine_audio_ownership(ctx,&engine_cooked,&mut self.owned_inventory.ids);
         crate::visibility::poll(ctx);
+        // The game invites people itself, through a command Live Cosmetics patches in.
+        let invite_blocked = if !self.last_rl_open {
+            Some("Start Rocket League to invite friends to your party.")
+        } else if !self.network.has_friends() {
+            None
+        } else if !crate::patcher::chat_test::invites_installed(&engine_cooked) {
+            Some("Party invites need the latest Live Cosmetics patch. Turn on Live Cosmetics, then restart Rocket League.")
+        } else if !self.ws_stats.connected() {
+            Some("Waiting for Rocket League's Stats API.")
+        } else {
+            None
+        };
+        self.network.set_invite_blocked(invite_blocked);
         self.network.tick(ctx, &mut self.toasts, self.last_rl_open);
+        if let Some((name, player)) = self.network.take_invite() {
+            match crate::patcher::chat_test::invite_to_party(&self.ws_stats, &player) {
+                Ok(()) => self.toasts.push("hebnix-network", "Network", &format!("Inviting {name} to your party"), Default::default()),
+                Err(error) => self.network.invite_failed(error),
+            }
+        }
+        self.sync_live_titles();
         self.freeplay.poll_patch(ctx, &self.config.settings.rl_path);
         if self.quitting && crate::watchdog::has_live_handoff() {
             if !hebnix_sdk::process::is_rocket_league_running() {
@@ -10483,6 +10553,7 @@ impl HebnixApp {
                         StudioSection::Appearance => {
                             let mut pages = [
                                 (ItemsMode::GameColours, "nav-game-colours"),
+                                (ItemsMode::CarLighting, "nav-car-lighting"),
                                 (ItemsMode::BallAppearance, "nav-ball-shape"),
                                 (ItemsMode::WheelAlignment, "app-wheel-alignment"),
                                 (ItemsMode::SpeedPatch, "app-speed-patch"),
@@ -11015,6 +11086,8 @@ impl HebnixApp {
                             self.goal_explosion_volume.render(ui, &cooked_pc, &backups_dir);
                         });
                     });
+                } else if mode == ItemsMode::CarLighting {
+                    crate::patcher::live_cosmetics::render_car_lighting(ui, &cooked_pc);
                 } else if mode == ItemsMode::WheelAlignment {
                     crate::patcher::live_cosmetics::render(ui, &cooked_pc, true);
                 } else if mode == ItemsMode::BallAppearance {

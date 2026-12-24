@@ -45,6 +45,12 @@ pub struct State {
     draft: Shot,
     /// The saved shot the draft was loaded from.
     editing: Option<usize>,
+    /// The new/edit window is open.
+    editor: bool,
+    /// Edits are shown in the running game.
+    live: bool,
+    /// The target the shot is kept pointed at while its ball moves.
+    aimed: Option<Aim>,
     picked_mode: bool,
     code: String,
     status: String,
@@ -170,20 +176,30 @@ impl Drop for State {
     }
 }
 
-/// The page's sliders: (id, label, range, step).
-const SLIDERS: [(&str, &str, (i32, i32), i32); 11] = [
-    ("ball_x", "Ball X", shots::BALL_X, shots::POS_STEP),
-    ("ball_y", "Ball Y (towards orange)", shots::BALL_Y, shots::POS_STEP),
-    ("ball_z", "Ball height", shots::BALL_Z, shots::POS_STEP),
-    ("speed", "Ball speed (KPH)", (0, shots::MAX_KPH), 1),
-    ("heading", "Direction (90 orange, 270 blue)", (0, 360 - shots::ANGLE_STEP), shots::ANGLE_STEP),
-    ("pitch", "Up / down angle", (-90, 90), shots::ANGLE_STEP),
-    ("car_x", "Car X", shots::CAR_X, shots::POS_STEP),
-    ("car_y", "Car Y (towards orange)", shots::CAR_Y, shots::POS_STEP),
-    ("car_z", "Car height", shots::CAR_Z, shots::POS_STEP),
-    ("car_yaw", "Car facing (90 orange, 270 blue)", (0, 360 - shots::ANGLE_STEP), shots::ANGLE_STEP),
-    ("car_pitch", "Car nose down / up", (-90, 90), shots::ANGLE_STEP),
+/// The editor's controls: (id, group, label, range, step). The "exact" ones are also set
+/// by dragging on the web page's field map.
+const CONTROLS: [(&str, &str, &str, (i32, i32), i32); 11] = [
+    ("ball_z", "ball", "Height", shots::BALL_Z, shots::POS_STEP),
+    ("speed", "shot", "Speed (km/h)", (0, shots::MAX_KPH), 1),
+    ("pitch", "shot", "Down / up angle", (-90, 90), shots::ANGLE_STEP),
+    ("car_yaw", "car", "Facing (90 orange, 270 blue)", (0, 360 - shots::ANGLE_STEP), shots::ANGLE_STEP),
+    ("car_z", "car", "Height", shots::CAR_Z, shots::POS_STEP),
+    ("car_pitch", "car", "Nose down / up", (-90, 90), shots::ANGLE_STEP),
+    ("ball_x", "exact", "Ball side to side", shots::BALL_X, shots::POS_STEP),
+    ("ball_y", "exact", "Ball blue to orange", shots::BALL_Y, shots::POS_STEP),
+    ("heading", "exact", "Shot direction (90 orange, 270 blue)", (0, 360 - shots::ANGLE_STEP), shots::ANGLE_STEP),
+    ("car_x", "exact", "Car side to side", shots::CAR_X, shots::POS_STEP),
+    ("car_y", "exact", "Car blue to orange", shots::CAR_Y, shots::POS_STEP),
 ];
+
+/// The target a shot already points at, if any.
+fn aim_of(shot: &Shot) -> Option<Aim> {
+    Aim::ALL.into_iter().find(|aim| {
+        let mut aimed = shot.clone();
+        aimed.aim(*aim);
+        (aimed.heading, aimed.pitch, aimed.target_team()) == (shot.heading, shot.pitch, shot.target_team())
+    })
+}
 
 fn slot<'a>(shot: &'a mut Shot, id: &str) -> Option<&'a mut i32> {
     Some(match id {
@@ -208,11 +224,17 @@ fn slot<'a>(shot: &'a mut Shot, id: &str) -> Option<&'a mut i32> {
 pub enum Action {
     Mode { heatseeker: bool },
     Set { field: String, value: i32 },
+    /// Put the ball or the car somewhere on the field.
+    Move { car: bool, x: i32, y: i32 },
+    /// Turn the car towards the ball.
+    FaceBall,
     Aim { index: usize },
     Target { orange: bool },
     Preview { on: bool },
     Shoot,
     New,
+    /// Close the editor without saving.
+    Close,
     Name { name: String },
     Save { copy: bool },
     Load { index: usize },
@@ -302,9 +324,34 @@ impl State {
         self.store(&format!("Key set to {}.", key.to_uppercase()));
     }
 
-    fn show_draft(&mut self) {
+    /// The draft changed: keep it valid and aimed, and show it in game if that's on.
+    fn changed(&mut self) {
         self.draft.normalize();
-        lock(&self.shared).preview = Some((self.draft.clone(), Instant::now()));
+        if let Some(aim) = self.aimed {
+            self.draft.aim(aim);
+        }
+        if self.live {
+            lock(&self.shared).preview = Some((self.draft.clone(), Instant::now()));
+        }
+    }
+
+    fn open_editor(&mut self, draft: Shot, editing: Option<usize>) {
+        self.aimed = aim_of(&draft);
+        self.draft = draft;
+        self.editing = editing;
+        self.editor = true;
+        self.live = true;
+        self.status.clear();
+        self.changed();
+    }
+
+    fn close_editor(&mut self) {
+        self.draft = Shot { mode: self.draft.mode, ..Shot::default() };
+        self.editing = None;
+        self.editor = false;
+        self.live = false;
+        self.aimed = None;
+        lock(&self.shared).preview = None;
     }
 
     fn previewing(&self) -> bool {
@@ -320,30 +367,46 @@ impl State {
                 let mode = if heatseeker { Mode::Heatseeker } else { Mode::Soccar };
                 self.picked_mode = true;
                 if self.draft.mode != mode {
+                    self.close_editor();
                     self.draft.mode = mode;
-                    self.editing = None;
-                    self.draft.name.clear();
-                    lock(&self.shared).preview = None;
                 }
             }
             Action::Set { field, value } => {
                 if let Some(slot) = slot(&mut self.draft, &field) {
                     *slot = value;
-                    self.show_draft();
+                    if matches!(field.as_str(), "heading" | "pitch") {
+                        self.aimed = None;
+                    }
+                    self.changed();
                 }
+            }
+            Action::Move { car, x, y } => {
+                let at = if car { &mut self.draft.car } else { &mut self.draft.ball };
+                (at[0], at[1]) = (x, y);
+                self.changed();
+            }
+            Action::FaceBall => {
+                let (ball, car) = (self.draft.ball, self.draft.car);
+                self.draft.car_yaw = f64::from(ball[1] - car[1]).atan2(f64::from(ball[0] - car[0])).to_degrees().round() as i32;
+                self.changed();
             }
             Action::Aim { index } => {
                 if let Some(aim) = Aim::ALL.get(index) {
-                    self.draft.aim(*aim);
-                    self.show_draft();
+                    self.aimed = Some(*aim);
+                    self.changed();
                 }
             }
             Action::Target { orange } => {
                 self.draft.target = Some(u8::from(orange));
-                self.show_draft();
+                // an aim decides the target too, so it would put the old one back
+                self.aimed = None;
+                self.changed();
             }
-            Action::Preview { on: true } => self.show_draft(),
-            Action::Preview { on: false } => lock(&self.shared).preview = None,
+            Action::Preview { on } => {
+                self.live = on;
+                lock(&self.shared).preview = None;
+                self.changed();
+            }
             Action::Shoot => {
                 self.draft.normalize();
                 lock(&self.shared).launch = Some(self.draft.clone());
@@ -353,8 +416,11 @@ impl State {
                 };
             }
             Action::New => {
-                self.draft = Shot { mode: self.draft.mode, ..Shot::default() };
-                self.editing = None;
+                self.picked_mode = true;
+                self.open_editor(Shot { mode: self.draft.mode, ..Shot::default() }, None);
+            }
+            Action::Close => {
+                self.close_editor();
                 self.status.clear();
             }
             Action::Name { name } => self.draft.name = name.chars().take(40).collect(),
@@ -377,23 +443,18 @@ impl State {
                                 shot.name.clear();
                             }
                             (shot.key, shot.enabled) = (String::new(), true);
-                            let index = library.add(shot);
-                            self.editing = Some(index);
+                            library.add(shot);
                         }
                     }
-                    if let Some(saved) = self.editing.and_then(|i| library.shots.get(i)) {
-                        self.draft = saved.clone();
-                    }
                 }
-                self.store("Shot saved. Set a key for it below.");
+                self.close_editor();
+                self.store("Shot saved. Set a key for it to play it in freeplay.");
             }
             Action::Load { index } => {
                 let shot = lock(&self.shared).library.shots.get(index).cloned();
                 if let Some(shot) = shot {
-                    self.draft = shot;
-                    self.editing = Some(index);
                     self.picked_mode = true;
-                    self.show_draft();
+                    self.open_editor(shot, Some(index));
                 }
             }
             Action::Play { index } => {
@@ -473,14 +534,13 @@ impl State {
             }
             Action::Import { code } => match shots::decode(&code) {
                 Ok(shot) => {
-                    let (mode, index, name) = {
+                    let (mode, name) = {
                         let library = &mut lock(&self.shared).library;
                         let mode = shot.mode;
                         let index = library.add(shot);
-                        (mode, index, library.shots[index].name.clone())
+                        (mode, library.shots[index].name.clone())
                     };
-                    self.draft = lock(&self.shared).library.shots[index].clone();
-                    self.editing = Some(index);
+                    self.draft.mode = mode;
                     self.picked_mode = true;
                     self.code.clear();
                     self.store(&format!("Imported \"{name}\" into {}.", mode.label()));
@@ -496,11 +556,11 @@ impl State {
         let previewing = self.previewing();
         let shared = lock(&self.shared);
         let mut draft = self.draft.clone();
-        let sliders: Vec<_> = SLIDERS
+        let controls: Vec<_> = CONTROLS
             .iter()
-            .map(|(id, label, (min, max), step)| {
+            .map(|(id, group, label, (min, max), step)| {
                 let value = slot(&mut draft, id).map_or(0, |v| *v);
-                json!({ "id": id, "label": label, "min": min, "max": max, "step": step, "value": value })
+                json!({ "id": id, "group": group, "label": label, "min": min, "max": max, "step": step, "value": value })
             })
             .collect();
         let rows: Vec<_> = shared
@@ -512,7 +572,7 @@ impl State {
             .map(|(index, shot)| {
                 json!({
                     "index": index, "name": shot.name, "enabled": shot.enabled, "key": shot.key.to_uppercase(),
-                    "code": shots::encode(shot), "editing": self.editing == Some(index),
+                    "code": shots::encode(shot),
                     "deleting": self.pending_delete == Some(index),
                 })
             })
@@ -520,7 +580,9 @@ impl State {
         json!({
             "installed": training_patch::enabled(&cooked),
             "heatseeker": self.draft.mode == Mode::Heatseeker,
-            "sliders": sliders,
+            "editor": self.editor,
+            "controls": controls,
+            "aimed": self.aimed.and_then(|aim| Aim::ALL.iter().position(|a| *a == aim)),
             "targetOrange": self.draft.target_team() == 1,
             "aims": Aim::ALL.map(Aim::label),
             "preview": previewing,
@@ -532,6 +594,95 @@ impl State {
             "capturing": shared.capturing,
             "status": self.status,
         })
+    }
+
+    fn render_editor(ctx: &egui::Context, data: &Value, actions: &mut Vec<Action>) {
+        let text = |v: &Value| v.as_str().unwrap_or_default().to_string();
+        let flag = |v: &Value| v.as_bool().unwrap_or(false);
+        let editing = flag(&data["editing"]);
+        let modal = egui::Modal::new(egui::Id::new("training-shot")).show(ctx, |ui| {
+            ui.set_width(440.0);
+            ui.heading(if editing { "Edit shot" } else { "New shot" });
+            let mut name = text(&data["name"]);
+            let hint = text(&data["nextName"]);
+            if ui.add(egui::TextEdit::singleline(&mut name).hint_text(hint).desired_width(f32::INFINITY)).changed() {
+                actions.push(Action::Name { name });
+            }
+            let controls = |ui: &mut egui::Ui, group: &str, actions: &mut Vec<Action>| {
+                for control in data["controls"].as_array().into_iter().flatten().filter(|c| c["group"] == group) {
+                    let number = |key: &str| control[key].as_i64().unwrap_or(0) as i32;
+                    let mut value = number("value");
+                    let widget = egui::Slider::new(&mut value, number("min")..=number("max"))
+                        .step_by(f64::from(number("step")))
+                        .text(text(&control["label"]));
+                    if ui.add(widget).changed() {
+                        actions.push(Action::Set { field: text(&control["id"]), value });
+                    }
+                }
+            };
+            egui::ScrollArea::vertical().max_height((ctx.content_rect().height() - 220.0).max(160.0)).show(ui, |ui| {
+                ui.strong("Positions and direction");
+                controls(ui, "exact", actions);
+                ui.separator();
+                ui.strong("Ball");
+                controls(ui, "ball", actions);
+                ui.separator();
+                ui.strong("Shot");
+                ui.horizontal_wrapped(|ui| {
+                    ui.label("Aim at");
+                    for (index, aim) in Aim::ALL.iter().enumerate() {
+                        if ui.selectable_label(data["aimed"].as_u64() == Some(index as u64), aim.label()).clicked() {
+                            actions.push(Action::Aim { index });
+                        }
+                    }
+                });
+                controls(ui, "shot", actions);
+                if flag(&data["heatseeker"]) {
+                    ui.horizontal(|ui| {
+                        ui.label("Heatseeker ball goes for");
+                        let orange = flag(&data["targetOrange"]);
+                        for (label, wanted) in [("Orange net", true), ("Blue net", false)] {
+                            if ui.selectable_label(orange == wanted, label).clicked() {
+                                actions.push(Action::Target { orange: wanted });
+                            }
+                        }
+                    });
+                }
+                ui.separator();
+                ui.strong("Car");
+                if ui.button("Face the ball").clicked() {
+                    actions.push(Action::FaceBall);
+                }
+                controls(ui, "car", actions);
+            });
+            ui.separator();
+            let mut preview = flag(&data["preview"]);
+            if ui.checkbox(&mut preview, "Show in game while editing").changed() {
+                actions.push(Action::Preview { on: preview });
+            }
+            let status = text(&data["status"]);
+            if !status.is_empty() {
+                ui.label(status);
+            }
+            ui.horizontal(|ui| {
+                if ui.button("Test shot").clicked() {
+                    actions.push(Action::Shoot);
+                }
+                if ui.button("Cancel").clicked() {
+                    actions.push(Action::Close);
+                }
+                if editing && ui.button("Save as new").clicked() {
+                    actions.push(Action::Save { copy: true });
+                }
+                if ui.button(if editing { "Save changes" } else { "Save shot" }).clicked() {
+                    actions.push(Action::Save { copy: false });
+                }
+            });
+        });
+        // A click outside keeps the window: it would throw the shot away.
+        if ctx.input(|input| input.key_pressed(egui::Key::Escape)) && modal.is_top_modal {
+            actions.push(Action::Close);
+        }
     }
 
     /// The egui view of the same page.
@@ -564,59 +715,13 @@ impl State {
                     actions.push(Action::Unbind { index: None });
                 }
             });
-            let mut preview = flag(&data["preview"]);
-            if ui.checkbox(&mut preview, "Show live in game (holds the ball and car, draws the ball's velocity)").changed() {
-                actions.push(Action::Preview { on: preview });
+            if ui.button("New shot").clicked() {
+                actions.push(Action::New);
             }
-            for slider in data["sliders"].as_array().into_iter().flatten() {
-                let number = |key: &str| slider[key].as_i64().unwrap_or(0) as i32;
-                let mut value = number("value");
-                let widget = egui::Slider::new(&mut value, number("min")..=number("max"))
-                    .step_by(f64::from(number("step")))
-                    .text(text(&slider["label"]));
-                if ui.add(widget).changed() {
-                    actions.push(Action::Set { field: text(&slider["id"]), value });
-                }
-            }
-            ui.horizontal_wrapped(|ui| {
-                ui.label("Send the ball at");
-                for (index, aim) in Aim::ALL.iter().enumerate() {
-                    if ui.button(aim.label()).clicked() {
-                        actions.push(Action::Aim { index });
-                    }
-                }
-            });
-            if flag(&data["heatseeker"]) {
-                ui.horizontal(|ui| {
-                    ui.label("Heatseeker ball goes for");
-                    let orange = flag(&data["targetOrange"]);
-                    for (label, wanted) in [("Orange net", true), ("Blue net", false)] {
-                        if ui.selectable_label(orange == wanted, label).clicked() {
-                            actions.push(Action::Target { orange: wanted });
-                        }
-                    }
-                });
-            }
-            ui.horizontal(|ui| {
-                let mut name = text(&data["name"]);
-                let hint = text(&data["nextName"]);
-                if ui.add(egui::TextEdit::singleline(&mut name).hint_text(hint).desired_width(180.0)).changed() {
-                    actions.push(Action::Name { name });
-                }
-                if ui.button("Save").clicked() {
-                    actions.push(Action::Save { copy: false });
-                }
-                if flag(&data["editing"]) && ui.button("Save as new").clicked() {
-                    actions.push(Action::Save { copy: true });
-                }
-                if ui.button("New").clicked() {
-                    actions.push(Action::New);
-                }
-                if ui.button("Shoot").clicked() {
-                    actions.push(Action::Shoot);
-                }
-            });
             ui.separator();
+            if data["shots"].as_array().is_none_or(Vec::is_empty) {
+                ui.weak("No shots yet. Make one with New shot, or import a code below.");
+            }
             for row in data["shots"].as_array().into_iter().flatten() {
                 let index = row["index"].as_u64().unwrap_or(0) as usize;
                 ui.horizontal(|ui| {
@@ -658,6 +763,9 @@ impl State {
             }
         });
         let ctx = ui.ctx().clone();
+        if self.editor {
+            Self::render_editor(&ctx, &data, &mut actions);
+        }
         for action in actions {
             self.act(action, rl_path, &ctx);
         }

@@ -3,6 +3,7 @@ mod reequip;
 pub use reequip::{forget_preset, rename_preset};
 mod save_cleanup;
 mod spawn;
+pub use spawn::{QUALITIES, quality_value};
 pub mod delivery;
 pub mod retention;
 
@@ -107,7 +108,7 @@ impl Cleaner {
                     .find(|attribute| attribute["Key"] == "Painted")
                     .and_then(|attribute| attribute["Value"].as_i64()).unwrap_or(0);
                 items.insert(id.clone(), serde_json::json!({"id": id,
-                    "product": item.product["ProductID"], "paint": paint, "account": item.scope,
+                    "product": item.product["ProductID"], "paint": paint, "quality": spawn::quality_of(&item.product), "account": item.scope,
                     "label": item.product["HebnixLabel"], "pending": item.product["DeliveryPending"],
                     "delivery_error": item.product["DeliveryError"], "title": item.product["HebnixTitle"],
                     "title_id": item.product["Attributes"].as_array().into_iter().flatten()

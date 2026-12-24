@@ -1,7 +1,7 @@
 # Navigation names shared by Hebnix and Hebnix Lite.
 studio-items = Items
 studio-custom-assets = Custom Assets
-studio-appearance = Visual Patches
+studio-appearance = Visual
 studio-menus = Menus
 studio-player-anthems = Player Anthems
 studio-menu-textures = Menu Textures
@@ -9,6 +9,7 @@ studio-ingame-menu = Workshop Mutators
 studio-active-changes = Active Changes
 studio-swap-presets = Swap Presets
 nav-player-name = Player Name
+nav-status = Status
 nav-titles = Titles
 nav-profile-pictures = Profile Pictures
 nav-banner-border = Banner & Border
@@ -27,6 +28,7 @@ nav-active-cosmetics = Active Cosmetics
 nav-active-costmetics = Cosmetics
 nav-player = Player
 nav-game-colours = Game Colours
+nav-car-lighting = Car Lighting
 nav-item-colours = Item Colours
 nav-ball-textures = Ball Textures
 nav-boost-meter = Boost Meter

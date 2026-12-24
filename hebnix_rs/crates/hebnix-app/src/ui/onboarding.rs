@@ -375,7 +375,7 @@ impl HebnixApp {
                             ui.add_space(10.0);
                         });
                     }
-                    ui.label(egui::RichText::new("Goal explosion size stays at the game default until you change it in Cosmetics > Visual patches > Goal explosion scale. Forfeit, Celebration and Bots in Freeplay need a key bound in Game Mods.").weak());
+                    ui.label(egui::RichText::new("Goal explosion size stays at the game default until you change it in Cosmetics > Visual > Goal explosion. Forfeit, Celebration and Bots in Freeplay need a key bound in Game Mods.").weak());
                     ui.add_space(12.0);
                     ui.label(if hebnix_sdk::process::is_rocket_league_running() {
                         "Rocket League is open: your picks will install once you close it."

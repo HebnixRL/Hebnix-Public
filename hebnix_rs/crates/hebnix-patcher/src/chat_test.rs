@@ -57,8 +57,17 @@ const REPLAY_KEYS: [(&str, &str); 10] = [
     ("Boost", "HbxLive.replay-boost"), ("JumpPad", "HbxLive.replay-pad-jump"),
     ("BoostPad", "HbxLive.replay-pad-boost"), ("HandbrakePad", "HbxLive.replay-pad-handbrake"),
 ];
-/// The bridge commands that only read or draw, so they answer whenever installed.
-const OPEN_PREFIXES: [&str; 3] = [PREDICT_PREFIX, PATH_PREFIX, SHOW_PREFIX];
+/// `HebnixPartyInvite` {Player}: invite a Network friend, by the game's text for their
+/// platform and ID. The game makes a party first when there is none.
+const INVITE: &str = "HebnixPartyInvite";
+const INVITE_PREFIX: &str = "{\"Command\":\"HebnixPartyInvite\",\"Data\":";
+/// The game function that turns that text into a player. Names ignore case in the game,
+/// and this spelling gives the live patch a slot of its own: Profile Pictures gives its
+/// own back when it is turned off.
+pub const PLAYER_FROM_TEXT: &str = "StringToUniqueNetID";
+/// The bridge commands that answer whenever installed: ones that only read or draw, and
+/// the invite, which only Hebnix's Network sends.
+const OPEN_PREFIXES: [&str; 4] = [PREDICT_PREFIX, PATH_PREFIX, SHOW_PREFIX, INVITE_PREFIX];
 /// Player chat commands, by channel, and the chat box function each calls.
 const SAY: [(&str, &str); 3] = [
     ("HebnixSayAll", "SendGlobalChatMessage"),
@@ -593,18 +602,20 @@ fn bridge_blocks(upk: &UpkPackage, bridge: Bridge) -> Result<Vec<(&'static str, 
     Ok(blocks)
 }
 
-thread_local! {
-    /// Which shape the bridge builds: 0 is the seventh group, ball prediction only,
-    /// 1 the ball path too, 2 the first ball path hook, which sent every predicted point.
-    /// One per thread: `installed` checks the package on its own thread while an install builds.
-    static VARIANT: std::cell::Cell<u8> = const { std::cell::Cell::new(1) };
-}
+/// Which shape the bridge builds: 0 is the seventh group, ball prediction only,
+/// 1 the ball path too, 2 the first ball path hook, which sent every predicted point.
+/// Per thread: `installed` checks the package in the background while an install builds it.
+/// Shared, two overlapping checks could leave it at 0, and installs then wrote groups
+/// without the ball path (see `remove_blocks_at_tail`).
 fn with_path() -> bool { VARIANT.get() > 0 }
 fn as_variant<T>(variant: u8, build: impl FnOnce() -> T) -> T {
     let before = VARIANT.replace(variant);
     let out = build();
     VARIANT.set(before);
     out
+}
+thread_local! {
+    static VARIANT: std::cell::Cell<u8> = const { std::cell::Cell::new(1) };
 }
 
 /// `GameEvent_Soccar_TA(exporter.CurrentGameEvent).GameBalls`: its length and first ball.
@@ -1328,7 +1339,30 @@ fn say_body(upk: &UpkPackage, function: &str) -> Result<Script, String> {
 /// The chat, popup, notice, button notice and player chat blocks, each behind
 /// the live Game Mod flag, so Chat Functions turn on and off in a running game.
 fn live_group(upk: &UpkPackage, base: usize) -> Result<Script, String> {
+    let mut blocks = live_blocks(upk, true, Some(Bridge::Current), true)?;
+    blocks.extend(invite_block(upk)?);
+    gated(upk, base, blocks)
+}
+
+/// The group from before `HebnixPartyInvite`. Kept so it comes off.
+fn live_group_v11(upk: &UpkPackage, base: usize) -> Result<Script, String> {
     gated(upk, base, live_blocks(upk, true, Some(Bridge::Current), true)?)
+}
+
+fn player_from_text(upk: &UpkPackage) -> Option<usize> { upk.names.iter().position(|name| name == PLAYER_FROM_TEXT) }
+
+/// None until the live patch has claimed `PLAYER_FROM_TEXT`.
+fn invite_block(upk: &UpkPackage) -> Result<Option<(String, Script)>, String> {
+    let Some(name) = player_from_text(upk) else { return Ok(None) };
+    let mut convert = token(&[0x1b]);
+    convert.name(name as i32).append(&data_string(upk, "Player")?).raw(&[0x16]);
+    let player = class_call(upk, "ProjectX.Online_X", convert, "PlayerVanity_TA.PlayerID")?;
+    Ok(Some((INVITE_PREFIX.to_owned(), data_call(upk, "GFxData_PartyInvite_TA", "InviteToPartySilent", &[player], false, true)?)))
+}
+
+/// Ask the running game to invite a player to the party. `player` is `Platform|ID|0`.
+pub fn invite_to_party(socket: &WsStatsClient, player: &str) -> Result<(), String> {
+    send_bridge(socket, INVITE, serde_json::json!({ "Player": player }))
 }
 
 /// The public build's group: the game drawn overlay, no ball. Kept so it comes off.
@@ -1470,8 +1504,53 @@ pub fn remove_popups_at_tail(upk: &mut UpkPackage) -> Result<bool, String> {
 }
 
 pub fn remove_live_at_tail(upk: &mut UpkPackage) -> Result<bool, String> {
-    Ok(remove_at_tail(upk, live_group)? || remove_at_tail(upk, live_group_v10)? || remove_at_tail(upk, live_group_v9)? || remove_at_tail(upk, live_group_public)? || remove_at_tail(upk, live_group_v8)? || remove_at_tail(upk, live_group_v7)? || remove_at_tail(upk, live_group_v6)? || remove_at_tail(upk, live_group_v5)? || remove_at_tail(upk, live_group_v4)? || remove_at_tail(upk, live_group_v3)? || remove_at_tail(upk, live_group_v2)?
-        || remove_at_tail(upk, live_group_v1)?)
+    Ok(remove_at_tail(upk, live_group)? || remove_at_tail(upk, live_group_v11)? || remove_at_tail(upk, live_group_v10)? || remove_at_tail(upk, live_group_v9)? || remove_at_tail(upk, live_group_public)? || remove_at_tail(upk, live_group_v8)? || remove_at_tail(upk, live_group_v7)? || remove_at_tail(upk, live_group_v6)? || remove_at_tail(upk, live_group_v5)? || remove_at_tail(upk, live_group_v4)? || remove_at_tail(upk, live_group_v3)? || remove_at_tail(upk, live_group_v2)?
+        || remove_at_tail(upk, live_group_v1)? || remove_blocks_at_tail(upk)?)
+}
+
+/// Take live blocks off the end one at a time, for a group whose set of blocks no release
+/// meant to write. Each must still match byte for byte what Hebnix builds for its place.
+fn remove_blocks_at_tail(upk: &mut UpkPackage) -> Result<bool, String> {
+    let (_, mut script) = payload(upk)?;
+    if !script.bytes().ends_with(END) {
+        return Ok(false);
+    }
+    let mut known = vec![(PREFIX.to_owned(), chat_body(upk, Format::PlainNotification)?)];
+    for bridge in [Bridge::Current, Bridge::Answers, Bridge::BareSend, Bridge::Log] {
+        known.extend(live_blocks(upk, true, Some(bridge), bridge == Bridge::Current)?);
+    }
+    known.extend(invite_block(upk)?);
+    let known = known
+        .into_iter()
+        .map(|block| gated(upk, 0, vec![block.clone()]).map(|probe| (block, probe)))
+        .collect::<Result<Vec<_>, _>>()?;
+    let mut removed = false;
+    'next: loop {
+        for (block, probe) in &known {
+            let (Some(start), Some(base)) = (
+                script.len().checked_sub(END.len() + probe.len()),
+                script.mem_size().checked_sub(END.len() + probe.mem_size()),
+            ) else {
+                continue;
+            };
+            // everything up to the prefix is the same wherever the block sits, bar the jump
+            let same = 3..3 + block.0.len();
+            if script.bytes()[start..][same.clone()] != probe.bytes()[same] {
+                continue;
+            }
+            let hook = gated(upk, base, vec![block.clone()])?;
+            if script.bytes()[start..start + hook.len()] == *hook.bytes() {
+                script.cut(start, hook.len(), hook.refs());
+                removed = true;
+                continue 'next;
+            }
+        }
+        break;
+    }
+    if removed {
+        replace_script(upk, COMMAND, &script)?;
+    }
+    Ok(removed)
 }
 
 fn function_script(upk: &UpkPackage, path: &str) -> Result<Script, String> {
@@ -1662,7 +1741,7 @@ fn all_hooks(upk: &UpkPackage, present: bool) -> Result<bool, String> {
 fn current(upk: &UpkPackage) -> Result<bool, String> {
     let (_, script) = payload(upk)?;
     let has = |needle: &[u8]| script.bytes().windows(needle.len()).any(|part| part == needle);
-    Ok(live_present(&script) && !has(OLD_LABEL) && has(BUTTONS_PREFIX.as_bytes()) && has(SAY[0].0.as_bytes()) && bridge_markers(upk)?.iter().all(|marker| has(marker))
+    Ok((player_from_text(upk).is_none() || has(INVITE_PREFIX.as_bytes())) && live_present(&script) && !has(OLD_LABEL) && has(BUTTONS_PREFIX.as_bytes()) && has(SAY[0].0.as_bytes()) && bridge_markers(upk)?.iter().all(|marker| has(marker))
         && has(DRAW_NAME.as_bytes()) && has(SHOW_PREFIX.as_bytes()) && has(INPUT_EVENTS.as_bytes()) && has(REPLAY_INPUT.as_bytes()) && all_hooks(upk, true)? && !old_hooks_left(upk)?)
 }
 
@@ -1762,9 +1841,16 @@ pub fn enabled() -> bool {
 
 /// Whether TAGame.upk has the current live group and click hook, read straight from the file.
 pub fn present_in(cooked: &Path) -> bool {
-    UpkPackage::load(&super::game_path::resolve(cooked, "TAGame.upk"))
-        .is_ok_and(|upk| current(&upk).unwrap_or(false))
+    let upk = UpkPackage::load(&super::game_path::resolve(cooked, "TAGame.upk"));
+    INVITES.store(upk.as_ref().is_ok_and(|upk| player_from_text(upk).is_some()), std::sync::atomic::Ordering::Relaxed);
+    upk.is_ok_and(|upk| current(&upk).unwrap_or(false))
 }
+
+/// Whether the file `present_in` last read has the name party invites need.
+static INVITES: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Whether the game can take `HebnixPartyInvite`.
+pub fn invites_installed(cooked: &Path) -> bool { installed(cooked) && INVITES.load(std::sync::atomic::Ordering::Relaxed) }
 
 /// `present_in`, remembered per file version. Loading the package takes seconds,
 /// so a new version is read on another thread and counts as missing until then.
@@ -2058,5 +2144,33 @@ impl State {
         if !self.status.is_empty() {
             ui.label(&self.status);
         }
+    }
+}
+
+#[cfg(test)]
+mod invite_tests {
+    use super::*;
+    use crate::slot_ledger::{LIVE_COSMETICS, Ledger, referenced_names};
+
+    /// Needs a stock install: set HEBNIX_TEST_COOKED to the CookedPCConsole folder.
+    /// Works in memory. HEBNIX_TEST_DUMP names a file to write the result to.
+    #[test]
+    fn invite_goes_on_and_comes_off() {
+        let Ok(cooked) = std::env::var("HEBNIX_TEST_COOKED") else { return };
+        let mut upk = UpkPackage::load(&Path::new(&cooked).join("TAGame.upk")).unwrap();
+        // An app from before invites left its own group behind.
+        edit(&mut upk, true).unwrap();
+        assert!(current(&upk).unwrap() && invite_block(&upk).unwrap().is_none());
+        let names = Ledger::default().plan_names(&upk.names, &referenced_names(&upk), LIVE_COSMETICS, &[PLAYER_FROM_TEXT], 24).unwrap();
+        upk.rename_names_same_size(&names).unwrap();
+        assert!(!current(&upk).unwrap(), "the group without invites passes as current");
+        assert!(edit(&mut upk, true).unwrap());
+        let mut upk = UpkPackage::from_bytes(upk.repacked_fast().unwrap()).unwrap();
+        assert!(current(&upk).unwrap());
+        assert!(!edit(&mut upk, true).unwrap());
+        if let Ok(path) = std::env::var("HEBNIX_TEST_DUMP") { std::fs::write(path, upk.repacked_fast().unwrap()).unwrap(); }
+        assert!(edit(&mut upk, false).unwrap());
+        assert!(absent(&upk).unwrap());
+        assert!(!payload(&upk).unwrap().1.bytes().windows(INVITE.len()).any(|part| part == INVITE.as_bytes()));
     }
 }

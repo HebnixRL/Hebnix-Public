@@ -18,7 +18,6 @@ use super::{
 use crossbeam_channel::{Receiver, unbounded};
 use eframe::egui;
 use serde::{Deserialize, Serialize};
-use sha2::{Digest, Sha256};
 use std::{
     collections::{HashMap, HashSet},
     fs,
@@ -63,9 +62,6 @@ struct Manifest {
 pub struct PackagePatch {
     pub methods: usize,
     entries: Vec<Entry>,
-}
-fn hash(bytes: &[u8]) -> String {
-    hex::encode(Sha256::digest(bytes))
 }
 fn valid_file(name: &str) -> bool {
     !name.contains(['/', '\\', ':'])
@@ -159,8 +155,8 @@ fn stage_loaded_package(
         let entry = Entry {
             file: file.to_string(),
             export: index,
-            original: hash(data(&package, index)?),
-            patched: hash(&replacement),
+            original: super::upk_history::new_id(),
+            patched: super::upk_history::new_id(),
         };
         record(&package, &entry, &replacement)?;
         entries.push(entry);
@@ -302,12 +298,12 @@ fn save_verified(package: &UpkPackage, destination: &Path) -> Result<(), String>
 /// them in `base`, under a hash of the folder path; those are moved here once.
 fn folder(base: &Path, cooked: &Path, feature: &str) -> PathBuf {
     let root = super::shared_state::folder(cooked, feature);
-    let canonical = fs::canonicalize(cooked).unwrap_or_else(|_| cooked.to_path_buf());
-    let identity = canonical
-        .to_string_lossy()
-        .replace('/', "\\")
-        .to_ascii_lowercase();
-    let old = base.join(feature).join(&hash(identity.as_bytes())[..16]);
+    // Those folders are not named after this one in any way that can be read, so
+    // only an unambiguous one is moved.
+    let mut older = fs::read_dir(base.join(feature)).into_iter().flatten().flatten()
+        .map(|entry| entry.path())
+        .filter(|path| path.join("manifest.json").is_file());
+    let (Some(old), None) = (older.next(), older.next()) else { return root };
     if let Err(error) = super::shared_state::adopt(&old, &root, "manifest.json", |_| true) {
         tracing::warn!("could not move the {feature} restore records next to the game: {error}");
         return old;
@@ -330,9 +326,9 @@ pub(super) fn legacy_workshop_movie(
     let base = crate::config::base_dir();
     let root = folder(&base, cooked, "title_upk");
     let manifest = load_manifest(&root).ok()?;
-    let current = hash(data(live, index).ok()?);
+    let current = data(live, index).ok()?;
     let entry = manifest.entries.iter().find(|entry| {
-        entry.file.eq_ignore_ascii_case(file) && entry.export == index && entry.patched == current
+        entry.file.eq_ignore_ascii_case(file) && entry.export == index && is_snapshot(&root, &entry.patched, current)
     })?;
     let original = read_snapshot(&root, &entry.original).ok()??;
     movie_bytes(&original, movie_offset).ok().map(<[u8]>::to_vec)
@@ -364,33 +360,66 @@ fn closed() -> Result<(), String> {
         Ok(())
     }
 }
-// Content-addressed export snapshots let each feature undo only its own
-// ActionScript edits, even after the other feature has been reapplied.
-fn snapshot(root: &Path, digest: &str) -> Result<PathBuf, String> {
-    if digest.len() != 64 || !digest.bytes().all(|byte| byte.is_ascii_hexdigit()) {
-        return Err("Invalid UI export checksum".into());
+// Export snapshots let each feature undo only its own ActionScript edits, even
+// after the other feature has been reapplied. A record names its two snapshots;
+// what is installed is read by comparing the export with them.
+fn snapshot(root: &Path, id: &str) -> Result<PathBuf, String> {
+    if !matches!(id.len(), 32 | 64) || !id.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+        return Err("Invalid UI export backup name".into());
     }
-    Ok(root.join("exports").join(digest))
+    Ok(root.join("exports").join(id))
 }
 
-fn read_snapshot(root: &Path, digest: &str) -> Result<Option<Vec<u8>>, String> {
-    match fs::read(snapshot(root, digest)?) {
-        Ok(bytes) if hash(&bytes) == digest => Ok(Some(bytes)),
-        Ok(_) => Err("UI export backup checksum failed".into()),
+fn read_snapshot(root: &Path, id: &str) -> Result<Option<Vec<u8>>, String> {
+    match fs::read(snapshot(root, id)?) {
+        Ok(bytes) => Ok(Some(bytes)),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
         Err(error) => Err(error.to_string()),
     }
 }
 
-fn save_snapshot(root: &Path, digest: &str, bytes: &[u8]) -> Result<(), String> {
-    let path = snapshot(root, digest)?;
-    if !path.is_file() {
-        fs::create_dir_all(root.join("exports")).map_err(|e| e.to_string())?;
-        super::upk_history::replace(&path, bytes)?;
-    }
-    Ok(())
+fn is_snapshot(root: &Path, id: &str, bytes: &[u8]) -> bool {
+    read_snapshot(root, id).is_ok_and(|saved| saved.as_deref() == Some(bytes))
 }
 
+fn save_snapshot(root: &Path, id: &str, bytes: &[u8]) -> Result<(), String> {
+    let path = snapshot(root, id)?;
+    fs::create_dir_all(root.join("exports")).map_err(|e| e.to_string())?;
+    super::upk_history::replace(&path, bytes)
+}
+
+/// Keep `bytes` as a snapshot, reusing one which already holds them.
+fn keep_snapshot(root: &Path, bytes: &[u8]) -> Result<String, String> {
+    if let Some(id) = super::upk_history::find_copy(&root.join("exports"), "", "", bytes) {
+        return Ok(id);
+    }
+    let id = super::upk_history::new_id();
+    save_snapshot(root, &id, bytes)?;
+    Ok(id)
+}
+
+/// Whether the export's movie carries a Titles edit, read from its ActionScript.
+fn has_title_code(package: &UpkPackage, index: usize) -> Result<bool, String> {
+    let mut found = false;
+    rewrite_export(package, index, |_, raw| {
+        found = movie::has_title_patch(raw)?;
+        Ok(None)
+    })?;
+    Ok(found)
+}
+
+/// The export as it was before the record's edit: its snapshot, or for an older
+/// record the whole package kept beside it, as long as that holds no edit.
+fn original_payload(root: &Path, entry: &Entry, package_file: &str) -> Result<Vec<u8>, String> {
+    if let Some(bytes) = read_snapshot(root, &entry.original)? {
+        return Ok(bytes);
+    }
+    let package = UpkPackage::load(&root.join(format!("{package_file}.original")))?;
+    if has_title_code(&package, entry.export)? {
+        return Err(format!("{package_file} has a UI backup which already carries the edit."));
+    }
+    Ok(data(&package, entry.export)?.to_vec())
+}
 fn movie_bytes(payload: &[u8], start: usize) -> Result<&[u8], String> {
     let len = super::upk_package::read_i32(payload, start)?;
     let len = usize::try_from(len).map_err(|_| "Invalid UI movie length")?;
@@ -424,18 +453,12 @@ pub(super) fn rebase_hud_movie(
     } else {
         None
     };
-    let matches_title_patch = hash(data(&package, index)?) == entry.patched
-        || without_ring.as_ref().or(with_ring.as_ref()).is_some_and(|payload| hash(payload) == entry.patched);
-    if manifest.build != backup_guard::build_id(cooked)? {
+    let matches_title_patch = is_snapshot(&root, &entry.patched, data(&package, index)?)
+        || without_ring.as_ref().or(with_ring.as_ref()).is_some_and(|payload| is_snapshot(&root, &entry.patched, payload));
+    if !backup_guard::same_build(cooked, &manifest.build) {
         return Err("The HUD Titles restore record belongs to a different Rocket League build.".into());
     }
-    let original = match read_snapshot(&root, &entry.original)? {
-        Some(bytes) => bytes,
-        None => data(&UpkPackage::load(&root.join(format!("{BOOST_HUD}.original")))?, index)?.to_vec(),
-    };
-    if hash(&original) != entry.original {
-        return Err("The HUD Titles baseline failed verification.".into());
-    }
+    let original = original_payload(&root, entry, BOOST_HUD)?;
     if matches_title_patch {
         package.replace_title_export(index, &original)?;
     } else {
@@ -445,7 +468,7 @@ pub(super) fn rebase_hud_movie(
     let rules = manifest.rules.as_deref().unwrap_or(fallback_rules);
     if manifest.rules.is_none() {
         let replay = rewrite_movie_export(&package, index, &|raw| movie::patch(raw, rules))?;
-        if !replay.is_some_and(|(payload, _)| hash(&payload) == entry.patched) {
+        if !replay.is_some_and(|(payload, _)| is_snapshot(&root, &entry.patched, &payload)) {
             return Err("Apply your current Titles settings before changing Chat Paste so Hebnix can save the active rules.".into());
         }
     }
@@ -465,10 +488,8 @@ pub(super) fn rebase_hud_movie(
         .ok_or("Could not reapply Titles to the shared HUD movie.")?;
     manifest.rules = Some(rules.to_vec());
     let entry = &mut manifest.entries[position];
-    entry.original = hash(&baseline);
-    entry.patched = hash(&patched);
-    save_snapshot(&root, &entry.original, &baseline)?;
-    save_snapshot(&root, &entry.patched, &patched)?;
+    entry.original = keep_snapshot(&root, &baseline)?;
+    entry.patched = keep_snapshot(&root, &patched)?;
     package.replace_title_export(index, &patched)?;
 
     let manifest_path = root.join("manifest.json");
@@ -534,20 +555,12 @@ pub(super) fn ui_layers(cooked: &Path, file: &str, package: &UpkPackage, index: 
             }
             let root = folder(&base, cooked, feature);
             let manifest = load_manifest(&root)?;
-            let current_hash = hash(&current);
             let Some(entry) = manifest.entries.iter().find(|entry| {
-                entry.file.eq_ignore_ascii_case(file) && entry.export == index && entry.patched == current_hash
+                entry.file.eq_ignore_ascii_case(file) && entry.export == index && is_snapshot(&root, &entry.patched, &current)
             }) else {
                 continue;
             };
-            let original = match read_snapshot(&root, &entry.original)? {
-                Some(bytes) => bytes,
-                None => data(&UpkPackage::load(&root.join(format!("{file}.original")))?, index)?.to_vec(),
-            };
-            let name = layer_name(feature);
-            if hash(&original) != entry.original {
-                return Err(format!("The {name} baseline for {file} failed verification."));
-            }
+            let original = original_payload(&root, entry, file)?;
             let edit = if feature == "rank_upk" {
                 LayerEdit::Ranks(manifest.ranks.clone().ok_or_else(|| {
                     format!("Apply your ranks again so Hebnix can keep them while changing {file}.")
@@ -598,10 +611,8 @@ pub(super) fn sync_layers(cooked: &Path, file: &str, index: usize, layers: &[UiL
             .iter_mut()
             .find(|entry| entry.file.eq_ignore_ascii_case(file) && entry.export == index)
             .ok_or_else(|| format!("The {} restore record for {file} is missing.", layer_name(layer.feature)))?;
-        entry.original = hash(original);
-        entry.patched = hash(patched);
-        save_snapshot(&root, &entry.original, original)?;
-        save_snapshot(&root, &entry.patched, patched)?;
+        entry.original = keep_snapshot(&root, original)?;
+        entry.patched = keep_snapshot(&root, patched)?;
         let bytes = serde_json::to_vec_pretty(&manifest).map_err(|error| error.to_string())?;
         super::upk_history::replace(&root.join("manifest.json"), &bytes)?;
     }
@@ -612,30 +623,21 @@ fn capture_legacy_patch(package: &UpkPackage, root: &Path, entry: &Entry) -> Res
     if snapshot(root, &entry.patched)?.is_file() {
         return Ok(());
     }
-    let live = data(package, entry.export)?;
-    if hash(live) == entry.patched {
-        return save_snapshot(root, &entry.patched, live);
-    }
-    if entry.file.eq_ignore_ascii_case(BOOST_HUD) {
-        for enabled in [false, true] {
-            if let Some(variant) = ring_variant(package, entry.export, enabled)?
-                && hash(&variant) == entry.patched
-            {
-                return save_snapshot(root, &entry.patched, &variant);
-            }
-        }
+    // An older record kept no copy of its edit: the export's own code says
+    // whether that edit is still there.
+    if has_title_code(package, entry.export)? {
+        return save_snapshot(root, &entry.patched, data(package, entry.export)?);
     }
     Err("The existing UI patch no longer matches its restore record.".into())
 }
-
 /// A game update or verify can leave a movie that matches neither side of the record.
 /// With none of the record's own edits left in it there is nothing to undo, and
 /// reverting against the old record would only fail on the new block layout. Any edit
 /// left, or any doubt, means not stale.
 fn stale_record(live: &UpkPackage, root: &Path, ranks: bool, entries: &[&Entry]) -> Result<bool, String> {
     for entry in entries {
-        let live_hash = hash(data(live, entry.export)?);
-        if live_hash == entry.original || live_hash == entry.patched {
+        let payload = data(live, entry.export)?;
+        if is_snapshot(root, &entry.original, payload) || is_snapshot(root, &entry.patched, payload) {
             return Ok(false);
         }
         // Rank edits leave no marker; they are found by the method bodies they rewrote.
@@ -691,19 +693,20 @@ fn baseline(
         let saved_original = read_snapshot(root, &entry.original)?;
         let original_payload = match &saved_original {
             Some(bytes) => bytes,
-            None => data(&original, entry.export)?,
-        };
-        let live_hash = hash(live_payload);
-        if hash(original_payload) != entry.original {
-            return Err(format!(
+            None if !has_title_code(&original, entry.export)? => data(&original, entry.export)?,
+            None => return Err(format!(
                 "{} has a UI backup that no longer matches its restore record.",
                 entry.file
-            ));
-        }
-        if live_hash == entry.original {
+            )),
+        };
+        if live_payload == original_payload {
             continue;
         }
-        if live_hash != entry.patched
+        let patched_here = match read_snapshot(root, &entry.patched)? {
+            Some(patched) => patched == live_payload,
+            None => has_title_code(&live, entry.export)?,
+        };
+        if !patched_here
             && let Some(patched) = read_snapshot(root, &entry.patched)?
         {
             let mut found_movie = false;
@@ -730,13 +733,13 @@ fn baseline(
         } else {
             None
         };
-        let matches = live_hash == entry.patched
+        let matches = patched_here
             || (boost_hud
                 && if let Some(payload) = &live_without_ring {
-                    hash(payload) == entry.patched
+                    is_snapshot(root, &entry.patched, payload)
                 } else {
                     ring_variant(&live, entry.export, true)?
-                        .is_some_and(|payload| hash(&payload) == entry.patched)
+                        .is_some_and(|payload| is_snapshot(root, &entry.patched, &payload))
                 });
         if !matches {
             return Err(format!(
@@ -820,13 +823,13 @@ fn run(
     } else {
         Manifest::default()
     };
-    let other_entries = if other.build == build {
+    let other_entries = if backup_guard::same_build(cooked, &other.build) {
         &other.entries[..]
     } else {
         &[]
     };
     let mut previous = load_manifest(&root)?;
-    if !previous.entries.is_empty() && previous.build != build {
+    if !previous.entries.is_empty() && !backup_guard::same_build(cooked, &previous.build) {
         if edit.is_none() {
             return Err("Rocket League changed since these UI backups were made. Old backups will not be restored. Verify game files before applying the patch again.".into());
         }
@@ -843,7 +846,7 @@ fn run(
                 .entries
                 .iter()
                 .filter(|old| old.file == entry.file)
-                .any(|old| data(&current, old.export).is_ok_and(|bytes| hash(bytes) == old.patched))
+                .any(|old| data(&current, old.export).is_ok_and(|bytes| is_snapshot(&root, &old.patched, bytes)))
             {
                 return Err("Old UI code is still installed after a game update. Verify Rocket League's game files before applying the patch again.".into());
             }
@@ -896,7 +899,7 @@ fn run(
         let mut methods = 0;
         for file in files {
             let live = crate::game_path::resolve(&cooked, &file);
-            let live_hash = hash(&fs::read(&live).map_err(|e| e.to_string())?);
+            let live_before = fs::read(&live).map_err(|e| e.to_string())?;
             let file_stage = stage.join(&file);
             let backup = root.join(format!("{file}.original"));
             let package = UpkPackage::load(&live)?;
@@ -946,14 +949,14 @@ fn run(
             } else {
                 continue;
             }
-            if hash(&fs::read(&live).map_err(|e| e.to_string())?) != live_hash {
+            if fs::read(&live).map_err(|e| e.to_string())? != live_before {
                 return Err(format!(
                     "{file} changed while UI packages were prepared; no UI files were installed."
                 ));
             }
             let rollback = stage.join(format!("rollback-{file}"));
             fs::copy(&live, &rollback).map_err(|e| e.to_string())?;
-            if hash(&fs::read(&rollback).map_err(|e| e.to_string())?) != live_hash {
+            if fs::read(&rollback).map_err(|e| e.to_string())? != live_before {
                 return Err(format!(
                     "{file} changed while its recovery copy was being prepared."
                 ));

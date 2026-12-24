@@ -2,10 +2,9 @@
 //! target of each bank gets `gain` dB added to its Volume. Volume is a bundle
 //! entry (pID 0) on the object: when it exists its float changes, when it is
 //! missing the entry is inserted and the object and HIRC sizes grow by 5 bytes.
-//! `goal_explosion_volume.json` holds the offsets and checksums for one game
+//! `goal_explosion_volume.json` holds the offsets and values for one game
 //! build; a build that does not match is refused.
 use serde::{Deserialize, Serialize};
-use sha2::{Digest, Sha256};
 use std::path::Path;
 
 const MANIFEST: &str = include_str!("goal_explosion_volume.json");
@@ -27,7 +26,6 @@ struct Manifest {
 #[serde(rename_all = "camelCase")]
 struct Bank {
     bank: String,
-    sha256: String,
     hirc_len_pos: usize,
     hirc_len: u32,
     targets: Vec<Target>,
@@ -50,15 +48,21 @@ fn manifest() -> Result<Manifest, String> {
     serde_json::from_str(MANIFEST).map_err(|e| format!("goal_explosion_volume.json: {e}"))
 }
 
-fn sha256_hex(bytes: &[u8]) -> String {
-    hex::encode(Sha256::digest(bytes))
-}
-
 fn mismatch(bank: &Bank) -> String {
     format!("{} does not match this Rocket League build. Verify game files.", bank.bank)
 }
 
-/// Patch one bank's original bytes. No checksum check, so tests can use small buffers.
+/// Whether `bytes` is a bank laid out as the game ships it: its header, its
+/// object section length and every Play target's size are where the patch
+/// writes, and hold the game's values. A bank Hebnix has raised has longer ones.
+fn is_original(bytes: &[u8], bank: &Bank) -> bool {
+    let word = |at: usize| bytes.get(at..at + 4).map(|b| u32::from_le_bytes(b.try_into().unwrap()));
+    bytes.starts_with(b"BKHD")
+        && word(bank.hirc_len_pos) == Some(bank.hirc_len)
+        && bank.targets.iter().all(|t| word(t.obj_size_pos) == Some(t.obj_size))
+}
+
+/// Patch one bank's original bytes. No layout check, so tests can use small buffers.
 fn patch_bytes(original: &[u8], bank: &Bank, gain: f32) -> Result<Vec<u8>, String> {
     let bad = || mismatch(bank);
     let mut edits: Vec<(usize, usize, Vec<u8>)> = Vec::new();
@@ -106,7 +110,7 @@ fn patch_bytes(original: &[u8], bank: &Bank, gain: f32) -> Result<Vec<u8>, Strin
 }
 
 fn patch(original: &[u8], bank: &Bank, gain: f32) -> Result<Vec<u8>, String> {
-    if sha256_hex(original) != bank.sha256 {
+    if !is_original(original, bank) {
         return Err(mismatch(bank));
     }
     patch_bytes(original, bank, gain)
@@ -162,7 +166,7 @@ pub fn apply(cooked: &Path, backups: &Path, gain: f32) -> Result<(), String> {
             continue;
         }
         let live = std::fs::read(cooked.join(&bank.bank)).map_err(|e| e.to_string())?;
-        if sha256_hex(&live) != bank.sha256 {
+        if !is_original(&live, bank) {
             return Err(mismatch(bank));
         }
         std::fs::write(&original, &live).map_err(|e| e.to_string())?;
@@ -209,7 +213,7 @@ pub(super) fn recover_after_update(cooked: &Path, archive: &Path, gain: f32) -> 
     std::fs::create_dir_all(&dir).map_err(|error| error.to_string())?;
     for bank in manifest()?.banks {
         let live = std::fs::read(cooked.join(&bank.bank)).map_err(|error| error.to_string())?;
-        if sha256_hex(&live) == bank.sha256 {
+        if is_original(&live, &bank) {
             continue;
         }
         let source = archive.join(DIR).join(&bank.bank);
