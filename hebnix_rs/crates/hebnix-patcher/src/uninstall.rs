@@ -88,6 +88,7 @@ pub fn restore_group(
             super::startup_music::restore(&cooked, &backups)?;
             super::goal_block::restore(&cooked)?;
             super::direct_connect::restore(&cooked)?;
+            super::load_training_pack::restore(&cooked)?;
             super::training_patch::restore(&cooked)?;
             super::hebnix_settings::restore(&cooked)?;
             super::menu_access::restore(&cooked, &backups)?;
@@ -202,6 +203,7 @@ pub fn remove_for_lite(
         step("Startup music", super::startup_music::restore(&cooked, &backups).map(drop));
         step("Goal block", super::goal_block::restore(&cooked).map(drop));
         step("Direct connect", super::direct_connect::restore(&cooked).map(drop));
+        step("Load training pack", super::load_training_pack::restore(&cooked).map(drop));
         step("Training", super::training_patch::restore(&cooked).map(drop));
         step("Hebnix settings menu", super::hebnix_settings::restore(&cooked).map(drop));
         step("Menu access", super::menu_access::restore(&cooked, &backups).map(drop));
