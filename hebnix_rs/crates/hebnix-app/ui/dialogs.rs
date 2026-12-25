@@ -231,7 +231,7 @@ impl HebnixApp {
                 t("web-port-notice-webport-configuration"),
                 vec![message],
                 &[
-                    ("primary", t("web-port-notice-set-49124"), true),
+                    ("primary", t("web-port-notice-set-49124"), false),
                     ("dismiss", t("web-port-notice-dismiss"), true),
                 ],
             ));
