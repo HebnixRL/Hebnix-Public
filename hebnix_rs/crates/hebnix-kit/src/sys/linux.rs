@@ -253,7 +253,11 @@ pub fn set_startup_enabled(enabled: bool) -> std::io::Result<()> {
         if let Some(parent) = path.parent() {
             std::fs::create_dir_all(parent)?;
         }
-        let exe = std::env::current_exe()?;
+        // inside an AppImage the running program is in a folder that goes away with it
+        let exe = match std::env::var_os("APPIMAGE") {
+            Some(image) => std::path::PathBuf::from(image),
+            None => std::env::current_exe()?,
+        };
         let contents = format!(
             "[Desktop Entry]\n\
              Type=Application\n\
