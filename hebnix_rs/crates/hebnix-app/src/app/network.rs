@@ -250,11 +250,13 @@ fn sign_in(client: reqwest::blocking::Client, mut session: Session) -> Result<Up
         if started.elapsed() >= Duration::from_secs(expires) {
             break;
         }
-        let redeem = client
+        let Ok(redeem) = client
             .post(format!("{LOGIN}/login/redeem"))
             .json(&json!({"loginId": id, "claimSecret": claim, "deviceSecret": session.device}))
             .send()
-            .map_err(|_| "Could not check Discord sign-in".to_owned())?;
+        else {
+            continue;
+        };
         if redeem.status().as_u16() == 202 {
             continue;
         }
