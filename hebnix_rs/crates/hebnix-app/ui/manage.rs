@@ -7515,6 +7515,9 @@ impl HebnixApp {
         }
         let move_id = egui::Id::new("loadout_move_target");
         let mut destination: String = ctx.data(|d| d.get_temp(move_id)).unwrap_or_else(|| val_str(&model["target"]));
+        if view.modal_key != key {
+            destination = val_str(&model["target"]);
+        }
         let mut commit: Option<Value> = None;
         let mut cancel = false;
         web_modal(ctx, "loadout_dialog", 560.0, |ui| {
