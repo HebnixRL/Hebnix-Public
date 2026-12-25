@@ -204,7 +204,12 @@ pub fn image_url(path: &str) -> Option<String> {
                 .filter(|frames| frames.images.len() > 1)
                 .map(Arc::new);
             let image = Arc::new(Image { path: PathBuf::from(path), gif });
-            state().images.insert(key.clone(), Arc::clone(&image));
+            let mut state = state();
+            // a page asks for each picture right after it is told of it, so old ones can go
+            if state.images.len() >= 128 {
+                state.images.clear();
+            }
+            state.images.insert(key.clone(), Arc::clone(&image));
             image
         }
     };
