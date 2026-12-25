@@ -628,9 +628,7 @@ fn install(cooked: &Path, live: &Path, upk: &UpkPackage, patched: bool) -> Resul
         let _ = std::fs::remove_file(&temp);
         return Err(format!("Staged {PACKAGE} failed validation: {check:?}"));
     }
-    let copied = std::fs::copy(&temp, live);
-    let _ = std::fs::remove_file(&temp);
-    copied.map(|_| ()).map_err(|e| format!("Could not write {PACKAGE}: {e}"))
+    super::upk_history::move_over(&temp, live)
 }
 
 /// Add the command to the live package; a game that is running keeps its old copy.

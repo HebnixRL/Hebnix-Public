@@ -126,10 +126,8 @@ fn ensure_closed() -> Result<(), String> {
 
 fn write_live(path: &Path, bytes: &[u8]) -> Result<(), String> {
     let temp = path.with_extension("bnk.hebnix_tmp");
-    std::fs::write(&temp, bytes).map_err(|e| e.to_string())?;
-    let copied = std::fs::copy(&temp, path);
-    let _ = std::fs::remove_file(&temp);
-    copied.map(|_| ()).map_err(|e| format!("Could not write {}: {e}", path.display()))
+    super::upk_history::write_synced(&temp, bytes).map_err(|e| e.to_string())?;
+    super::upk_history::move_over(&temp, path)
 }
 
 /// Set aside originals of banks which are neither the original nor what Hebnix

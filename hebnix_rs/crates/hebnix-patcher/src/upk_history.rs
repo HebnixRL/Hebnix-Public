@@ -75,6 +75,16 @@ pub(crate) fn write_synced(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     file.sync_all()
 }
 
+/// Put the finished `staged` file in the place of `path`. A crash leaves the old one or the new
+/// one there, never half of one as copying over it could.
+pub(super) fn move_over(staged: &Path, path: &Path) -> Result<(), String> {
+    let result = fs::rename(staged, path);
+    if result.is_err() {
+        let _ = fs::remove_file(staged);
+    }
+    result.map_err(|e| format!("Could not write {}: {e}", path.display()))
+}
+
 fn swap_in(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     let temporary = path.with_extension(format!("{}.pending", rand::random::<u64>()));
     let result = write_synced(&temporary, bytes).and_then(|()| fs::rename(&temporary, path));
