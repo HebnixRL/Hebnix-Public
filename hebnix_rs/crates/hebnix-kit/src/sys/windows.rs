@@ -304,6 +304,13 @@ const WM_HOTKEY: u32 = 0x0312;
 const MOD_NOREPEAT: u32 = 0x4000;
 static TOGGLE_ACTION: std::sync::OnceLock<Box<dyn Fn() + Send + Sync>> = std::sync::OnceLock::new();
 static TOGGLE_VK: std::sync::Mutex<Option<u32>> = std::sync::Mutex::new(None);
+static TOGGLE_POLLED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// The bound key is one RegisterHotKey accepts but never reports: a mouse button, or a
+/// left or right modifier.
+pub fn toggle_key_is_polled() -> bool {
+    TOGGLE_POLLED.load(std::sync::atomic::Ordering::Relaxed)
+}
 
 pub fn set_toggle_action(action: impl Fn() + Send + Sync + 'static) {
     let _ = TOGGLE_ACTION.set(Box::new(action));
@@ -316,8 +323,10 @@ pub fn bind_toggle_key(key: &str) -> bool {
         tracing::warn!("cannot map '{key}' to a hotkey");
         return false;
     };
+    let polled = matches!(vk as u32, 0x01..=0x06 | 0xA0..=0xA5);
+    TOGGLE_POLLED.store(polled, std::sync::atomic::Ordering::Relaxed);
     if let Ok(mut current) = TOGGLE_VK.lock() {
-        *current = Some(vk as u32);
+        *current = (!polled).then_some(vk as u32);
     }
     main_window_hwnd().is_some_and(register_toggle_key)
 }

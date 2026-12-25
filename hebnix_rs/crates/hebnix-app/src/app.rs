@@ -1300,10 +1300,16 @@ impl HebnixApp {
             let queued = crate::ui_work::send_toggle_control(&toggle_tx, &toggle_ctx, AppMsg::ToggleVisibility);
             tracing::info!(queued, "show/hide key pressed");
         };
-        // Windows: RegisterHotKey, polling never saw the key while Rocket League had focus
+        // Windows: RegisterHotKey, polling never saw the key while Rocket League had focus.
+        // The few keys it cannot report are polled all the same.
         #[cfg(target_os = "windows")]
         {
-            winutil::set_toggle_action(on_toggle);
+            let on_toggle = std::sync::Arc::new(on_toggle);
+            if let Some(hotkey) = &hotkey {
+                let on_toggle = on_toggle.clone();
+                hotkey.listen(move || if winutil::toggle_key_is_polled() { on_toggle() });
+            }
+            winutil::set_toggle_action(move || on_toggle());
             winutil::bind_toggle_key(&config.settings.hotkey);
         }
         #[cfg(not(target_os = "windows"))]
