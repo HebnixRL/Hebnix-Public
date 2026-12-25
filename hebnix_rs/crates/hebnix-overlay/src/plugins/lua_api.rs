@@ -4215,8 +4215,8 @@ fn opt_rgba(
 ) -> crate::overlay::Rgba {
     opts.as_ref()
         .and_then(|t| t.get::<String>(key).ok())
-        .and_then(|s| parse_hex_color(&s))
-        .map(|c| crate::overlay::Rgba(c.r(), c.g(), c.b(), c.a()))
+        .and_then(|s| crate::toast::parse_hex(&s))
+        .map(|[r, g, b, a]| crate::overlay::Rgba(r, g, b, a))
         .unwrap_or(default)
 }
 
@@ -4808,11 +4808,10 @@ fn build_ui_table(lua: &Lua, host: Rc<HostCtx>) -> mlua::Result<Table> {
                     let fallback = default.unwrap_or_else(|| "#ffffff".to_string());
                     let mut value = host.store.borrow().get_string(&key, &fallback);
                     let had_alpha = value.trim().trim_start_matches('#').len() == 8;
-                    let mut color = parse_hex_color(&value)
-                        .or_else(|| parse_hex_color(&fallback))
-                        .unwrap_or(egui::Color32::WHITE);
-                    let alpha = color.a();
-                    let mut rgb = [color.r(), color.g(), color.b()];
+                    let [r, g, b, alpha] = crate::toast::parse_hex(&value)
+                        .or_else(|| crate::toast::parse_hex(&fallback))
+                        .unwrap_or([255; 4]);
+                    let mut rgb = [r, g, b];
                     if let Some(action) = web_settings::widget("color", &key, serde_json::json!({ "label": label, "value": format!("#{:02x}{:02x}{:02x}", rgb[0], rgb[1], rgb[2]) }), true) {
                         if let Some(hex) = action.as_ref().and_then(serde_json::Value::as_str).and_then(parse_hex_color) {
                             value = if had_alpha {
@@ -4831,7 +4830,7 @@ fn build_ui_table(lua: &Lua, host: Rc<HostCtx>) -> mlua::Result<Table> {
                     })
                     .unwrap_or(false);
                     if changed {
-                        color = egui::Color32::from_rgb(rgb[0], rgb[1], rgb[2]);
+                        let color = egui::Color32::from_rgb(rgb[0], rgb[1], rgb[2]);
                         value = if had_alpha {
                             format!(
                                 "#{:02x}{:02x}{:02x}{alpha:02x}",
