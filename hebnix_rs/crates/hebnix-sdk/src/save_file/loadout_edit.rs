@@ -520,7 +520,7 @@ fn add_missing_items(doc: &mut Document, items: &[(i32, u8)]) -> Result<bool, St
     if doc.objects.len() + objects > MAX_OBJECTS {
         return Err(format!("Adding {} items would exceed the save's object limit. Add fewer items.", missing.len()));
     }
-    let product_template = template(doc, "TAGame.OnlineProduct_TA")?;
+    let product_template = product_template(doc)?;
     let added = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs());
     let mut refs = array_u32(&doc.root, "OnlineProducts")?;
     for (id, paint) in missing {
