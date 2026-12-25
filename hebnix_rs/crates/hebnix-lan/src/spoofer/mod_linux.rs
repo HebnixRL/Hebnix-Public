@@ -779,6 +779,7 @@ impl SpooferManager {
             .name("proxy-lifecycle".into())
             .spawn(move || {
                 let mut last_error = None;
+                let mut checked: Option<std::time::Instant> = None;
                 loop {
                     let Some(manager) = manager.upgrade() else {
                         break;
@@ -789,7 +790,11 @@ impl SpooferManager {
                     );
                     if manager.requested_http.load(Ordering::Acquire)
                         && !manager.certificate_blocked.load(Ordering::Acquire)
-                        && !ca::is_current_installed(&manager.base_dir)
+                        && checked.is_none_or(|at| at.elapsed() >= std::time::Duration::from_secs(2))
+                        && {
+                            checked = Some(std::time::Instant::now());
+                            !ca::is_current_installed(&manager.base_dir)
+                        }
                     {
                         manager.block_for_certificate_removal();
                         let _ = manager.tx.send(AppMsg::SpooferCertificateLost);
