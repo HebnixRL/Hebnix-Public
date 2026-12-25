@@ -532,6 +532,7 @@ impl PluginManager {
         }
         let _ = Self::call_callback_on(plugin, "on_unload", ());
         super::tv::release(&plugin.slug);
+        lua_api::ws_drop_all(&plugin.slug);
         if let Some(runtime) = &plugin.runtime {
             runtime
                 .host

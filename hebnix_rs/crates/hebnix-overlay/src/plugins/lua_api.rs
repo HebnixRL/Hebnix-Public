@@ -1162,13 +1162,34 @@ enum WsCmd {
     Close,
 }
 
+/// a connection's number, so an old one can't be mistaken for its replacement
+type WsEntry = (u64, std::sync::mpsc::Sender<WsCmd>);
+
 /// live plugin websocket connections, keyed by "slug\0id" -> command channel.
-fn ws_registry()
--> &'static std::sync::Mutex<std::collections::HashMap<String, std::sync::mpsc::Sender<WsCmd>>> {
-    static R: OnceLock<
-        std::sync::Mutex<std::collections::HashMap<String, std::sync::mpsc::Sender<WsCmd>>>,
-    > = OnceLock::new();
+fn ws_registry() -> &'static std::sync::Mutex<std::collections::HashMap<String, WsEntry>> {
+    static R: OnceLock<std::sync::Mutex<std::collections::HashMap<String, WsEntry>>> =
+        OnceLock::new();
     R.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
+}
+
+fn ws_is_current(key: &str, number: u64) -> bool {
+    ws_registry().lock().unwrap().get(key).is_some_and(|entry| entry.0 == number)
+}
+
+/// forgets connection `number`; false when it was already replaced or its plugin unloaded
+fn ws_forget(key: &str, number: u64) -> bool {
+    let mut registry = ws_registry().lock().unwrap();
+    let current = registry.get(key).is_some_and(|entry| entry.0 == number);
+    if current {
+        registry.remove(key);
+    }
+    current
+}
+
+/// ends every connection of a plugin that is being unloaded
+pub fn ws_drop_all(slug: &str) {
+    let prefix = ws_key(slug, "");
+    ws_registry().lock().unwrap().retain(|key, _| !key.starts_with(&prefix));
 }
 
 fn ws_key(slug: &str, id: &str) -> String {
@@ -1197,21 +1218,28 @@ fn set_ws_read_timeout(
 fn ws_connect(tx: Sender<AppMsg>, slug: String, id: String, url: String) {
     let (cmd_tx, cmd_rx) = std::sync::mpsc::channel::<WsCmd>();
     let key = ws_key(&slug, &id);
-    ws_registry().lock().unwrap().insert(key.clone(), cmd_tx);
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let number = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    ws_registry().lock().unwrap().insert(key.clone(), (number, cmd_tx));
 
     std::thread::spawn(move || {
         let mut socket = match tungstenite::connect(&url) {
             Ok((s, _resp)) => s,
             Err(e) => {
-                ws_registry().lock().unwrap().remove(&key);
-                let _ = tx.send(AppMsg::PluginWsClose {
-                    slug,
-                    id,
-                    reason: format!("connect failed: {e}"),
-                });
+                if ws_forget(&key, number) {
+                    let _ = tx.send(AppMsg::PluginWsClose {
+                        slug,
+                        id,
+                        reason: format!("connect failed: {e}"),
+                    });
+                }
                 return;
             }
         };
+        if !ws_is_current(&key, number) {
+            let _ = socket.close(None);
+            return;
+        }
         set_ws_read_timeout(&mut socket, Duration::from_millis(200));
         let _ = tx.send(AppMsg::PluginWsOpen {
             slug: slug.clone(),
@@ -1231,6 +1259,7 @@ fn ws_connect(tx: Sender<AppMsg>, slug: String, id: String, url: String) {
                     }
                     Err(std::sync::mpsc::TryRecvError::Empty) => break,
                     Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                        let _ = socket.close(None);
                         break 'outer "handle dropped".to_string();
                     }
                 }
@@ -1266,13 +1295,14 @@ fn ws_connect(tx: Sender<AppMsg>, slug: String, id: String, url: String) {
                 }
             }
         };
-        ws_registry().lock().unwrap().remove(&key);
-        let _ = tx.send(AppMsg::PluginWsClose { slug, id, reason });
+        if ws_forget(&key, number) {
+            let _ = tx.send(AppMsg::PluginWsClose { slug, id, reason });
+        }
     });
 }
 
 fn ws_send_cmd(slug: &str, id: &str, cmd: WsCmd) -> bool {
-    if let Some(tx) = ws_registry().lock().unwrap().get(&ws_key(slug, id)) {
+    if let Some((_, tx)) = ws_registry().lock().unwrap().get(&ws_key(slug, id)) {
         tx.send(cmd).is_ok()
     } else {
         false
