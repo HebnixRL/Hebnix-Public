@@ -449,6 +449,16 @@ fn stage_package(cooked: &Path, map: &Path, name: &str, marker: &Path) -> Result
     Ok(true)
 }
 
+/// Whether `name` belongs to a package of the game itself, which a map called the same would hide
+/// from the game. Slots, packages Hebnix put there and `map` itself don't count.
+pub fn is_game_package(cooked: &Path, name: &str, map: &Path) -> bool {
+    let staged = cooked.parent().unwrap_or(cooked).join(BRIDGE).join(format!("{name}.staged"));
+    let Ok(taken) = fs::metadata(super::game_path::resolve(cooked, format!("{name}.upk"))) else { return false };
+    !super::workshop_slots::is_slot(name)
+        && !staged.exists()
+        && !fs::metadata(map).is_ok_and(|map| map.len() == taken.len())
+}
+
 /// one line per synced peer title, with whether its map is ready to join
 pub fn offer_status(cooked: &Path) -> Vec<String> {
     let Some(folder) = cooked.parent().map(|game| game.join(BRIDGE)) else {

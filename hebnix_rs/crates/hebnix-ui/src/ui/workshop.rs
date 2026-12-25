@@ -587,7 +587,8 @@ impl MapManager {
             .chars()
             .filter(|c| c.is_ascii_alphanumeric() || *c == '_')
             .collect();
-        let original = original_package_name(cached, &stem);
+        let own = |name: &str| crate::patcher::workshop_lan_trial::is_game_package(cooked, name, cached);
+        let original = original_package_name(cached, &stem).filter(|name| !own(name));
         // the game matches a join by file name, so keep the host's when known
         let file = match str_of(map_data, "file", "") {
             "" => original.clone().unwrap_or(stem),
@@ -595,6 +596,9 @@ impl MapManager {
             _ => return Err("Invalid workshop package filename.".into()),
         };
         let file = if file.is_empty() { id.clone() } else { file };
+        if own(&file) {
+            return Err(format!("This map is called {file}, like one of Rocket League's own files, so it can't be installed."));
+        }
         let udk = folder.join(format!("{file}.udk"));
         std::fs::copy(cached, &udk).map_err(|e| e.to_string())?;
         // hosted over LAN the map runs as a slot package, so its scripts' text
