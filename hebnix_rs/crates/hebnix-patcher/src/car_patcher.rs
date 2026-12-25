@@ -171,6 +171,15 @@ fn archive_files(archive: &mut zip::ZipArchive<fs::File>) -> Result<Vec<PathBuf>
     Ok(files)
 }
 
+/// Whether a custom car is on this package now, for patches that would back it up.
+pub(super) fn is_active(base_dir: &Path, upk: &str) -> bool {
+    fs::read_to_string(base_dir.join("config.toml"))
+        .ok()
+        .and_then(|text| toml::from_str::<toml::Table>(&text).ok())
+        .and_then(|config| Some(config.get("patcher")?.get("active_cars")?.as_table()?.keys().any(|key| key.eq_ignore_ascii_case(upk))))
+        .unwrap_or(false)
+}
+
 fn archive_already_imported(cars_dir: &Path, files: &[PathBuf]) -> bool {
     if files.is_empty() {
         return false;
@@ -596,6 +605,12 @@ impl CarPatcherState {
                 target.name
             ));
         }
+        if super::swapper::SwapperState::is_swapped(backups_dir, &target.upk_path) {
+            return Err(format!(
+                "{} has an item swap on it. Restore it before applying a custom car.",
+                target.name
+            ));
+        }
         let live_path = crate::game_path::resolve(&cooked_pc, &target.upk_path);
         if !live_path.is_file() {
             return Err(format!(
@@ -711,6 +726,8 @@ impl CarPatcherState {
         config
             .save(&self.base_dir)
             .map_err(|error| error.to_string())?;
+        // the original is live again, and the next car backs up what is there then
+        let _ = fs::remove_file(&backup);
         let _ = tx.send(AppMsg::Log(format!(
             "[Cars] Restored {target_upk} from the original backup{}.",
             if patch_name.is_empty() {

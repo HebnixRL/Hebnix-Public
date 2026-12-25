@@ -983,6 +983,14 @@ impl SwapperState {
         backups_dir.join("swapper_swaps.json")
     }
 
+    /// Whether a swap is on this package now, for patches that would back it up.
+    pub(super) fn is_swapped(backups_dir: &Path, upk: &str) -> bool {
+        fs::read(Self::manifest_path(backups_dir))
+            .ok()
+            .and_then(|bytes| serde_json::from_slice::<Vec<ActiveSwap>>(&bytes).ok())
+            .is_some_and(|active| active.iter().any(|swap| swap.target_upk.eq_ignore_ascii_case(upk)))
+    }
+
     fn load_active(&mut self, backups_dir: &Path) {
         self.active = fs::read(Self::manifest_path(backups_dir))
             .ok()
@@ -1091,6 +1099,9 @@ impl SwapperState {
         }
         .map_err(|error| error.to_string())?;
         if !target_backup.exists() {
+            if super::car_patcher::is_active(&self.base_dir, &target.upk) {
+                return Err(format!("Restore the custom car on {} before swapping it", target.name));
+            }
             crate::upk_history::copy_over(&target_live, &target_backup)
                 .map_err(|error| format!("Failed to back up {}: {error}", target.upk))?;
         }
