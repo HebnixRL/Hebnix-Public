@@ -257,6 +257,9 @@ where
         if scan == -1 {
             continue; // unmappable on the current layout, skip
         }
+        if (scan >> 8) & 0x6 != 0 {
+            continue; // needs Ctrl or Alt too, and the key alone types something else
+        }
         let vk = (scan & 0xFF) as i32;
         let need_shift = (scan >> 8) & 0x1 != 0;
 
