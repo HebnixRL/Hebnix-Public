@@ -146,9 +146,14 @@ pub fn run(upk: &UpkPackage, source: &str) -> Result<Vec<Op>, String> {
 fn run_with(upk: &UpkPackage, source: &str, files: &[(&str, &[u8])]) -> Result<Vec<Op>, String> {
     let lua = Lua::new_with(StdLib::STRING | StdLib::TABLE | StdLib::MATH, mlua::LuaOptions::new())
         .map_err(|e| e.to_string())?;
+    lua.set_memory_limit(512 << 20).map_err(|e| e.to_string())?;
     let ops = RefCell::new(Vec::new());
     lua.scope(|scope| {
         let globals = lua.globals();
+        // the base library brings these along whatever libraries were asked for
+        for file_access in ["dofile", "loadfile", "load"] {
+            globals.set(file_access, Value::Nil)?;
+        }
         globals.set("ref", scope.create_function(|_, path: String| {
             match upk.find_objects(&path).as_slice() {
                 [one] => Ok(Ref(*one)),
