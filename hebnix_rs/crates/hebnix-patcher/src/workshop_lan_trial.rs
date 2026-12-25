@@ -185,14 +185,14 @@ impl StagedMode {
     /// Save the original function bodies before the game package is written.
     pub(super) fn persist_originals(&self) -> Result<(), String> {
         fs::create_dir_all(self.path.parent().unwrap()).map_err(|e| e.to_string())?;
-        fs::write(&self.path, self.receipt.to_string()).map_err(|e| e.to_string())
+        super::upk_history::replace(&self.path, self.receipt.to_string().as_bytes())
     }
 
     /// Record the new mode once the package is in place.
     pub(super) fn commit(mut self) -> Result<(), String> {
         let old_mode = self.receipt["mode"].clone();
         self.receipt["mode"] = self.mode.into();
-        fs::write(&self.path, self.receipt.to_string()).map_err(|error| {
+        super::upk_history::replace(&self.path, self.receipt.to_string().as_bytes()).map_err(|error| {
             format!("package saved but trial mode could not be recorded (was {old_mode}): {error}")
         })
     }

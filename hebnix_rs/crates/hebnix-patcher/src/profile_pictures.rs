@@ -518,11 +518,10 @@ fn edit_workshop_checked(
     }
     if let Some((saved, enabled)) = &mut updated {
         saved.active = Some(*enabled);
-        fs::write(
-            directory.join("Backups/ProfilePictures/receipt.json"),
-            serde_json::to_vec_pretty(saved).map_err(|e| e.to_string())?,
-        )
-        .map_err(|e| e.to_string())?;
+        super::upk_history::replace(
+            &directory.join("Backups/ProfilePictures/receipt.json"),
+            &serde_json::to_vec_pretty(saved).map_err(|e| e.to_string())?,
+        )?;
     }
     ledger.save(directory)?;
     fs::rename(&temporary, &source).map_err(|e| e.to_string())?;
