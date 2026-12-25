@@ -8346,7 +8346,7 @@ impl HebnixApp {
                                     players.insert(0, (focus.clone(), focus.clone()));
                                 }
                                 if let Some(choice) = web_select(ui, &format!("replay_pov_{index}"), &focus, &players, edit) {
-                                    actions.push(change(json!({ "focus": choice })));
+                                    actions.push(change(json!(choice)));
                                 }
                                 web_muted(ui, "Player View");
                             }
@@ -8364,7 +8364,8 @@ impl HebnixApp {
                                 let mut number = value.as_f64().unwrap_or(0.0);
                                 let response = ui.add_enabled(edit, egui::DragValue::new(&mut number).range(low..=high).speed(speed));
                                 if response.changed() && !response.dragged() || response.drag_stopped() {
-                                    actions.push(change(json!(number)));
+                                    // the host only takes whole frames
+                                    actions.push(change(if kind == "Seek" { json!(number.round() as i64) } else { json!(number) }));
                                 }
                                 if kind == "Speed" && number == 0.0 {
                                     web_muted(ui, "0 freezes replay progression");
@@ -8501,7 +8502,7 @@ impl HebnixApp {
                     let frame = (1 + ((start + at * span) * fps).round() as i64).clamp(1, max_frame);
                     let id = egui::Id::new("replay_scrub_last");
                     let last: Option<i64> = ui.ctx().data(|d| d.get_temp(id));
-                    if last != Some(frame) {
+                    if last != Some(frame) || response.clicked() {
                         ui.ctx().data_mut(|d| d.insert_temp(id, frame));
                         actions.push(call("scrub", json!({ "frame": frame })));
                     }
