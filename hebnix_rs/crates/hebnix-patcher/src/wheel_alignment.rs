@@ -65,12 +65,10 @@ fn read(path: &Path) -> Result<Vec<u8>, String> {
     fs::read(path).map_err(|e| format!("{}: {e}", path.display()))
 }
 fn write(path: &Path, bytes: &[u8]) -> Result<(), String> {
-    fs::write(path, bytes).map_err(|e| format!("{}: {e}", path.display()))
+    super::upk_history::replace(path, bytes)
 }
 fn write_record(path: &Path, bytes: &[u8]) -> Result<(), String> {
-    let temp = path.with_extension("json.pending");
-    write(&temp, bytes)?;
-    fs::rename(&temp, path).map_err(|e| format!("Could not commit alignment metadata: {e}"))
+    write(path, bytes).map_err(|e| format!("Could not commit alignment metadata: {e}"))
 }
 fn mul(a: [f32; 4], b: [f32; 4]) -> [f32; 4] {
     let [x, y, z, w] = a;
