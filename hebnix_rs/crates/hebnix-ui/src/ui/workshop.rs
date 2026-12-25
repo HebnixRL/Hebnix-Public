@@ -1204,8 +1204,8 @@ impl WorkshopState {
                 self.catalog_status = error;
                 if !more {
                     self.steam_results.clear();
-                    self.steam_cursor = None;
                 }
+                self.steam_cursor = None;
                 self.merge_local_maps();
                 return;
             }
