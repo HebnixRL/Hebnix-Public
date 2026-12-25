@@ -765,7 +765,9 @@ fn stage_movies(cooked: &Path, id: &str, ops: &[Op], old: Option<&Receipt>, file
         let already = workshop_menu_ui::same(&current, &swf);
         let ours = already
             || is(movie_installed(cooked, id, export))
-            || earlier.and_then(|m| installed_movie(cooked, id, m)).is_some_and(|saved| workshop_menu_ui::same(&saved, &current));
+            || earlier.and_then(|m| installed_movie(cooked, id, m)).is_some_and(|saved| workshop_menu_ui::same(&saved, &current))
+            // one without a receipt: Hebnix's movies carry its name, the game's never do
+            || (movie_backup(cooked, id, export).is_file() && current.windows(6).any(|part| part == b"Hebnix"));
         if !ours {
             std::fs::create_dir_all(receipts(cooked)).map_err(|e| e.to_string())?;
             upk_history::replace(&movie_backup(cooked, id, export), &current)?;
