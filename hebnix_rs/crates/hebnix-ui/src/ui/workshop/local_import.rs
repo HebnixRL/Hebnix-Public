@@ -168,6 +168,10 @@ pub fn record_received_map(runtime_dir: &Path, map: &LocalMap) -> Result<(), Str
 
 /// deletes an imported map's file, banner and record
 pub fn remove_local_map(cache_dir: &Path, runtime_dir: &Path, id: &str) -> Result<(), String> {
+    let file = cache_dir.join(format!("{id}.upk"));
+    if file.exists() {
+        std::fs::remove_file(file).map_err(|e| e.to_string())?;
+    }
     let mut maps = load_local_maps(runtime_dir);
     if let Some(map) = maps.iter().find(|m| m.id == id) {
         if !map.banner_path.is_empty() {
@@ -180,10 +184,6 @@ pub fn remove_local_map(cache_dir: &Path, runtime_dir: &Path, id: &str) -> Resul
     maps.retain(|m| m.id != id);
     save_local_maps(runtime_dir, &maps)?;
     let _ = std::fs::remove_file(vdf_path(cache_dir, id));
-    let file = cache_dir.join(format!("{id}.upk"));
-    if file.exists() {
-        std::fs::remove_file(file).map_err(|e| e.to_string())?;
-    }
     Ok(())
 }
 
