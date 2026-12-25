@@ -179,7 +179,7 @@ fn reported(file: &str) -> Option<String> {
     Some(name.strip_suffix('\n').unwrap_or(name).to_owned())
 }
 
-const REJECTED: &str = "Rocket League wouldn't equip that item. It may not be usable in this slot or on this car.";
+pub const REJECTED: &str = "Rocket League wouldn't equip that item. It may not be usable in this slot or on this car.";
 
 const FAILED: &str = "Rocket League couldn't make that change. Reopen the editor and try again.";
 

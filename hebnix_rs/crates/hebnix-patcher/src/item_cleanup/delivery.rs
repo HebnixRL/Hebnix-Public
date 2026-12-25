@@ -133,7 +133,7 @@ pub fn check_closed_presets(base: &Path) {
 }
 
 /// Set when the live re-equip failed (say, a match started), so the next idle poll tries again.
-static REEQUIP_FAILED: AtomicBool = AtomicBool::new(false);
+static REEQUIP_FAILED: Mutex<Option<Instant>> = Mutex::new(None);
 
 /// Whether the running game for `scope` has every spawned item this session, so a
 /// preset can equip them. Set once delivery has nothing left after login.
@@ -156,7 +156,7 @@ fn reequip_live(base: &Path, scope: &str, token: &str, resumed: bool) {
             Err(error) => {
                 tracing::warn!("items: live re-equip failed: {error}");
                 crate::toast::console(format!("[Items] Couldn't put spawned items back on your presets: {error}"));
-                REEQUIP_FAILED.store(true, Ordering::Release);
+                *REEQUIP_FAILED.lock().unwrap_or_else(|e| e.into_inner()) = Some(Instant::now());
             }
         }
         RUNNING_REEQUIP.store(false, Ordering::Release);
@@ -655,7 +655,9 @@ impl Cleaner {
             return Ok(());
         }
         // A re-equip that failed (say, a match started) runs again.
-        if REEQUIP_FAILED.swap(false, Ordering::AcqRel) { session.reequipped = false; }
+        let retry = REEQUIP_FAILED.lock().unwrap_or_else(|e| e.into_inner())
+            .take_if(|failed| failed.elapsed() >= Duration::from_secs(10)).is_some();
+        if retry { session.reequipped = false; }
         if !session.reequipped {
             session.reequipped = true;
             reequip_live(base, &session.scope, &session.token, session.resumed);
