@@ -253,7 +253,7 @@ impl HebnixApp {
             _ => self.modern_plugins_data(ctx),
         };
         data["liveDisabled"] = json!(!self.config.settings.live_cosmetics_enabled
-            && (self.tab == Tab::GameMods || self.on_live_colours_page() || self.items_mode == super::ItemsMode::WheelAlignment));
+            && (self.tab == Tab::GameMods || self.on_live_colours_page()));
         data["globalOwnedOnly"] = json!(self.config.settings.owned_items_only);
         data["preview_ids"] = if data["page"] == "browse" {
             json!(self.plugin_web_preview_ids)
