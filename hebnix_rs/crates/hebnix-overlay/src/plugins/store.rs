@@ -27,7 +27,10 @@ impl PluginStore {
             let _ = std::fs::create_dir_all(parent);
         }
         if let Ok(text) = toml::to_string_pretty(&self.values) {
-            let _ = std::fs::write(&self.path, text);
+            let temp = self.path.with_extension("toml.tmp");
+            if std::fs::write(&temp, text).is_ok() {
+                let _ = std::fs::rename(&temp, &self.path);
+            }
         }
     }
 
