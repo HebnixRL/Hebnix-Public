@@ -10303,7 +10303,6 @@ impl eframe::App for HebnixApp {
             if close {
                 self.restart_notice = false;
             }
-            self.render_colour_admin_prompt(ctx);
         }
 
         if !self.hidden {
@@ -10316,6 +10315,7 @@ impl eframe::App for HebnixApp {
                 }
                 self.render_item_clear_prompt(ctx);
                 self.render_admin_prompt(ctx);
+                self.render_colour_admin_prompt(ctx);
                 self.render_item_action_prompt(ctx);
                 self.render_patch_error_prompt(ctx);
                 self.render_plugin_delete_prompt(ctx);
