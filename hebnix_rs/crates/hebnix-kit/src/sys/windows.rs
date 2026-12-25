@@ -377,13 +377,14 @@ pub fn set_startup_enabled(enabled: bool) -> std::io::Result<()> {
 /// force-kill RocketLeague.exe (console quit command)
 pub fn kill_rocket_league() -> std::io::Result<()> {
     match hebnix_sdk::process::window::close_rocket_league() {
-        Err(error) if error.to_string().to_ascii_lowercase().contains("access is denied") => {
+        // the reason comes from taskkill in the language of Windows, and it is nearly always this one
+        Err(error) => {
             let Some(pid) = hebnix_sdk::process::find_process("rocketleague.exe") else {
                 return Ok(());
             };
             let answer = rfd::MessageDialog::new()
                 .set_title("Rocket League could not close")
-                .set_description("Windows denied permission to close Rocket League. Try closing it as administrator?")
+                .set_description("Windows did not let Hebnix close Rocket League. Try closing it as administrator?")
                 .set_buttons(rfd::MessageButtons::YesNo)
                 .show();
             if answer != rfd::MessageDialogResult::Yes {
