@@ -409,8 +409,11 @@ function plugin.on_http_result(id, status, body, headers)
         S.refresh_pending = false
         local h = {}
         pcall(function() h = hebnix.json_decode(headers) or {} end)
+        -- only a new nonce is worth another try; the same one fails the same way
+        local fresh = false
         if h["dpop-nonce"] and h["dpop-nonce"] ~= S.nonce then
             S.nonce = h["dpop-nonce"]
+            fresh = true
         end
         if status == 200 then
             local ok, j = pcall(hebnix.json_decode, body)
@@ -425,7 +428,7 @@ function plugin.on_http_result(id, status, body, headers)
             else
                 S.phase = "error"; S.err = "bad token response"
             end
-        elseif (status == 400 or status == 401) and S.nonce then
+        elseif (status == 400 or status == 401) and fresh then
             send_refresh()
         else
             S.phase = "error"; S.err = "token refresh failed (" .. tostring(status) .. ")"
