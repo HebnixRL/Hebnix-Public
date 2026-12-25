@@ -16,6 +16,7 @@ use std::{
 use time::OffsetDateTime;
 
 const CHECK_INTERVAL: Duration = Duration::from_secs(3 * 60 * 60);
+const RATINGS_RETRY_INTERVAL: Duration = Duration::from_secs(5 * 60);
 const AVATAR_RETRY_INTERVAL: Duration = Duration::from_secs(60);
 const IDENTITY_INTERVAL: Duration = Duration::from_secs(15);
 const HISTORY_DAYS: usize = 10;
@@ -384,6 +385,9 @@ impl Tracker {
                         }
                     }
                     Err(error) if kind == CheckKind::Ratings => {
+                        if let Some(check) = self.requested.get_mut(&key) {
+                            check.ratings_at = now + RATINGS_RETRY_INTERVAL;
+                        }
                         tracing::warn!(%error, "Home tracker refresh failed");
                     }
                     Err(error) => tracing::warn!(%error, "Home tracker avatar lookup failed"),
