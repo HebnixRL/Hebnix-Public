@@ -4166,6 +4166,7 @@ function ballAppearance() {
 function liveGoalExplosion(live = state.live) {
   const settings = structuredClone(live.settings);
   const section = panel();
+  section.classList.add("live-cosmetics");
   section.append(element("h2", "h6", "Goal explosion scale"),
     element("p", "small text-body-secondary", "Changes apply to the next goal explosion. Default preserves the game's original size."));
   const controls = element("div", "live-alignment-controls");
