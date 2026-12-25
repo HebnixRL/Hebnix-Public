@@ -591,9 +591,8 @@ impl MapManager {
         let original = original_package_name(cached, &stem).filter(|name| !own(name));
         // the game matches a join by file name, so keep the host's when known
         let file = match str_of(map_data, "file", "") {
-            "" => original.clone().unwrap_or(stem),
             file if crate::multiplayer_lan::valid_package_stem(file) => file.to_string(),
-            _ => return Err("Invalid workshop package filename.".into()),
+            _ => original.clone().unwrap_or(stem),
         };
         let file = if file.is_empty() { id.clone() } else { file };
         if own(&file) {
