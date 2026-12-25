@@ -203,14 +203,24 @@ fn commit(
     manifest: &Manifest,
 ) -> Result<(), String> {
     let saved = serde_json::to_vec(manifest).map_err(|e| e.to_string())?;
-    replace_file(&installed_path(store, file), after)?;
-    replace_file(&cooked.join(file), after)?;
+    let installed = installed_path(store, file);
+    let previous = fs::read(&installed).ok();
+    let undo_installed = || match &previous {
+        Some(bytes) => replace_file(&installed, bytes),
+        None => fs::remove_file(&installed).map_err(|e| e.to_string()),
+    };
+    replace_file(&installed, after)?;
+    if let Err(error) = replace_file(&cooked.join(file), after) {
+        let _ = undo_installed();
+        return Err(error);
+    }
     if let Err(error) = replace_file(&store.join("patches.json"), &saved) {
         if let Err(rollback) = replace_file(&cooked.join(file), before) {
             return Err(format!(
                 "{error}; rollback failed: {rollback}. The original backup has been retained."
             ));
         }
+        let _ = undo_installed();
         return Err(error);
     }
     super::upk_history::record(cooked, &cooked.join(file), before, "Texture replacement", None)
