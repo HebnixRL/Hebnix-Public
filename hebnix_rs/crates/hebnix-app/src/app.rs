@@ -4012,6 +4012,10 @@ impl HebnixApp {
                                     let name = local_p.display_name().to_string();
                                     let was_enabled = local_p.enabled;
                                     self.plugin_mgr.set_enabled(&slug, false, &mut self.config);
+                                    // only off for the update, so Hebnix closing in the middle of it must not make that last
+                                    if was_enabled {
+                                        self.config.plugins.insert(slug.clone(), true);
+                                    }
                                     self.save_config();
 
                                     let plugin_dir = self.plugin_dir.clone();
@@ -4076,6 +4080,10 @@ impl HebnixApp {
                     Err(e) => {
                         self.console
                             .write(format!("[Console] Failed to auto-update plugin: {e}"));
+                        // the version from before the update is back in place
+                        self.plugin_mgr
+                            .reload_updated_plugin(&slug, was_enabled, &mut self.config);
+                        self.save_config();
                     }
                 },
                 AppMsg::SendWsCommand(cmd) => {
