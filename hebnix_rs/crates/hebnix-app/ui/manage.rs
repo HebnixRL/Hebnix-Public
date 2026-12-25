@@ -6010,8 +6010,9 @@ impl HebnixApp {
         }
         let edit = &row["edit"];
         let title = if edit["alignment"].is_object() { label("edit") } else { label("editColour") };
-        egui::CollapsingHeader::new(title).id_salt(("history_edit", val_str(&index))).show(ui, |ui| {
-            let id = egui::Id::new(("history_edit_state", val_str(&index)));
+        let point = format!("{}|{}|{edit}", val_str(&row["file"]), val_str(&index));
+        egui::CollapsingHeader::new(title).id_salt(("history_edit", &point)).show(ui, |ui| {
+            let id = egui::Id::new(("history_edit_state", &point));
             let initial_paint = if edit["paint"]["Custom"].is_array() {
                 json!({ "Custom": edit["paint"]["Custom"] })
             } else {
