@@ -158,10 +158,25 @@ pub fn ensure(base_dir: &Path) -> Result<Ca, String> {
             && !cert_pem.trim().is_empty()
             && load_rsa_key(&key_pem).is_ok()
         {
+            keep_key_private(base_dir);
             return Ca::with_leaf(key_pem, cert_pem);
         }
     }
     generate(base_dir)
+}
+
+/// Only the owner of Hebnix's folder may read the CA key. The trust step runs as root and
+/// can be the one that makes the key, so it is handed to that owner first.
+fn keep_key_private(base_dir: &Path) {
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+    let key = key_path(base_dir);
+    let Ok(owner) = std::fs::metadata(base_dir) else { return };
+    let _ = std::os::unix::fs::chown(&key, Some(owner.uid()), Some(owner.gid()));
+    if std::fs::metadata(&key).is_ok_and(|key| key.uid() == owner.uid())
+        && let Err(error) = std::fs::set_permissions(&key, std::fs::Permissions::from_mode(0o600))
+    {
+        tracing::warn!("could not make the spoofer key private: {error}");
+    }
 }
 
 fn generate(base_dir: &Path) -> Result<Ca, String> {
@@ -192,6 +207,7 @@ fn generate(base_dir: &Path) -> Result<Ca, String> {
     std::fs::create_dir_all(dir(base_dir))
         .map_err(|e| format!("cant create the spoofer dir: {e}"))?;
     write(&key_path(base_dir), key_pem.as_bytes())?;
+    keep_key_private(base_dir);
     write(&cert_path(base_dir), cert_pem.as_bytes())?;
     write(&der_path(base_dir), &cert.der().to_vec())?;
 
