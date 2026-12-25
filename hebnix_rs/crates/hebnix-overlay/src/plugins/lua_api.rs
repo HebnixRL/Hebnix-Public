@@ -1042,6 +1042,10 @@ fn keybind_poll(id: &str) -> (Option<Option<String>>, bool, bool) {
 
 fn parse_hex_color(s: &str) -> Option<egui::Color32> {
     let s = s.trim().trim_start_matches('#');
+    // the slices below would cut a longer character in half
+    if !s.is_ascii() {
+        return None;
+    }
     match s.len() {
         6 => {
             let r = u8::from_str_radix(&s[0..2], 16).ok()?;
@@ -2768,7 +2772,7 @@ pub fn install_api(lua: &Lua, host: Rc<HostCtx>) -> mlua::Result<()> {
                 }
                 *state = CaptureState::Pending;
             }
-            let timeout = Duration::from_secs_f64(timeout.unwrap_or(10.0).clamp(1.0, 60.0));
+            let timeout = Duration::from_secs_f64(timeout.filter(|t| t.is_finite()).unwrap_or(10.0).clamp(1.0, 60.0));
             std::thread::spawn(move || {
                 let result = hebnix_sdk::input::detect_any_hotkey(Some(timeout))
                     .map(|bind| hebnix_sdk::input::bind_to_string(&bind));
@@ -4904,7 +4908,7 @@ fn build_ui_table(lua: &Lua, host: Rc<HostCtx>) -> mlua::Result<Table> {
             lua.create_function(
                 move |_, (key, label, min, max, default, step): (String, String, f32, f32, Option<f32>, Option<f32>)| {
                     // ui.slider(key, label, min, max, default, step): a step of 1 gives whole numbers
-                    let step = step.filter(|step| step.is_finite() && *step > 0.0);
+                    let step = step.filter(|step| step.is_finite() && *step > 0.0 && min.is_finite() && max.is_finite());
                     let snap = |value: f32| match step {
                         Some(step) => (min + ((value - min) / step).round() * step).clamp(min, max.max(min)),
                         None => value,
