@@ -93,6 +93,8 @@ pub const DEFAULT_WIDTH: f32 = MIN_WIDTH;
 pub const DEFAULT_HEIGHT: f32 = MIN_HEIGHT;
 
 const USERNAME_HISTORY_LIMIT: usize = 9;
+/// Choices for `game_drawn_interval_ms` in Settings > System, in ms.
+const GAME_DRAWN_INTERVALS: [u32; 6] = [16, 33, 50, 66, 100, 200];
 
 /// A non-Steam shortcut that probably starts Rocket League: its name says so,
 /// or it points at a launcher Rocket League is played through on Linux.
@@ -3020,7 +3022,10 @@ impl HebnixApp {
                         self.workshop.background_changer.web_action(action, &self.config.settings.rl_path, full, &self.tx, ctx);
                     }
                 }
-                Action::Manage(action) => self.handle_modern_manager(action, ctx),
+                // a file picker opened by this action sends `message` again once it has a path
+                Action::Manage { action, message } => {
+                    crate::file_pick::replaying(&message, || self.handle_modern_manager(action, ctx));
+                }
                 Action::RocketCreate(message) => self.handle_rocket_create(message),
                 Action::Swapper(action)
                     if self.on_active_garage_page() || self.tab == Tab::Items && self.items_subtab == ItemsSubTab::Swapper =>
@@ -7355,6 +7360,7 @@ impl HebnixApp {
                                             t("system-statsapi-rate"),
                                             t("system-default-tab"),
                                             "Overlay refresh rate:".to_string(),
+                                            t("plugins-game-drawn-interval"),
                                         ],
                                     );
                                     ui.horizontal(|ui| {
@@ -7598,6 +7604,24 @@ impl HebnixApp {
                                                 "How often the overlay and plugins update while Rocket League is open. Lower it to use less CPU on slower PCs, higher is smoother.",
                                             );
                                         if slider.drag_stopped() || slider.lost_focus() {
+                                            self.save_config();
+                                        }
+                                    });
+                                    ui.horizontal(|ui| {
+                                        crate::i18n::layout::settings_label(ui, label_w, t("plugins-game-drawn-interval"));
+                                        let current = self.config.settings.game_drawn_interval_ms;
+                                        let mut selected = current;
+                                        egui::ComboBox::from_id_salt("game-drawn-interval")
+                                            .selected_text(format!("{selected} ms"))
+                                            .show_ui(ui, |ui| {
+                                                for ms in GAME_DRAWN_INTERVALS {
+                                                    ui.selectable_value(&mut selected, ms, format!("{ms} ms"));
+                                                }
+                                            })
+                                            .response
+                                            .on_hover_text(t("plugins-game-drawn-interval-hover"));
+                                        if selected != current {
+                                            self.config.settings.game_drawn_interval_ms = selected;
                                             self.save_config();
                                         }
                                     });

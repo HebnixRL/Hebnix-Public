@@ -4929,6 +4929,12 @@ function systemSettings() {
   slider.title = "How often the overlay and plugins update while Rocket League is open.";
   slider.append(element("span", "", "Overlay refresh rate"), fps, display);
   options.append(slider);
+  const gameDrawn = state.gameDrawn;
+  const interval = element("label", "d-flex flex-wrap align-items-center gap-3 mt-3");
+  interval.title = gameDrawn.hover;
+  interval.append(element("span", "", gameDrawn.label), loadoutSelect(gameDrawn.label, gameDrawn.options, gameDrawn.current,
+    value => command("game_drawn_interval:" + value)));
+  options.append(interval);
   const certificate = state.certificate;
   const proxy = panel();
   proxy.append(element("h2", "h6", "Account HTTPS proxy certificate"),
@@ -5327,20 +5333,9 @@ function renderContent() {
       label.append(box, element("span", "", state[`${name}_label`]));
       return label;
     };
-    const interval = element("label", "d-inline-flex align-items-center gap-2 mb-0 small");
-    interval.title = state.game_drawn_interval_hover;
-    const choice = element("select", "form-select form-select-sm w-auto");
-    for (const ms of [16, 33, 50, 66, 100, 200]) {
-      const option = element("option", "", `${ms} ms`);
-      option.value = String(ms);
-      option.selected = ms === state.game_drawn_interval;
-      choice.append(option);
-    }
-    choice.addEventListener("change", () => command(`game_drawn_interval:${choice.value}`));
-    interval.append(element("span", "", state.game_drawn_interval_label), choice);
     controls.append(pluginAction("folder", "Plugins Folder", () => command("folder")),
       pluginAction("zip", "Install from ZIP", () => command("zip")),
-      tick("game_drawn_always"), interval,
+      tick("game_drawn_always"),
       pluginAction("reload", "Reload", () => command("reload")));
     const tools = [...controls.children];
     controls.replaceChildren();

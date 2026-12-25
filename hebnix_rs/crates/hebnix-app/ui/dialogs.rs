@@ -26,6 +26,12 @@ impl HebnixApp {
             }
             return;
         }
+        // a plugin zip picked from the web dialog arrives on a later frame
+        if dialog.as_ref().is_some_and(|dialog| dialog["id"] == "install-plugin") && crate::file_pick::ready("ui/dialogs:531") {
+            self.handle_global_dialog("install-plugin", "zip", ctx);
+            ctx.request_repaint();
+            return;
+        }
         if let Some(navigation) = &mut self.modern_navigation
             && let Err(error) = navigation.show_dialog(ctx, dialog.as_ref())
         {

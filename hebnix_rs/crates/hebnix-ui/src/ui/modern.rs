@@ -264,7 +264,8 @@ pub enum Action {
     Tracker(TrackerAction),
     BrowseMaps(crate::ui::workshop::BrowseMapsAction),
     Arena(crate::ui::workshop::background_changer::ArenaAction),
-    Manage(ManageAction),
+    /// `message` is the action as the page sent it, for sending it again.
+    Manage { action: ManageAction, message: serde_json::Value },
     Swapper(SwapperAction),
     Console(ConsoleAction),
     ReplayUpload(ReplayUploadAction),
@@ -1196,7 +1197,10 @@ impl Navigation {
                     if let Some(content) = &mut self.content {
                         content.surface.data = None;
                     }
-                    actions.push(Action::Manage(action));
+                    let message = serde_json::from_str::<serde_json::Value>(&message)
+                        .map(|mut message| message["action"].take())
+                        .unwrap_or_default();
+                    actions.push(Action::Manage { action, message });
                 }
                 Ok(NavigationMessage::ArenaReady) => self.content_ready(ContentPage::Arena),
                 Ok(NavigationMessage::Arena { action })

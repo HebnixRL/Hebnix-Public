@@ -1166,6 +1166,11 @@ impl HebnixApp {
         });
         json!({
             "page": "system-settings", "rows": rows, "fps": cfg.overlay_refresh_fps, "edition": edition,
+            "gameDrawn": {
+                "label": t("plugins-game-drawn-interval"), "hover": t("plugins-game-drawn-interval-hover"),
+                "current": cfg.game_drawn_interval_ms,
+                "options": super::GAME_DRAWN_INTERVALS.map(|ms| json!([ms, format!("{ms} ms")])),
+            },
             "repair": t("action-fix-epic-connection"), "repairBusy": self.epic_repair.running,
             "backups": self.delete_backups.web_snapshot(), "certificate": certificate,
         })
@@ -1513,9 +1518,6 @@ impl HebnixApp {
                 "game_drawn_always": self.config.settings.game_drawn_always,
                 "game_drawn_always_label": t("plugins-game-drawn-always"),
                 "game_drawn_always_hover": t("plugins-game-drawn-always-hover"),
-                "game_drawn_interval": self.config.settings.game_drawn_interval_ms,
-                "game_drawn_interval_label": t("plugins-game-drawn-interval"),
-                "game_drawn_interval_hover": t("plugins-game-drawn-interval-hover"),
             });
         }
         let banners: Vec<_> = self
@@ -1834,6 +1836,12 @@ impl HebnixApp {
                     "refresh_certificate" => {
                         self.prompt_for_missing_spoofer_certificate();
                         self.evaluate_proxies();
+                    }
+                    key if key.starts_with("game_drawn_interval:") => {
+                        if let Ok(ms) = key["game_drawn_interval:".len()..].parse::<u32>() {
+                            self.config.settings.game_drawn_interval_ms = ms.clamp(16, 200);
+                            self.save_config();
+                        }
                     }
                     _ => {}
                 }
@@ -2201,12 +2209,6 @@ impl HebnixApp {
                 "game_drawn_always" => {
                     self.config.settings.game_drawn_always = !self.config.settings.game_drawn_always;
                     self.save_config();
-                }
-                key if key.starts_with("game_drawn_interval:") => {
-                    if let Ok(ms) = key["game_drawn_interval:".len()..].parse::<u32>() {
-                        self.config.settings.game_drawn_interval_ms = ms.clamp(16, 200);
-                        self.save_config();
-                    }
                 }
                 "refresh_installed" => {
                     self.plugin_mgr.refresh(&mut self.config, true);
@@ -4814,6 +4816,13 @@ impl HebnixApp {
             if let Some(value) = web_slider(ui, "Overlay refresh rate", data["fps"].as_f64().unwrap_or(30.0), 20.0..=60.0, true, |value| format!("{} fps", value.round())) {
                 actions.push(json!({ "type": "system_fps", "fps": value.round() }));
             }
+            let game_drawn = &data["gameDrawn"];
+            ui.horizontal_wrapped(|ui| {
+                ui.label(val_str(&game_drawn["label"])).on_hover_text(val_str(&game_drawn["hover"]));
+                if let Some(ms) = web_select(ui, "game_drawn_interval", &val_str(&game_drawn["current"]), &web_pairs(&game_drawn["options"]), true) {
+                    actions.push(command(&format!("game_drawn_interval:{ms}")));
+                }
+            });
             let busy = data["repairBusy"].as_bool().unwrap_or(false);
             ui.horizontal_wrapped(|ui| {
                 if ui.add_enabled(!busy, egui::Button::new(data["repair"].as_str().unwrap_or_default())).clicked() {
