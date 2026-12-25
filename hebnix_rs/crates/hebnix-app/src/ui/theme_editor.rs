@@ -334,6 +334,8 @@ impl HebnixApp {
         self.prepare_theme_editor();
         // A stale picker must never edit a newly selected theme.
         if self.config.settings.theme != theme_name { return; }
+        // the file couldn't be read, so saving would leave only this one change in it
+        if self.theme_editor.error.is_some() && self.theme_editor.table.is_empty() { return; }
         let result: Result<bool, String> = (|| {
             match key {
                 "color" => {
