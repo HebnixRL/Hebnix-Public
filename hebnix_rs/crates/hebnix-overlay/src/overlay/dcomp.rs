@@ -542,6 +542,9 @@ impl D2dCanvas {
         } else {
             let img = load_d2d_image(&self.ctx, path).map(std::rc::Rc::new);
             if let Some(ref i) = img {
+                if cache.len() >= super::MAX_CACHED_IMAGES {
+                    cache.clear();
+                }
                 cache.insert(path.to_string(), i.clone());
             }
             img

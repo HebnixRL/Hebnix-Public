@@ -371,6 +371,10 @@ unsafe extern "system" fn mouse_hook_proc(code: i32, wparam: WPARAM, lparam: LPA
     unsafe { CallNextHookEx(None, code, wparam, lparam) }
 }
 
+/// Pictures kept ready to draw. Past this the cache starts over, since album covers
+/// and the like bring a new path every time.
+const MAX_CACHED_IMAGES: usize = 128;
+
 static CLASS_REGISTERED: AtomicBool = AtomicBool::new(false);
 
 unsafe extern "system" fn wnd_proc(

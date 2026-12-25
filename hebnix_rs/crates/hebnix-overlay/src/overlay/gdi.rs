@@ -301,6 +301,11 @@ fn draw_image(hdc: HDC, path: &str, x: i32, y: i32, w: i32, h: i32, opacity: f32
         let mut m = m.borrow_mut();
         if !m.contains_key(path) {
             if let Some(img) = load_gdi_bitmap(path) {
+                if m.len() >= super::MAX_CACHED_IMAGES {
+                    for frame in m.drain().flat_map(|(_, old)| old.frames) {
+                        unsafe { let _ = DeleteObject(HGDIOBJ(frame.bmp.0)); }
+                    }
+                }
                 m.insert(path.to_string(), img);
             }
         }
