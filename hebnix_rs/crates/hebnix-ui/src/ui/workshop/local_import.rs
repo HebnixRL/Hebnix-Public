@@ -171,7 +171,10 @@ pub fn remove_local_map(cache_dir: &Path, runtime_dir: &Path, id: &str) -> Resul
     let mut maps = load_local_maps(runtime_dir);
     if let Some(map) = maps.iter().find(|m| m.id == id) {
         if !map.banner_path.is_empty() {
-            let _ = std::fs::remove_file(cache_dir.join(map.banner_path.trim_start_matches('/')));
+            // the path can come from another player, so only its file name counts
+            if let Some(name) = Path::new(&map.banner_path).file_name() {
+                let _ = std::fs::remove_file(cache_dir.join(LOCAL_BANNER_DIR).join(name));
+            }
         }
     }
     maps.retain(|m| m.id != id);

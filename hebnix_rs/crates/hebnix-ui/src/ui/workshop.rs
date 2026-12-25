@@ -3019,7 +3019,7 @@ impl WorkshopState {
                             map.author.clone()
                         },
                         description: str_of(&map_data, "description", &map.description).to_string(),
-                        banner_path: if is_local_banner(banner) { banner.to_string() } else { String::new() },
+                        banner_path: if banner.starts_with(&format!("/{}/", crate::multiplayer_lan::LOCAL_BANNER_DIR)) { banner.to_string() } else { String::new() },
                     };
                     record_received_map(&manager.runtime_dir, &entry)?;
                     if let Ok(mut inbox) = received.lock() {
