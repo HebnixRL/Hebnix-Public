@@ -1234,6 +1234,8 @@ pub fn restore_from_dashboard(cooked: &Path, backups: &Path) -> Result<String, S
     #[cfg(target_os = "windows")]
     {
         use std::os::windows::process::CommandExt;
+        // the worker is another process, so this side holds the turn for it
+        let _turn = super::patch_queue::PATCHES.lock_as("Workshop uninstall");
         let reply = std::env::temp_dir().join(format!("hebnix-workshop-result-{:032x}.json", rand::random::<u128>()));
         super::job_progress::working("Uninstalling Workshop Maps");
         let status = std::process::Command::new(std::env::current_exe().map_err(|e| e.to_string())?)

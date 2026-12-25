@@ -633,6 +633,7 @@ fn install(cooked: &Path, live: &Path, upk: &UpkPackage, patched: bool) -> Resul
 
 /// Add the command to the live package; a game that is running keeps its old copy.
 pub fn enable(cooked: &Path) -> Result<(), String> {
+    let _turn = super::patch_queue::PATCHES.lock_as("Workshop host command");
     let live = game_path::resolve(cooked, PACKAGE);
     let mut upk = UpkPackage::load(&live)?;
     // a crashing legacy block comes off with the others and goes back as the current one
@@ -650,6 +651,7 @@ pub fn enable(cooked: &Path) -> Result<(), String> {
 
 /// Take the command out of the live package.
 pub fn restore(cooked: &Path) -> Result<(), String> {
+    let _turn = super::patch_queue::PATCHES.lock_as("Workshop host command");
     let live = game_path::resolve(cooked, PACKAGE);
     let mut upk = UpkPackage::load(&live)?;
     if !has(&upk) {
