@@ -771,7 +771,11 @@ pub fn set_scoreboard(game: &Path, mmr: bool, names: bool) -> Result<(), String>
 /// Live car colours that belong to presets, from BakkesMod imports. `applied` is
 /// the preset whose colours are on now; other presets leave the colours off.
 #[derive(Default, Serialize, Deserialize)]
-struct PresetColours { presets: std::collections::BTreeMap<String, [[u8; 3]; 2]>, applied: Option<String> }
+struct PresetColours { presets: std::collections::BTreeMap<String, [[u8; 3]; 2]>, applied: Option<String>,
+    /// The player's own primary and secondary paints, from before a preset's colours went on.
+    #[serde(default)]
+    own: Option<[Paint; 2]>,
+}
 /// The import worker and the frame loop both rewrite the preset colours.
 static PRESET_COLOURS: Mutex<()> = Mutex::new(());
 fn preset_colours_path() -> PathBuf { crate::config::base_dir().join("state/live-cosmetics/preset-colours.json") }
@@ -794,7 +798,14 @@ fn set_car_paints(cooked: &Path, colours: Option<[[u8; 3]; 2]>) -> Result<(), St
 fn show_preset_colours(cooked: &Path, store: &mut PresetColours, equipped: &str) -> Result<bool, String> {
     let colours = store.presets.get(equipped).copied();
     if colours.is_none() && store.applied.is_none() || colours.is_some() && store.applied.as_deref() == Some(equipped) { return Ok(false); }
+    if colours.is_some() && store.applied.is_none() && store.own.is_none() {
+        let settings = values();
+        store.own = Some([settings.primary, settings.secondary]);
+    }
     set_car_paints(cooked, colours)?;
+    if colours.is_none() && let Some([primary, secondary]) = store.own.take() {
+        update(cooked, Settings { primary, secondary, ..values() })?;
+    }
     store.applied = colours.map(|_| equipped.to_owned());
     Ok(true)
 }
