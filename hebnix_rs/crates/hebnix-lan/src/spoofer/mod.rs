@@ -487,7 +487,8 @@ impl SpooferManager {
     }
 
     fn start_http(&self) -> Result<(), String> {
-        if self.http_running() {
+        // not http_running(), which also says no while the proxy only waits to be used again
+        if self.http_proxy.lock().is_ok_and(|proxy| proxy.as_ref().is_some_and(HttpProxy::is_running)) {
             if !crate::hooks::watchdog_ready() && !crate::hooks::watchdog_spawn() {
                 return Err("HTTP proxy recovery watchdog stopped.".into());
             }
