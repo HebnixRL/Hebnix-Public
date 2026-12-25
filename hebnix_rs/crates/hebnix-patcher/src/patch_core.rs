@@ -1191,11 +1191,10 @@ pub mod standard_ball {
 
             if !backup_bin.exists() {
                 let mut old_data = vec![0u8; slot_size];
-                if tfc_file.seek(SeekFrom::Start(offset)).is_ok() {
-                    if tfc_file.read_exact(&mut old_data).is_ok() {
-                        let _ = fs::write(&backup_bin, &old_data);
-                    }
-                }
+                tfc_file.seek(SeekFrom::Start(offset))
+                    .and_then(|_| tfc_file.read_exact(&mut old_data))
+                    .map_err(|e| format!("Cannot back up {}: {e}", tfc_path.display()))?;
+                crate::upk_history::replace(&backup_bin, &old_data)?;
             }
 
             let resized = resized_cache
