@@ -300,7 +300,8 @@ impl State {
                 let due = self.last_periodic_upload.as_ref().is_none_or(|(key, picture, at)| {
                     key != &owner.key || picture != &id || at.elapsed() >= PERIODIC_UPLOAD_INTERVAL
                 });
-                if due {
+                // one that was refused has its own time to try again
+                if due && self.settings.pending_upload.as_ref().is_none_or(|pending| pending.owner != owner.key) {
                     self.last_periodic_upload = Some((owner.key, id.clone(), Instant::now()));
                     self.upload(ctx, id);
                 }
