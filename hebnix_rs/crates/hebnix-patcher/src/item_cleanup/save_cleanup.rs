@@ -396,11 +396,14 @@ pub fn restore_before_added_items(path: &Path) -> Result<String, String> {
     hebnix_sdk::save_file::load(&backup, false).map_err(|e| format!("The backup {} could not be read: {e}", backup.display()))?;
     regular(path)?;
     let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs());
-    std::fs::copy(path, path.with_file_name(format!("{name}.hebnix-prerestore-{stamp}.bak"))).map_err(|e| e.to_string())?;
     // The game rotates `_1`/`_2` copies of the account save; stale edited ones would be picked up again.
     let stem = path.file_stem().unwrap_or_default().to_string_lossy().into_owned();
     let mut targets = vec![path.to_owned()];
     targets.extend(["_1", "_2"].map(|n| path.with_file_name(format!("{stem}{n}.save"))).into_iter().filter(|p| p.is_file()));
+    for target in &targets {
+        let name = target.file_name().unwrap_or_default().to_string_lossy();
+        std::fs::copy(target, target.with_file_name(format!("{name}.hebnix-prerestore-{stamp}.bak"))).map_err(|e| e.to_string())?;
+    }
     for target in &targets {
         let temp = target.with_extension("save.hebnix-restore.tmp");
         std::fs::write(&temp, &good).map_err(|e| e.to_string())?;
