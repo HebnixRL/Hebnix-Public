@@ -690,6 +690,44 @@ pub struct Config {
 
 static SAVE_GENERATION: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
+/// Set once config.toml has been read or found missing.
+static LOADED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// Hebnix runs on the defaults while the real settings are still in a config.toml it can't read
+/// or move, so nothing may be saved over that.
+static KEEP_FILE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// The defaults, for a config.toml that has to stay as it is.
+fn unsaved_defaults() -> Config {
+    if !LOADED.load(std::sync::atomic::Ordering::Acquire) {
+        KEEP_FILE.store(true, std::sync::atomic::Ordering::Release);
+    }
+    Config::default()
+}
+
+/// The text of config.toml, None when there is none. A virus scanner or a backup can hold it for
+/// a moment.
+fn read_config(path: &Path) -> std::io::Result<Option<Vec<u8>>> {
+    let mut tries = 0;
+    loop {
+        match std::fs::read(path) {
+            Ok(bytes) => return Ok(Some(bytes)),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(error) if tries == 10 => return Err(error),
+            Err(_) => std::thread::sleep(std::time::Duration::from_millis(100)),
+        }
+        tries += 1;
+    }
+}
+
+/// Write `path` in one step, on the disk for real before the old file goes.
+fn write_whole(path: &Path, temporary: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    let mut file = std::fs::File::create(temporary)?;
+    std::io::Write::write_all(&mut file, bytes)?;
+    file.sync_all()?;
+    drop(file);
+    std::fs::rename(temporary, path)
+}
+
 impl Config {
     /// load config.toml, else import an old config.ini, else defaults
     pub fn load(base_dir: &Path) -> Self {
@@ -700,9 +738,25 @@ impl Config {
 
     fn load_inner(base_dir: &Path) -> Self {
         let toml_path = base_dir.join("config.toml");
-        if let Ok(text) = std::fs::read_to_string(&toml_path) {
-            match toml::from_str::<Config>(&text) {
+        let bytes = match read_config(&toml_path) {
+            Ok(bytes) => bytes,
+            Err(error) => {
+                tracing::warn!("config.toml could not be read ({error}); using defaults without saving");
+                return unsaved_defaults();
+            }
+        };
+        if let Some(bytes) = bytes {
+            let text = String::from_utf8_lossy(&bytes);
+            // a power cut can leave a file of the right size with nothing in it, which counts as
+            // valid settings when it is empty
+            let parsed = if text.trim().is_empty() {
+                Err("it is empty".to_string())
+            } else {
+                toml::from_str::<Config>(&text).map_err(|e| e.to_string())
+            };
+            match parsed {
                 Ok(mut cfg) => {
+                    LOADED.store(true, std::sync::atomic::Ordering::Release);
                     cfg.action_button.normalize();
                     // a config from the standalone Lite has no edition: keep it Lite
                     let has_edition = text
@@ -748,13 +802,14 @@ impl Config {
                             tracing::warn!(
                                 "config.toml is invalid ({e}) and could not be moved aside ({rename_err}); using defaults without saving"
                             );
-                            return Config::default();
+                            return unsaved_defaults();
                         }
                     }
                 }
             }
         }
 
+        LOADED.store(true, std::sync::atomic::Ordering::Release);
         let ini_path = base_dir.join("config.ini");
         if ini_path.exists() {
             if let Some(cfg) = Self::import_ini(&ini_path) {
@@ -819,12 +874,14 @@ impl Config {
     }
 
     pub fn save(&self, base_dir: &Path) -> std::io::Result<()> {
+        if KEEP_FILE.load(std::sync::atomic::Ordering::Acquire) {
+            return Err(std::io::Error::other("config.toml could not be read at the start, so it is left as it is. Restart Hebnix."));
+        }
         let text = toml::to_string_pretty(self)
             .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
         let path = base_dir.join("config.toml");
         let tmp = base_dir.join("config.toml.tmp");
-        std::fs::write(&tmp, text)?;
-        std::fs::rename(&tmp, &path)?;
+        write_whole(&path, &tmp, text.as_bytes())?;
         SAVE_GENERATION.fetch_add(1, std::sync::atomic::Ordering::Release);
 
         // keep active patch state with the game installation; Lite never touches the game folder
@@ -834,9 +891,10 @@ impl Config {
                 "game_path": game_root.to_string_lossy(),
                 "patcher": &self.patcher,
             });
-            let _ = std::fs::write(
-                game_root.join("patcher.json"),
-                serde_json::to_vec_pretty(&marker).unwrap_or_default(),
+            let _ = write_whole(
+                &game_root.join("patcher.json"),
+                &game_root.join("patcher.json.tmp"),
+                &serde_json::to_vec_pretty(&marker).unwrap_or_default(),
             );
         }
         Ok(())
