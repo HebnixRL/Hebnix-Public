@@ -3543,7 +3543,8 @@ impl WorkshopState {
         let relay = self.multiplayer.relay.take();
         // an idle tailnet node is only worth its memory while the game is open;
         // it resumes with the next launch if the user left it connected
-        if self.multiplayer.sidecar.take().is_some() {
+        let sidecar = self.multiplayer.sidecar.take();
+        if sidecar.is_some() {
             self.multiplayer.wizard_started = false;
             self.multiplayer.tailnet_requested = false;
             self.multiplayer.tunnel_ready = false;
@@ -3560,6 +3561,7 @@ impl WorkshopState {
         std::thread::Builder::new()
             .name("workshop-shutdown".into())
             .spawn(move || {
+                drop(sidecar);
                 if let Some(mut session) = relay {
                     let _ = session.stop();
                 }
