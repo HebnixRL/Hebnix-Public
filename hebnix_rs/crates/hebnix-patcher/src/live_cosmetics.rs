@@ -499,7 +499,17 @@ fn channel_text(value: f32) -> String {
 fn preferences() -> PathBuf { crate::config::base_dir().join("live-cosmetics.json") }
 fn values() -> Settings {
     let mut slot = SETTINGS.lock().unwrap_or_else(|e| e.into_inner());
-    let settings = slot.get_or_insert_with(|| fs::read(preferences()).ok().and_then(|b| serde_json::from_slice::<Settings>(&b).ok()).filter(|s| s.validate().is_ok()).unwrap_or_default());
+    let settings = slot.get_or_insert_with(|| {
+        let path = preferences();
+        if !path.is_file() { return Settings::default(); }
+        if let Some(settings) = fs::read(&path).ok().and_then(|b| serde_json::from_slice::<Settings>(&b).ok()).filter(|s| s.validate().is_ok()) { return settings; }
+        let kept = path.with_extension("json.bad");
+        match fs::rename(&path, &kept) {
+            Ok(()) => tracing::warn!("Live Cosmetics settings could not be read, kept as {}", kept.display()),
+            Err(error) => tracing::warn!("Live Cosmetics settings could not be read: {error}"),
+        }
+        Settings::default()
+    });
     for path in settings.decal_assets.values_mut() { *path = qualified_decal_path(path); }
     settings.goal_explosion.rainbow = false;
     settings.boost.rainbow = false;
