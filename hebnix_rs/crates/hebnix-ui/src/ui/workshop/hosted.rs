@@ -243,7 +243,7 @@ fn describe(hosted: &Path, cache_dir: &Path, list: &Path) -> Option<SlotMap> {
     let cached = cache_dir.join(format!("{id}.upk"));
     if !cached.is_file() {
         std::fs::create_dir_all(cache_dir).ok()?;
-        std::fs::copy(file, &cached).ok()?;
+        super::local_import::copy_map(file, &cached).ok()?;
     }
     let meta: serde_json::Value = std::fs::read_to_string(folder.join(META))
         .ok()

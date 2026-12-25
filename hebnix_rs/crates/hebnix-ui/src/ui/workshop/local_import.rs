@@ -61,6 +61,17 @@ fn save_local_maps(runtime_dir: &Path, maps: &[LocalMap]) -> Result<(), String> 
     std::fs::write(runtime_dir.join(LOCAL_MAPS_FILE), text).map_err(|e| e.to_string())
 }
 
+/// Copy a map to where Hebnix looks for it, which it only ever does by name, so the name must
+/// not be there before all of it is.
+pub(super) fn copy_map(from: &Path, to: &Path) -> std::io::Result<()> {
+    let partial = to.with_extension("copying");
+    let result = std::fs::copy(from, &partial).and_then(|_| std::fs::rename(&partial, to));
+    if result.is_err() {
+        let _ = std::fs::remove_file(&partial);
+    }
+    result
+}
+
 pub fn is_local_entry(entry: &Value) -> bool {
     entry.get("local").and_then(Value::as_bool).unwrap_or(false)
 }
@@ -90,7 +101,7 @@ pub fn import_map(
     let cached = cache_dir.join(format!("{id}.upk"));
     if !cached.exists() {
         std::fs::create_dir_all(cache_dir).map_err(|e| e.to_string())?;
-        std::fs::copy(map_file, &cached).map_err(|e| format!("Could not copy the map: {e}"))?;
+        copy_map(map_file, &cached).map_err(|e| format!("Could not copy the map: {e}"))?;
     }
 
     let mut maps = load_local_maps(runtime_dir);

@@ -564,7 +564,7 @@ impl MapManager {
             .join(crate::patcher::workshop_menu::map_dir_name(map_id));
         if let Some(source) = find_map_file(&folder) {
             // reuse downloaded workshop files before asking the cdn or a peer
-            std::fs::copy(source, self.cache_dir.join(format!("{map_id}.upk")))
+            local_import::copy_map(&source, &self.cache_dir.join(format!("{map_id}.upk")))
                 .map_err(|e| format!("Could not cache the workshop map: {e}"))?;
         }
         Ok(())
