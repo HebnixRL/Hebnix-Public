@@ -4844,6 +4844,12 @@ impl HebnixApp {
                 key_name.to_uppercase()
             ));
         } else {
+            let previous = self.config.settings.hotkey.clone();
+            if let Some(hotkey) = self.hotkey.as_mut() {
+                hotkey.rebind(&previous);
+            }
+            #[cfg(target_os = "windows")]
+            winutil::bind_toggle_key(&previous);
             self.console.write(format!(
                 "[Console] Could not bind '{key_name}' (unmappable or already taken by another application). Keeping '{}'.",
                 self.config.settings.hotkey.to_uppercase()
