@@ -336,13 +336,17 @@ unsafe extern "system" fn mouse_hook_proc(code: i32, wparam: WPARAM, lparam: LPA
             let hwnd = HWND(raw as *mut _);
             let info = unsafe { &*(lparam.0 as *const MSLLHOOKSTRUCT) };
             let mut rect = RECT::default();
+            let msg = wparam.0 as u32;
+            // a button let go outside the overlay still ends a drag that began on it
+            let ends_drag = matches!(msg, 0x0202 | 0x0205 | 0x0208)
+                && WEBVIEW_MOUSE_CAPTURED.load(Ordering::Relaxed);
             if unsafe { IsWindowVisible(hwnd).as_bool() && GetWindowRect(hwnd, &mut rect).is_ok() }
-                && info.pt.x >= rect.left
-                && info.pt.x < rect.right
-                && info.pt.y >= rect.top
-                && info.pt.y < rect.bottom
+                && (ends_drag
+                    || info.pt.x >= rect.left
+                        && info.pt.x < rect.right
+                        && info.pt.y >= rect.top
+                        && info.pt.y < rect.bottom)
             {
-                let msg = wparam.0 as u32;
                 let pointer_hit = crate::webview::host::pointer_hit_at(hwnd, info.pt);
                 let captured = WEBVIEW_MOUSE_CAPTURED.load(Ordering::Relaxed);
                 let is_move = msg == 0x0200;
