@@ -718,17 +718,23 @@ fn install_checked(cooked: &Path, id: &str, source: &str, files: &[(&str, &[u8])
             return Err(error);
         }
     }
+    // The game has the patch from here on, so whatever goes wrong next, Remove has to know.
+    let dir = receipts(cooked);
+    std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+    let save = |receipt: &Receipt| {
+        upk_history::replace(&dir.join(format!("{id}.json")), &serde_json::to_vec(receipt).map_err(|e| e.to_string())?)
+    };
+    receipt.movies = old.as_ref().map(|r| r.movies.clone()).unwrap_or_default();
+    save(&receipt)?;
     ledger.save(cooked)?;
     let renamed;
     (receipt.movies, renamed) = finish(cooked, &format!("External patch {id}"), staged, movies);
+    save(&receipt)?;
     for m in &receipt.movies {
         if let Ok((_, swf)) = movie_now(cooked, &m.package, &m.export) {
             upk_history::replace(&movie_installed(cooked, id, &m.export), &swf)?;
         }
     }
-    let dir = receipts(cooked);
-    std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
-    upk_history::replace(&dir.join(format!("{id}.json")), &serde_json::to_vec(&receipt).map_err(|e| e.to_string())?)?;
     renamed?;
     Ok(format!("{id}: {} function(s), {} data write(s), {} movie(s) patched", receipt.functions.len(), receipt.data.len(), receipt.movies.len()))
 }
