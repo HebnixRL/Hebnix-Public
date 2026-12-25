@@ -4856,7 +4856,7 @@ impl HebnixApp {
                 }
             }
             if let Some(value) = web_slider(ui, "Overlay refresh rate", data["fps"].as_f64().unwrap_or(30.0), 20.0..=60.0, true, |value| format!("{} fps", value.round())) {
-                actions.push(json!({ "type": "system_fps", "fps": value.round() }));
+                actions.push(json!({ "type": "system_fps", "fps": value.round() as u32 }));
             }
             let game_drawn = &data["gameDrawn"];
             ui.horizontal_wrapped(|ui| {
