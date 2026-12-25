@@ -268,19 +268,19 @@ fn restore_legacy_hebnix_proxy(base_dir: &Path) {
         .as_deref()
         .is_some_and(is_hebnix_proxy_server);
     if legacy_hebnix_proxy {
-        if let Some(backup) = std::fs::read(&marker)
+        // without a readable backup, no proxy at all is the one setting that lets Windows online
+        let backup = std::fs::read(&marker)
             .ok()
             .and_then(|bytes| serde_json::from_slice::<ProxyBackup>(&bytes).ok())
-        {
-            if let Err(error) = apply_proxy(&backup) {
-                tracing::error!("Could not restore HTTP proxy settings: {error}");
-                return;
-            }
-            tracing::info!("Windows proxy settings restored");
-        } else {
-            tracing::error!("Cannot read the HTTP proxy backup; keeping it for recovery");
+            .unwrap_or_else(|| {
+                tracing::error!("Cannot read the HTTP proxy backup; turning the proxy off");
+                ProxyBackup { proxy_enable: Some(0), proxy_server: None, proxy_override: None }
+            });
+        if let Err(error) = apply_proxy(&backup) {
+            tracing::error!("Could not restore HTTP proxy settings: {error}");
             return;
         }
+        tracing::info!("Windows proxy settings restored");
     }
     let _ = std::fs::remove_file(&marker);
 }
@@ -540,7 +540,7 @@ impl SpooferManager {
         if !(ours && marker.is_file()) {
             let backup = serde_json::to_vec(&current).map_err(|e| e.to_string())?;
             std::fs::create_dir_all(marker.parent().unwrap()).map_err(|e| e.to_string())?;
-            std::fs::write(&marker, backup).map_err(|e| format!("write proxy backup: {e}"))?;
+            crate::patcher::upk_history::replace(&marker, &backup).map_err(|e| format!("write proxy backup: {e}"))?;
         }
         *self
             .http_proxy
