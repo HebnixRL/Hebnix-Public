@@ -1098,7 +1098,7 @@ fn build_plan(
 fn colour_picker(ui: &mut egui::Ui, label: &str, selected: &mut u8, colours: &[[u8; 3]]) {
     ui.push_id(label, |ui| {
         let colour = |[r, g, b]: [u8; 3]| egui::Color32::from_rgb(r, g, b);
-        let text = format!("{} â–¾", t(label));
+        let text = format!("{} ▾", t(label));
         let button = if let Some(rgb) = colours.get(usize::from(*selected)).copied() {
             egui::Button::image_and_text(
                 egui::Image::new(egui::include_image!("../../../hebnix-app/assets/navigation/colours.svg"))
