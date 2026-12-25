@@ -141,7 +141,7 @@ pub fn record_downloaded(runtime_dir: &Path, entry: &Value) -> Result<(), String
     maps.retain(|map| super::id_of(map) != id);
     maps.push(entry.clone());
     let text = serde_json::to_string_pretty(&maps).map_err(|e| e.to_string())?;
-    std::fs::write(runtime_dir.join(DOWNLOADED_FILE), text).map_err(|e| e.to_string())
+    crate::patcher::upk_history::replace(&runtime_dir.join(DOWNLOADED_FILE), text.as_bytes())
 }
 
 /// the package name a downloaded map was saved with, which a LAN join

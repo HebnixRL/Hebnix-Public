@@ -58,7 +58,7 @@ pub fn load_local_maps(runtime_dir: &Path) -> Vec<LocalMap> {
 
 fn save_local_maps(runtime_dir: &Path, maps: &[LocalMap]) -> Result<(), String> {
     let text = serde_json::to_string_pretty(maps).map_err(|e| e.to_string())?;
-    std::fs::write(runtime_dir.join(LOCAL_MAPS_FILE), text).map_err(|e| e.to_string())
+    crate::patcher::upk_history::replace(&runtime_dir.join(LOCAL_MAPS_FILE), text.as_bytes())
 }
 
 /// Copy a map to where Hebnix looks for it, which it only ever does by name, so the name must

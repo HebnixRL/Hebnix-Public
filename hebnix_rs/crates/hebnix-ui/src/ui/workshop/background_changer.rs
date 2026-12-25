@@ -439,7 +439,7 @@ impl BackgroundChangerState {
         let result = std::fs::create_dir_all(Self::state_dir())
             .map_err(|e| e.to_string())
             .and_then(|()| serde_json::to_vec_pretty(&self.presets).map_err(|e| e.to_string()))
-            .and_then(|bytes| std::fs::write(Self::presets_path(), bytes).map_err(|e| e.to_string()));
+            .and_then(|bytes| crate::patcher::upk_history::replace(&Self::presets_path(), &bytes));
         if let Err(error) = result {
             self.status = format!("Could not save your backgrounds: {error}");
         }
