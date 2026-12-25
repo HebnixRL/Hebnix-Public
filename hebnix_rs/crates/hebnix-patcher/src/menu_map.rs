@@ -782,6 +782,7 @@ fn copy_new(source: &Path, destination: &Path) -> Result<(), String> {
 
 fn replace_menu(source: &Path, cooked: &Path) -> Result<(), String> {
     let temporary = cooked.join(".hebnix-menu-map-replace.tmp");
+    let _ = fs::remove_file(&temporary); // left behind when Hebnix was closed in the middle of this
     copy_new(source, &temporary)?;
     let result = fs::rename(&temporary, menu(cooked))
         .map_err(|e| format!("Could not replace the menu: {e}"));
