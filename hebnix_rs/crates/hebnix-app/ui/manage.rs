@@ -7069,6 +7069,16 @@ impl HebnixApp {
         if editing.is_object() && form.3 != edit_id {
             form.3 = edit_id;
             form.4 = val_str(&editing["name"]);
+            form.1 = editing["include_patches"].as_bool().unwrap_or(false);
+        } else if !editing.is_object() {
+            form.3.clear();
+        }
+        // "Show Preset Key" answers with a new key; text typed here is kept otherwise
+        let shown_id = egui::Id::new("presets_form_key");
+        let host_key = val_str(&data["key"]);
+        if ui.ctx().data(|d| d.get_temp::<String>(shown_id)).as_ref() != Some(&host_key) {
+            form.2 = host_key.clone();
+            ui.ctx().data_mut(|d| d.insert_temp(shown_id, host_key));
         }
         let current = &data["current"];
         web_card(ui, |ui| {
