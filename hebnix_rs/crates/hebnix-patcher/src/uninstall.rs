@@ -379,7 +379,13 @@ fn restore_packages_matching(
         if live.ends_with(".bnk") || live.ends_with(".tfc") {
             super::backup_guard::require_fitting(cooked, &entry.path(), &target)?;
         }
-        fs::copy(entry.path(), &target).map_err(|e| format!("Could not restore {live}: {e}"))?;
+        if live.ends_with(".tfc") {
+            // these can be larger than the space left on the drive, so no second copy of them
+            fs::copy(entry.path(), &target).map(|_| ()).map_err(|e| e.to_string())
+        } else {
+            super::upk_history::copy_over(&entry.path(), &target)
+        }
+        .map_err(|e| format!("Could not restore {live}: {e}"))?;
     }
     Ok(())
 }

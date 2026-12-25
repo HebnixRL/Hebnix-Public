@@ -250,7 +250,7 @@ fn apply_inner(path: &Path, reference: Option<&Path>, multiplier: f32) -> Result
                 return Err(t("speed-patch-roundtrip-mismatch"));
             }
         }
-        std::fs::copy(&temporary, path).map_err(|e| e.to_string())?;
+        crate::upk_history::copy_over(&temporary, path).map_err(|e| e.to_string())?;
         Ok(patches.len())
     })();
     let _ = std::fs::remove_file(&temporary);
@@ -504,7 +504,7 @@ fn run_job(
             super::upk_history::check_live_package(cooked_pc, package)?;
             std::fs::create_dir_all(backups_dir).map_err(|e| e.to_string())?;
             if !backup.is_file() {
-                std::fs::copy(package, &backup)
+                crate::upk_history::copy_over(package, &backup)
                     .map_err(|e| format!("Failed to back up {name}: {e}"))?;
             }
             let before = std::fs::read(package).map_err(|e| e.to_string())?;

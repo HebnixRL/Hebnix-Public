@@ -861,7 +861,7 @@ fn apply_layers(
     let prepared = (|| {
         let build = backup_guard::build_id(cooked)?;
         let files = prepare(cooked, layers, &tweaks, &state)?;
-        fs::copy(menu(cooked), state.join(BACKUP)).map_err(|e| e.to_string())?;
+        super::upk_history::copy_over(&menu(cooked), &state.join(BACKUP))?;
         if !same_file(&state.join(BACKUP), &menu(cooked))? {
             return Err("The menu changed while preparing the backup.".into());
         }

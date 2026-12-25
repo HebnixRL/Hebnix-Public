@@ -558,7 +558,7 @@ pub fn patch_boost_meter(
     )?;
     let backup_upk = Path::new(backup_dir).join(format!("{}.bak", GFX_UPK));
     if !backup_upk.exists() {
-        fs::copy(&upk_path, &backup_upk)
+        crate::upk_history::copy_over(&upk_path, &backup_upk)
             .map_err(|e| format!("Failed to backup {}: {}", GFX_UPK, e))?;
     }
 

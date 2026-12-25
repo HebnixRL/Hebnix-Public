@@ -612,7 +612,7 @@ impl CarPatcherState {
         fs::create_dir_all(&car_backups).map_err(|error| error.to_string())?;
         let backup_path = car_backups.join(&backup_name);
         if !backup_path.is_file() {
-            fs::copy(&live_path, &backup_path)
+            crate::upk_history::copy_over(&live_path, &backup_path)
                 .map_err(|error| format!("Could not back up {}: {error}", live_path.display()))?;
         }
 

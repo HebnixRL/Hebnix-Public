@@ -1343,7 +1343,7 @@ fn prepare_specific_decal_carrier(
     );
     let target_backup = backup_dir.join(format!("{target_upk}.bak"));
     if !target_backup.is_file() {
-        fs::copy(&target_live, &target_backup)
+        crate::upk_history::copy_over(&target_live, &target_backup)
             .map_err(|error| format!("Failed to back up {target_upk}: {error}"))?;
     }
     for donor_upk in donor_upks {
@@ -1494,7 +1494,7 @@ fn patch_decal_on_skin(
     };
 
     if !backup_upk.exists() {
-        fs::copy(&upk_path, &backup_upk)
+        crate::upk_history::copy_over(&upk_path, &backup_upk)
             .map_err(|e| format!("Failed to backup {}: {}", target_upk, e))?;
     }
     if force_append {

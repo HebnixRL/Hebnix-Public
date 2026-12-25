@@ -761,7 +761,7 @@ pub mod mutators {
         let bak_path = Path::new(backup_dir).join(bak_filename);
 
         if !bak_path.exists() {
-            fs::copy(game_path, &bak_path).map_err(|e| format!("Failed to copy backup: {}", e))?;
+            crate::upk_history::copy_over(Path::new(game_path), &bak_path).map_err(|e| format!("Failed to copy backup: {}", e))?;
         }
         let num_array1 =
             fs::read(&bak_path).map_err(|e| format!("Failed to read backup: {}", e))?;
@@ -1579,7 +1579,7 @@ pub mod gameinfo {
         })
         .map_err(|e| e.to_string())?;
         let Some(result) = patch_ball_mips(&vanilla, textures)? else { return Ok(false); };
-        if !bak_path.is_file() { fs::copy(&target_path, &bak_path).map_err(|e| e.to_string())?; }
+        if !bak_path.is_file() { crate::upk_history::copy_over(&target_path, &bak_path).map_err(|e| e.to_string())?; }
         let cooked = target_path.parent().ok_or("Missing ball package directory")?;
         crate::upk_history::install_linked(cooked, &target_path, &result, "Ball textures")?;
         Ok(true)

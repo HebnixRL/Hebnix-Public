@@ -342,7 +342,7 @@ fn patch_boost_bnk(source: &Path, target_backup: &Path, destination: &Path) -> R
     let temporary = destination.with_extension("bnk.swapping.tmp");
     fs::write(&temporary, donor)
         .map_err(|error| format!("Failed to write {}: {error}", temporary.display()))?;
-    fs::copy(&temporary, destination)
+    crate::upk_history::copy_over(&temporary, destination)
         .map_err(|error| format!("Failed to install {}: {error}", destination.display()))?;
     let _ = fs::remove_file(temporary);
     Ok(())
@@ -1091,7 +1091,7 @@ impl SwapperState {
         }
         .map_err(|error| error.to_string())?;
         if !target_backup.exists() {
-            fs::copy(&target_live, &target_backup)
+            crate::upk_history::copy_over(&target_live, &target_backup)
                 .map_err(|error| format!("Failed to back up {}: {error}", target.upk))?;
         }
         // If the source is itself an active target, copy its pristine backup.
@@ -1322,9 +1322,9 @@ impl SwapperState {
                     let target_live = crate::game_path::resolve(&cooked_pc, target_name);
                     let target_backup = backups_dir.join(format!("{target_name}.bak"));
                     if !source_live.is_file() || !target_live.is_file() {
-                        let _ = fs::copy(
-                            backups_dir.join(format!("{}.bak", target.upk)),
-                            crate::game_path::resolve(&cooked_pc, &target.upk),
+                        let _ = crate::upk_history::copy_over(
+                            &backups_dir.join(format!("{}.bak", target.upk)),
+                            &crate::game_path::resolve(&cooked_pc, &target.upk),
                         );
                         return Err(format!(
                             "Boost audio bank missing: {} or {}",
@@ -1333,14 +1333,14 @@ impl SwapperState {
                         ));
                     }
                     if !target_backup.is_file() {
-                        fs::copy(&target_live, &target_backup)
+                        crate::upk_history::copy_over(&target_live, &target_backup)
                             .map_err(|error| format!("Failed to back up {target_name}: {error}"))?;
                     }
                     if let Err(error) = patch_boost_bnk(&source_live, &target_backup, &target_live)
                     {
-                        let _ = fs::copy(
-                            backups_dir.join(format!("{}.bak", target.upk)),
-                            crate::game_path::resolve(&cooked_pc, &target.upk),
+                        let _ = crate::upk_history::copy_over(
+                            &backups_dir.join(format!("{}.bak", target.upk)),
+                            &crate::game_path::resolve(&cooked_pc, &target.upk),
                         );
                         return Err(error);
                     }
@@ -1360,7 +1360,7 @@ impl SwapperState {
                     let source_backup = backups_dir.join(format!("{source_name}.bak"));
                     let target_backup = backups_dir.join(format!("{target_name}.bak"));
                     if !target_backup.is_file() {
-                        fs::copy(&target_live, &target_backup).map_err(|error| {
+                        crate::upk_history::copy_over(&target_live, &target_backup).map_err(|error| {
                             format!("Failed to back up thumbnail {target_name}: {error}")
                         })?;
                     }
@@ -1390,17 +1390,17 @@ impl SwapperState {
                         )
                     })();
                     if let Err(error) = thumbnail_result {
-                        let _ = fs::copy(
-                            backups_dir.join(format!("{}.bak", target.upk)),
-                            crate::game_path::resolve(&cooked_pc, &target.upk),
+                        let _ = crate::upk_history::copy_over(
+                            &backups_dir.join(format!("{}.bak", target.upk)),
+                            &crate::game_path::resolve(&cooked_pc, &target.upk),
                         );
                         if let Some(target_bnk) = target_bnk.as_deref() {
-                            let _ = fs::copy(
-                                backups_dir.join(format!("{target_bnk}.bak")),
-                                crate::game_path::resolve(&cooked_pc, target_bnk),
+                            let _ = crate::upk_history::copy_over(
+                                &backups_dir.join(format!("{target_bnk}.bak")),
+                                &crate::game_path::resolve(&cooked_pc, target_bnk),
                             );
                         }
-                        let _ = fs::copy(&target_backup, &target_live);
+                        let _ = crate::upk_history::copy_over(&target_backup, &target_live);
                         return Err(format!("Thumbnail patch failed: {error}"));
                     }
                     target_thumbnail = Some(target_name);
@@ -1417,9 +1417,9 @@ impl SwapperState {
                         (&previous.target_thumbnail, &mut target_thumbnail),
                     ] {
                         if let Some(name) = name {
-                            fs::copy(
-                                backups_dir.join(format!("{name}.bak")),
-                                crate::game_path::resolve(&cooked_pc, name),
+                            crate::upk_history::copy_over(
+                                &backups_dir.join(format!("{name}.bak")),
+                                &crate::game_path::resolve(&cooked_pc, name),
                             )
                             .map_err(|error| format!("Failed to restore {name}: {error}"))?;
                             *tracked = Some(name.clone());
@@ -1606,7 +1606,7 @@ impl SwapperState {
                 let bnk_backup = backups_dir.join(format!("{target_bnk}.bak"));
                 let bnk_live = crate::game_path::resolve(&cooked_pc, target_bnk);
                 if bnk_backup.is_file() {
-                    fs::copy(&bnk_backup, &bnk_live)
+                    crate::upk_history::copy_over(&bnk_backup, &bnk_live)
                         .map_err(|error| format!("Failed to restore {target_bnk}: {error}"))?;
                     fs::remove_file(&bnk_backup).map_err(|error| {
                         format!("Failed to remove {}: {error}", bnk_backup.display())

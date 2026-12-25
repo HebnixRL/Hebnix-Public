@@ -465,7 +465,7 @@ fn bake_impl(
         if owned {
             suppress_factory_paint(&staged)?;
         }
-        std::fs::copy(&staged, path).map_err(|e| e.to_string())?;
+        crate::upk_history::copy_over(&staged, path).map_err(|e| e.to_string())?;
         Ok(materials + runtime)
     })();
     let _ = std::fs::remove_file(&staged);
@@ -535,7 +535,7 @@ fn suppress_factory_paint(path: &Path) -> Result<(), String> {
                 return Err("Factory paint override verification failed".into());
             }
         }
-        std::fs::copy(&prepared, path).map_err(|error| error.to_string())?;
+        crate::upk_history::copy_over(&prepared, path).map_err(|error| error.to_string())?;
         Ok(())
     })();
     let _ = std::fs::remove_file(prepared);
@@ -653,7 +653,7 @@ fn bake_materials(
                 return Err("Paint values did not survive package round-trip".into());
             }
         }
-        std::fs::copy(&temporary, path).map_err(|e| e.to_string())?;
+        crate::upk_history::copy_over(&temporary, path).map_err(|e| e.to_string())?;
         Ok(patches.len())
     })();
     let _ = std::fs::remove_file(&temporary);
@@ -679,7 +679,7 @@ pub fn recolour_for_target(
     let result = (|| {
         std::fs::copy(source, &staged).map_err(|e| e.to_string())?;
         bake_owned(&staged, donor_filename, paint)?;
-        std::fs::copy(&staged, destination).map_err(|e| e.to_string())?;
+        crate::upk_history::copy_over(&staged, destination).map_err(|e| e.to_string())?;
         Ok(())
     })();
     let _ = std::fs::remove_file(staged.with_extension("paint.tmp"));
@@ -728,7 +728,7 @@ pub fn patch_for_target(
             target_asset_path,
         )?;
         bake(&staged, donor_filename, paint)?;
-        std::fs::copy(&staged, destination).map_err(|e| e.to_string())?;
+        crate::upk_history::copy_over(&staged, destination).map_err(|e| e.to_string())?;
         Ok(())
     })();
     // Only files created above, never an arbitrary recursive directory removal.
@@ -824,7 +824,7 @@ fn bake_declared_paint(path: &Path, paint: SwapPaint, write: bool) -> Result<usi
             let result = (|| {
                 crate::cosmetic_upk::append_names(path, &prepared, &property_names)?;
                 let changed = bake_declared_paint(&prepared, paint, true)?;
-                std::fs::copy(&prepared, path).map_err(|e| e.to_string())?;
+                crate::upk_history::copy_over(&prepared, path).map_err(|e| e.to_string())?;
                 Ok(changed)
             })();
             let _ = std::fs::remove_file(&prepared);
@@ -1478,7 +1478,7 @@ fn bake_declared_paint(path: &Path, paint: SwapPaint, write: bool) -> Result<usi
                 return Err("Paint export verification failed".into());
             }
         }
-        std::fs::copy(&temporary, path).map_err(|e| e.to_string())?;
+        crate::upk_history::copy_over(&temporary, path).map_err(|e| e.to_string())?;
         Ok(changes.len() + insertions.len())
     })();
     let _ = std::fs::remove_file(temporary);

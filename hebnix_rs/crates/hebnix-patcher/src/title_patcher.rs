@@ -937,7 +937,7 @@ fn run(
                     continue;
                 }
                 if !known {
-                    fs::copy(&live, &backup).map_err(|e| e.to_string())?;
+                    crate::upk_history::copy_over(&live, &backup).map_err(|e| e.to_string())?;
                 }
                 entries.extend(patched.entries.into_iter().map(|mut entry| {
                     entry.file = file.clone();
@@ -981,13 +981,11 @@ fn run(
             // Include the current file in rollback even if a copy fails midway.
             installed.push((live, rollback));
             if let Err(error) = closed().and_then(|_| {
-                fs::copy(staged, live)
-                    .map(|_| ())
-                    .map_err(|e| e.to_string())
+                super::upk_history::replace(live, &fs::read(staged).map_err(|e| e.to_string())?)
             }) {
                 let mut errors = Vec::new();
                 for (live, rollback) in installed.iter().rev() {
-                    if let Err(e) = fs::copy(rollback, live) {
+                    if let Err(e) = crate::upk_history::copy_over(rollback, live) {
                         errors.push(e.to_string());
                     }
                 }
@@ -1017,7 +1015,7 @@ fn run(
             });
         if let Err(error) = manifest_result {
             for (live, rollback) in installed.iter().rev() {
-                fs::copy(rollback, live).map_err(|e| {
+                crate::upk_history::copy_over(rollback, live).map_err(|e| {
                     preserve_stage = true;
                     format!("Manifest failed: {error}; rollback failed: {e}")
                 })?;

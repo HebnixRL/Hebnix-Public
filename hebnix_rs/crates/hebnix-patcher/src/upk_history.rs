@@ -92,6 +92,11 @@ fn swap_in(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     result
 }
 
+/// Copy a file over another in one step, for backups and what is put back from them.
+pub(crate) fn copy_over(source: &Path, path: &Path) -> Result<(), String> {
+    swap_in(path, &read(source)?).map_err(|e| format!("{}: {e}", path.display()))
+}
+
 pub fn replace(path: &Path, bytes: &[u8]) -> Result<(), String> {
     // only game-sized packages are worth a console line; settings files stay quiet
     let large = bytes.len() > 1 << 20;
