@@ -954,11 +954,15 @@ impl PatcherState {
             if entries.len() == 1 && entries[0].file_type().unwrap().is_dir() {
                 let inner_dir = entries[0].path();
                 let dest = self.balls_dir.join(inner_dir.file_name().unwrap());
-                let _ = fs::rename(&inner_dir, &dest);
+                let moved = crate::patch_core::install_pack_folder(&inner_dir, &dest);
                 let _ = fs::remove_dir_all(&temp_dir);
+                moved?;
             } else {
                 let dest = self.balls_dir.join(&zip_stem);
-                let _ = fs::rename(&temp_dir, &dest);
+                if let Err(error) = crate::patch_core::install_pack_folder(&temp_dir, &dest) {
+                    let _ = fs::remove_dir_all(&temp_dir);
+                    return Err(error);
+                }
             }
             Ok(())
         })() {

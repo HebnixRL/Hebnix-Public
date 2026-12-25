@@ -48,6 +48,55 @@ pub(crate) fn delete_pack_entry<'a>(
     Ok(())
 }
 
+/// Moves an unpacked import into place and returns where it went. A newer copy of a pack
+/// that is already there replaces it; a different pack that shares the folder name gets a
+/// numbered folder of its own.
+pub(crate) fn install_pack_folder(source: &std::path::Path, dest: &std::path::Path) -> Result<std::path::PathBuf, String> {
+    use std::fs;
+    fn names(folder: &std::path::Path) -> std::collections::HashSet<String> {
+        let mut found = std::collections::HashSet::new();
+        let mut folders = vec![folder.to_path_buf()];
+        while let Some(folder) = folders.pop() {
+            for path in fs::read_dir(folder).into_iter().flatten().flatten().map(|entry| entry.path()) {
+                if path.is_dir() {
+                    folders.push(path);
+                } else if path.extension().is_some_and(|extension| extension == "json")
+                    && let Some(serde_json::Value::Object(pack)) =
+                        fs::read_to_string(&path).ok().and_then(|text| serde_json::from_str(&text).ok())
+                {
+                    found.extend(pack.into_iter().map(|(name, _)| name));
+                }
+            }
+        }
+        found
+    }
+    let move_in = |from: &std::path::Path, to: &std::path::Path| {
+        fs::rename(from, to).map_err(|error| format!("Could not install {}: {error}", to.display()))
+    };
+    let folder_name = dest.file_name().map(|name| name.to_string_lossy().into_owned()).unwrap_or_default();
+    if !dest.exists() {
+        move_in(source, dest)?;
+        return Ok(dest.to_path_buf());
+    }
+    if !names(dest).is_subset(&names(source)) {
+        let free = (2..)
+            .map(|number| dest.with_file_name(format!("{folder_name} {number}")))
+            .find(|path| !path.exists())
+            .ok_or("No free folder name")?;
+        move_in(source, &free)?;
+        return Ok(free);
+    }
+    let old = dest.with_file_name(format!("temp_old_{folder_name}"));
+    let _ = fs::remove_dir_all(&old);
+    move_in(dest, &old)?;
+    if let Err(error) = move_in(source, dest) {
+        let _ = fs::rename(&old, dest);
+        return Err(error);
+    }
+    let _ = fs::remove_dir_all(&old);
+    Ok(dest.to_path_buf())
+}
+
 pub mod dxt {
     use image::{Pixel, RgbaImage};
 
