@@ -76,19 +76,18 @@ impl CaptureFeed {
 
 struct CaptureSession {
     shared: Arc<WorkerShared>,
-    worker: Option<JoinHandle<()>>,
+    /// Only asked whether it ended, never joined.
+    worker: JoinHandle<()>,
 }
 
 impl CaptureSession {
-    fn stop(mut self) {
+    /// The worker ends by itself; waiting for it here could wait on this very thread.
+    fn stop(self) {
         self.shared.stop.store(true, Ordering::Release);
-        if let Some(worker) = self.worker.take() {
-            let _ = worker.join();
-        }
     }
 }
 
-/// Owned by one HostCtx. Dropping the plugin drops this registry and joins all
+/// Owned by one HostCtx. Dropping the plugin drops this registry and stops all
 /// capture workers, even if the plugin forgot to stop them in on_unload.
 pub struct WindowCaptureRegistry {
     sessions: RefCell<HashMap<u64, CaptureSession>>,
@@ -146,7 +145,7 @@ impl WindowCaptureRegistry {
             handle,
             CaptureSession {
                 shared,
-                worker: Some(worker),
+                worker,
             },
         );
         Some(handle)
@@ -200,8 +199,7 @@ impl WindowCaptureRegistry {
         self.sessions
             .borrow()
             .get(&handle)
-            .and_then(|session| session.worker.as_ref())
-            .is_some_and(|worker| !worker.is_finished())
+            .is_some_and(|session| !session.worker.is_finished())
     }
 
     pub fn stop(&self, handle: u64) -> bool {
@@ -287,6 +285,9 @@ fn window_info(hwnd: HWND) -> Option<WindowInfo> {
         }
         let mut pid = 0;
         GetWindowThreadProcessId(hwnd, Some(&mut pid));
+        if pid == std::process::id() {
+            return None;
+        }
         Some(WindowInfo {
             id: format!("hwnd:{}", hwnd.0 as isize),
             title,
