@@ -3158,13 +3158,14 @@ impl DecalPatcherState {
             .find(|d| d.name == decal_name)
             .ok_or_else(|| format!("Decal '{}' not found", decal_name))?;
 
-        for path in decal.fields.values() {
-            let _ = fs::remove_file(path);
-        }
-        let _ = fs::remove_file(&decal.json_path);
-        if let Some(parent) = decal.json_path.parent() {
-            let _ = fs::remove_dir(parent);
-        }
+        let others = self.decals.iter().filter(|other| other.name != decal.name || other.json_path != decal.json_path);
+        crate::patch_core::delete_pack_entry(
+            &self.decals_dir,
+            &decal.json_path,
+            &decal.name,
+            decal.fields.values(),
+            others.flat_map(|other| other.fields.values()),
+        )?;
 
         self.active_decals.retain(|_, v| v != decal_name);
         config.patcher.active_decals = self.active_decals.clone();

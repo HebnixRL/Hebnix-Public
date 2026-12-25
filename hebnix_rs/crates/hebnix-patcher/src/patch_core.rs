@@ -3,6 +3,51 @@
 #![allow(unused_variables)]
 #![allow(unused_mut)]
 
+/// Removes one entry of an imported pack: its line in the JSON and the pictures no other
+/// entry uses. A pack can hold several entries, and its JSON can name any path, so
+/// everything is checked against `root` before anything is deleted.
+pub(crate) fn delete_pack_entry<'a>(
+    root: &std::path::Path,
+    json: &std::path::Path,
+    name: &str,
+    images: impl Iterator<Item = &'a std::path::PathBuf>,
+    kept: impl Iterator<Item = &'a std::path::PathBuf>,
+) -> Result<(), String> {
+    use std::fs;
+    let text = |error: std::io::Error| error.to_string();
+    let root = fs::canonicalize(root).map_err(text)?;
+    let manifest = fs::canonicalize(json).map_err(text)?;
+    if !manifest.starts_with(&root) || !manifest.is_file() {
+        return Err("Refusing to delete files outside Hebnix's own folder".into());
+    }
+    let mut pack: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(&manifest).map_err(text)?).map_err(|e| e.to_string())?;
+    let entries = pack.as_object_mut().ok_or("The pack's JSON is not valid")?;
+    if entries.remove(name).is_none() {
+        return Err("It is no longer in its pack; refresh and try again".into());
+    }
+    if entries.is_empty() {
+        fs::remove_file(&manifest).map_err(text)?;
+    } else {
+        crate::upk_history::replace(&manifest, &serde_json::to_vec_pretty(&pack).map_err(|e| e.to_string())?)?;
+    }
+    let kept: Vec<_> = kept.filter_map(|path| fs::canonicalize(path).ok()).collect();
+    for image in images.filter_map(|path| fs::canonicalize(path).ok()) {
+        if image.starts_with(&root) && image.is_file() && image != manifest && !kept.contains(&image) {
+            let _ = fs::remove_file(&image);
+        }
+    }
+    // empty import folders go too, never the root itself
+    let mut parent = manifest.parent();
+    while let Some(folder) = parent.filter(|folder| *folder != root && folder.starts_with(&root)) {
+        if fs::remove_dir(folder).is_err() {
+            break;
+        }
+        parent = folder.parent();
+    }
+    Ok(())
+}
+
 pub mod dxt {
     use image::{Pixel, RgbaImage};
 

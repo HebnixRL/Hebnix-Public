@@ -766,6 +766,28 @@ impl BoostPatcherState {
         state
     }
 
+    fn can_delete(&self, boost: &BoostItem) -> bool {
+        self.processing_target.is_none() && self.active_boost.as_deref() != Some(boost.name.as_str())
+    }
+
+    fn delete_boost(&mut self, boost: &BoostItem, tx: &Sender<AppMsg>) {
+        if !self.can_delete(boost) {
+            return;
+        }
+        let others = self.boosts.iter().filter(|other| other.name != boost.name || other.json_path != boost.json_path);
+        let result = crate::patch_core::delete_pack_entry(
+            &self.boosts_dir,
+            &boost.json_path,
+            &boost.name,
+            boost.image_paths.values(),
+            others.flat_map(|other| other.image_paths.values()),
+        );
+        if let Err(error) = result {
+            let _ = tx.send(AppMsg::Log(format!("[Boost] Could not delete '{}': {error}", boost.name)));
+        }
+        self.refresh_boosts();
+    }
+
     pub fn refresh_boosts(&mut self) {
         self.boosts.clear();
         if !self.boosts_dir.exists() {
@@ -1281,7 +1303,7 @@ impl BoostPatcherState {
                                         }
                                         if ui
                                             .add_enabled(
-                                                !busy,
+                                                self.can_delete(boost),
                                                 egui::Button::new(t("presets-delete"))
                                                     .fill(egui::Color32::from_rgb(180, 50, 50))
                                                     .min_size(egui::vec2(
@@ -1317,22 +1339,7 @@ impl BoostPatcherState {
                     ui.add_space(8.0);
                     ui.horizontal(|ui| {
                         if ui.button(t("plugin-delete-prompt-yes")).clicked() {
-                            for path in boost_to_delete.image_paths.values() {
-                                let _ = fs::remove_file(path);
-                            }
-                            let _ = fs::remove_file(&boost_to_delete.json_path);
-
-                            if let Some(parent) = boost_to_delete.json_path.parent() {
-                                let _ = fs::remove_dir(parent);
-                            }
-
-                            if self.active_boost.as_deref() == Some(boost_to_delete.name.as_str()) {
-                                self.active_boost = None;
-                                config.patcher.active_boost = None;
-                                let _ = config.save(&self.base_dir);
-                            }
-
-                            self.refresh_boosts();
+                            self.delete_boost(&boost_to_delete, tx);
                             close = true;
                         }
                         if ui.button(t("plugin-delete-prompt-no")).clicked() {
@@ -1372,7 +1379,7 @@ impl BoostPatcherState {
             } else { Vec::new() };
             json!({
                 "id": item.name, "name": item.name, "images": images,
-                "active": self.active_boost.as_deref() == Some(item.name.as_str()), "delete": self.processing_target.is_none(),
+                "active": self.active_boost.as_deref() == Some(item.name.as_str()), "delete": self.can_delete(item),
             })
         }).collect();
         json!({
@@ -1414,21 +1421,11 @@ impl BoostPatcherState {
             }
             "restore" if !busy && self.active_boost.is_some() => self.spawn_restore_thread(cooked, &backups, tx, ctx),
             "delete" if self.source == PatchSource::Custom && !busy => {
-                self.confirm_delete = self.boosts.iter().find(|item| id.as_deref() == Some(item.name.as_str()) && self.processing_target.is_none()).cloned();
+                self.confirm_delete = self.boosts.iter().find(|item| id.as_deref() == Some(item.name.as_str()) && self.can_delete(item)).cloned();
             }
             "cancel" => self.confirm_delete = None,
             "confirm" if !busy => {
-                if let Some(item) = self.confirm_delete.take() {
-                    for path in item.image_paths.values() { let _ = fs::remove_file(path); }
-                    let _ = fs::remove_file(&item.json_path);
-                    if let Some(parent) = item.json_path.parent() { let _ = fs::remove_dir(parent); }
-                    if self.active_boost.as_deref() == Some(item.name.as_str()) {
-                        self.active_boost = None;
-                        config.patcher.active_boost = None;
-                        let _ = config.save(&self.base_dir);
-                    }
-                    self.refresh_boosts();
-                }
+                if let Some(item) = self.confirm_delete.take() { self.delete_boost(&item, tx); }
             }
             "ring" if !busy && !crate::messages::block_item_action_if_game_running(tx) => {
                 self.processing_target = Some(t("boost-team-ring-toggle"));
