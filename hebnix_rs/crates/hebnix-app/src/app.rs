@@ -1383,6 +1383,13 @@ impl HebnixApp {
         let mut title_only_owned = true;
         let mut spoofer_ranks = HashMap::new();
 
+        for name in ["spoofer_settings.json", "friends.json"] {
+            let path = base_dir.join(name);
+            // the next save would write the defaults over whatever can still be read in it
+            if std::fs::read(&path).is_ok_and(|bytes| serde_json::from_slice::<serde_json::Value>(&bytes).is_err()) {
+                let _ = std::fs::rename(&path, base_dir.join(format!("{name}.bad")));
+            }
+        }
         if let Ok(text) = std::fs::read_to_string(base_dir.join("spoofer_settings.json")) {
             if let Ok(json) = serde_json::from_str::<serde_json::Value>(&text) {
                 spoofer_username_enabled = json
@@ -1848,9 +1855,9 @@ impl HebnixApp {
             "ranks": map,
         });
 
-        let _ = std::fs::write(
-            self.base_dir.join("spoofer_settings.json"),
-            serde_json::to_string_pretty(&json_obj).unwrap_or_default(),
+        let _ = crate::patcher::upk_history::replace(
+            &self.base_dir.join("spoofer_settings.json"),
+            serde_json::to_string_pretty(&json_obj).unwrap_or_default().as_bytes(),
         );
 
         // Persist patch status beside the currently selected game too.  This
@@ -2886,9 +2893,9 @@ impl HebnixApp {
             "spoofer_friends_enabled": self.spoofer_friends_enabled,
             "friends": to_save
         });
-        let _ = std::fs::write(
-            self.base_dir.join("friends.json"),
-            serde_json::to_string_pretty(&obj).unwrap_or_default(),
+        let _ = crate::patcher::upk_history::replace(
+            &self.base_dir.join("friends.json"),
+            serde_json::to_string_pretty(&obj).unwrap_or_default().as_bytes(),
         );
 
         let mut active = HashMap::new();
