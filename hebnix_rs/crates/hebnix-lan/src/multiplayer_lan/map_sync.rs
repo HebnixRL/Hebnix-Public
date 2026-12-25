@@ -574,6 +574,24 @@ fn read_line(stream: &mut TcpStream, max: usize, deadline: Instant) -> std::io::
     String::from_utf8(line).map_err(std::io::Error::other)
 }
 
+/// Reads until the peer closes or `max` bytes are in. The socket's own timeout starts over with
+/// every byte, so a peer sending one now and then would keep this open for ever without `deadline`.
+fn read_capped(stream: &mut TcpStream, max: u64, deadline: Instant) -> std::io::Result<Vec<u8>> {
+    let mut body = Vec::new();
+    let mut buffer = [0u8; 16384];
+    while (body.len() as u64) < max {
+        if Instant::now() > deadline {
+            return Err(std::io::Error::new(std::io::ErrorKind::TimedOut, "reply took too long"));
+        }
+        let want = buffer.len().min((max - body.len() as u64) as usize);
+        match stream.read(&mut buffer[..want])? {
+            0 => break,
+            count => body.extend_from_slice(&buffer[..count]),
+        }
+    }
+    Ok(body)
+}
+
 fn serve(
     mut stream: TcpStream,
     peer: IpAddr,
@@ -671,9 +689,7 @@ pub fn fetch_map_meta(peer: IpAddr, port: u16, id: &str) -> Result<MapMeta, Stri
     let size = header["banner"].as_u64().unwrap_or(0);
     let mut banner = Vec::new();
     if size > 0 && size <= MAX_BANNER_BYTES {
-        stream
-            .take(size)
-            .read_to_end(&mut banner)
+        banner = read_capped(&mut stream, size, Instant::now() + TRANSFER_TIMEOUT)
             .map_err(|error| error.to_string())?;
         if banner.len() as u64 != size || !valid_banner(&banner) {
             banner.clear();
@@ -756,10 +772,7 @@ pub fn fetch_peer_info(peer: IpAddr, port: u16) -> Result<PeerInfoReply, String>
     stream
         .write_all(format!("{REQUEST}\n").as_bytes())
         .map_err(|error| error.to_string())?;
-    let mut body = Vec::new();
-    stream
-        .take(MAX_REPLY_BYTES)
-        .read_to_end(&mut body)
+    let body = read_capped(&mut stream, MAX_REPLY_BYTES, Instant::now() + TRANSFER_TIMEOUT)
         .map_err(|error| error.to_string())?;
     let reply: Reply = serde_json::from_slice(&body).map_err(|error| error.to_string())?;
     Ok(PeerInfoReply {
