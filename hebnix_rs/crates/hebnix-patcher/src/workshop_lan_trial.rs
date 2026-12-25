@@ -437,9 +437,10 @@ fn stage_package(cooked: &Path, map: &Path, name: &str, marker: &Path) -> Result
         let same = |a: &Path, b: &Path| {
             matches!((fs::metadata(a), fs::metadata(b)), (Ok(a), Ok(b)) if a.len() == b.len())
         };
-        // only a package Hebnix placed, or an identical one, may be reused
-        if !marker.exists() && !same(&dest, map) {
-            return Ok(false);
+        // only a package Hebnix placed, or an identical one, may be reused. The marker gets a file
+        // deleted later, so one that was here already doesn't get it
+        if !marker.exists() {
+            return Ok(same(&dest, map));
         }
     } else if fs::hard_link(map, &dest).is_err() {
         fs::copy(map, &dest).map_err(|e| e.to_string())?;
@@ -561,7 +562,7 @@ pub fn sync_offers(cooked: &Path, offers: &[Offer]) -> Result<(), String> {
                     if super::workshop_slots::is_slot(&stem.to_string_lossy()) {
                         super::workshop_slots::release(cooked, &stem.to_string_lossy());
                     } else {
-                        let _ = fs::remove_file(cooked.join(stem).with_extension("upk"));
+                        let _ = fs::remove_file(cooked.join(format!("{}.upk", stem.to_string_lossy())));
                     }
                 }
             }
