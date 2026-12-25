@@ -675,6 +675,8 @@ impl InGameMenuState {
             if self.install.as_deref() != Some(cooked) {
                 self.install = Some(cooked.to_owned());
                 self.enabled = None;
+                self.folder.clear();
+                self.lan.loaded = false;
             }
             let cooked = cooked.to_owned();
             self.spawn(ctx, move || status_job(&cooked));
