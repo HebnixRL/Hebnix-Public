@@ -375,6 +375,7 @@ pub fn extract_map_zip(zip_path: &Path, dest: &Path) -> Result<ZipContents, Stri
     let vdf_preview = vdf.as_ref().and_then(|(path, item)| {
         (!item.preview_file.is_empty())
             .then(|| resolve_beside(path, &item.preview_file))
+            .filter(|p| p.starts_with(dest) && !p.components().any(|part| part == std::path::Component::ParentDir))
             .filter(|p| p.is_file())
     });
     let banner = vdf_preview
@@ -562,7 +563,10 @@ pub fn parse_workshop_vdf(text: &str) -> Result<VdfItem, String> {
 
 /// resolves a path from the vdf, which is usually relative to the vdf itself
 fn resolve_beside(vdf: &Path, value: &str) -> PathBuf {
-    let path = PathBuf::from(value.replace('\\', "/"));
+    let value = value.replace('\\', "/");
+    // a path to another computer would have Windows sign in there just to look for the file
+    let value = if value.starts_with("//") { value.rsplit('/').next().unwrap_or_default() } else { &value };
+    let path = PathBuf::from(value);
     if path.is_absolute() {
         path
     } else {
