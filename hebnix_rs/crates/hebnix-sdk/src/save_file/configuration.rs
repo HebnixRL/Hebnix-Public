@@ -104,6 +104,10 @@ fn skip_value(data: &[u8], offset: usize, tag: &str, length: usize) -> Result<us
         "StrProperty" | "NameProperty" => read_ue3(data, offset)
             .map(|(_, off)| off)
             .map_err(SaveError::Parse),
+        // the length leaves out the name of the struct's type, which comes first
+        "StructProperty" => read_ue3(data, offset)
+            .map(|(_, off)| off + length)
+            .map_err(SaveError::Parse),
         "ByteProperty" => {
             let (enum_name, next) = read_ue3(data, offset).map_err(SaveError::Parse)?;
             if enum_name == "None" {
@@ -216,7 +220,7 @@ fn parse_object(
                         );
                     }
                 } else {
-                    let struct_end = value_offset
+                    let struct_end = struct_offset
                         .checked_add(length as usize)
                         .ok_or_else(|| SaveError::Parse("struct length overflow".into()))?;
                     if struct_offset < struct_end && struct_end <= end {
