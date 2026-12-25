@@ -4179,9 +4179,9 @@ impl HebnixApp {
                     };
                     self.install_modal.images.insert(key, state);
                 }
-                AppMsg::WorkshopOpDone { message } => {
+                AppMsg::WorkshopOpDone { id, message } => {
                     self.console.write(message);
-                    self.workshop.finish_op();
+                    self.workshop.finish_op(&id);
                 }
                 AppMsg::BackgroundChangerDone(result) => {
                     let message = self.workshop.finish_background_changer(result);

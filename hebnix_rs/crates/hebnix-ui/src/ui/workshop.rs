@@ -1430,7 +1430,7 @@ impl WorkshopState {
                 } else {
                     crate::toast::report(&key, &message, None, true);
                 }
-                let _ = tx.send(AppMsg::WorkshopOpDone { message });
+                let _ = tx.send(AppMsg::WorkshopOpDone { id, message });
                 ctx.request_repaint();
             });
         }
@@ -3470,7 +3470,7 @@ impl WorkshopState {
                         ),
                         Err(e) => format!("[Workshop] Map Install Error: {e}"),
                     };
-                    let _ = tx.send(AppMsg::WorkshopOpDone { message: msg });
+                    let _ = tx.send(AppMsg::WorkshopOpDone { id: id_of(&map_data), message: msg });
                     ctx.request_repaint();
                 });
             }
@@ -3487,8 +3487,8 @@ impl WorkshopState {
     }
 
     /// called when a WorkshopOpDone message arrives
-    pub fn finish_op(&mut self) {
-        self.busy.clear();
+    pub fn finish_op(&mut self, id: &str) {
+        self.busy.remove(id);
         // a workshop download learnt the map's package name; LAN hosting needs it
         let downloaded = steam_catalog::load_downloaded(&self.manager.runtime_dir);
         for entry in self.catalog.iter_mut().filter(|e| e.get("file").is_none()) {

@@ -76,6 +76,7 @@ pub enum AppMsg {
         bytes: Vec<u8>,
     },
     WorkshopOpDone {
+        id: String,
         message: String,
     },
     BackgroundChangerDone(Result<String, String>),
