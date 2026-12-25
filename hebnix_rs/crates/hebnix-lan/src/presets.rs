@@ -33,6 +33,8 @@ pub struct PresetStore {
     pub name_edit: String,
     pub include_patches: bool,
     pub editing: Option<Preset>,
+    /// The name of the preset being edited. Another one can be selected in the meantime.
+    editing_from: String,
     pub preset_key: String,
     pub status: String,
     pub missing: Vec<MissingItem>,
@@ -40,6 +42,11 @@ pub struct PresetStore {
     pub pending_boost: Option<String>,
     pub pending_decals: Vec<(String, String)>,
     pub pending_cars: Option<CarColours>,
+}
+
+/// Windows takes "Car.json" and "car.json" for the same file.
+fn same_file(a: &Path, b: &Path) -> bool {
+    if cfg!(windows) { a.as_os_str().eq_ignore_ascii_case(b.as_os_str()) } else { a == b }
 }
 
 impl PresetStore {
@@ -53,6 +60,7 @@ impl PresetStore {
             name_edit: String::new(),
             include_patches: true,
             editing: None,
+            editing_from: String::new(),
             preset_key: String::new(),
             status: String::new(),
             missing: Vec::new(),
@@ -85,35 +93,33 @@ impl PresetStore {
         self.selected = self.selected.min(self.presets.len().saturating_sub(1));
     }
     pub fn save(&mut self, preset: Preset) -> Result<(), String> {
-        if self.presets.len() >= 10 && !self.presets.iter().any(|p| p.name == preset.name) {
+        let name = preset.name.clone();
+        self.save_as(preset, &name)
+    }
+
+    /// Save `preset` in the place of the one called `replaces`, if there is one.
+    fn save_as(&mut self, preset: Preset, replaces: &str) -> Result<(), String> {
+        if self.presets.len() >= 10 && !self.presets.iter().any(|p| p.name == replaces) {
             return Err("A maximum of 10 presets is supported".into());
         }
-        let safe: String = preset
-            .name
-            .chars()
-            .map(|c| {
-                if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
-                    c
-                } else {
-                    '_'
-                }
-            })
-            .collect();
-        if safe.trim().is_empty() {
+        if preset.name.trim().is_empty() {
             return Err("Enter a preset name".into());
         }
+        let path = self.path_for_name(&preset.name);
+        // "My car" and "My_car" end up in the same file
+        if self.presets.iter().any(|p| p.name != replaces && same_file(&self.path_for_name(&p.name), &path)) {
+            return Err("Another preset already uses this name or one too much like it. Pick a different name.".into());
+        }
         std::fs::create_dir_all(&self.dir).map_err(|e| e.to_string())?;
-        std::fs::write(
-            self.dir.join(format!("{safe}.json")),
-            serde_json::to_vec_pretty(&preset).map_err(|e| e.to_string())?,
-        )
-        .map_err(|e| e.to_string())?;
+        let bytes = serde_json::to_vec_pretty(&preset).map_err(|e| e.to_string())?;
+        crate::patcher::upk_history::replace(&path, &bytes)?;
         self.refresh();
         Ok(())
     }
 
     pub fn begin_edit_selected(&mut self) {
         self.editing = self.presets.get(self.selected).cloned();
+        self.editing_from = self.editing.as_ref().map(|p| p.name.clone()).unwrap_or_default();
         self.status.clear();
     }
 
@@ -123,15 +129,11 @@ impl PresetStore {
 
     pub fn save_edit(&mut self) -> Result<(), String> {
         let preset = self.editing.clone().ok_or("No preset is being edited")?;
-        let old_name = self
-            .presets
-            .get(self.selected)
-            .map(|preset| preset.name.clone())
-            .unwrap_or_default();
-        self.save(preset.clone())?;
+        let old_name = self.editing_from.clone();
+        self.save_as(preset.clone(), &old_name)?;
         if old_name != preset.name {
             let old_path = self.path_for_name(&old_name);
-            if old_path != self.path_for_name(&preset.name) {
+            if !same_file(&old_path, &self.path_for_name(&preset.name)) {
                 let _ = std::fs::remove_file(old_path);
             }
             self.refresh();
