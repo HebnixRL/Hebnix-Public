@@ -74,6 +74,7 @@ pub fn spawn() -> bool {
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
         while std::time::Instant::now() < deadline {
             if let Ok((mut stream, _)) = ready.accept() {
+                let _ = stream.set_nonblocking(false); // taken over from the listener on Windows
                 let _ = stream.set_read_timeout(Some(std::time::Duration::from_millis(200)));
                 let mut received = vec![0; token.len()];
                 if stream.read_exact(&mut received).is_ok()

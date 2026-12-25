@@ -319,6 +319,8 @@ fn reply(stream: &mut TcpStream, status: &str, content_type: &str, body: &[u8]) 
         .and_then(|_| stream.write_all(body));
 }
 fn handle(mut stream: TcpStream, resolver: &Resolver) {
+    // on Windows it takes this over from the listener, and the timeouts would do nothing
+    let _ = stream.set_nonblocking(false);
     let _ = stream.set_read_timeout(Some(Duration::from_secs(3)));
     let _ = stream.set_write_timeout(Some(Duration::from_secs(3)));
     let mut bytes = Vec::new();
