@@ -863,10 +863,8 @@ impl LoadoutsPanel {
                     _ => return None,
                 };
                 let save = self.save.as_deref()?;
-                if !closed && let Some(preview) = &self.preview {
-                    // What the preview equipped is already in game; send only the rest.
-                    let mut edit = edit;
-                    if let Edit::Update { changes, .. } = &mut edit { changes.retain(|change| !preview.shown.contains(change)); }
+                if !closed && self.preview.is_some() {
+                    // Everything is sent again, as the preview doesn't know what the game refused.
                     self.dialog = None;
                     self.end_preview(Some(edit), after);
                     return None;
