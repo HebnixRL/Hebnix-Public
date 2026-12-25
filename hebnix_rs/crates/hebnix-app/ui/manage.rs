@@ -795,9 +795,7 @@ impl HebnixApp {
                 let dialog = rfd::FileDialog::new().set_directory(&self.config.settings.rl_path);
                 if let Some(path) = crate::file_pick::folder("ui/manage:649", dialog) {
                     let folder = path.to_string_lossy().into_owned();
-                    self.config.settings.rl_path.clone_from(&folder);
-                    self.remember_patcher_state(&folder);
-                    self.save_config();
+                    self.reload_game_patcher_state(&folder);
                     self.refresh_stats_api_viewer();
                 }
             }

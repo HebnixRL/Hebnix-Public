@@ -6979,12 +6979,7 @@ impl HebnixApp {
                                                 .set_directory(&self.config.settings.rl_path)
                                                 )
                                             {
-                                                self.config.settings.rl_path =
-                                                    dir.to_string_lossy().to_string();
-                                                self.remember_patcher_state(
-                                                    &self.config.settings.rl_path,
-                                                );
-                                                self.save_config();
+                                                self.reload_game_patcher_state(&dir.to_string_lossy());
                                                 self.refresh_stats_api_viewer();
                                             }
                                         }
