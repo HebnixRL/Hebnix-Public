@@ -1837,13 +1837,13 @@ impl UpkPackage {
         Ok(())
     }
     pub fn save(&self, path: &Path) -> Result<(), String> {
-        std::fs::write(path, self.repacked()?)
+        crate::upk_history::write_synced(path, &self.repacked()?)
             .map_err(|e| format!("Could not write {}: {e}", path.display()))
     }
     /// Same package framing/encryption with faster zlib compression. Intended
     /// for verified title staging, where latency matters more than file size.
     pub fn save_fast(&self, path: &Path) -> Result<(), String> {
-        std::fs::write(path, self.repacked_fast()?)
+        crate::upk_history::write_synced(path, &self.repacked_fast()?)
             .map_err(|e| format!("Could not write {}: {e}", path.display()))
     }
     /// Duplicate a validated local template into a stripped export slot.

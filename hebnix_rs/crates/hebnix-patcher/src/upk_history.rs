@@ -67,15 +67,28 @@ fn read(path: &Path) -> Result<Vec<u8>, String> {
     fs::read(path).map_err(|e| format!("{}: {e}", path.display()))
 }
 
-pub fn replace(path: &Path, bytes: &[u8]) -> Result<(), String> {
+/// Write a file that is really on the disk once this returns. Without it a power cut can leave
+/// the new name on an empty file.
+pub(crate) fn write_synced(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    let mut file = fs::File::create(path)?;
+    std::io::Write::write_all(&mut file, bytes)?;
+    file.sync_all()
+}
+
+fn swap_in(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     let temporary = path.with_extension(format!("{}.pending", rand::random::<u64>()));
+    let result = write_synced(&temporary, bytes).and_then(|()| fs::rename(&temporary, path));
+    let _ = fs::remove_file(temporary);
+    result
+}
+
+pub fn replace(path: &Path, bytes: &[u8]) -> Result<(), String> {
     // only game-sized packages are worth a console line; settings files stay quiet
     let large = bytes.len() > 1 << 20;
     let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
     if large { super::job_progress::finishing("writing the game package"); }
     if large { crate::toast::console(format!("[Patcher] Writing {name} ({:.1} MB)…", bytes.len() as f64 / 1048576.0)); }
-    let result = fs::write(&temporary, bytes).and_then(|()| fs::rename(&temporary, path));
-    let _ = fs::remove_file(temporary);
+    let result = swap_in(path, bytes);
     if let Err(error) = &result {
         crate::toast::console(format!("[Patcher] Could not write {name}: {error}. Close Rocket League and check antivirus or file permissions"));
     }
