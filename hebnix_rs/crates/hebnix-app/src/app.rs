@@ -9780,6 +9780,10 @@ fn install_plugin_update(
 ) -> Result<(), String> {
     let target = plugin_dir.join(slug);
     let backup = plugin_dir.join(format!(".{slug}.updating"));
+    if backup.exists() && !target.exists() {
+        // an update cut off halfway left the only copy here
+        std::fs::rename(&backup, &target).map_err(|error| error.to_string())?;
+    }
     let _ = std::fs::remove_dir_all(&backup);
     if target.exists() {
         std::fs::rename(&target, &backup).map_err(|error| error.to_string())?;
@@ -9806,7 +9810,7 @@ fn install_plugin_update(
         if extracted != target {
             std::fs::rename(&extracted, &target).map_err(|error| error.to_string())?;
         }
-        Ok(())
+        keep_added_files(&backup.join("assets"), &target.join("assets")).map_err(|error| error.to_string())
     })();
     match result {
         Ok(()) => {
@@ -9821,6 +9825,23 @@ fn install_plugin_update(
             Err(error)
         }
     }
+}
+/// Copy the files of `old` that `new` doesn't have, with their folders.
+fn keep_added_files(old: &std::path::Path, new: &std::path::Path) -> std::io::Result<()> {
+    if !old.is_dir() {
+        return Ok(());
+    }
+    std::fs::create_dir_all(new)?;
+    for entry in std::fs::read_dir(old)? {
+        let entry = entry?;
+        let to = new.join(entry.file_name());
+        if entry.file_type()?.is_dir() {
+            keep_added_files(&entry.path(), &to)?;
+        } else if !to.exists() {
+            std::fs::copy(entry.path(), &to)?;
+        }
+    }
+    Ok(())
 }
 fn install_zip(zip_path: &std::path::Path, plugin_dir: &std::path::Path) -> Result<(), String> {
     let file = std::fs::File::open(zip_path).map_err(|e| e.to_string())?;
