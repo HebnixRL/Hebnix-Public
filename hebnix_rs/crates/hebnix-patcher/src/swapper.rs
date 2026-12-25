@@ -1329,7 +1329,12 @@ impl SwapperState {
                 if let (Some(source_name), Some(target_name)) =
                     (source.audio_bnk.as_deref(), target.audio_bnk.as_deref())
                 {
-                    let source_live = crate::game_path::resolve(&cooked_pc, source_name);
+                    let source_original = backups_dir.join(format!("{source_name}.bak"));
+                    let source_live = if source_original.is_file() {
+                        source_original
+                    } else {
+                        crate::game_path::resolve(&cooked_pc, source_name)
+                    };
                     let target_live = crate::game_path::resolve(&cooked_pc, target_name);
                     let target_backup = backups_dir.join(format!("{target_name}.bak"));
                     if !source_live.is_file() || !target_live.is_file() {
