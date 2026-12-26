@@ -866,6 +866,12 @@ pub(super) fn local_title_payload(package: &super::upk_package::UpkPackage, orig
 pub(super) fn strip_local_title(package: &super::upk_package::UpkPackage, installed: &[u8]) -> Option<Vec<u8>> {
     runtime::strip_local_title(package, installed)
 }
+pub(super) fn reveal_payload(package: &super::upk_package::UpkPackage, original: &[u8], live: bool) -> Result<Vec<u8>, String> {
+    runtime::reveal_payload(package, original, live)
+}
+pub(super) fn strip_reveal(package: &super::upk_package::UpkPackage, installed: &[u8]) -> Option<Vec<u8>> {
+    runtime::strip_reveal(package, installed)
+}
 pub(super) fn flag(package: &super::upk_package::UpkPackage, key: &str) -> Result<super::script_patch::Script, String> { runtime::flag(package, key) }
 /// The string HbxLive.<key> holds in the game: "" without live features, "0" when the file lacks it.
 pub(super) fn live_value(package: &super::upk_package::UpkPackage, key: &str) -> Result<super::script_patch::Script, String> { runtime::get(package, &format!("HbxLive.{key}")) }

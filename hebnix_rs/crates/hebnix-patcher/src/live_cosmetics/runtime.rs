@@ -2,7 +2,7 @@
 use super::super::{script_patch::{Script, function_payload}, upk_package::UpkPackage};
 use super::super::slot_ledger::{LIVE_COSMETICS, Ledger, is_hebnix_name, referenced_names};
 // Bump whenever generated hooks or their Game Mods/scoreboard dependencies change.
-pub const REVISION: u32 = 149;
+pub const REVISION: u32 = 151;
 #[path = "inventory.rs"]
 mod inventory;
 #[path = "loadouts.rs"]
@@ -331,6 +331,20 @@ fn strip_title_prefix(installed: &[u8], prefix: Script) -> Option<Vec<u8>> {
     }
     let candidate = function_payload(installed, &original).ok()?;
     (title_wrapper(&candidate, prefix).ok()? == installed).then_some(candidate)
+}
+/// PRI_TA.ShouldAnonymize answering false: always, or while Unanonymize is on
+/// when `live`. Chat, nameplates, avatars and the scoreboard all ask it.
+fn reveal_prefix(p: &UpkPackage, live: bool) -> R<Script> {
+    let shown = ret(raw(&[0x28]));
+    if live { guard(0, flag(p, "scoreboard.names")?, shown) } else { Ok(shown) }
+}
+pub(super) fn reveal_payload(p: &UpkPackage, original: &[u8], live: bool) -> R<Vec<u8>> {
+    title_wrapper(original, reveal_prefix(p, live)?)
+}
+/// Undo `reveal_payload`. None when `installed` holds neither form of it.
+pub(super) fn strip_reveal(p: &UpkPackage, installed: &[u8]) -> Option<Vec<u8>> {
+    [true, false].into_iter().filter_map(|live| reveal_prefix(p, live).ok())
+        .find_map(|prefix| strip_title_prefix(installed, prefix))
 }
 fn local_title_prefix(p: &UpkPackage) -> R<Script> {
     let shell = var(p, 0x01, "ProjectX.GFxDataRow_X.Shell")?;

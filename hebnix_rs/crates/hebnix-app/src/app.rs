@@ -64,7 +64,7 @@ use crate::ui::console::ConsoleState;
 use crate::ui::workshop::{ImageState, WorkshopState};
 use crate::winutil;
 
-pub const APP_VERSION: &str = "2.5.3";
+pub const APP_VERSION: &str = "2.5.4";
 
 /// draws toast cards on the overlay
 struct OverlayToastPainter;
@@ -652,6 +652,7 @@ enum PatcherSubTab {
 enum ReplaysSubTab {
     AutoUploadReplays,
     ReplayTimeline,
+    Training,
     BotDetection,
 }
 
@@ -812,6 +813,8 @@ pub struct HebnixApp {
     items_subtab: ItemsSubTab,
     replays_subtab: ReplaysSubTab,
     replay_timeline: crate::replay_timeline::ReplayTimeline,
+    replay_training: crate::replay_training::ReplayTraining,
+    dolly_cam: crate::dolly_cam::DollyCam,
     input_recorder: crate::input_recorder::InputRecorder,
     /// The newest `CameraChange`, as `camera_fields`: merged into every `InputChange` row.
     camera_state: serde_json::Value,
@@ -890,6 +893,8 @@ pub struct HebnixApp {
     menu_mod_checked: Option<(std::time::Instant, bool)>,
     /// when `ui()` last ran, see `rest_while_in_game`
     ui_ran: std::time::Instant,
+    /// When the window last came back from hidden.
+    shown_at: std::time::Instant,
     network: network::Network,
     toasts: crate::toast::ToastCenter,
     toast_view: crate::ui::toasts::ToastView,
@@ -1189,13 +1194,20 @@ impl HebnixApp {
 
         let stats = Arc::new(StatsClient::new("127.0.0.1", 49123));
         let (stats_tx, stats_rx) = crossbeam_channel::unbounded();
+        let replay_training = crate::replay_training::ReplayTraining::default();
+        let dolly_cam = crate::dolly_cam::DollyCam::new(&base_dir);
         {
+            let replay_reports = replay_training.reports();
+            let dolly_reports = dolly_cam.reports();
             let tx = tx.clone();
             let ctx = cc.egui_ctx.clone();
             std::thread::Builder::new()
                 .name("stats-forwarder".into())
                 .spawn(move || {
                     while let Ok(event) = stats_rx.recv() {
+                        if replay_reports.take(&event, &ctx) || dolly_reports.take(&event, &ctx) {
+                            continue;
+                        }
                         let _ = tx.send(AppMsg::GameEvent(event));
                         ctx.request_repaint();
                     }
@@ -1548,6 +1560,8 @@ impl HebnixApp {
             items_subtab: ItemsSubTab::Swapper,
             replays_subtab: ReplaysSubTab::AutoUploadReplays,
             replay_timeline: crate::replay_timeline::ReplayTimeline::new(&base_dir, &cc.egui_ctx),
+            replay_training,
+            dolly_cam,
             input_recorder: Default::default(),
             camera_state: serde_json::json!({}),
             input_playback: Default::default(),
@@ -1608,6 +1622,7 @@ impl HebnixApp {
             native_overlay: crate::overlay::native::NativeOverlay::new(),
             menu_mod_checked: None,
             ui_ran: std::time::Instant::now(),
+            shown_at: std::time::Instant::now(),
             network: Default::default(),
             toasts: Default::default(),
             toast_view: Default::default(),
@@ -3185,6 +3200,7 @@ impl HebnixApp {
         // maximized when hidden.
         let maximized = ctx.input(|i| i.viewport().maximized) == Some(true);
         if !hidden {
+            self.shown_at = std::time::Instant::now();
             winutil::note_foreground();
             ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
             ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
@@ -9419,7 +9435,9 @@ impl HebnixApp {
         let has_toast = self
             .toasts
             .update(hebnix_sdk::process::is_rocket_league_focused());
-        if (slugs.is_empty() && !webview_wants && !has_toast) || !focused {
+        let training = self.config.settings.replay_training_overlay && self.replay_training.on_screen();
+        let dolly = self.dolly_cam.on_screen();
+        if (slugs.is_empty() && !webview_wants && !has_toast && !training && !dolly) || !focused {
             self.overlay.hide();
             self.native_overlay.hide();
             self.overlay_rect = None;
@@ -9474,11 +9492,13 @@ impl HebnixApp {
         }
 
         let mut errors = Vec::new();
-        if slugs.is_empty() && !has_toast {
+        if slugs.is_empty() && !has_toast && !training && !dolly {
             self.native_overlay.hide();
         } else {
             let plugin_manager = &mut self.plugin_mgr;
             let toasts = &mut self.toasts;
+            let replay_training = &self.replay_training;
+            let dolly_cam = &self.dolly_cam;
             let toast_pos = self.config.settings.toast_position;
             let draw = |width, height| {
                 for slug in &slugs {
@@ -9491,6 +9511,12 @@ impl HebnixApp {
                     if let Err(error) = plugin_manager.render_overlay_gdi(slug, width, height) {
                         errors.push(format!("[Core] Overlay error in '{slug}': {error}"));
                     }
+                }
+                if training {
+                    replay_training.draw(width, height);
+                }
+                if dolly {
+                    dolly_cam.draw(width, height);
                 }
                 toasts.draw(width, height, toast_pos, &OverlayToastPainter);
             };
@@ -9901,6 +9927,8 @@ impl eframe::App for HebnixApp {
             self.workshop.poll_downloads(&join_rl_path, &self.tx.clone(), ctx);
         }
         self.deliver_overlay_messages();
+        self.replay_training.tick(ctx, &cooked, &self.ws_stats);
+        self.dolly_cam.tick(ctx, &cooked);
         self.replay_timeline.tick(ctx, &self.ws_stats,
             self.tab == Tab::Replays && self.replays_subtab == ReplaysSubTab::ReplayTimeline);
         self.auto_upload_replays.sync(self.replay_options_enabled() && !self.epic_repair.running, true, true);
@@ -10328,6 +10356,8 @@ impl HebnixApp {
         };
         let covered = self.ui_ran.elapsed() < Duration::from_millis(every)
             && crate::visibility::settled()
+            // a page takes several passes to come back, and the game still has the focus then
+            && self.shown_at.elapsed() > Duration::from_secs(3)
             // a pass without `ui()` has nothing for a click or the controller panel to land on
             && !ctx.input(|input| input.pointer.has_pointer())
             && !self.panel.active
@@ -10394,6 +10424,8 @@ impl HebnixApp {
             || self.last_rl_open
                 && (self.plugin_mgr.has_tick_plugins()
                     || !self.plugin_mgr.overlay_plugins().is_empty()
+                    || (self.config.settings.replay_training_overlay && self.replay_training.on_screen())
+                    || self.dolly_cam.on_screen()
                     || self.toasts.has_work());
         let heartbeat = if self.toasts.showing() {
             Duration::from_millis(16)
@@ -11256,6 +11288,11 @@ impl HebnixApp {
                         );
                         ui.selectable_value(
                             &mut self.replays_subtab,
+                            ReplaysSubTab::Training,
+                            t("nav-replay-training"),
+                        );
+                        ui.selectable_value(
+                            &mut self.replays_subtab,
                             ReplaysSubTab::BotDetection,
                             t("nav-bot-detection"),
                         );
@@ -11270,6 +11307,9 @@ impl HebnixApp {
                         // the egui version of this page comes later
                         ui.label("Bot Detection is available in the Wry UI.");
                     }
+                    ReplaysSubTab::Training => {
+                        self.render_modern_manager(ui);
+                    }
                     ReplaysSubTab::ReplayTimeline => {
                         if modern_navigation && self.render_modern_manager(ui) {
                             return;
@@ -11279,6 +11319,7 @@ impl HebnixApp {
                             std::path::Path::new(&self.config.settings.rl_path),
                             &self.config.rl_launch,
                         );
+                        egui::CollapsingHeader::new("Dolly Cam").show(ui, |ui| self.classic_dolly_cam(ui));
                         self.replay_timeline.show(ui, folder, &self.ws_stats);
                     }
                     ReplaysSubTab::AutoUploadReplays => {

@@ -1,6 +1,6 @@
 [package]
 name = "hebnix-app"
-version = "2.5.3"
+version = "2.5.4"
 edition = "2024"
 
 [features]
@@ -11,6 +11,8 @@ name = "hebnix"
 path = "src/main.rs"
 
 [dependencies]
+# reads the network frames of a replay for Replay Training
+boxcars = "0.13.1"
 ab_glyph = "0.2"
 aes = "0.8"
 crc32fast = "1"
@@ -24,7 +26,7 @@ hebnix-lan = { path = "../hebnix-lan" }
 hebnix-overlay = { path = "../hebnix-overlay" }
 hebnix-patcher = { path = "../hebnix-patcher" }
 hebnix-ui = { path = "../hebnix-ui" }
-hebnix-sdk = { version = "2.5.3", path = "../hebnix-sdk" }
+hebnix-sdk = { version = "2.5.4", path = "../hebnix-sdk" }
 image = { version = "0.25.10", default-features = false, features = ["png", "jpeg", "ico", "bmp", "webp", "gif"] }
 # zune-jpeg 0.5.15 corrupts non-interleaved baseline JPEG banners (#419).
 jpeg-decoder = { version = "0.3.2", default-features = false }

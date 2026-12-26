@@ -675,6 +675,12 @@ dependencies = [
 ]
 
 [[package]]
+name = "bitter"
+version = "0.9.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "f2c0e47498147b8c7df046db864c63b6d39c9536e17492d74ec32465421feb38"
+
+[[package]]
 name = "bitvec"
 version = "1.1.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -751,6 +757,19 @@ dependencies = [
  "futures-io",
  "futures-lite",
  "piper",
+]
+
+[[package]]
+name = "boxcars"
+version = "0.13.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "cc54cfe73e81c5bc9a3e2f00261ce5e92439c2690dfdeee2fc229fbf6dcc63d6"
+dependencies = [
+ "bitter",
+ "encoding_rs",
+ "fnv",
+ "phf 0.14.0",
+ "serde",
 ]
 
 [[package]]
@@ -2960,12 +2979,13 @@ dependencies = [
 
 [[package]]
 name = "hebnix-app"
-version = "2.5.3"
+version = "2.5.4"
 dependencies = [
  "ab_glyph",
  "aes 0.8.4",
  "base64 0.21.7",
  "bcdec_rs",
+ "boxcars",
  "cairo-rs",
  "caps",
  "crc32fast",
@@ -3052,7 +3072,7 @@ dependencies = [
 
 [[package]]
 name = "hebnix-assets"
-version = "2.5.3"
+version = "2.5.4"
 dependencies = [
  "flate2",
  "zstd",
@@ -3060,7 +3080,7 @@ dependencies = [
 
 [[package]]
 name = "hebnix-kit"
-version = "2.5.3"
+version = "2.5.4"
 dependencies = [
  "ab_glyph",
  "aes 0.8.4",
@@ -3145,7 +3165,7 @@ dependencies = [
 
 [[package]]
 name = "hebnix-lan"
-version = "2.5.3"
+version = "2.5.4"
 dependencies = [
  "ab_glyph",
  "aes 0.8.4",
@@ -3246,7 +3266,7 @@ dependencies = [
 
 [[package]]
 name = "hebnix-overlay"
-version = "2.5.3"
+version = "2.5.4"
 dependencies = [
  "ab_glyph",
  "aes 0.8.4",
@@ -3333,7 +3353,7 @@ dependencies = [
 
 [[package]]
 name = "hebnix-patcher"
-version = "2.5.3"
+version = "2.5.4"
 dependencies = [
  "ab_glyph",
  "aes 0.8.4",
@@ -3419,7 +3439,7 @@ dependencies = [
 
 [[package]]
 name = "hebnix-sdk"
-version = "2.5.3"
+version = "2.5.4"
 dependencies = [
  "aes 0.8.4",
  "base64 0.21.7",
@@ -3447,7 +3467,7 @@ dependencies = [
 
 [[package]]
 name = "hebnix-ui"
-version = "2.5.3"
+version = "2.5.4"
 dependencies = [
  "ab_glyph",
  "aes 0.8.4",

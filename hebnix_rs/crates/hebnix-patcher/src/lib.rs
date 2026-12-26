@@ -64,6 +64,8 @@ pub mod goal_block;
 pub mod direct_connect;
 pub mod load_training_pack;
 pub mod training_patch;
+pub mod replay_training_patch;
+pub mod dolly_cam_patch;
 pub mod patch_queue;
 pub mod hebnix_settings;
 pub mod menu_access;

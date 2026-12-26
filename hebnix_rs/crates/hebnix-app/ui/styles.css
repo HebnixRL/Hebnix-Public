@@ -698,6 +698,8 @@ button.net-head:focus-visible, .net-chip:focus-visible, .net-seg:focus-visible {
 .replay-track-tick small:last-child { bottom: 0; }
 .replay-hold { position: absolute; inset-block: 1.3rem; background: #aa793449; pointer-events: none; }
 .replay-playhead { position: absolute; inset-block: 0; width: 2px; background: white; pointer-events: none; }
+.replay-track.with-camera { height: 11rem; }
+.replay-camera-marker { position: absolute; transform: translateX(-50%); z-index: 1; top: 5.7rem; color: #78c8ff; }
 .replay-key-marker, .replay-event-marker { position: absolute; transform: translateX(-50%); z-index: 1; }
 .replay-key-marker { bottom: 1.25rem; color: #ffd477; }
 .replay-event-marker { top: 1.4rem; border-radius: 50%; color: #e8f1fc; }
@@ -1462,3 +1464,27 @@ button.live-colour-swatch[aria-expanded="true"], button.live-colour-swatch:focus
 .custom-title-footer { display: flex; align-items: center; gap: .5rem; padding-top: 1rem; border-top: 1px solid var(--bs-border-color, #ffffff26); }
 .custom-title-footer > p { flex: 1 1 0; min-width: 0; }
 .custom-title-footer > .btn { flex: 0 0 auto; }
+
+.replay-training-files { display: grid; gap: .4rem; max-height: 60vh; overflow-y: auto; }
+.replay-training-file { display: grid; gap: .1rem; padding: .6rem .8rem; border: 1px solid var(--theme-border,#2d4665); border-radius: .5rem; background: transparent; color: inherit; text-align: start; }
+.replay-training-file:not(:disabled):hover, .replay-training-file:focus-visible { border-color: var(--bs-primary,#3d8bff); }
+.replay-training-file:disabled { opacity: .6; }
+.replay-training-file span, .replay-training-file small { opacity: .75; }
+.replay-training-players { display: flex; flex-wrap: wrap; gap: .5rem; }
+.replay-training-players .btn { max-width: 16rem; overflow: hidden; text-overflow: ellipsis; }
+.btn.replay-team-blue { border-inline-start: 4px solid #3d8bff; }
+.btn.replay-team-orange { border-inline-start: 4px solid #ff9132; }
+.replay-training-clock { min-width: 4.5rem; font-variant-numeric: tabular-nums; }
+.replay-training-clip, .replay-training-whole { position: relative; border-radius: .4rem; background: #111927; touch-action: none; cursor: pointer; }
+.replay-training-clip { height: 2.2rem; }
+.replay-training-whole { height: 1.4rem; margin: .6rem 0; }
+.replay-training-fill { position: absolute; inset-block: 0; left: 0; border-radius: .4rem 0 0 .4rem; background: #3d8bff55; border-right: 2px solid white; pointer-events: none; }
+.replay-training-window { position: absolute; inset-block: 0; min-width: 14px; border: 1px solid #8ab8ff; border-radius: .3rem; background: #3d8bff44; cursor: grab; }
+.replay-training-window i { position: absolute; inset-block: 0; width: 8px; background: #8ab8ff; cursor: ew-resize; }
+.replay-training-window i.start { left: -4px; border-radius: .3rem 0 0 .3rem; }
+.replay-training-window i.end { right: -4px; border-radius: 0 .3rem .3rem 0; }
+.replay-training-head { position: absolute; inset-block: 0; width: 2px; background: white; pointer-events: none; }
+.replay-training-goal { position: absolute; inset-block: .2rem; width: 4px; border-radius: 2px; transform: translateX(-50%); pointer-events: none; }
+span.replay-team-blue { background: #3d8bff; }
+span.replay-team-orange { background: #ff9132; }
+.replay-training-keys { display: flex; flex-wrap: wrap; gap: .5rem 1.2rem; margin-bottom: .5rem; }

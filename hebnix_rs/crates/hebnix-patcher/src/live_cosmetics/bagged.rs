@@ -75,6 +75,17 @@ pub(super) fn match_car_mesh(p: &UpkPackage, actor: Script, otherwise: Script) -
     items::choose(has_car, field(p, car, "Vehicle_TA.CarMesh")?, otherwise)
 }
 
+/// The mesh to pose: the match car's, or else the menu's preview of it. Only the menu has a
+/// preview, and looking for one in a match without a car logged a warning every frame.
+pub(super) fn shown_mesh(p: &UpkPackage, actor: Script) -> R<Script> {
+    let world = field(p, actor.clone(), "Engine.Actor.WorldInfo")?;
+    let menu = dynamic(p, "GameInfo_GFxMenu_TA", field(p, world, "Engine.WorldInfo.Game")?)?;
+    let preview = preview_actor_for(p, actor.clone())?;
+    let has_preview = items::choose(present(menu), present(preview.clone()), raw(&[0x28]))?;
+    let mesh = items::choose(has_preview, field(p, preview, "CarPreviewActor_TA.CarMesh")?, raw(&[0x2a]))?;
+    match_car_mesh(p, actor, mesh)
+}
+
 /// Move the progress towards the toggle and pose the car. `start` is where this code sits.
 fn update(p: &UpkPackage, start: usize) -> R<Script> {
     let mut body = Script::new();
@@ -103,12 +114,8 @@ fn update(p: &UpkPackage, start: usize) -> R<Script> {
 
     // `was` keeps the last frame of the way back, which restores the car exactly.
     let active = items::choose(native(0xb1, &[number(p, "was")?, float(0.)]), raw(&[0x27]), native(0xb1, &[number(p, "p")?, float(0.)]))?;
-    // The match car, or else the menu's preview of it. Its path is kept so the
-    // many reads below stay short.
-    let preview = preview_actor_for(p, actor.clone())?;
-    let shown = items::choose(present(preview.clone()), field(p, preview, "CarPreviewActor_TA.CarMesh")?, raw(&[0x2a]))?;
-    let shown = match_car_mesh(p, actor, shown)?;
-    let find = store(p, "path", call(p, "Core.Object.PathName", &[shown])?)?;
+    // Its path is kept so the many reads below stay short.
+    let find = store(p, "path", call(p, "Core.Object.PathName", &[shown_mesh(p, actor)?])?)?;
     body.append(&find);
     let mesh = dynamic(p, "CarMeshComponent_TA", call(p, "Core.Object.FindObject", &[
         own(p, "path")?, var(p, 0x20, "CarMeshComponent_TA")?])?)?;

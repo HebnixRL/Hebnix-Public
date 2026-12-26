@@ -79,6 +79,7 @@ pub(super) fn subtabs(tab: Tab) -> &'static [(Subtab, &'static str)] {
         ],
         Tab::Replays => &[
             (Replays(ReplaysSubTab::AutoUploadReplays), "nav-auto-upload"),
+            (Replays(ReplaysSubTab::Training), "nav-replay-training"),
             (Replays(ReplaysSubTab::ReplayTimeline), "nav-replay-library"),
             (Replays(ReplaysSubTab::BotDetection), "nav-bot-detection"),
         ],

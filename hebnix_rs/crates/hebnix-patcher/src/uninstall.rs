@@ -90,6 +90,8 @@ pub fn restore_group(
             super::direct_connect::restore(&cooked)?;
             super::load_training_pack::restore(&cooked)?;
             super::training_patch::restore(&cooked)?;
+        super::replay_training_patch::restore(&cooked)?;
+        super::dolly_cam_patch::restore(&cooked)?;
             super::hebnix_settings::restore(&cooked)?;
             super::menu_access::restore(&cooked, &backups)?;
             super::font_glyphs::restore(&cooked, &backups)?;
@@ -205,6 +207,8 @@ pub fn remove_for_lite(
         step("Direct connect", super::direct_connect::restore(&cooked).map(drop));
         step("Load training pack", super::load_training_pack::restore(&cooked).map(drop));
         step("Training", super::training_patch::restore(&cooked).map(drop));
+    step("Replay Training", super::replay_training_patch::restore(&cooked).map(drop));
+    step("Dolly Cam", super::dolly_cam_patch::restore(&cooked).map(drop));
         step("Hebnix settings menu", super::hebnix_settings::restore(&cooked).map(drop));
         step("Menu access", super::menu_access::restore(&cooked, &backups).map(drop));
         step("Font glyphs", super::font_glyphs::restore(&cooked, &backups).map(drop));

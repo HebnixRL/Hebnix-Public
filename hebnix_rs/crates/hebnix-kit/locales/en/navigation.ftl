@@ -17,6 +17,7 @@ nav-installed = Installed
 nav-browse = Browse
 nav-auto-upload = Auto Save & Upload
 nav-replay-library = Replay Timeline
+nav-replay-training = Replay Training
 nav-bot-detection = Bot Detection
 nav-experimental = Experimental
 nav-upk-studio = Cosmetics

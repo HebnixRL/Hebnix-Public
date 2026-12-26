@@ -243,7 +243,7 @@ const IMPORT_JSON_BUILDS: [(&str, &str); 2] = [(r"..\..\TAGame\HebnixWorkshop.js
 const NAMES: [(&str, &str); 2] = [("TransformedLeftX", "LoadFileToString"), ("TargetFind", "ImportJSON")];
 
 pub(super) fn rename_names(upk: &mut UpkPackage, on: bool) -> Result<(), String> {
-    let keep_loader = super::instant_suite::has_native_bridge(upk) || super::workshop_host::has_freeplay_restart(upk) || super::live_cosmetics::has_native_bridge(upk) || super::training_patch::has_native_bridge(upk);
+    let keep_loader = super::instant_suite::has_native_bridge(upk) || super::workshop_host::has_freeplay_restart(upk) || super::live_cosmetics::has_native_bridge(upk) || super::training_patch::has_native_bridge(upk) || super::replay_training_patch::has_native_bridge(upk) || super::dolly_cam_patch::has_native_bridge(upk);
     for (vanilla, patched) in NAMES {
         let index = upk.names.iter().position(|n| n == vanilla || n == patched)
             .ok_or_else(|| format!("{vanilla} is missing from {PACKAGE}"))?;
@@ -254,7 +254,7 @@ pub(super) fn rename_names(upk: &mut UpkPackage, on: bool) -> Result<(), String>
 
 /// The unused names, renamed while the menu is enabled.
 fn names(upk: &UpkPackage, on: bool) -> Result<Vec<(usize, Vec<u8>)>, String> {
-    let keep_loader = super::instant_suite::has_native_bridge(upk) || super::workshop_host::has_freeplay_restart(upk) || super::live_cosmetics::has_native_bridge(upk) || super::training_patch::has_native_bridge(upk);
+    let keep_loader = super::instant_suite::has_native_bridge(upk) || super::workshop_host::has_freeplay_restart(upk) || super::live_cosmetics::has_native_bridge(upk) || super::training_patch::has_native_bridge(upk) || super::replay_training_patch::has_native_bridge(upk) || super::dolly_cam_patch::has_native_bridge(upk);
     NAMES
         .iter()
         .map(|(vanilla, patched)| {

@@ -102,7 +102,7 @@ impl HebnixApp {
             Tab::Settings => !self.on_active_garage_page(),
             Tab::Freeplay => true,
             Tab::GameMods | Tab::LiveEditor => true,
-            Tab::Replays => self.replays_subtab == super::ReplaysSubTab::ReplayTimeline,
+            Tab::Replays => matches!(self.replays_subtab, super::ReplaysSubTab::ReplayTimeline | super::ReplaysSubTab::Training),
             Tab::Patcher => matches!(
                 self.items_mode,
                 super::ItemsMode::SpeedPatch | super::ItemsMode::GoalExplosion | super::ItemsMode::Manage | super::ItemsMode::WheelAlignment
@@ -212,9 +212,19 @@ impl HebnixApp {
                 .freeplay
                 .web_snapshot(&self.config.settings.rl_path, ui.ctx()),
             Tab::GameMods | Tab::Freeplay => self.web_game_mods(ui.ctx()),
+            Tab::Replays if self.replays_subtab == super::ReplaysSubTab::Training => {
+                let folder = self.configured_replay_folder();
+                self.replay_training.web_snapshot(folder, &self.ws_stats, self.config.settings.replay_training_overlay, ui.ctx())
+            }
             Tab::Replays => {
                 let folder = self.configured_replay_folder();
-                self.replay_timeline.web_snapshot(folder, &self.ws_stats, ui.ctx())
+                let mut page = self.replay_timeline.web_snapshot(folder, &self.ws_stats, ui.ctx());
+                page["dolly"] = self.dolly_cam.web_snapshot(ui.ctx());
+                // the camera's keyframes sit on the same track
+                for key in page["dolly"]["keys"].as_array_mut().into_iter().flatten() {
+                    key["at"] = json!(self.replay_timeline.position(key["frame"].as_i64().unwrap_or(1).max(1)));
+                }
+                page
             }
             Tab::Items if self.items_subtab == super::ItemsSubTab::Colours => self.web_live_editor(super::LiveEditorPage::Colours),
             Tab::Items if self.items_subtab == super::ItemsSubTab::Presets => {
@@ -1740,6 +1750,12 @@ impl HebnixApp {
             ManageAction::PluginSettingsInstalled if self.tab == Tab::Plugins && self.plugins_subtab == PluginsSubTab::Settings => {
                 self.plugins_subtab = PluginsSubTab::Installed;
             }
+            ManageAction::ReplayTraining { action: crate::web_actions::ReplayTrainingAction::Overlay { on } } => {
+                self.config.settings.replay_training_overlay = on;
+                self.save_config();
+            }
+            ManageAction::ReplayTraining { action } if self.tab == Tab::Replays => self.replay_training.act(action, ctx),
+            ManageAction::DollyCam { action } if self.tab == Tab::Replays => self.dolly_cam.act(action, ctx),
             ManageAction::ReplayLibrary { action } if self.tab == Tab::Replays => {
                 self.replay_timeline.web_action(action, &self.ws_stats, ctx);
             }
@@ -2504,7 +2520,7 @@ impl HebnixApp {
             ),
             Tab::GameMods | Tab::Freeplay | Tab::LiveEditor => true,
             Tab::About => self.maintenance.tab,
-            Tab::Replays => self.replays_subtab == super::ReplaysSubTab::ReplayTimeline,
+            Tab::Replays => matches!(self.replays_subtab, super::ReplaysSubTab::ReplayTimeline | super::ReplaysSubTab::Training),
             Tab::Items => matches!(self.items_subtab, super::ItemsSubTab::Colours | super::ItemsSubTab::Presets | super::ItemsSubTab::Loadouts | super::ItemsSubTab::PresetCreator),
             Tab::Patcher => matches!(
                 self.items_mode,
@@ -2618,6 +2634,7 @@ impl HebnixApp {
                 "loadouts" => Self::egui_loadouts(ui, data, &mut actions),
                 "preset-creator" => Self::egui_preset_creator(ui, data, &mut actions),
                 "replay-library" => Self::egui_replay_library(ui, data, &mut actions),
+                "replay-training" => Self::egui_replay_training(ui, data, &mut actions),
                 _ => handled = false,
             }
         });
@@ -7997,6 +8014,206 @@ impl HebnixApp {
 }
 
 impl HebnixApp {
+    fn egui_replay_training(ui: &mut egui::Ui, data: &Value, actions: &mut Vec<Value>) {
+        let call = |kind: &str, extra: Value| web_act("replay_training", kind, extra);
+        let flag = |v: &Value| v.as_bool().unwrap_or(false);
+        let number = |v: &Value| v.as_f64().unwrap_or(0.0);
+        let team = |v: &Value| if v.as_u64() == Some(0) { egui::Color32::from_rgb(86, 156, 255) } else { egui::Color32::from_rgb(255, 150, 60) };
+        let (busy, running) = (flag(&data["busy"]), flag(&data["gameRunning"]));
+        let status = val_str(&data["status"]);
+        if data["installed"].is_null() {
+            web_card(ui, |ui| web_muted(ui, "Checking the game…"));
+            return;
+        }
+        if !flag(&data["installed"]) {
+            web_card(ui, |ui| {
+                let outdated = flag(&data["outdated"]);
+                web_heading(ui, if outdated { "Replay Training has an update" } else { "Play inside your own replays" });
+                ui.label("Pick a replay and its match opens in the game, with bots driving as the players did. Take over anyone, at any moment, or just watch.");
+                if web_primary(ui, if outdated { "Update" } else { "Set up" }, !busy && !running) {
+                    actions.push(call("install", Value::Null));
+                }
+                web_muted(ui, if running { "Close Rocket League first." } else { "One time only. It needs Live Cosmetics, and turns on the Freeplay patch that opens the match." });
+                if !status.is_empty() { ui.label(status); }
+            });
+            return;
+        }
+        let s = &data["session"];
+        if !s.is_object() {
+            web_card(ui, |ui| {
+                web_heading(ui, "Pick a replay");
+                if let Some(error) = data["error"].as_str() { ui.colored_label(ui.visuals().warn_fg_color, error); }
+                if !status.is_empty() { ui.label(status); }
+                let id = ui.id().with("replay-training-search");
+                let mut search = ui.data_mut(|d| d.get_temp::<String>(id)).unwrap_or_default();
+                if ui.add(egui::TextEdit::singleline(&mut search).hint_text("Search by name, map or player").desired_width(f32::INFINITY)).changed() {
+                    ui.data_mut(|d| d.insert_temp(id, search.clone()));
+                }
+                let words: Vec<_> = search.to_lowercase().split_whitespace().map(str::to_string).collect();
+                let mut shown = 0;
+                for (index, file) in data["files"].as_array().into_iter().flatten().enumerate() {
+                    let (title, detail, players) = (val_str(&file["title"]), val_str(&file["detail"]), val_str(&file["players"]));
+                    let all = format!("{title} {detail} {players}").to_lowercase();
+                    if !words.iter().all(|word| all.contains(word)) { continue; }
+                    shown += 1;
+                    ui.separator();
+                    ui.horizontal(|ui| {
+                        if ui.add_enabled(!busy, egui::Button::new("Play")).clicked() {
+                            actions.push(call("pick", json!({ "index": index })));
+                        }
+                        ui.vertical(|ui| {
+                            ui.strong(title);
+                            web_muted(ui, &format!("{detail}\n{players}"));
+                        });
+                    });
+                }
+                if shown == 0 { web_muted(ui, if flag(&data["listing"]) { "Looking for replays…" } else { "No replays found." }); }
+                ui.separator();
+                if ui.add_enabled(!busy && !running, egui::Button::new("Remove Replay Training")).clicked() {
+                    actions.push(call("remove", Value::Null));
+                }
+            });
+            return;
+        }
+        let playing = flag(&s["playing"]);
+        web_card(ui, |ui| {
+            ui.horizontal_wrapped(|ui| {
+                ui.strong(val_str(&s["title"]));
+                web_muted(ui, &format!("{} · {}", val_str(&s["mode"]), val_str(&s["map"])));
+                if ui.button("Choose another replay").clicked() { actions.push(call("close", Value::Null)); }
+                if !playing && web_primary(ui, "Open match", running && !flag(&data["opening"])) { actions.push(call("open", Value::Null)); }
+            });
+            let waiting = val_str(&s["waiting"]);
+            if !waiting.is_empty() { ui.label(waiting); }
+            if !status.is_empty() { ui.label(status); }
+        });
+        ui.add_space(8.0);
+        web_card(ui, |ui| {
+            web_heading(ui, "Play as");
+            ui.horizontal_wrapped(|ui| {
+                if ui.selectable_label(s["taken"].is_null(), "Watch").clicked() { actions.push(call("take", json!({ "player": null }))); }
+                for (index, player) in s["players"].as_array().into_iter().flatten().enumerate() {
+                    let label = egui::RichText::new(val_str(&player["name"])).color(team(&player["team"]));
+                    if ui.selectable_label(s["taken"].as_u64() == Some(index as u64), label).clicked() {
+                        actions.push(call("take", json!({ "player": index })));
+                    }
+                }
+            });
+        });
+        ui.add_space(8.0);
+        web_card(ui, |ui| {
+            let (duration, start, end, longest) = (number(&s["duration"]), number(&s["start"]), number(&s["end"]), number(&s["longest"]));
+            let mut now = number(&s["now"]);
+            ui.horizontal_wrapped(|ui| {
+                if web_primary(ui, if flag(&s["paused"]) { "Play" } else { "Pause" }, playing) { actions.push(call("toggle", Value::Null)); }
+                if ui.add_enabled(playing, egui::Button::new("Restart")).clicked() { actions.push(call("restart", Value::Null)); }
+                ui.strong(val_str(&s["clock"]));
+                web_muted(ui, &val_str(&s["range"]));
+                let overlay = flag(&data["overlay"]);
+                if ui.button(if overlay { "Hide in-game timeline" } else { "Show in-game timeline" }).clicked() {
+                    actions.push(call("overlay", json!({ "on": !overlay })));
+                }
+            });
+            ui.spacing_mut().slider_width = (ui.available_width() - 190.0).max(160.0);
+            if ui.add(egui::Slider::new(&mut now, start..=end).show_value(false).text("Position")).changed() { actions.push(call("seek", json!({ "time": now }))); }
+            let (mut from, mut to) = (start, end);
+            if ui.add(egui::Slider::new(&mut from, 0.0..=duration).show_value(false).text("Start")).changed() {
+                let to = if from > end - 1.0 || end - from > longest { from + (end - start) } else { end };
+                actions.push(call("clip", json!({ "start": from, "end": to })));
+            }
+            if ui.add(egui::Slider::new(&mut to, 0.0..=duration).show_value(false).text("Stop")).changed() {
+                let from = if to < start + 1.0 || to - start > longest { (to - (end - start)).max(0.0) } else { start };
+                actions.push(call("clip", json!({ "start": from, "end": to })));
+            }
+            ui.horizontal_wrapped(|ui| {
+                for (index, goal) in s["goals"].as_array().into_iter().flatten().enumerate() {
+                    let label = egui::RichText::new(format!("{} {}", val_str(&goal["clock"]), val_str(&goal["player"]))).color(team(&goal["team"]));
+                    if ui.button(label).on_hover_text("Play up to this goal").clicked() { actions.push(call("goal", json!({ "index": index }))); }
+                }
+            });
+        });
+        ui.add_space(8.0);
+        web_card(ui, |ui| {
+            web_heading(ui, "Keys in the game");
+            for hint in data["hints"].as_array().into_iter().flatten() {
+                ui.horizontal(|ui| {
+                    ui.strong(val_str(&hint[0]));
+                    ui.label(val_str(&hint[1]));
+                });
+            }
+        });
+    }
+
+    /// The dolly cam for the classic layout, which draws its timeline itself.
+    pub(super) fn classic_dolly_cam(&mut self, ui: &mut egui::Ui) {
+        let data = self.dolly_cam.web_snapshot(ui.ctx());
+        let mut actions = Vec::new();
+        Self::egui_dolly_cam(ui, &data, &mut actions);
+        for action in actions {
+            self.send_manage(action, ui.ctx());
+        }
+    }
+
+    fn egui_dolly_cam(ui: &mut egui::Ui, data: &Value, actions: &mut Vec<Value>) {
+        let call = |kind: &str, extra: Value| web_act("dolly_cam", kind, extra);
+        let flag = |key: &str| data[key].as_bool().unwrap_or(false);
+        let (busy, running, open, on) = (flag("busy"), flag("gameRunning"), flag("open"), flag("on"));
+        let status = val_str(&data["status"]);
+        if data["installed"].is_null() {
+            web_muted(ui, "Checking the game…");
+            return;
+        }
+        if !flag("installed") {
+            let outdated = flag("outdated");
+            ui.label(if outdated { "The dolly cam has an update." } else { "Set camera keyframes in a replay and the camera flies smoothly along them." });
+            if web_primary(ui, if outdated { "Update" } else { "Set up" }, !busy && !running) { actions.push(call("install", Value::Null)); }
+            web_muted(ui, if running { "Close Rocket League first." } else { "One time only. It needs Live Cosmetics." });
+            if !status.is_empty() { ui.label(status); }
+            return;
+        }
+        if !open {
+            web_muted(ui, "Open a replay in Rocket League to place camera keyframes.");
+        } else if !flag("fly") {
+            ui.colored_label(ui.visuals().warn_fg_color, "Switch the replay camera to Fly: only the free camera can follow a path.");
+        }
+        let keys = data["keys"].as_array().cloned().unwrap_or_default();
+        ui.horizontal_wrapped(|ui| {
+            if web_primary(ui, if on { "Stop following" } else { "Follow path" }, open && keys.len() > 1) { actions.push(call("play", json!({ "on": !on }))); }
+            if ui.add_enabled(open, egui::Button::new("+ Camera keyframe")).clicked() { actions.push(call("add", Value::Null)); }
+            if ui.add_enabled(open && !keys.is_empty(), egui::Button::new("Clear")).clicked() { actions.push(call("clear", Value::Null)); }
+            if ui.add_enabled(!keys.is_empty(), egui::Button::new("Export path…")).clicked() { actions.push(call("save", Value::Null)); }
+            if ui.add_enabled(open, egui::Button::new("Import path…")).clicked() { actions.push(call("load", Value::Null)); }
+            let overlay = flag("overlay");
+            if ui.add_enabled(open, egui::Button::new(if overlay { "Hide path in game" } else { "Show path in game" })).clicked() { actions.push(call("overlay", json!({ "on": !overlay }))); }
+        });
+        let curves = [("spline", "Spline"), ("catmull_rom", "Catmull-Rom"), ("bezier", "Bézier"), ("cosine", "Cosine"), ("linear", "Linear")].map(|(key, name)| (key.to_owned(), name.to_owned()));
+        let (location, rotation) = (val_str(&data["location"]), val_str(&data["rotation"]));
+        ui.horizontal_wrapped(|ui| {
+            ui.label("Movement");
+            if let Some(picked) = web_select(ui, "dolly_location", &location, &curves, open) { actions.push(call("curves", json!({ "location": picked, "rotation": rotation }))); }
+            ui.label("Rotation");
+            if let Some(picked) = web_select(ui, "dolly_rotation", &rotation, &curves, open) { actions.push(call("curves", json!({ "location": location, "rotation": picked }))); }
+        });
+        for (index, key) in keys.iter().enumerate() {
+            ui.horizontal(|ui| {
+                ui.label(format!("{}. {} · frame {} · FOV {}", index + 1, val_str(&key["clock"]), key["frame"], key["fov"]));
+                if ui.add_enabled(open, egui::Button::new("Go")).clicked() { actions.push(call("go", json!({ "index": index }))); }
+                if ui.add_enabled(open, egui::Button::new("Delete")).clicked() { actions.push(call("delete", json!({ "index": index }))); }
+            });
+        }
+        if open { web_muted(ui, "Keyframes and settings are saved automatically for this replay."); }
+        let note = val_str(&data["note"]);
+        if !note.is_empty() { ui.label(note); }
+        ui.horizontal_wrapped(|ui| {
+            for hint in data["hints"].as_array().into_iter().flatten() {
+                ui.strong(val_str(&hint[0]));
+                web_muted(ui, &val_str(&hint[1]));
+            }
+        });
+        if ui.add_enabled(!busy && !running, egui::Button::new("Remove Dolly Cam")).clicked() { actions.push(call("remove", Value::Null)); }
+        if !status.is_empty() { ui.label(status); }
+    }
+
     fn egui_replay_library(ui: &mut egui::Ui, data: &Value, actions: &mut Vec<Value>) {
         let call = |kind: &str, extra: Value| web_act("replay_library", kind, extra);
         let ready = data["ready"].as_bool().unwrap_or(false);
@@ -8141,6 +8358,11 @@ impl HebnixApp {
                 web_muted(ui, "Select a frame and add a keyframe, or select a diamond to edit its commands.");
             }
         });
+        ui.add_space(8.0);
+        web_card(ui, |ui| {
+            web_heading(ui, "Dolly Cam");
+            Self::egui_dolly_cam(ui, &data["dolly"], actions);
+        });
         if model.is_object() {
             ui.add_space(8.0);
             Self::egui_replay_track(ui, data, model, ready, actions);
@@ -8216,6 +8438,14 @@ impl HebnixApp {
                     hits.push((egui::Rect::from_center_size(centre, egui::vec2(16.0, 16.0)), call("pick_key", json!({ "frame": key["frame"] }))));
                 }
             }
+            for (index, key) in data["dolly"]["keys"].as_array().into_iter().flatten().enumerate() {
+                let at = key["at"].as_f64().unwrap_or(0.0);
+                if inside(at) {
+                    let centre = egui::pos2(x_of(at), rect.bottom() - 42.0);
+                    painter.text(centre, egui::Align2::CENTER_CENTER, "◆", egui::FontId::proportional(14.0), egui::Color32::from_rgb(120, 200, 255));
+                    hits.push((egui::Rect::from_center_size(centre, egui::vec2(16.0, 14.0)), web_act("dolly_cam", "go", json!({ "index": index }))));
+                }
+            }
             for marker in model["markers"].as_array().into_iter().flatten() {
                 let at = marker["at"].as_f64().unwrap_or(0.0);
                 if !inside(at) {
@@ -8267,7 +8497,6 @@ impl HebnixApp {
                 }
             }
         });
-        let _ = data;
     }
 }
 

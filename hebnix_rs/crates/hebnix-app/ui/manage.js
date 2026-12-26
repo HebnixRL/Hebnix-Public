@@ -725,6 +725,14 @@ function replayTrack(timeline, call) {
     marker.classList.add("replay-key-marker");
     place(marker, key.at);
   }
+  const camera = state.dolly?.keys || [];
+  if (camera.length) track.classList.add("with-camera");
+  camera.forEach((key, index) => {
+    if (fraction(key.at) < 0 || fraction(key.at) > 1) return;
+    const marker = icon("◆", "Camera keyframe " + (index + 1) + " · Frame " + key.frame, () => callDolly("go", { index }), !state.dolly.open);
+    marker.classList.add("replay-camera-marker");
+    place(marker, key.at);
+  });
   for (const marker of timeline.markers) {
     if (fraction(marker.at) < 0 || fraction(marker.at) > 1) continue;
     const label = marker.event === "Goal" ? "G" : marker.event.toLowerCase().includes("save") ? "S" : "•";
@@ -777,6 +785,250 @@ window.addEventListener("keydown", event => {
   }
 });
 
+// Replays > Replay Training. While a replay plays, a snapshot arrives many times a second, so
+// the page is only rebuilt when something on it is different and otherwise moved in place.
+const replayTrainingView = { search: "", key: "", live: null, drag: null };
+const teamName = team => team === 0 ? "blue" : "orange";
+
+function replayTrainingKey() {
+  const { session, files, ...page } = state;
+  if (!session) return JSON.stringify([page, files]);
+  const { now, clock, range, start, end, paused, live, ...fixed } = session;
+  return JSON.stringify([page, fixed]);
+}
+
+function updateReplayTraining() {
+  const view = replayTrainingView;
+  if (view.drag) return true;
+  if (!view.live?.isConnected || view.key !== replayTrainingKey()) return false;
+  if (state.session) view.live.update(state.session);
+  return true;
+}
+
+function replayTraining() {
+  const view = replayTrainingView;
+  const call = (type, data = {}) => send({ type: "replay_training", action: { type, ...data } });
+  const page = element("div", "d-grid gap-3");
+  view.key = replayTrainingKey();
+  view.live = page;
+  page.update = () => {};
+  rows.append(page);
+  const note = text => element("p", "small text-body-secondary mb-0", text);
+
+  if (state.installed === null) {
+    const card = panel();
+    card.append(element("p", "text-body-secondary mb-0", "Checking the game…"));
+    page.append(card);
+    return;
+  }
+  if (!state.installed) {
+    const card = panel();
+    card.append(element("h2", "h5", state.outdated ? "Replay Training has an update" : "Play inside your own replays"),
+      element("p", "", "Pick a replay and its match opens in the game, with bots driving as the players did. Take over anyone, at any moment, or just watch."),
+      button(state.outdated ? "Update" : "Set up", () => call("install"), state.busy || state.gameRunning, "primary"));
+    const why = note(state.gameRunning ? "Close Rocket League first."
+      : "One time only. It needs Live Cosmetics, and turns on the Freeplay patch that opens the match.");
+    why.classList.add("mt-2");
+    card.append(why);
+    if (state.status) card.append(element("p", "mt-2 mb-0", state.status));
+    page.append(card);
+    return;
+  }
+
+  const session = state.session;
+  if (!session) {
+    const card = panel();
+    card.append(element("h2", "h5", "Pick a replay"));
+    if (state.error) card.append(element("p", "text-warning", state.error));
+    if (state.status) card.append(element("p", "", state.status));
+    const search = element("input", "form-control mb-2");
+    search.type = "search";
+    search.value = view.search;
+    search.placeholder = "Search by name, map or player";
+    search.setAttribute("aria-label", "Search replays");
+    const files = element("div", "replay-training-files");
+    const fill = () => {
+      const words = view.search.toLowerCase().split(/\s+/).filter(Boolean);
+      const found = state.files.map((file, index) => ({ ...file, index })).filter(file => {
+        const text = [file.title, file.detail, file.players].join(" ").toLowerCase();
+        return words.every(word => text.includes(word));
+      });
+      files.replaceChildren(...found.map(file => {
+        const row = element("button", "replay-training-file");
+        row.type = "button";
+        row.disabled = state.busy;
+        row.append(element("strong", "", file.title), element("span", "", file.detail), element("small", "", file.players));
+        row.addEventListener("click", () => call("pick", { index: file.index }));
+        return row;
+      }));
+      if (!found.length) files.append(note(state.listing ? "Looking for replays…" : "No replays found."));
+    };
+    search.addEventListener("input", () => { view.search = search.value; fill(); });
+    fill();
+    card.append(search, files);
+    const foot = element("div", "d-flex justify-content-end mt-2");
+    foot.append(button("Remove Replay Training", () => call("remove"), state.busy || state.gameRunning));
+    card.append(foot);
+    page.append(card);
+    return;
+  }
+
+  const head = panel();
+  const line = element("div", "d-flex flex-wrap align-items-center gap-2");
+  const name = element("div", "me-auto");
+  name.append(element("h2", "h5 mb-0", session.title), note(session.mode + " · " + session.map));
+  line.append(name);
+  if (!session.playing) line.append(button("Open match", () => call("open"), state.opening || !state.gameRunning, "primary"));
+  line.append(button("Choose another replay", () => call("close")));
+  head.append(line);
+  for (const text of new Set([session.waiting, state.status])) if (text) head.append(element("p", "mt-2 mb-0", text));
+
+  const who = panel();
+  who.append(element("h2", "h6", "Play as"));
+  const players = element("div", "replay-training-players");
+  const seat = (label, player, team) => {
+    const chosen = session.taken === player;
+    const node = button(label, () => call("take", { player }), false, chosen ? "primary" : "outline-secondary");
+    if (team) node.classList.add("replay-team-" + team);
+    node.setAttribute("aria-pressed", String(chosen));
+    return node;
+  };
+  players.append(seat("Watch", null));
+  session.players.forEach((player, index) => players.append(seat(player.name, index, teamName(player.team))));
+  who.append(players);
+
+  const time = panel();
+  const tools = element("div", "d-flex flex-wrap align-items-center gap-2 mb-2");
+  const play = button("Play", () => call("toggle"), !session.playing, "primary");
+  const clock = element("strong", "replay-training-clock");
+  const range = element("span", "small text-body-secondary");
+  const overlay = button(state.overlay ? "Hide in-game timeline" : "Show in-game timeline", () => call("overlay", { on: !state.overlay }));
+  overlay.classList.add("ms-auto");
+  tools.append(play, button("Restart", () => call("restart"), !session.playing), clock, range, overlay);
+  // The looped part gets the wide bar to scrub on; the whole replay is below, to move it along.
+  const clip = element("div", "replay-training-clip");
+  const fill = element("span", "replay-training-fill");
+  clip.append(fill);
+  clip.setAttribute("role", "slider");
+  clip.setAttribute("aria-label", "Position");
+  clip.tabIndex = 0;
+  const whole = element("div", "replay-training-whole");
+  whole.setAttribute("aria-label", "Whole replay");
+  const windowBar = element("div", "replay-training-window");
+  windowBar.append(element("i", "start"), element("i", "end"));
+  const head2 = element("span", "replay-training-head");
+  const percent = at => Math.max(0, Math.min(100, at / session.duration * 100)) + "%";
+  const clipGoals = session.goals.map(goal => {
+    const mark = element("span", "replay-training-goal replay-team-" + teamName(goal.team));
+    clip.append(mark);
+    const dot = element("span", "replay-training-goal replay-team-" + teamName(goal.team));
+    dot.style.left = percent(goal.time);
+    whole.append(dot);
+    return mark;
+  });
+  whole.append(windowBar, head2);
+
+  let shown = session;
+  const place = now => {
+    shown = now;
+    const long = Math.max(0.1, now.end - now.start);
+    fill.style.width = Math.max(0, Math.min(1, (now.now - now.start) / long)) * 100 + "%";
+    windowBar.style.left = percent(now.start);
+    windowBar.style.width = (now.end - now.start) / session.duration * 100 + "%";
+    head2.style.left = percent(now.now);
+    clipGoals.forEach((mark, index) => {
+      const at = (session.goals[index].time - now.start) / long;
+      mark.hidden = at < 0 || at > 1;
+      mark.style.left = at * 100 + "%";
+    });
+    play.textContent = now.paused ? "Play" : "Pause";
+    clock.textContent = now.clock;
+    range.textContent = now.range;
+    clip.setAttribute("aria-valuemin", now.start.toFixed(1));
+    clip.setAttribute("aria-valuemax", now.end.toFixed(1));
+    clip.setAttribute("aria-valuenow", now.now.toFixed(1));
+    clip.setAttribute("aria-valuetext", now.clock);
+  };
+  place(session);
+  page.update = place;
+
+  // Drag on `node`: move(seconds of the replay) at every step, at most one message a frame.
+  const drag = (node, seconds, begin) => node.addEventListener("pointerdown", event => {
+    if (event.button) return;
+    event.preventDefault();
+    const move = begin(seconds(event), event);
+    let waiting = false, last = event;
+    const step = () => { waiting = false; move(seconds(last)); };
+    const onMove = next => { last = next; if (!waiting) { waiting = true; requestAnimationFrame(step); } };
+    const stop = () => {
+      window.removeEventListener("pointermove", onMove);
+      window.removeEventListener("pointerup", stop);
+      window.removeEventListener("pointercancel", stop);
+      if (waiting) step();
+      view.drag = null;
+    };
+    view.drag = node;
+    window.addEventListener("pointermove", onMove);
+    window.addEventListener("pointerup", stop);
+    window.addEventListener("pointercancel", stop);
+    step();
+  });
+  const along = (node, from, to) => event => {
+    const box = node.getBoundingClientRect();
+    return from() + Math.max(0, Math.min(1, (event.clientX - box.left) / box.width)) * (to() - from());
+  };
+  drag(clip, along(clip, () => shown.start, () => shown.end), () => at => {
+    place({ ...shown, now: at });
+    call("seek", { time: at });
+  });
+  clip.addEventListener("keydown", event => {
+    const by = { ArrowLeft: -0.5, ArrowRight: 0.5 }[event.key];
+    if (!by) return;
+    event.preventDefault();
+    call("seek", { time: shown.now + by });
+  });
+  drag(whole, along(whole, () => 0, () => session.duration), (from, event) => {
+    const { start, end } = shown;
+    const long = end - start;
+    const edge = event.target.classList.contains("start") ? "start" : event.target.classList.contains("end") ? "end" : "";
+    const inside = event.target === windowBar;
+    // a click elsewhere brings the window there
+    const offset = inside ? from - start : long / 2;
+    return at => {
+      let next;
+      if (edge === "start") next = [Math.max(end - session.longest, Math.min(at, end - 1)), end];
+      else if (edge === "end") next = [start, Math.min(start + session.longest, Math.max(at, start + 1))];
+      else {
+        const left = Math.max(0, Math.min(session.duration - long, at - offset));
+        next = [left, left + long];
+      }
+      place({ ...shown, start: next[0], end: next[1], now: Math.max(next[0], Math.min(next[1], shown.now)) });
+      call("clip", { start: next[0], end: next[1] });
+    };
+  });
+  time.append(tools, clip, whole, note("Top: scrub the part that plays. Below: drag the window anywhere in the replay, or its edges to set the start and stop, up to " + session.longest + " seconds."));
+  if (session.goals.length) {
+    const goals = element("div", "replay-training-players mt-3");
+    session.goals.forEach((goal, index) => {
+      const node = button(goal.clock.split(".")[0] + "  " + goal.player, () => call("goal", { index }));
+      node.classList.add("replay-team-" + teamName(goal.team));
+      node.title = "Play up to this goal";
+      goals.append(node);
+    });
+    time.append(element("h3", "h6 mt-3 mb-0", "Goals"), goals);
+  }
+
+  const keys = panel();
+  keys.append(element("h2", "h6", "Keys in the game"));
+  const list = element("div", "replay-training-keys");
+  for (const [key, what] of state.hints) {
+    const entry = element("span", "");
+    entry.append(element("kbd", "", key), " " + what);
+    list.append(entry);
+  }
+  keys.append(list, note("As a player you start held still: steer to scrub, then drive to play on from there. At the end it starts over."));
+  page.append(head, who, time, keys);
+}
 function replayLibrary() {
   const call = (type, data = {}) => send({ type: "replay_library", action: { type, ...data } });
   const header = panel();
@@ -820,8 +1072,75 @@ function replayLibrary() {
       tools, keys, model.selected ? replayCommandEditor(model, call) :
         element("p", "small text-body-secondary", "Select a frame and add a keyframe, or select a diamond to edit its commands."));
   }
-  rows.append(header, editor);
+  rows.append(header, editor, dollyCam(state.dolly));
   if (model) rows.append(replayTrack(model, call));
+}
+
+const callDolly = (type, data = {}) => send({ type: "dolly_cam", action: { type, ...data } });
+
+// The camera's own keyframes; they also sit on the replay's track.
+function dollyCam(dolly) {
+  const card = panel();
+  card.append(element("h2", "h6", "Dolly Cam"));
+  const note = text => element("p", "small text-body-secondary mb-0 mt-2", text);
+  if (dolly.installed === null) {
+    card.append(note("Checking the game…"));
+    return card;
+  }
+  if (!dolly.installed) {
+    card.append(element("p", "", dolly.outdated ? "The dolly cam has an update." : "Set camera keyframes in a replay and the camera flies smoothly along them."),
+      button(dolly.outdated ? "Update" : "Set up", () => callDolly("install"), dolly.busy || dolly.gameRunning, "primary"),
+      note(dolly.gameRunning ? "Close Rocket League first." : "One time only. It needs Live Cosmetics."));
+    if (dolly.status) card.append(element("p", "mt-2 mb-0", dolly.status));
+    return card;
+  }
+  if (!dolly.open) card.append(element("p", "small text-body-secondary", "Open a replay in Rocket League to place camera keyframes."));
+  else if (!dolly.fly) card.append(element("p", "text-warning", "Switch the replay camera to Fly: only the free camera can follow a path."));
+
+  const tools = element("div", "d-flex gap-2 flex-wrap");
+  tools.append(button(dolly.on ? "Stop following" : "Follow path", () => callDolly("play", { on: !dolly.on }), !dolly.open || dolly.keys.length < 2, "primary"),
+    button("+ Camera keyframe", () => callDolly("add"), !dolly.open),
+    button("Clear", () => callDolly("clear"), !dolly.open || !dolly.keys.length),
+    button("Export path…", () => callDolly("save"), !dolly.keys.length),
+    button("Import path…", () => callDolly("load"), !dolly.open),
+    button(dolly.overlay ? "Hide path in game" : "Show path in game", () => callDolly("overlay", { on: !dolly.overlay }), !dolly.open));
+  card.append(tools);
+
+  const curves = element("div", "d-flex gap-3 flex-wrap align-items-center my-2");
+  for (const [key, label] of [["location", "Movement"], ["rotation", "Rotation"]]) {
+    const wrap = element("label", "d-flex gap-2 align-items-center", label);
+    const select = element("select", "form-select form-select-sm w-auto");
+    for (const [value, name] of [["spline", "Spline"], ["catmull_rom", "Catmull-Rom"], ["bezier", "Bézier"], ["cosine", "Cosine"], ["linear", "Linear"]]) {
+      const option = element("option", "", name);
+      option.value = value;
+      select.append(option);
+    }
+    select.value = dolly[key];
+    select.disabled = !dolly.open;
+    select.addEventListener("change", () => callDolly("curves", { location: dolly.location, rotation: dolly.rotation, [key]: select.value }));
+    wrap.append(select);
+    curves.append(wrap);
+  }
+  card.append(curves);
+
+  dolly.keys.forEach((key, index) => {
+    const row = element("div", "d-flex gap-2 align-items-center mb-1");
+    row.append(element("span", "me-auto", (index + 1) + ". " + key.clock + " · frame " + key.frame + " · FOV " + key.fov),
+      button("Go", () => callDolly("go", { index }), !dolly.open),
+      button("Delete", () => callDolly("delete", { index }), !dolly.open, "outline-danger"));
+    card.append(row);
+  });
+  if (dolly.open) card.append(note("Keyframes and settings are saved automatically for this replay."));
+  if (dolly.note) card.append(element("p", "my-2", dolly.note));
+  const hints = element("div", "replay-training-keys mt-2");
+  for (const [key, what] of dolly.hints) {
+    const entry = element("span", "small");
+    entry.append(element("kbd", "", key), " " + what);
+    hints.append(entry);
+  }
+  card.append(hints, button("Remove Dolly Cam", () => callDolly("remove"), dolly.busy || dolly.gameRunning));
+  if (dolly.status) card.append(note(dolly.status));
+  return card;
 }
 
 // A key picker and a controller button binder for the binding `id` (a mod, or one of its actions).
@@ -1413,8 +1732,8 @@ function shotField(act) {
   };
   const limit = (value, most) => Math.max(-most, Math.min(most, value));
   const moved = (name, isCar) => (x, y) => {
-    shot[name + "_x"] = limit(x, 4000);
-    shot[name + "_y"] = limit(y, 5020);
+    shot[name + "_x"] = limit(x, isCar ? 4080 : 4000);
+    shot[name + "_y"] = limit(y, isCar ? 5100 : 5020);
     act("move", { car: isCar, x: shot[name + "_x"], y: shot[name + "_y"] });
   };
   drag(ball, moved("ball", false));
@@ -1465,7 +1784,7 @@ function shotEditor(training) {
       input.min = item.min; input.max = item.max; input.step = input.type === "range" ? item.step : "any";
       const set = () => {
         if (input.value === "") return;
-        const value = Math.max(item.min, Math.min(item.max, Math.round(Number(input.value))));
+        const value = Math.max(Number(input.min), Math.min(item.max, Math.round(Number(input.value))));
         for (const other of all) if (other !== input) other.value = value;
         act("set", { field: item.id, value });
       };
@@ -1508,7 +1827,7 @@ function shotEditor(training) {
   exact.append(element("summary", "small", "Exact positions"), exactGrid);
 
   const map = element("div", "shot-map");
-  map.append(name, field.svg, element("p", "small text-body-secondary mb-0", "Drag the ball, your car, or the arrow."), exact);
+  map.append(name, field.svg, element("p", "small text-body-secondary mb-0", "Drag the ball, your car, or the arrow. At the edge of the field your car tilts onto the curve; raise its height to move it up the wall."), exact);
   const settings = element("div", "shot-settings");
   settings.append(ball, shot, car);
   const layout = element("div", "shot-layout");
@@ -1525,6 +1844,9 @@ function shotEditor(training) {
   trainingView.sync = data => {
     const values = Object.fromEntries(data.controls.map(item => [item.id, item.value]));
     field.show(values);
+    // On a surface the nose can't go below it, so that control's lowest value changes.
+    const lowest = Object.fromEntries(data.controls.map(item => [item.id, item.min]));
+    for (const [id, all] of inputs) for (const input of all) input.min = lowest[id];
     // What is being typed in stays; the rest follows the app.
     for (const [id, all] of inputs) for (const input of all)
       if (input.type === "range" || input !== document.activeElement) input.value = values[id];
@@ -5182,6 +5504,7 @@ function activeSpawned() {
 
 function render() {
   if (trainingView.dragging && state.page === "freeplay") return;
+  if (state.page === "replay-training" && updateReplayTraining()) return;
   if (customTitle.dialog) {
     if (state.page === "titles" && state.spawning) customTitle.dialog.refresh(); else closeCustomTitle();
   }
@@ -5289,6 +5612,7 @@ function renderContent() {
   if (state.page === "live-wheels") return rows.append(liveCosmeticEditor("alignment"));
   if (state.page === "live-lighting") return rows.append(liveCosmeticEditor("lighting"));
   if (state.page === "replay-library") return replayLibrary();
+  if (state.page === "replay-training") return replayTraining();
   if (state.page === "presets") return presets();
   if (state.page === "discord-settings") return discordSettings();
   if (state.page === "system-settings") return systemSettings();

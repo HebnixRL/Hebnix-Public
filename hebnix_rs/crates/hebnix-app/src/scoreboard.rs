@@ -32,7 +32,7 @@ pub(crate) struct State {
     enabled: bool,
     show_mmr: bool,
     unanonymize: bool,
-    operation: Option<Receiver<Result<(patch::Options, bool), String>>>,
+    operation: Option<Receiver<Result<(patch::Options, bool, bool), String>>>,
     legacy: bool,
     upgrade_pending: bool,
     local_id: Option<String>,
@@ -422,7 +422,7 @@ impl State {
         let ctx = ctx.clone();
         thread::spawn(move || {
             let result = match target {
-                Some(options) => patch::set_options(&game, options).map(|()| (options, false)),
+                Some(options) => patch::set_options(&game, options).map(|()| (options, false, false)),
                 None => patch::installed_with_version(&game),
             };
             let _ = tx.send(result);
@@ -458,9 +458,9 @@ impl State {
         }) {
             self.operation = None;
             match result {
-                Ok((options, legacy)) => {
+                Ok((options, legacy, outdated)) => {
                     self.legacy = legacy;
-                    self.upgrade_pending = legacy;
+                    self.upgrade_pending = outdated;
                     self.show_mmr = options.show_mmr;
                     self.unanonymize = options.unanonymize;
                     self.enabled = self.show_mmr || self.unanonymize;

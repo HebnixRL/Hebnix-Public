@@ -3,7 +3,7 @@ use super::lan_mutators;
 pub use super::training::Action as TrainingAction;
 use crate::patcher::goal_block::{self, Block};
 use crate::patcher::patch_queue::PATCHES;
-use crate::patcher::{live_cosmetics, training_patch, workshop_host, workshop_menu};
+use crate::patcher::{live_cosmetics, replay_training_patch, training_patch, workshop_host, workshop_menu};
 use eframe::egui;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
@@ -249,6 +249,9 @@ impl State {
             if !enabled {
                 if let Err(error) = training_patch::restore(&cooked) {
                     crate::toast::console(format!("[Freeplay] Training: {error}"));
+                }
+                if let Err(error) = replay_training_patch::restore(&cooked) {
+                    crate::toast::console(format!("[Freeplay] Replay Training: {error}"));
                 }
             }
             let result =

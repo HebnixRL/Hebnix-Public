@@ -490,6 +490,8 @@ pub fn reconcile_async() {
                     optional("Direct connect", super::super::direct_connect::reapply(&cooked));
                     optional("Load training pack", super::super::load_training_pack::reapply(&cooked));
                     optional("Training", super::super::training_patch::reapply(&cooked));
+        optional("Replay Training", super::super::replay_training_patch::reapply(&cooked));
+        optional("Dolly Cam", super::super::dolly_cam_patch::reapply(&cooked));
                     optional("Startup music", super::super::startup_music::reapply(&cooked));
                     optional("Hebnix Settings in game", super::super::hebnix_settings::reapply(&cooked));
                     if installing { progress(0.98, "chat features"); }
@@ -695,7 +697,7 @@ fn reconcile(cooked: &Path, install: bool, owner: u32) -> Result<(), String> {
     }
     let previous_payloads: std::collections::HashMap<_, _> = runtime::TARGETS.iter().copied()
         .chain(super::game_mods::TARGETS.iter().copied())
-        .chain(["GFxData_PRI_TA.UpdatePlayerName", "GFxData_PRI_TA.UpdatePRIData", "GFxData_PRI_TA.SetPlayerTitle"])
+        .chain(["GFxData_PRI_TA.UpdatePlayerName", "GFxData_PRI_TA.UpdatePRIData", "GFxData_PRI_TA.SetPlayerTitle", "PRI_TA.ShouldAnonymize"])
         .map(|path| Ok((path.to_owned(), payload(&package, path)?.1.to_vec())))
         .collect::<Result<_, String>>()?;
     progress(0.20, "preparing hooks");
@@ -949,7 +951,9 @@ mod build_tests {
         let mut ledger = slot_ledger::Ledger::default();
         runtime::prepare_names(&mut package, &mut ledger).unwrap();
         runtime::prepare_imports(&mut package).unwrap();
-        let (package_inner, ..) = super::super::super::profile_pictures::scoreboard::prepare_live(package).unwrap();
+        let (package_inner, scoreboard, _) = super::super::super::profile_pictures::scoreboard::prepare_live(package).unwrap();
+        // Chat, nameplates and avatars show anonymous players through this one.
+        assert!(scoreboard.iter().any(|(path, before, after)| path == "PRI_TA.ShouldAnonymize" && before != after), "no unanonymize hook");
         let mut package = package_inner;
         let mods = super::super::game_mods::prepare(&mut package, &scratch).unwrap();
         // it falls back quietly when the function's shape changes
@@ -965,6 +969,35 @@ mod build_tests {
         // This is about the length of a data folder under a long Windows user name, and then some.
         let long = PathBuf::from(format!("/{}", "d".repeat(119)));
         runtime::generate_with_paths(&package, &long.join("live.ini"), &long.join("runtime.ini")).unwrap();
+    }
+    /// An update over hooks that are already in, without writing anything: set HEBNIX_TEST_UPGRADE
+    /// to a folder with copies of the patched TAGame.upk and of its journal's transaction.json.
+    #[test]
+    fn upgrades_an_installed_package() {
+        let Ok(folder) = std::env::var("HEBNIX_TEST_UPGRADE") else { return };
+        let folder = PathBuf::from(folder);
+        let r: Receipt = serde_json::from_slice(&fs::read(folder.join("transaction.json")).unwrap()).unwrap();
+        let mut package = UpkPackage::load(&folder.join("TAGame.upk")).unwrap();
+        for f in &r.functions {
+            let (index, current) = payload(&package, &f.path).unwrap();
+            assert!(current == f.before || current == f.after || f.older.iter().any(|old| old == current), "{} is not ours", f.path);
+            package.replace_export_payload(index, &f.before).unwrap();
+        }
+        let mut ledger = slot_ledger::Ledger::default();
+        runtime::prepare_names(&mut package, &mut ledger).unwrap();
+        runtime::prepare_imports(&mut package).unwrap();
+        let (mut package, scoreboard, _) = super::super::super::profile_pictures::scoreboard::prepare_live(package).unwrap();
+        let mods = super::super::game_mods::prepare(&mut package, &std::env::temp_dir().join("hbx-live-build-test")).unwrap();
+        let settings = r.cooked.parent().unwrap().join("HbxLiveCosmetics.ini");
+        let mut hooks = runtime::generate_with_paths(&package, &settings, &directory().join("runtime.ini")).unwrap();
+        hooks.extend(scoreboard.into_iter().chain(mods).map(|(path, _, after)| (path, after)));
+        for (path, bytes) in &hooks {
+            if r.functions.iter().any(|f| f.path == *path && f.after != *bytes) { println!("changes {path}"); }
+            let index = payload(&package, path).unwrap().0;
+            package.replace_export_payload(index, bytes).unwrap();
+        }
+        let packed = UpkPackage::from_bytes(package.repacked_fast().unwrap()).unwrap();
+        for (path, bytes) in &hooks { assert_eq!(payload(&packed, path).unwrap().1, &bytes[..], "{path}"); }
     }
     #[test]
     fn builds_both_movies_for_an_installed_package() {

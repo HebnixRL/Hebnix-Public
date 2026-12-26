@@ -382,6 +382,8 @@ pub enum ManageAction {
     PluginSettingsExpand { plugin: String, id: String, open: bool },
     PluginSettingsInstalled,
     ReplayLibrary { action: crate::web_actions::ReplayWebAction },
+    ReplayTraining { action: crate::web_actions::ReplayTrainingAction },
+    DollyCam { action: crate::web_actions::DollyCamAction },
     StudioRestore { kind: Option<String>, target: Option<String> },
     GameMod { id: String, key: String, value: serde_json::Value },
     AddMaps { action: crate::ui::workshop::AddMapsAction },

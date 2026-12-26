@@ -1129,7 +1129,8 @@ impl ReplayTimeline {
             })
             .sum()
     }
-    fn position(&self, frame: i64) -> f64 {
+    /// Where on the track a frame is, in seconds.
+    pub(crate) fn position(&self, frame: i64) -> f64 {
         self.replay_time(frame)
             + self
                 .keys
@@ -1694,7 +1695,7 @@ fn clock(seconds: f64) -> String {
         millis % 1000
     )
 }
-fn current_replay_from_log() -> Option<PathBuf> {
+pub(crate) fn current_replay_from_log() -> Option<PathBuf> {
     current_replay_map().flatten()
 }
 // Outer None means the log cannot establish a map. Some(None) confirms a non-replay map.

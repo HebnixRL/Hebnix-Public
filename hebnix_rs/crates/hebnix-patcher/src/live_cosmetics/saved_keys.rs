@@ -320,6 +320,8 @@ mod tests {
                 "GamePlayers" | "ReferencedObjects" | "WorldInfo" => V::Obj(Some(path.into())),
                 "Actor" => V::Obj(Some(self.controller.into())),
                 "Car" => V::Obj(self.car.map(Into::into)),
+                "Game" => V::Obj(Some(if self.controller == MATCH { "Level.GameInfo_Soccar_TA_0" } else { "Level.GameInfo_GFxMenu_TA_0" }.into())),
+                "CarPreviewSet" | "Player" => V::Obj(Some(path.into())),
                 "CarMesh" => V::Obj(Some("Level.Car.Mesh".into())),
                 "RealTimeSeconds" => V::Float(self.time),
                 "Label" => V::Str(self.session.clone()),
@@ -342,6 +344,7 @@ mod tests {
                     let class = self.path(f);
                     let value = self.eval(f);
                     let fails = class == "PlayerController_TA" && !value.obj().is_some_and(|o| o.contains(".PlayerController_TA_"));
+                    let fails = fails || class == "GameInfo_GFxMenu_TA" && !value.obj().is_some_and(|o| o.contains(".GameInfo_GFxMenu_TA_"));
                     if fails { V::Obj(None) } else { value }
                 },
                 0x5e => self.eval(f),
@@ -403,6 +406,7 @@ mod tests {
                     "Core.Object.FindObject" => V::Obj(Some(a[0].str().to_string()).filter(|path| self.objects.contains(path)
                         || self.booted && path.contains("HbxLiveColourReferences"))),
                     "Core.Object.IsPendingKill" => V::Bool(false),
+                    "CarPreviewSet_TA.GetPlayerCarPreviewActor" => V::Obj(Some("Level.Preview".into())),
                     "Engine.Engine.GetEngine" => V::Obj(Some("Engine".into())),
                     other => panic!("call {other}"),
                 } },
@@ -544,6 +548,14 @@ mod tests {
             (game.controller, game.car) = (controller, car);
             game.run(ret(mesh.clone()), "", "");
             assert_eq!(game.returned.obj(), Some(expected), "{controller} {car:?}");
+            assert_eq!(game.warnings, 0, "{controller} {car:?} logs a warning");
+        }
+        // The other way round: a match without a car has no menu preview to fall back on.
+        let shown = bagged::shown_mesh(&p, var(&p, 0x01, "Engine.Player.Actor").unwrap()).unwrap();
+        for (controller, car, expected) in [("Level.PlayerController_Menu_TA_0", None, Some("Level.Car.Mesh")), (MATCH, None, None), (MATCH, Some("Level.Car"), Some("Level.Car.Mesh"))] {
+            (game.controller, game.car) = (controller, car);
+            game.run(ret(shown.clone()), "", "");
+            assert_eq!(game.returned.obj(), expected, "{controller} {car:?}");
             assert_eq!(game.warnings, 0, "{controller} {car:?} logs a warning");
         }
     }

@@ -9,12 +9,14 @@ use serde_json::{Value, json};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard, Weak};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 const FILE: &str = "HbxTraining.ini";
 const IDLE: &str = "HbxShot0";
-/// How long a launched shot is held in place before it is let go.
-const HOLD: Duration = Duration::from_millis(200);
+const STARTED: &str = "Drive to start the shot.";
+/// How long the game's older Training patch is shown a shot, which it lets go when that ends.
+const OLD_HOLD: Duration = Duration::from_millis(200);
+const OUTDATED: &str = "Shots still start by themselves: Training has an update. Close Rocket League and leave Hebnix open to finish it.";
 /// A forgotten preview lets go of the ball and car by itself.
 const PREVIEW_LIMIT: Duration = Duration::from_secs(120);
 
@@ -28,6 +30,8 @@ struct Shared {
     launch: Option<Shot>,
     /// What the reset key starts again.
     last: Option<Shot>,
+    /// The running game has an older Training patch.
+    outdated: bool,
     /// A key is being captured; presses don't start shots meanwhile.
     capturing: bool,
     /// The captured key, for the shot at this index or (None) the reset key.
@@ -66,18 +70,25 @@ fn session_mode() -> Option<Mode> {
     Some(if heatseeker { Mode::Heatseeker } else { Mode::Soccar })
 }
 
-/// The text the game reads: "HbxShot1" and 13 numbers of 6 digits, each plus 100000.
+/// The text the game reads: "HbxShot1" and 14 numbers of 6 digits, each plus 100000.
 fn payload(shot: &Shot) -> String {
     let mut s = shot.clone();
     s.normalize();
     let velocity = s.velocity().map(|v| v.round() as i32);
-    let yaw = (i64::from(s.car_yaw) * 65536 / 360) as i32;
+    let pose = s.car_pose();
+    let [car_pitch, car_yaw, car_roll] = pose.rotation.map(|degrees| (degrees * 65536. / 360.).round() as i32);
     let numbers = [
         s.ball[0], s.ball[1], s.ball[2], velocity[0], velocity[1], velocity[2],
-        s.car[0], s.car[1], s.car[2], yaw, i32::from(1 - s.target_team()), s.speed_units(),
-        (i64::from(s.car_pitch) * 65536 / 360) as i32,
+        pose.at[0], pose.at[1], pose.at[2], car_yaw, i32::from(1 - s.target_team()), s.speed_units(),
+        car_pitch, car_roll,
     ];
     numbers.iter().fold("HbxShot1".to_string(), |text, n| text + &format!("{:06}", n + 100_000))
+}
+
+/// A shot to play: the game holds it until you drive. `launch` is another number every time,
+/// or the game takes the same shot again for the one it already let go.
+fn launch_payload(shot: &Shot, launch: u32) -> String {
+    format!("HbxShot2{}{:06}", &payload(shot)[8..], launch % 900_000 + 100_000)
 }
 
 fn file_of(cooked: &Path) -> Option<PathBuf> {
@@ -92,7 +103,12 @@ fn write(path: &Path, text: &str) -> bool {
 
 fn listen(shared: Weak<Mutex<Shared>>) {
     let mut down: HashMap<String, bool> = HashMap::new();
-    let mut hold_until: Option<(Shot, Instant)> = None;
+    // the shot being played; the game knows by itself when it has started
+    let mut playing: Option<(Shot, Instant)> = None;
+    // the folder whose patch was looked at since the game was opened, which it runs until closed
+    let mut looked: Option<PathBuf> = None;
+    // not one the running game may have seen from an earlier Hebnix
+    let mut launch = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| (d.as_secs() % 900_000) as u32);
     // the game folder and text last written, so the folder is only looked at for a change
     let mut written: Option<(PathBuf, String)> = None;
     let mut session = (Instant::now() - Duration::from_secs(1), None);
@@ -126,28 +142,44 @@ fn listen(shared: Weak<Mutex<Shared>>) {
                 }
             }
         }
-        let (cooked, preview) = {
+        let running = hebnix_sdk::process::is_rocket_league_running();
+        let folder = lock(&shared).cooked.clone();
+        if !running {
+            looked = None;
+        } else if looked.as_ref() != Some(&folder) {
+            let outdated = training_patch::enabled(&folder) && !training_patch::waits_for_driver(&folder);
+            lock(&shared).outdated = outdated;
+            looked = Some(folder);
+        }
+        let (cooked, preview, outdated) = {
             let mut shared = lock(&shared);
             if let Some(shot) = shared.launch.take() {
                 shared.preview = None;
                 shared.last = Some(shot.clone());
-                hold_until = Some((shot, Instant::now() + HOLD));
+                playing = Some((shot, Instant::now()));
+                launch = (launch + 1) % 900_000;
+                session = (Instant::now(), session_mode());
             }
             if shared.preview.as_ref().is_some_and(|(_, since)| since.elapsed() > PREVIEW_LIMIT) {
                 shared.preview = None;
             }
-            (shared.cooked.clone(), shared.preview.as_ref().map(|(shot, _)| shot.clone()))
+            (shared.cooked.clone(), shared.preview.as_ref().map(|(shot, _)| shot.clone()), shared.outdated && running)
         };
-        if hold_until.as_ref().is_some_and(|(_, until)| Instant::now() >= *until) {
-            hold_until = None;
+        // editing it again takes over
+        if preview.is_some() {
+            playing = None;
         }
-        let wanted = hold_until.as_ref().map(|(shot, _)| shot.clone()).or(preview);
         // only ask the game's log where it is while there is something to show
-        if wanted.is_some() && session.0.elapsed() >= Duration::from_millis(500) {
+        let every = Duration::from_millis(if playing.is_some() { 2000 } else { 500 });
+        if (playing.is_some() || preview.is_some()) && session.0.elapsed() >= every {
             session = (Instant::now(), session_mode());
         }
-        let text = match &wanted {
-            Some(shot) if session.1 == Some(shot.mode) => payload(shot),
+        // a shot that can't be played here doesn't wait for a match where it can
+        playing = playing.filter(|(shot, since)| session.1 == Some(shot.mode) && !(outdated && since.elapsed() >= OLD_HOLD));
+        let text = match (&playing, &preview) {
+            (Some((shot, _)), _) if outdated => payload(shot),
+            (Some((shot, _)), _) => launch_payload(shot, launch),
+            (None, Some(shot)) if session.1 == Some(shot.mode) => payload(shot),
             _ => IDLE.to_string(),
         };
         let current = written.as_ref().is_some_and(|(c, t)| *c == cooked && *t == text);
@@ -159,7 +191,6 @@ fn listen(shared: Weak<Mutex<Shared>>) {
         }
         drop(shared);
         // shots only fire in the game, so there is nothing to catch while it is closed
-        let running = hebnix_sdk::process::is_rocket_league_running();
         std::thread::sleep(Duration::from_millis(if running { 10 } else { 250 }));
     }
     if let Some(path) = written.and_then(|(cooked, _)| file_of(&cooked)).filter(|path| path.is_file()) {
@@ -184,7 +215,7 @@ const CONTROLS: [(&str, &str, &str, (i32, i32), i32); 11] = [
     ("pitch", "shot", "Down / up angle", (-90, 90), shots::ANGLE_STEP),
     ("car_yaw", "car", "Facing (90 orange, 270 blue)", (0, 360 - shots::ANGLE_STEP), shots::ANGLE_STEP),
     ("car_z", "car", "Height", shots::CAR_Z, shots::POS_STEP),
-    ("car_pitch", "car", "Nose down / up", (-90, 90), shots::ANGLE_STEP),
+    ("car_pitch", "car", "Nose down / up (from the surface it's on)", (-90, 90), shots::ANGLE_STEP),
     ("ball_x", "exact", "Ball side to side", shots::BALL_X, shots::POS_STEP),
     ("ball_y", "exact", "Ball blue to orange", shots::BALL_Y, shots::POS_STEP),
     ("heading", "exact", "Shot direction (90 orange, 270 blue)", (0, 360 - shots::ANGLE_STEP), shots::ANGLE_STEP),
@@ -324,6 +355,18 @@ impl State {
         self.store(&format!("Key set to {}.", key.to_uppercase()));
     }
 
+    /// Run a change that may move the car. A car put on a surface lies flat on it, whatever
+    /// its nose did in the air.
+    fn moving(&mut self, change: impl FnOnce(&mut Shot)) {
+        let was_on = self.draft.car_on_surface();
+        change(&mut self.draft);
+        self.draft.normalize();
+        if !was_on && self.draft.car_on_surface() {
+            self.draft.car_pitch = 0;
+        }
+        self.changed();
+    }
+
     /// The draft changed: keep it valid and aimed, and show it in game if that's on.
     fn changed(&mut self) {
         self.draft.normalize();
@@ -372,22 +415,23 @@ impl State {
                 }
             }
             Action::Set { field, value } => {
-                if let Some(slot) = slot(&mut self.draft, &field) {
-                    *slot = value;
-                    if matches!(field.as_str(), "heading" | "pitch") {
-                        self.aimed = None;
-                    }
-                    self.changed();
+                if matches!(field.as_str(), "heading" | "pitch") {
+                    self.aimed = None;
                 }
+                self.moving(|draft| {
+                    if let Some(slot) = slot(draft, &field) {
+                        *slot = value;
+                    }
+                });
             }
             Action::Move { car, x, y } => {
-                let at = if car { &mut self.draft.car } else { &mut self.draft.ball };
-                (at[0], at[1]) = (x, y);
-                self.changed();
+                self.moving(|draft| {
+                    let at = if car { &mut draft.car } else { &mut draft.ball };
+                    (at[0], at[1]) = (x, y);
+                });
             }
             Action::FaceBall => {
-                let (ball, car) = (self.draft.ball, self.draft.car);
-                self.draft.car_yaw = f64::from(ball[1] - car[1]).atan2(f64::from(ball[0] - car[0])).to_degrees().round() as i32;
+                self.draft.face_ball();
                 self.changed();
             }
             Action::Aim { index } => {
@@ -411,7 +455,7 @@ impl State {
                 self.draft.normalize();
                 lock(&self.shared).launch = Some(self.draft.clone());
                 self.status = match session_mode() {
-                    Some(mode) if mode == self.draft.mode => String::new(),
+                    Some(mode) if mode == self.draft.mode => STARTED.into(),
                     _ => format!("Open {} freeplay in Rocket League to play this shot.", self.draft.mode.label()),
                 };
             }
@@ -461,7 +505,7 @@ impl State {
                 let shot = lock(&self.shared).library.shots.get(index).cloned();
                 if let Some(shot) = shot {
                     self.status = match session_mode() {
-                        Some(mode) if mode == shot.mode => String::new(),
+                        Some(mode) if mode == shot.mode => STARTED.into(),
                         _ => format!("Open {} freeplay in Rocket League to play this shot.", shot.mode.label()),
                     };
                     lock(&self.shared).launch = Some(shot);
@@ -560,6 +604,7 @@ impl State {
             .iter()
             .map(|(id, group, label, (min, max), step)| {
                 let value = slot(&mut draft, id).map_or(0, |v| *v);
+                let min = if *id == "car_pitch" { draft.min_car_pitch() } else { *min };
                 json!({ "id": id, "group": group, "label": label, "min": min, "max": max, "step": step, "value": value })
             })
             .collect();
@@ -592,7 +637,7 @@ impl State {
             "shots": rows,
             "resetKey": shared.library.reset_key.to_uppercase(),
             "capturing": shared.capturing,
-            "status": self.status,
+            "status": if shared.outdated && (self.status.is_empty() || self.status == STARTED) && hebnix_sdk::process::is_rocket_league_running() { OUTDATED } else { &self.status },
         })
     }
 
@@ -779,7 +824,19 @@ mod tests {
     #[test]
     fn payload_is_fixed_width() {
         let text = payload(&Shot::default());
-        assert_eq!(text.len(), 8 + 13 * 6);
+        assert_eq!(text.len(), 8 + 14 * 6);
         assert!(text.starts_with("HbxShot1100000100000100093"));
+        // sideways on a wall: the last number is the car's roll, a quarter turn
+        let wall = payload(&Shot { car: [4080, 0, 1007], ..Shot::default() });
+        assert_eq!(wall.len(), text.len());
+        assert_eq!(&wall[wall.len() - 6..], "116384");
+    }
+
+    #[test]
+    fn a_launch_is_the_shot_and_a_new_number() {
+        let (shot, first) = (payload(&Shot::default()), launch_payload(&Shot::default(), 7));
+        assert_eq!(first, format!("HbxShot2{}100007", &shot[8..]));
+        assert_ne!(first, launch_payload(&Shot::default(), 8));
+        assert_eq!(launch_payload(&Shot::default(), 899_999).len(), first.len());
     }
 }

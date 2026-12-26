@@ -155,6 +155,8 @@ pub struct SettingsCfg {
     pub suppress_statsapi_rate_warning: bool,
     pub allow_draw_on_hebnix_focus: bool,
     pub toast_position: crate::toast::ToastPos,
+    /// draw Replay Training's timeline over the game
+    pub replay_training_overlay: bool,
     pub restrict_hotkey_to_hebnix_or_rocket_league: bool,
     pub panel_enabled: bool,
     /// overlay font file stem from fonts/ (empty = bundled default)
@@ -245,6 +247,7 @@ impl Default for SettingsCfg {
             suppress_statsapi_rate_warning: false,
             allow_draw_on_hebnix_focus: true,
             toast_position: Default::default(),
+            replay_training_overlay: true,
             restrict_hotkey_to_hebnix_or_rocket_league: true,
             overlay_font: String::new(),
             overlay_font_weight: 400,

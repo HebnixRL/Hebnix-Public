@@ -19,7 +19,7 @@ egui_extras = { version = "0.35.0", features = ["image", "svg", "gif"] }
 hebnix-assets = { path = "../hebnix-assets" }
 hebnix-kit = { path = "../hebnix-kit" }
 hebnix-patcher = { path = "../hebnix-patcher" }
-hebnix-sdk = { version = "2.5.3", path = "../hebnix-sdk" }
+hebnix-sdk = { version = "2.5.4", path = "../hebnix-sdk" }
 image = { version = "0.25.10", default-features = false, features = ["png", "jpeg", "ico", "bmp", "webp", "gif"] }
 # zune-jpeg 0.5.15 corrupts non-interleaved baseline JPEG banners (#419).
 jpeg-decoder = { version = "0.3.2", default-features = false }
