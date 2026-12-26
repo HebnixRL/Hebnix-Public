@@ -2006,7 +2006,7 @@ function rankDialog() {
 }
 
 const titleSearch = { library: "", target: "", spawning: "" };
-const titleSpawnView = { selected: null, scope: null, page: 0 };
+const titleSpawnView = { selected: window.hebnixSelection(), scope: null, page: 0 };
 const customTitle = { dialog: null, text: "", color: "#e8e8e8", glow: false, glowColor: "#e8e8e8" };
 const TITLE_COLOURS = [["White", "#e8e8e8"], ["Gold", "#ffb74d"], ["Red", "#ff5c5c"], ["Pink", "#ff7ad9"], ["Purple", "#b388ff"], ["Blue", "#5cb8ff"], ["Teal", "#4dd6c1"], ["Green", "#7bd65a"]];
 window.addEventListener("resize", () => { if (state?.page === "titles" && state.spawning) render(); });
@@ -2139,15 +2139,16 @@ function titles() {
   };
   if (state.spawning) {
     const scope = state.native?.scope || "";
-    if (titleSpawnView.scope !== scope) { titleSpawnView.selected = null; titleSpawnView.scope = scope; }
+    if (titleSpawnView.scope !== scope) { titleSpawnView.selected.clear(); titleSpawnView.scope = scope; }
     const box = panel();
     box.classList.add("title-spawn-panel");
     const grid = element("div", "title-spawn-grid");
     const footer = element("div", "title-spawn-footer");
     const pagination = element("div", "title-spawn-pagination");
     const ready = state.spawnEnabled && state.native?.ready && !state.loading;
-    const spawn = button("Spawn", () => action("spawn", { id: titleSpawnView.selected, scope }),
-      !ready || !titleSpawnView.selected, "success");
+    // Titles stay picked while a search hides them; the button counts them all.
+    const chosen = () => state.catalog.filter(item => titleSpawnView.selected.ids.has(item.id)).map(item => item.id);
+    const spawn = button("Spawn", () => action("spawn", { ids: chosen(), scope }), true, "success");
     const show = query => {
       grid.replaceChildren();
       pagination.replaceChildren();
@@ -2177,9 +2178,12 @@ function titles() {
           grid.append(tile);
           continue;
         }
-        const selected = titleSpawnView.selected === item.id;
-        const tile = button("", () => { titleSpawnView.selected = item.id; show(titleSearch.spawning.trim().toLowerCase()); }, false,
-          selected ? "primary" : "outline-secondary");
+        const selected = titleSpawnView.selected.ids.has(item.id);
+        const tile = button("", () => {}, false, selected ? "primary" : "outline-secondary");
+        tile.addEventListener("click", event => {
+          titleSpawnView.selected.click(item.id, matches.slice(1).map(other => other.id), event);
+          show(titleSearch.spawning.trim().toLowerCase());
+        });
         tile.classList.add("title-spawn-tile");
         tile.setAttribute("aria-pressed", String(selected));
         tile.title = item.text;
@@ -2190,7 +2194,9 @@ function titles() {
         button("Previous", () => { titleSpawnView.page--; show(query); }, titleSpawnView.page === 0),
         element("span", "small", (titleSpawnView.page + 1) + " / " + pages),
         button("Next", () => { titleSpawnView.page++; show(query); }, titleSpawnView.page + 1 >= pages));
-      spawn.disabled = !ready || !state.catalog.some(item => item.id === titleSpawnView.selected);
+      const count = chosen().length;
+      spawn.disabled = !ready || !count;
+      spawn.textContent = count > 1 ? "Spawn (" + count + ")" : "Spawn";
       if (matches.length === 1) grid.append(element("p", "small text-body-secondary align-self-center mb-0", state.loading ? "Loading titles…" : "No matching titles."));
     };
     const searchRow = element("div", "plugin-search-row mb-2");
@@ -2198,7 +2204,7 @@ function titles() {
     titleSearchInput.classList.remove("mb-2");
     searchRow.append(titleSearchInput, pluginAction("refresh", "Refresh", () => action("reload"), state.loading));
     box.append(element("h2", "h6", "Title Spawning"),
-      element("p", "small text-body-secondary", "Select a title to spawn, or make your own. Manage retained titles in Items > Active Spawned."), searchRow);
+      element("p", "small text-body-secondary", "Select a title to spawn, or make your own. Hold Ctrl to select several, or Ctrl+Shift for everything in between. Manage retained titles in Items > Active Spawned."), searchRow);
     if (state.spawnStatus) box.append(element("p", "small", state.spawnStatus));
     if (state.catalogError) box.append(element("p", "text-warning small", state.catalogError));
     footer.append(pagination, spawn);

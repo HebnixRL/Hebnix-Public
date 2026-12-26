@@ -3,6 +3,15 @@
 
 use serde::Deserialize;
 
+/// What Rocket League can be asked to do with a friend's account.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum NetworkGameAction {
+    Invite,
+    Join,
+    AddFriend,
+}
+
 #[derive(Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum NetworkWebAction {
@@ -13,10 +22,12 @@ pub enum NetworkWebAction {
     Notifications { hide_match_users: bool, hide_presence: bool, #[serde(default)] hide_titles: bool },
     Add { code: String },
     AddUsername { username: String },
-    /// Invite the friend's account `index` to the party in Rocket League.
-    Invite { id: String, index: usize },
+    /// Show friends by their Discord display name, or by their account's.
+    NameMode { discord: bool },
+    /// Send the friend's account `key` ("platform:id") something in Rocket League.
+    Game { id: String, key: String, action: NetworkGameAction },
     Friend { id: String, operation: String },
-    Ranks { id: String, index: usize },
+    Ranks { id: String, key: String },
     Unlink { platform: String, platform_id: String },
     Relink { key: String },
 }

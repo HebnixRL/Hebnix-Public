@@ -415,6 +415,7 @@
   min-width: 0;
   padding: .25rem;
   overflow: hidden;
+  user-select: none;
 }
 .swapper-tile-art {
   position: relative;
@@ -574,25 +575,46 @@
 .net-card.open { background: var(--net-card-open); }
 .net-head { display: flex; align-items: center; gap: .65rem; width: 100%; min-width: 0; padding: .55rem .65rem; border: 0; background: transparent; color: inherit; text-align: start; }
 button.net-head { cursor: pointer; }
-button.net-head:focus-visible, .net-chip:focus-visible, .net-seg:focus-visible { outline: 2px solid var(--net-accent); outline-offset: -2px; }
+button.net-head:focus-visible, .net-account-head:focus-visible, .net-option:focus-visible, .net-seg:focus-visible { outline: 2px solid var(--net-accent); outline-offset: -2px; }
 .net-who { display: flex; flex-direction: column; flex: 1 1 auto; min-width: 0; line-height: 1.25; }
 .net-name { font-weight: 600; font-size: .9rem; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .net-sub { font-size: .75rem; color: var(--net-muted); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .net-sub.on { color: #5fd38d; }
 .net-chev { color: var(--net-muted); font-size: 1.1rem; transition: transform 140ms ease; }
-.net-card.open .net-chev { transform: rotate(90deg); }
+.net-card.open > .net-head .net-chev, .net-account.open .net-chev { transform: rotate(90deg); }
 .net-avatar { position: relative; flex: 0 0 auto; display: inline-flex; align-items: center; justify-content: center; width: 36px; height: 36px; border-radius: 50%; background: var(--net-tint, #2b3549); color: var(--net-text); font-weight: 700; font-size: .9rem; user-select: none; }
 .net-avatar img { width: 100%; height: 100%; border-radius: 50%; object-fit: cover; }
 .net-dot { position: absolute; right: -1px; bottom: -1px; width: 11px; height: 11px; border-radius: 50%; background: var(--net-idle); border: 2px solid var(--net-card); box-sizing: border-box; }
 .net-dot.on { background: #3ecf79; }
 .net-detail { padding: 0 .65rem .65rem; border-top: 1px solid var(--net-line); }
 .net-detail.net-opening { animation: reveal-page 140ms ease-out; }
-.net-stats { padding-top: .6rem; }
-.net-chips { display: flex; flex-wrap: wrap; gap: .3rem; margin-bottom: .5rem; }
-.net-chip { max-width: 100%; padding: .15rem .6rem; border: 1px solid var(--net-line); border-radius: 999px; background: transparent; color: var(--net-soft); font-size: .75rem; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.net-chip:hover { color: var(--net-strong); border-color: var(--net-line-strong); }
-.net-chip.active { background: var(--net-selected); border-color: var(--net-accent); color: var(--net-strong); }
-.net-account { font-size: .78rem; color: var(--net-soft); margin-bottom: .5rem; }
+.net-names { display: flex; align-items: center; justify-content: space-between; gap: .75rem; margin-bottom: .5rem; font-size: .8rem; color: var(--net-muted); }
+.net-names .net-segment { flex: 0 0 auto; min-width: 11rem; }
+.net-names .net-seg { padding-block: .2rem; }
+.net-search + .net-names { margin-top: .5rem; }
+.net-accounts { display: grid; gap: .35rem; padding-block: .6rem .35rem; }
+.net-account { border: 1px solid var(--net-line); border-radius: 8px; background: var(--net-well); overflow: hidden; }
+.net-account.on { border-color: color-mix(in srgb, #3ecf79 55%, var(--net-line)); }
+.net-account-head { display: flex; align-items: center; gap: .5rem; width: 100%; padding: .4rem .6rem; border: 0; background: transparent; color: inherit; text-align: start; }
+.net-account-head:hover, .net-option:hover:not(:disabled) { background: var(--net-selected); }
+.net-account .net-name { font-size: .83rem; }
+.net-account .net-sub { font-size: .7rem; }
+.net-pill { flex: 0 0 auto; padding: .05rem .45rem; border-radius: 999px; border: 1px solid var(--net-line-strong); color: var(--net-muted); font-size: .68rem; white-space: nowrap; }
+.net-pill.on { border-color: transparent; background: color-mix(in srgb, #3ecf79 20%, transparent); color: #5fd38d; font-weight: 600; }
+.net-options { padding: .25rem; border-top: 1px solid var(--net-line); }
+.net-options .net-ranks, .net-options .net-skeleton, .net-options > p { margin: .25rem .35rem .35rem; }
+.net-option { display: flex; align-items: center; gap: .55rem; width: 100%; padding: .4rem .5rem; border: 0; border-radius: 6px; background: transparent; color: var(--net-text); font-size: .82rem; text-align: start; }
+.net-option .ui-lucide { flex: 0 0 auto; width: 15px; height: 15px; color: var(--net-soft); }
+.net-option:disabled { opacity: .5; }
+.net-option.danger, .net-option.danger .ui-lucide { color: #ff8a8a; }
+.net-option-note { font-size: .74rem; color: var(--net-warn); }
+.net-options .net-rank { background: var(--net-card); }
+/* Centred over the panel rather than the whole window. */
+.net-dialog { position: fixed; inset: 0 max(1rem, calc((min(100vw, 400px) - 340px) / 2)) 0 auto; margin: auto 0; width: min(100vw - 2rem, 340px); height: fit-content; padding: 0; border: 1px solid var(--net-line-strong); border-radius: 12px; background: var(--net-card); color: var(--net-text); box-shadow: 0 12px 32px rgb(0 0 0 / .5); }
+.net-dialog::backdrop { background: rgb(0 0 0 / .55); }
+.net-dialog[open] { animation: reveal-page 140ms ease-out; }
+.net-dialog-body { padding: 1rem; }
+.net-dialog-actions { display: flex; flex-wrap: wrap; justify-content: flex-end; gap: .4rem; }
 .net-ranks { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: .35rem; }
 .net-rank { display: flex; flex-direction: column; min-width: 0; padding: .4rem .55rem; border-radius: 8px; background: var(--net-well); border: 1px solid var(--net-line); }
 .net-rank-mode { font-size: .68rem; color: var(--net-muted); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
@@ -600,7 +622,7 @@ button.net-head:focus-visible, .net-chip:focus-visible, .net-seg:focus-visible {
 .net-skeleton { height: 3rem; border-radius: 8px; background: linear-gradient(90deg, var(--net-well), var(--net-card-open), var(--net-well)); background-size: 200% 100%; animation: net-shimmer 1.2s linear infinite; }
 @keyframes net-shimmer { to { background-position: -200% 0; } }
 .net-actions { display: flex; flex-wrap: wrap; gap: .35rem; padding: .1rem .65rem .65rem; }
-.net-detail .net-actions { padding: .65rem 0 0; }
+
 .net-empty { display: flex; flex-direction: column; align-items: center; gap: .25rem; padding: 2rem 1rem; text-align: center; color: var(--net-muted); font-size: .85rem; }
 .net-empty strong { color: var(--net-text); font-size: .95rem; }
 .net-code { font-family: ui-monospace, Consolas, monospace; letter-spacing: .18em; text-transform: uppercase; }
@@ -615,7 +637,7 @@ button.net-head:focus-visible, .net-chip:focus-visible, .net-seg:focus-visible {
 [data-hebnix-theme] .net-badge { background: var(--net-accent); color: var(--theme-background); }
 [data-hebnix-theme] .net-avatar { background: var(--net-selected); color: var(--net-text); }
 [data-hebnix-theme] .btn.network-tab { --bs-btn-color: var(--net-soft); --bs-btn-bg: transparent; --bs-btn-disabled-bg: transparent; --bs-btn-active-color: var(--net-accent); --bs-btn-active-bg: transparent; }
-@media (prefers-reduced-motion: reduce) { .net-skeleton, .net-detail.net-opening { animation: none; } .net-chev { transition: none; } }
+@media (prefers-reduced-motion: reduce) { .net-skeleton, .net-detail.net-opening, .net-dialog[open] { animation: none; } .net-chev { transition: none; } }
 .header-panel:not([hidden]) { animation: reveal-page 150ms ease-out; }
 .notification-text { white-space: pre-wrap; }
 
@@ -1282,12 +1304,18 @@ input[type="checkbox"],input[type="radio"],input[type="range"] { accent-color:va
 .replay-upload-settings { display:grid; gap:1rem; }
 .replay-option-row { display:flex; justify-content:space-between; align-items:center; gap:1rem; padding:.85rem 0; border-top:1px solid var(--theme-border,#2d4665); }
 .replay-option-row .form-check-input { flex-shrink:0; margin:0; }
-.replay-upload-history { min-width:0; max-height:calc(100vh - 2rem); overflow-y:auto; }
+.replay-upload-history { min-width:0; }
 .replay-upload-history .list-group-item { color:inherit; border-color:var(--theme-border,#2d4665); padding-block:1rem; }
 .form-check-input:indeterminate { background-color:var(--theme-nav-selected,var(--bs-primary)); border-color:var(--theme-nav-selected,var(--bs-primary)); }
 .form-range:focus::-webkit-slider-thumb { box-shadow:0 0 0 1px var(--theme-nav-selected,var(--bs-primary)),0 0 0 .25rem color-mix(in srgb,var(--theme-nav-selected,var(--bs-primary)) 25%,transparent); }
 .form-range:focus::-moz-range-thumb { box-shadow:0 0 0 1px var(--theme-nav-selected,var(--bs-primary)),0 0 0 .25rem color-mix(in srgb,var(--theme-nav-selected,var(--bs-primary)) 25%,transparent); }
-@media(max-width:1000px) { .replay-upload-layout {grid-template-columns:1fr;} .replay-upload-history {max-height:none;} }
+/* Side by side, each column scrolls on its own. Stacked, the whole page scrolls. */
+@media(min-width:1000.02px) {
+  .replay-upload-page { height:100vh; overflow:hidden; }
+  .replay-upload-layout { height:100%; grid-template-rows:minmax(0,1fr); }
+  .replay-upload-settings, .replay-upload-history { max-height:100%; overflow-y:auto; overscroll-behavior-y:contain; }
+}
+@media(max-width:1000px) { .replay-upload-layout { grid-template-columns:1fr; } }
 .swapper-car-fields[hidden] { display:none !important; }
 
 .live-colour-row { display: grid; grid-template-columns: minmax(8rem, 10rem) minmax(9rem, 13rem) 3.5rem; align-items: center; gap: 1rem; }
@@ -1359,7 +1387,7 @@ button.live-colour-swatch[aria-expanded="true"], button.live-colour-swatch:focus
 
 .title-spawn-panel { position: relative; min-width: 0; padding-bottom: 16px; }
 .title-spawn-grid { overflow-x: auto; display: grid; grid-template-columns: repeat(5, minmax(0, 1fr)); gap: 8px; margin-top: 12px; }
-.title-spawn-tile { display: grid; place-items: center; height: 100%; min-height: 0; min-width: 0; padding: 6px 8px; overflow: hidden; white-space: nowrap; }
+.title-spawn-tile { display: grid; place-items: center; height: 100%; min-height: 0; min-width: 0; padding: 6px 8px; overflow: hidden; white-space: nowrap; user-select: none; }
 .title-spawn-tile .title-art { display: block; min-width: max-content; font-size: 13px; line-height: 1.2; white-space: nowrap; overflow-wrap: normal; }
 .title-spawn-tile .title-symbol { width: 1.5em; height: 1.2em; }
 .title-spawn-footer { position: fixed; z-index: 20; bottom: 0; left: 0; right: 0; display: grid; grid-template-columns: 1fr auto 1fr; align-items: center; gap: 12px; padding: 12px 20px; background: var(--bs-body-bg); border-top: 1px solid var(--bs-border-color); box-shadow: 0 -4px 14px #0002; }

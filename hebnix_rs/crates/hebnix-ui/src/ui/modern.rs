@@ -457,7 +457,7 @@ impl ManageAction {
 #[derive(serde::Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum TitlesAction {
-    Spawn { id: String, scope: String },
+    Spawn { ids: Vec<String>, scope: String },
     SpawnCustom { text: String, rgb: [u8; 3], glow: Option<[u8; 3]>, scope: String },
     Reload,
     Account { id: Option<String> },
@@ -505,7 +505,7 @@ pub enum TrackerAction {
 #[derive(serde::Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum SwapperAction {
-    Spawn { source: String, paint: usize, #[serde(default)] quality: Option<String>, scope: String },
+    Spawn { sources: Vec<String>, paint: usize, #[serde(default)] quality: Option<String>, scope: String },
     Category {
         index: usize,
     },
@@ -1013,6 +1013,9 @@ impl Navigation {
                         )),
                         (&Method::GET, "/patch-progress.js") => Some((
                             "text/javascript; charset=utf-8", web_file!("patch-progress.js"),
+                        )),
+                        (&Method::GET, "/selection.js") => Some((
+                            "text/javascript; charset=utf-8", web_file!("selection.js"),
                         )),
                         (&Method::GET, "/manage.js") => Some((
                             "text/javascript; charset=utf-8", web_file!("manage.js"),

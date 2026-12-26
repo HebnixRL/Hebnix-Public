@@ -61,13 +61,25 @@ const REPLAY_KEYS: [(&str, &str); 10] = [
 /// platform and ID. The game makes a party first when there is none.
 const INVITE: &str = "HebnixPartyInvite";
 const INVITE_PREFIX: &str = "{\"Command\":\"HebnixPartyInvite\",\"Data\":";
+/// `HebnixPartyRequestJoin` {Player}: ask to join their party.
+const ASK_JOIN: &str = "HebnixPartyRequestJoin";
+const ASK_JOIN_PREFIX: &str = "{\"Command\":\"HebnixPartyRequestJoin\",\"Data\":";
+/// `HebnixFriendAdd` {Player}: send them a Rocket League friend request.
+const ADD_FRIEND: &str = "HebnixFriendAdd";
+const ADD_FRIEND_PREFIX: &str = "{\"Command\":\"HebnixFriendAdd\",\"Data\":";
+/// What a Network friend can be sent, each by the game menu function that takes just the player.
+const PLAYER_COMMANDS: [(&str, &str, &str); 3] = [
+    (INVITE_PREFIX, "GFxData_PartyInvite_TA", "InviteToPartySilent"),
+    (ASK_JOIN_PREFIX, "GFxData_PartyJoinRequest_TA", "SendJoinRequest"),
+    (ADD_FRIEND_PREFIX, "GFxData_Friends_TA", "InviteEpicFriend"),
+];
 /// The game function that turns that text into a player. Names ignore case in the game,
 /// and this spelling gives the live patch a slot of its own: Profile Pictures gives its
 /// own back when it is turned off.
 pub const PLAYER_FROM_TEXT: &str = "StringToUniqueNetID";
 /// The bridge commands that answer whenever installed: ones that only read or draw, and
-/// the invite, which only Hebnix's Network sends.
-const OPEN_PREFIXES: [&str; 4] = [PREDICT_PREFIX, PATH_PREFIX, SHOW_PREFIX, INVITE_PREFIX];
+/// the player commands, which only Hebnix's Network sends.
+const OPEN_PREFIXES: [&str; 6] = [PREDICT_PREFIX, PATH_PREFIX, SHOW_PREFIX, INVITE_PREFIX, ASK_JOIN_PREFIX, ADD_FRIEND_PREFIX];
 /// Player chat commands, by channel, and the chat box function each calls.
 const SAY: [(&str, &str); 3] = [
     ("HebnixSayAll", "SendGlobalChatMessage"),
@@ -1340,7 +1352,14 @@ fn say_body(upk: &UpkPackage, function: &str) -> Result<Script, String> {
 /// the live Game Mod flag, so Chat Functions turn on and off in a running game.
 fn live_group(upk: &UpkPackage, base: usize) -> Result<Script, String> {
     let mut blocks = live_blocks(upk, true, Some(Bridge::Current), true)?;
-    blocks.extend(invite_block(upk)?);
+    blocks.extend(player_blocks(upk)?);
+    gated(upk, base, blocks)
+}
+
+/// The group from before `HebnixPartyRequestJoin` and `HebnixFriendAdd`. Kept so it comes off.
+fn live_group_v12(upk: &UpkPackage, base: usize) -> Result<Script, String> {
+    let mut blocks = live_blocks(upk, true, Some(Bridge::Current), true)?;
+    blocks.extend(player_blocks(upk)?.into_iter().take(1));
     gated(upk, base, blocks)
 }
 
@@ -1351,18 +1370,31 @@ fn live_group_v11(upk: &UpkPackage, base: usize) -> Result<Script, String> {
 
 fn player_from_text(upk: &UpkPackage) -> Option<usize> { upk.names.iter().position(|name| name == PLAYER_FROM_TEXT) }
 
-/// None until the live patch has claimed `PLAYER_FROM_TEXT`.
-fn invite_block(upk: &UpkPackage) -> Result<Option<(String, Script)>, String> {
-    let Some(name) = player_from_text(upk) else { return Ok(None) };
+/// `PLAYER_COMMANDS`, in order. Empty until the live patch has claimed `PLAYER_FROM_TEXT`.
+fn player_blocks(upk: &UpkPackage) -> Result<Vec<(String, Script)>, String> {
+    let Some(name) = player_from_text(upk) else { return Ok(Vec::new()) };
     let mut convert = token(&[0x1b]);
     convert.name(name as i32).append(&data_string(upk, "Player")?).raw(&[0x16]);
     let player = class_call(upk, "ProjectX.Online_X", convert, "PlayerVanity_TA.PlayerID")?;
-    Ok(Some((INVITE_PREFIX.to_owned(), data_call(upk, "GFxData_PartyInvite_TA", "InviteToPartySilent", &[player], false, true)?)))
+    PLAYER_COMMANDS
+        .iter()
+        .map(|(prefix, class, function)| Ok(((*prefix).to_owned(), data_call(upk, class, function, &[player.clone()], false, true)?)))
+        .collect()
 }
 
 /// Ask the running game to invite a player to the party. `player` is `Platform|ID|0`.
 pub fn invite_to_party(socket: &WsStatsClient, player: &str) -> Result<(), String> {
     send_bridge(socket, INVITE, serde_json::json!({ "Player": player }))
+}
+
+/// Ask the running game to request joining a player's party. The game shows the outcome itself.
+pub fn ask_to_join(socket: &WsStatsClient, player: &str) -> Result<(), String> {
+    send_bridge(socket, ASK_JOIN, serde_json::json!({ "Player": player }))
+}
+
+/// Ask the running game to send a player a Rocket League friend request.
+pub fn add_friend(socket: &WsStatsClient, player: &str) -> Result<(), String> {
+    send_bridge(socket, ADD_FRIEND, serde_json::json!({ "Player": player }))
 }
 
 /// The public build's group: the game drawn overlay, no ball. Kept so it comes off.
@@ -1504,7 +1536,7 @@ pub fn remove_popups_at_tail(upk: &mut UpkPackage) -> Result<bool, String> {
 }
 
 pub fn remove_live_at_tail(upk: &mut UpkPackage) -> Result<bool, String> {
-    Ok(remove_at_tail(upk, live_group)? || remove_at_tail(upk, live_group_v11)? || remove_at_tail(upk, live_group_v10)? || remove_at_tail(upk, live_group_v9)? || remove_at_tail(upk, live_group_public)? || remove_at_tail(upk, live_group_v8)? || remove_at_tail(upk, live_group_v7)? || remove_at_tail(upk, live_group_v6)? || remove_at_tail(upk, live_group_v5)? || remove_at_tail(upk, live_group_v4)? || remove_at_tail(upk, live_group_v3)? || remove_at_tail(upk, live_group_v2)?
+    Ok(remove_at_tail(upk, live_group)? || remove_at_tail(upk, live_group_v12)? || remove_at_tail(upk, live_group_v11)? || remove_at_tail(upk, live_group_v10)? || remove_at_tail(upk, live_group_v9)? || remove_at_tail(upk, live_group_public)? || remove_at_tail(upk, live_group_v8)? || remove_at_tail(upk, live_group_v7)? || remove_at_tail(upk, live_group_v6)? || remove_at_tail(upk, live_group_v5)? || remove_at_tail(upk, live_group_v4)? || remove_at_tail(upk, live_group_v3)? || remove_at_tail(upk, live_group_v2)?
         || remove_at_tail(upk, live_group_v1)? || remove_blocks_at_tail(upk)?)
 }
 
@@ -1519,7 +1551,7 @@ fn remove_blocks_at_tail(upk: &mut UpkPackage) -> Result<bool, String> {
     for bridge in [Bridge::Current, Bridge::Answers, Bridge::BareSend, Bridge::Log] {
         known.extend(live_blocks(upk, true, Some(bridge), bridge == Bridge::Current)?);
     }
-    known.extend(invite_block(upk)?);
+    known.extend(player_blocks(upk)?);
     let known = known
         .into_iter()
         .map(|block| gated(upk, 0, vec![block.clone()]).map(|probe| (block, probe)))
@@ -1741,7 +1773,7 @@ fn all_hooks(upk: &UpkPackage, present: bool) -> Result<bool, String> {
 fn current(upk: &UpkPackage) -> Result<bool, String> {
     let (_, script) = payload(upk)?;
     let has = |needle: &[u8]| script.bytes().windows(needle.len()).any(|part| part == needle);
-    Ok((player_from_text(upk).is_none() || has(INVITE_PREFIX.as_bytes())) && live_present(&script) && !has(OLD_LABEL) && has(BUTTONS_PREFIX.as_bytes()) && has(SAY[0].0.as_bytes()) && bridge_markers(upk)?.iter().all(|marker| has(marker))
+    Ok((player_from_text(upk).is_none() || PLAYER_COMMANDS.iter().all(|(prefix, ..)| has(prefix.as_bytes()))) && live_present(&script) && !has(OLD_LABEL) && has(BUTTONS_PREFIX.as_bytes()) && has(SAY[0].0.as_bytes()) && bridge_markers(upk)?.iter().all(|marker| has(marker))
         && has(DRAW_NAME.as_bytes()) && has(SHOW_PREFIX.as_bytes()) && has(INPUT_EVENTS.as_bytes()) && has(REPLAY_INPUT.as_bytes()) && all_hooks(upk, true)? && !old_hooks_left(upk)?)
 }
 
@@ -1846,10 +1878,10 @@ pub fn present_in(cooked: &Path) -> bool {
     upk.is_ok_and(|upk| current(&upk).unwrap_or(false))
 }
 
-/// Whether the file `present_in` last read has the name party invites need.
+/// Whether the file `present_in` last read has the name the player commands need.
 static INVITES: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
-/// Whether the game can take `HebnixPartyInvite`.
+/// Whether the game can take `PLAYER_COMMANDS`.
 pub fn invites_installed(cooked: &Path) -> bool { installed(cooked) && INVITES.load(std::sync::atomic::Ordering::Relaxed) }
 
 /// `present_in`, remembered per file version. Loading the package takes seconds,
@@ -2160,10 +2192,18 @@ mod invite_tests {
         let mut upk = UpkPackage::load(&Path::new(&cooked).join("TAGame.upk")).unwrap();
         // An app from before invites left its own group behind.
         edit(&mut upk, true).unwrap();
-        assert!(current(&upk).unwrap() && invite_block(&upk).unwrap().is_none());
+        assert!(current(&upk).unwrap() && player_blocks(&upk).unwrap().is_empty());
         let names = Ledger::default().plan_names(&upk.names, &referenced_names(&upk), LIVE_COSMETICS, &[PLAYER_FROM_TEXT], 24).unwrap();
         upk.rename_names_same_size(&names).unwrap();
         assert!(!current(&upk).unwrap(), "the group without invites passes as current");
+        assert!(edit(&mut upk, true).unwrap());
+        // So did an app that only had the invite.
+        assert!(remove_live_at_tail(&mut upk).unwrap());
+        let (_, mut script) = payload(&upk).unwrap();
+        let old = live_group_v12(&upk, script.mem_size() - END.len()).unwrap();
+        script.insert_before_tail(END.len(), &old);
+        replace_script(&mut upk, COMMAND, &script).unwrap();
+        assert!(!current(&upk).unwrap(), "the group with only invites passes as current");
         assert!(edit(&mut upk, true).unwrap());
         let mut upk = UpkPackage::from_bytes(upk.repacked_fast().unwrap()).unwrap();
         assert!(current(&upk).unwrap());
@@ -2171,6 +2211,8 @@ mod invite_tests {
         if let Ok(path) = std::env::var("HEBNIX_TEST_DUMP") { std::fs::write(path, upk.repacked_fast().unwrap()).unwrap(); }
         assert!(edit(&mut upk, false).unwrap());
         assert!(absent(&upk).unwrap());
-        assert!(!payload(&upk).unwrap().1.bytes().windows(INVITE.len()).any(|part| part == INVITE.as_bytes()));
+        for command in [INVITE, ASK_JOIN, ADD_FRIEND] {
+            assert!(!payload(&upk).unwrap().1.bytes().windows(command.len()).any(|part| part == command.as_bytes()));
+        }
     }
 }

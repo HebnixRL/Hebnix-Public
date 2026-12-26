@@ -304,7 +304,7 @@ mod tests {
                     Flow::Next
                 },
                 0x0e => { f.at += 1; self.path(f); self.eval(f); Flow::Next },
-                0x1c | 0x5e => { self.eval(f); Flow::Next },
+                0x12 | 0x19 | 0x1c | 0x5e => { self.eval(f); Flow::Next },
                 other => panic!("statement {other:02x}"),
             }
         }
@@ -407,7 +407,7 @@ mod tests {
                         || self.booted && path.contains("HbxLiveColourReferences"))),
                     "Core.Object.IsPendingKill" => V::Bool(false),
                     "CarPreviewSet_TA.GetPlayerCarPreviewActor" => V::Obj(Some("Level.Preview".into())),
-                    "Engine.Engine.GetEngine" => V::Obj(Some("Engine".into())),
+                    "Engine.Engine.GetEngine" => V::Obj(Some("Engine".into())), SAVED_HELPER => V::Obj(Some("Saved".into())),
                     other => panic!("call {other}"),
                 } },
                 op @ 0x80..=0xff => { let a = self.args(f); match op {
@@ -415,7 +415,7 @@ mod tests {
                     0xf8 => V::Str(format!("{}{}", a[0].str(), a[1].str())), 0xef => V::Int(a[0].str().len() as i32),
                     0x9a => V::Bool(a[0].int() == a[1].int()), 0x9b => V::Bool(a[0].int() != a[1].int()),
                     0x96 => V::Bool(a[0].int() < a[1].int()), 0x97 => V::Bool(a[0].int() > a[1].int()),
-                    0x92 => V::Int(a[0].int() + a[1].int()), 0x93 => V::Int(a[0].int() - a[1].int()),
+                    0x90 => V::Int(a[0].int() * a[1].int()), 0x92 => V::Int(a[0].int() + a[1].int()), 0x93 => V::Int(a[0].int() - a[1].int()),
                     0xce => V::Bool(a[0].obj() != a[1].obj()), 0x81 => V::Bool(!a[0].bool()),
                     0xc9 => V::Str(a[0].str().replace(a[1].str(), a[2].str())),
                     0xae => V::Float(a[0].float() + a[1].float()), 0xaf => V::Float(a[0].float() - a[1].float()),
@@ -530,6 +530,37 @@ mod tests {
         for broken in ["\nHbxLive.version=1\nHbxLive.camber=3\n", "something else entirely", ""] {
             read(Some(broken), "HbxLive.refresh");
             assert_eq!(read(None, "HbxLive.camber"), "0");
+        }
+    }
+
+    /// Batches: the hooks must cut the lists exactly where the app put them together.
+    #[test]
+    fn batch_lists_are_read_back() {
+        let Ok(cooked) = std::env::var("HEBNIX_TEST_COOKED") else { return };
+        let mut p = UpkPackage::load(&std::path::Path::new(&cooked).join("TAGame.upk")).unwrap();
+        prepare_names(&mut p, &mut Ledger::default()).unwrap();
+        prepare_imports(&mut p).unwrap();
+        let mut game = Game { p: &p, set: Script::new(), clear: Script::new(), values: vec![], objects: BTreeSet::new(), session: "today".into(),
+            booted: true, time: 0., steps: 0, file: String::new(), returned: V::Nothing, leaked: 0, controller: MATCH, car: None, warnings: 0 };
+        let header = "HBXI2\ntoken#1\nSteam|1|0\n0123456789abcdef0123456789abcdef\n";
+        let rules: Vec<(i64, i64)> = (0..12).map(|i| (if i == 11 { 16_777_216 } else { 20 + i * 977 }, i * 24)).collect();
+        let list: String = rules.iter().map(|(product, fallback)| format!("{product:08}{fallback:08}")).collect();
+        game.file = format!("{header}12\n{list}\n{{}}\n");
+        for (index, (product, fallback)) in rules.iter().enumerate() {
+            USE_SAVED_HELPER.set(true); let script = inventory::test_scripts::rule(&p, header, "12", index as i32).unwrap(); USE_SAVED_HELPER.set(false);
+            validate(&script, 0).unwrap();
+            game.run(script, "", "");
+            assert_eq!(game.get("HbxInventoryProduct").parse(), Ok(*product));
+            assert_eq!(game.get("HbxInventoryFallback").parse(), Ok(*fallback));
+        }
+        let slots: Vec<(u8, usize, String)> = (0..28).map(|i| ((i % 2) as u8, i / 2, format!("{:032X}", (i as u128 + 1) << 64 | 7))).collect();
+        let list: String = slots.iter().map(|(team, slot, id)| format!("{team}{slot:02}{id}")).collect();
+        game.set("HbxLoadout.list", &list);
+        for (index, (team, slot, id)) in slots.iter().enumerate() {
+            let script = loadouts::test_scripts::entry(&p, index as i32).unwrap();
+            validate(&script, 0).unwrap();
+            game.run(script, "", "");
+            assert_eq!([game.get("HbxLoadout.f3"), game.get("HbxLoadout.f4"), game.get("HbxLoadout.f5")], [team.to_string(), slot.to_string(), id.clone()]);
         }
     }
 

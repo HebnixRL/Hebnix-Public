@@ -107,9 +107,13 @@ fn log_name(raw: &str) -> Option<String> {
     (!name.is_empty()).then(|| name.to_string())
 }
 
-/// `(account id, name)` pairs from one launch log, first name per id. Launch logs reach
-/// 140 MB and this runs on every account lookup, so a log is only streamed again when
-/// its size or modified time changes.
+/// How much of a launch log is searched for the account name. The game logs its command
+/// line in the first lines, and the rest can be hundreds of MB.
+const LOG_HEAD: u64 = 256 * 1024;
+
+/// `(account id, name)` pairs from the start of one launch log, first name per id. This
+/// runs on every account lookup, on the ui thread for plugins, so a log is only read
+/// again when its size or modified time changes.
 fn log_accounts(path: &Path) -> Vec<(String, String)> {
     type Stamp = (u64, Option<std::time::SystemTime>);
     static CACHE: std::sync::Mutex<Option<std::collections::HashMap<PathBuf, (Stamp, Vec<(String, String)>)>>> =
@@ -131,8 +135,8 @@ fn log_accounts(path: &Path) -> Vec<(String, String)> {
         regex::Regex::new(r#"-epicusername=(?:"([^"]+)"|(\S+))"#).expect("valid epic name regex");
     let mut found: Vec<(String, String)> = Vec::new();
     if let Ok(file) = std::fs::File::open(path) {
-        use std::io::BufRead;
-        let mut reader = std::io::BufReader::new(file);
+        use std::io::{BufRead, Read};
+        let mut reader = std::io::BufReader::new(file.take(LOG_HEAD));
         let mut raw = Vec::new();
         while matches!(reader.read_until(b'\n', &mut raw), Ok(n) if n > 0) {
             let line = String::from_utf8_lossy(&raw);

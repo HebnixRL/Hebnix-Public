@@ -814,8 +814,8 @@ impl HebnixApp {
                     self.swapper_web_status = None;
                 }
             }
-            SwapperAction::Spawn { source, paint, quality, scope } => {
-                let result = self.spawn_inventory_selection(category, &source, paint, quality.as_deref().filter(|quality| !quality.is_empty()), &scope);
+            SwapperAction::Spawn { sources, paint, quality, scope } => {
+                let result = self.spawn_inventory_items(category, &sources, paint, quality.as_deref().filter(|quality| !quality.is_empty()), &scope);
                 match result {
                     Ok(()) => self.swapper_web_status = None,
                     Err(error) => self.report_web_swap(Err(error)),

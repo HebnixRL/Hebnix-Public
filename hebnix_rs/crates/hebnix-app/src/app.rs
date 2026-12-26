@@ -6043,7 +6043,7 @@ impl HebnixApp {
                 let dialog = rfd::FileDialog::new().add_filter(t("install-modal-plugin-archives"), &["zip"]);
                 if let Some(file) = crate::file_pick::file("app:5084", dialog) {
                     match install_zip(&file, &self.plugin_dir) {
-                        Ok(()) => { self.plugin_mgr.refresh(&mut self.config, true); self.save_config(); }
+                        Ok(()) => { self.plugin_mgr.reload_all(&mut self.config); self.save_config(); }
                         Err(error) => self.console.write(format!("[Plugins] ZIP installation failed: {error}")),
                     }
                 }
@@ -8862,7 +8862,7 @@ impl HebnixApp {
                                             .map(|f| f.to_string_lossy().to_string())
                                             .unwrap_or_default()
                                     ));
-                                    self.plugin_mgr.refresh(&mut self.config, true);
+                                    self.plugin_mgr.reload_all(&mut self.config);
                                     self.save_config();
                                     close_requested = true;
                                 }
@@ -9817,7 +9817,8 @@ impl eframe::App for HebnixApp {
         self.run_onboarding_queue(ctx);
         self.onboarding_test_shortcut(ctx);
         crate::item_cleanup::delivery::set_enabled(self.config.settings.live_cosmetics_enabled);
-        crate::item_cleanup::delivery::set_in_match(self.in_match && self.last_api_open);
+        // The celebration still counts: item work waits until the player has left the match.
+        crate::item_cleanup::delivery::set_in_match((self.in_match || self.match_ended) && self.last_api_open);
         let _ = self.spoofer_mgr.native_inventory_status();
         self.loadouts.resume_queued_import(&self.spoofer_mgr, ctx);
         if self.config.settings.live_cosmetics_enabled && self.last_rl_open {
@@ -9829,24 +9830,30 @@ impl eframe::App for HebnixApp {
         let engine_cooked=PathBuf::from(&self.config.settings.rl_path).join("TAGame").join("CookedPCConsole");
         self.swapper.refresh_engine_audio_ownership(ctx,&engine_cooked,&mut self.owned_inventory.ids);
         crate::visibility::poll(ctx);
-        // The game invites people itself, through a command Live Cosmetics patches in.
-        let invite_blocked = if !self.last_rl_open {
-            Some("Start Rocket League to invite friends to your party.")
+        // The game invites, joins and adds people itself, through commands Live Cosmetics patches in.
+        let game_blocked = if !self.last_rl_open {
+            Some("Start Rocket League to invite, join or add friends.")
         } else if !self.network.has_friends() {
             None
         } else if !crate::patcher::chat_test::invites_installed(&engine_cooked) {
-            Some("Party invites need the latest Live Cosmetics patch. Turn on Live Cosmetics, then restart Rocket League.")
+            Some("Party and friend options need the latest Live Cosmetics patch. Turn on Live Cosmetics, then restart Rocket League.")
         } else if !self.ws_stats.connected() {
             Some("Waiting for Rocket League's Stats API.")
         } else {
             None
         };
-        self.network.set_invite_blocked(invite_blocked);
+        self.network.set_game_blocked(game_blocked);
         self.network.tick(ctx, &mut self.toasts, self.last_rl_open);
-        if let Some((name, player)) = self.network.take_invite() {
-            match crate::patcher::chat_test::invite_to_party(&self.ws_stats, &player) {
-                Ok(()) => self.toasts.push("hebnix-network", "Network", &format!("Inviting {name} to your party"), Default::default()),
-                Err(error) => self.network.invite_failed(error),
+        if let Some((action, name, player)) = self.network.take_game_action() {
+            use crate::{patcher::chat_test, web_actions::NetworkGameAction::*};
+            let (sent, text) = match action {
+                Invite => (chat_test::invite_to_party(&self.ws_stats, &player), format!("Inviting {name} to your party")),
+                Join => (chat_test::ask_to_join(&self.ws_stats, &player), format!("Asking to join {name}'s party")),
+                AddFriend => (chat_test::add_friend(&self.ws_stats, &player), format!("Sending {name} a Rocket League friend request")),
+            };
+            match sent {
+                Ok(()) => self.toasts.push("hebnix-network", "Network", &text, Default::default()),
+                Err(error) => self.network.game_action_failed(error),
             }
         }
         self.sync_live_titles();
@@ -10401,6 +10408,9 @@ impl HebnixApp {
         } else {
             Duration::from_millis(500)
         };
+        if self.plugin_mgr.reload_step(&mut self.config) {
+            ctx.request_repaint();
+        }
         self.plugin_mgr.dispatch_tick_if_due(plugin_tick_interval);
         #[cfg(windows)]
         let wry_ui = self.modern_navigation.is_some() && !self.config.settings.legacy_ui;
@@ -10983,7 +10993,7 @@ impl HebnixApp {
                                 &self.tx,
                                 &mut self.owned_inventory,
                             );
-                            if let Some((category, source)) = self.swapper.take_spawn_request() { self.open_egui_spawn(category, source); ui.ctx().request_repaint(); }
+                            if let Some((category, sources)) = self.swapper.take_spawn_request() { self.open_egui_spawn(category, sources); ui.ctx().request_repaint(); }
                         }
                         PatcherSubTab::Thumbnail => {
                             self.swapper.render_owned_thumbnail_patcher(

@@ -81,6 +81,8 @@ pub struct PluginManager {
     pub shared: Rc<RefCell<HostShared>>,
     last_pos_flush: std::time::Instant,
     last_tick_dispatch: std::time::Instant,
+    /// plugins a running `reload_all` still has to load, see `reload_step`
+    reloading: std::collections::VecDeque<DiscoveredPlugin>,
 }
 
 impl PluginManager {
@@ -131,6 +133,7 @@ impl PluginManager {
             })),
             last_pos_flush: std::time::Instant::now(),
             last_tick_dispatch: std::time::Instant::now() - std::time::Duration::from_secs(1),
+            reloading: Default::default(),
         }
     }
 
@@ -138,9 +141,11 @@ impl PluginManager {
         let _ = self.tx.send(AppMsg::Log(msg.into()));
     }
 
-    /// full refresh: unload all, re-discover, load the enabled ones
+    /// full refresh: unload all, re-discover, load the enabled ones. Blocks until
+    /// every plugin is loaded, so once the window is up use `reload_all`.
     pub fn refresh(&mut self, config: &mut Config, _verbose: bool) {
         self.update_rl_config_dir(config);
+        self.reloading.clear();
         for plugin in &mut self.plugins {
             if plugin.enabled {
                 Self::call_on_unload(plugin);
@@ -148,72 +153,116 @@ impl PluginManager {
         }
         self.plugins.clear();
 
-        let discovered = discover_plugins(&self.plugin_dir);
-        for disc in discovered {
-            if let Some(err) = &disc.error {
-                self.log(format!("[Core] Ignoring '{}': {err}", disc.slug));
-                self.plugins.push(LoadedPlugin {
-                    slug: disc.slug.clone(),
-                    manifest: disc.manifest.clone(),
-                    filename: disc.filename(),
-                    enabled: false,
-                    load_error: Some(err.clone()),
-                    runtime: None,
-                });
-                continue; // no config entry, its not a plugin yet
-            }
-
-            let enabled = match config.plugins.get(&disc.slug) {
-                Some(v) => *v,
-                None => {
-                    config.plugins.insert(disc.slug.clone(), false);
-                    false
-                }
-            };
-
-            let mut plugin = LoadedPlugin {
-                slug: disc.slug.clone(),
-                manifest: disc.manifest.clone(),
-                filename: disc.filename(),
-                enabled,
-                load_error: None,
-                runtime: None,
-            };
-
-            if enabled {
-                let started = std::time::Instant::now();
-                let loaded = self.instantiate(&disc);
-                tracing::info!("plugin {} instantiated in {:?}", disc.slug, started.elapsed());
-                match loaded {
-                    Ok(runtime) => {
-                        plugin.runtime = Some(runtime);
-                        if let Err(e) = Self::call_callback_on(&mut plugin, "on_load", ()) {
-                            self.log(format!(
-                                "[Core] Plugin {} crashed on load: {e}",
-                                plugin.display_name()
-                            ));
-                            plugin.enabled = false;
-                            Self::call_on_unload(&mut plugin);
-                            plugin.runtime = None;
-                        }
-                    }
-                    Err(e) => {
-                        self.log(format!("[Core] Failed to load plugin '{}': {e}", disc.slug));
-                        plugin.enabled = false;
-                        plugin.load_error = Some(e);
-                    }
-                }
-            }
-
+        for disc in discover_plugins(&self.plugin_dir) {
+            let plugin = self.load_discovered(&disc, config);
             self.plugins.push(plugin);
         }
     }
 
+    /// Build the entry for a discovered plugin, running it if the config has it enabled.
+    fn load_discovered(&self, disc: &DiscoveredPlugin, config: &mut Config) -> LoadedPlugin {
+        let mut plugin = LoadedPlugin {
+            slug: disc.slug.clone(),
+            manifest: disc.manifest.clone(),
+            filename: disc.filename(),
+            enabled: false,
+            load_error: disc.error.clone(),
+            runtime: None,
+        };
+        if let Some(err) = &disc.error {
+            self.log(format!("[Core] Ignoring '{}': {err}", disc.slug));
+            return plugin; // no config entry, its not a plugin yet
+        }
+
+        plugin.enabled = *config.plugins.entry(disc.slug.clone()).or_insert(false);
+        if !plugin.enabled {
+            return plugin;
+        }
+
+        let started = std::time::Instant::now();
+        let loaded = self.instantiate(disc);
+        let instantiated = started.elapsed();
+        match loaded {
+            Ok(runtime) => {
+                plugin.runtime = Some(runtime);
+                if let Err(e) = Self::call_callback_on(&mut plugin, "on_load", ()) {
+                    self.log(format!(
+                        "[Core] Plugin {} crashed on load: {e}",
+                        plugin.display_name()
+                    ));
+                    plugin.enabled = false;
+                    Self::call_on_unload(&mut plugin);
+                    plugin.runtime = None;
+                }
+            }
+            Err(e) => {
+                self.log(format!("[Core] Failed to load plugin '{}': {e}", disc.slug));
+                plugin.enabled = false;
+                plugin.load_error = Some(e);
+            }
+        }
+        tracing::info!(
+            "plugin {} instantiated in {instantiated:?}, on_load took {:?}",
+            disc.slug,
+            started.elapsed().saturating_sub(instantiated)
+        );
+        plugin
+    }
+
+    /// Start reloading every plugin from disk. Lua has to run on the ui thread, so
+    /// `reload_step` swaps them one per frame; the rest keep running until their turn.
     pub fn reload_all(&mut self, config: &mut Config) {
+        self.update_rl_config_dir(config);
+        let discovered = discover_plugins(&self.plugin_dir);
+        self.plugins.retain_mut(|plugin| {
+            let found = discovered.iter().any(|disc| disc.slug == plugin.slug);
+            if !found && plugin.enabled {
+                Self::call_on_unload(plugin);
+            }
+            found
+        });
+        for disc in discovered.iter().filter(|disc| disc.error.is_none()) {
+            config.plugins.entry(disc.slug.clone()).or_insert(false);
+        }
+        self.reloading = discovered.into();
+    }
+
+    /// Reload the next plugin of a running `reload_all`. True while a reload is
+    /// running, so the caller has to draw another frame.
+    pub fn reload_step(&mut self, config: &mut Config) -> bool {
+        if self.reloading.is_empty() {
+            return false;
+        }
         self.shared.borrow_mut().suppress_plugin_logs = true;
-        self.refresh(config, false);
+        while let Some(disc) = self.reloading.pop_front() {
+            // deleted since the reload started
+            if !disc.entry_path.exists() {
+                continue;
+            }
+            let index = self.plugins.iter().position(|plugin| plugin.slug == disc.slug);
+            if let Some(index) = index {
+                if self.plugins[index].enabled {
+                    Self::call_on_unload(&mut self.plugins[index]);
+                }
+                self.plugins[index].runtime = None;
+            }
+            let plugin = self.load_discovered(&disc, config);
+            let ran = plugin.runtime.is_some();
+            match index {
+                Some(index) => self.plugins[index] = plugin,
+                None => self.plugins.push(plugin),
+            }
+            // the ones that are off cost nothing, only a plugin that ran ends the frame
+            if ran {
+                break;
+            }
+        }
         self.shared.borrow_mut().suppress_plugin_logs = false;
-        self.log("[Core] Reloaded Plugins");
+        if self.reloading.is_empty() {
+            self.plugins.sort_by(|a, b| a.slug.cmp(&b.slug));
+            self.log("[Core] Reloaded Plugins");
+        }
+        true
     }
 
     /// enable+(re)load or disable+unload one plugin, returns success
@@ -1263,5 +1312,54 @@ impl PluginManager {
             }
             rt.host.window.borrow_mut().pos_dirty = false;
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn reload_all_swaps_one_running_plugin_per_step() {
+        let dir = std::env::temp_dir().join(format!("hebnix-reload-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let write = |slug: &str| {
+            let folder = dir.join(slug);
+            std::fs::create_dir_all(&folder).unwrap();
+            std::fs::write(folder.join("plugin.toml"), format!("name = \"{slug}\"\nentry = \"main.lua\"\n")).unwrap();
+            std::fs::write(folder.join("main.lua"), "return { on_load = function() end }").unwrap();
+        };
+        for slug in ["a", "b", "c", "off"] {
+            write(slug);
+        }
+        let mut config = Config::default();
+        for slug in ["a", "b", "c", "added"] {
+            config.plugins.insert(slug.to_string(), true);
+        }
+        let (tx, _rx) = crossbeam_channel::unbounded();
+        let mut manager = PluginManager::new(dir.clone(), tx, "test");
+        manager.refresh(&mut config, false);
+        let host = |manager: &PluginManager, slug: &str| {
+            manager.plugins.iter().find(|p| p.slug == slug).and_then(|p| p.runtime.as_ref()).map(|rt| Rc::clone(&rt.host))
+        };
+        let (old_a, old_b) = (host(&manager, "a").unwrap(), host(&manager, "b").unwrap());
+
+        std::fs::remove_dir_all(dir.join("c")).unwrap();
+        write("added");
+        manager.reload_all(&mut config);
+        assert!(host(&manager, "c").is_none(), "a removed plugin goes at once");
+        assert!(Rc::ptr_eq(&old_a, &host(&manager, "a").unwrap()), "nothing is loaded yet");
+
+        assert!(manager.reload_step(&mut config));
+        assert!(!Rc::ptr_eq(&old_a, &host(&manager, "a").unwrap()));
+        assert!(Rc::ptr_eq(&old_b, &host(&manager, "b").unwrap()), "b runs until its turn");
+
+        // turned off while it waits: it must stay off
+        manager.set_enabled("b", false, &mut config);
+        while manager.reload_step(&mut config) {}
+        let state: Vec<_> = manager.plugins.iter().map(|p| (p.slug.as_str(), p.runtime.is_some())).collect();
+        assert_eq!(state, [("a", true), ("added", true), ("b", false), ("off", false)]);
+        assert!(!manager.shared.borrow().suppress_plugin_logs);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

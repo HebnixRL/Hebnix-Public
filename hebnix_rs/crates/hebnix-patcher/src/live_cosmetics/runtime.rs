@@ -2,12 +2,14 @@
 use super::super::{script_patch::{Script, function_payload}, upk_package::UpkPackage};
 use super::super::slot_ledger::{LIVE_COSMETICS, Ledger, is_hebnix_name, referenced_names};
 // Bump whenever generated hooks or their Game Mods/scoreboard dependencies change.
-pub const REVISION: u32 = 151;
+pub const REVISION: u32 = 152;
 #[path = "inventory.rs"]
 mod inventory;
 #[path = "loadouts.rs"]
 mod loadouts;
 pub use loadouts::MAGIC as LOADOUT_MAGIC;
+pub use loadouts::ENTRY as LOADOUT_ENTRY;
+pub use inventory::RULE_DIGITS;
 #[path = "animation.rs"]
 mod animation;
 #[path = "boost.rs"]
@@ -1537,8 +1539,10 @@ fn flip_reset(p: &UpkPackage) -> R<Script> {
 }
 
 fn size_donor(p: &UpkPackage, ledger: &Ledger, used: &[bool], skip: &[usize], delta: isize) -> Option<usize> {
-    p.names.iter().enumerate().find(|(i, s)| !skip.contains(i) && *i > 256 && !used[*i] && !ledger.claimed(*i)
-        && s.bytes().all(|b| b.is_ascii_alphanumeric()) && s.len() as isize - delta >= 24).map(|(i, _)| i)
+    let find = |min: &dyn Fn(usize) -> usize| p.names.iter().enumerate().find(|(i, s)| !skip.contains(i) && *i > 256 && !used[*i] && !ledger.claimed(*i)
+        && s.bytes().all(|b| b.is_ascii_alphanumeric()) && s.len() as isize - delta >= min(*i) as isize).map(|(i, _)| i);
+    // Long names can run out; a shorter one works if its replacement fits.
+    find(&|_| 24).or_else(|| find(&|i| format!("HbxLiveUnused{i}").len()))
 }
 
 /// Re-apply journaled renames when only some of them still need it. Their partners

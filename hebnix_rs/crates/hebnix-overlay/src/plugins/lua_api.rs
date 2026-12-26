@@ -4725,6 +4725,20 @@ fn build_ui_table(lua: &Lua, host: Rc<HostCtx>) -> mlua::Result<Table> {
         })?,
     )?;
 
+    // ui.refresh(ms) -- draw this page again after that long (at least 16 ms, default 50), for
+    // live values. While the game is closed the page is otherwise only drawn once a second.
+    ui.set(
+        "refresh",
+        lua.create_function(|_, ms: Option<u64>| {
+            let after = Duration::from_millis(ms.unwrap_or(50).max(16));
+            match web_settings::ctx() {
+                Some(ctx) => ctx.request_repaint_after(after),
+                None => { with_current_ui(|ui| ui.ctx().request_repaint_after(after)); }
+            }
+            Ok(())
+        })?,
+    )?;
+
     ui.set(
         "button",
         lua.create_function(|_, text: String| {

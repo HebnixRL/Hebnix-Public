@@ -18,8 +18,12 @@ pub enum LiveEdit {
     Create { name: String },
     Select { position: usize },
     Equip { position: usize, team: usize, slot: usize, upper: u64, lower: u64 },
+    /// Many EQUIPs at once: (team, slot, upper, lower) of each.
+    EquipSet { position: usize, changes: Vec<(usize, usize, u64, u64)> },
     Paint { position: usize, team: usize, field: PaintField, value: i64 },
 }
+/// Slots per EQUIPSET, so the command stays inside its 2048 characters. A preset has fewer.
+const MAX_SET: usize = 40;
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum PaintField { TeamColor, CustomColor }
 impl PaintField {
@@ -43,7 +47,7 @@ fn session(base: &Path) -> Option<(String, String)> {
     let age = fs::metadata(&path).and_then(|m| m.modified()).ok()?.elapsed().ok()?;
     if age > HEARTBEAT_TIMEOUT { return None; }
     let frame = read_frame(&path).ok()?;
-    heartbeat(&frame).map(|(token, scope)| (token.to_owned(), scope.to_owned()))
+    heartbeat(&frame).map(|(token, scope, _)| (token.to_owned(), scope.to_owned()))
 }
 
 /// The account a save belongs to is its file name, without the rotation suffix.
@@ -101,14 +105,19 @@ fn fields(edit: &LiveEdit) -> Result<[String; 5], String> {
     let name_ok = |name: &str| !name.trim().is_empty() && name.chars().count() <= MAX_NAME && !name.chars().any(char::is_control);
     let team_slot = |team: usize, slot: usize| team < 2 && slot < SLOTS;
     let s = |value: &dyn std::fmt::Display| value.to_string();
+    let equips = |team: usize, slot: usize, upper: u64, lower: u64| team_slot(team, slot) && (upper != 0 || lower != 0 || OPTIONAL_SLOTS.contains(&slot));
     Ok(match edit {
         LiveEdit::Rename { position, name } if name_ok(name) => ["RENAME".into(), s(position), name.clone(), "-".into(), "-".into()],
         LiveEdit::Delete { position } => ["DELETE".into(), s(position), "-".into(), "-".into(), "-".into()],
         LiveEdit::Create { name } if name_ok(name) => ["CREATE".into(), name.clone(), "-".into(), "-".into(), "-".into()],
         LiveEdit::Select { position } => ["SELECT".into(), s(position), "-".into(), "-".into(), "-".into()],
-        LiveEdit::Equip { position, team, slot, upper, lower } if team_slot(*team, *slot)
-            && (*upper != 0 || *lower != 0 || OPTIONAL_SLOTS.contains(slot)) =>
+        LiveEdit::Equip { position, team, slot, upper, lower } if equips(*team, *slot, *upper, *lower) =>
             ["EQUIP".into(), s(position), s(team), s(slot), format!("{upper:016X}{lower:016X}")],
+        LiveEdit::EquipSet { position, changes } if (1..=MAX_SET).contains(&changes.len()) && changes.iter().all(|&(team, slot, upper, lower)| equips(team, slot, upper, lower)) => {
+            let list: String = changes.iter().map(|(team, slot, upper, lower)| format!("{team}{slot:02}{upper:016X}{lower:016X}")).collect();
+            debug_assert_eq!(list.len(), changes.len() * crate::live_cosmetics::LOADOUT_ENTRY);
+            ["EQUIPSET".into(), s(position), s(&changes.len()), list, "-".into()]
+        }
         LiveEdit::Paint { position, team, field, value } if *team < 2 && (0..256).contains(value) =>
             ["PAINT".into(), s(position), s(team), field.name().into(), s(value)],
         LiveEdit::Rename { .. } | LiveEdit::Create { .. } => return Err("Enter a preset name between 1 and 64 characters.".into()),
@@ -172,6 +181,49 @@ fn reported(file: &str) -> Option<String> {
 
 const REJECTED: &str = "Rocket League wouldn't equip that item. It may not be usable in this slot or on this car.";
 
+const FAILED: &str = "Rocket League couldn't make that change. Reopen the editor and try again.";
+
+/// Neighbouring equips on one preset as one command each, so the game saves and rebuilds the car once.
+fn grouped(steps: Vec<LiveEdit>) -> Vec<LiveEdit> {
+    let mut out: Vec<LiveEdit> = Vec::new();
+    for step in steps {
+        let LiveEdit::Equip { position, team, slot, upper, lower } = step else { out.push(step); continue };
+        match out.last_mut() {
+            Some(LiveEdit::EquipSet { position: last, changes }) if *last == position && changes.len() < MAX_SET => changes.push((team, slot, upper, lower)),
+            _ => out.push(LiveEdit::EquipSet { position, changes: vec![(team, slot, upper, lower)] }),
+        }
+    }
+    out
+}
+
+/// Runs `steps` in order, equips together. When the game refuses a set, or has a hook
+/// without sets, its slots go one at a time, so the good ones are still equipped.
+/// Returns the (team, slot) of each item the game rejected.
+fn run_all(steps: Vec<LiveEdit>, mut run: impl FnMut(&LiveEdit) -> Result<Option<usize>, String>) -> Result<Vec<(usize, usize)>, String> {
+    let mut rejected = Vec::new();
+    for step in grouped(steps) {
+        let LiveEdit::EquipSet { position, changes } = &step else { run(&step)?; continue };
+        let single = |&(team, slot, upper, lower): &(usize, usize, u64, u64)| LiveEdit::Equip { position: *position, team, slot, upper, lower };
+        if changes.len() > 1 {
+            match run(&step) {
+                Ok(_) => continue,
+                Err(error) if error == REJECTED || error == FAILED => tracing::info!(position, count = changes.len(), "loadouts: equipping one slot at a time: {error}"),
+                Err(error) => return Err(error),
+            }
+        }
+        for change in changes {
+            match run(&single(change)) {
+                Err(error) if error == REJECTED => {
+                    tracing::warn!(position, team = change.0, slot = change.1, instance = %format!("{:016x}{:016x}", change.2, change.3), "loadouts: the game rejected an item");
+                    rejected.push((change.0, change.1));
+                }
+                result => { result?; }
+            }
+        }
+    }
+    Ok(rejected)
+}
+
 /// Runs one command and waits for the game's answer: for CREATE, the new preset's index.
 fn run(base: &Path, token: &str, scope: &str, edit: &LiveEdit) -> Result<Option<usize>, String> {
     // One command channel: an import and the login re-equip can run at once.
@@ -209,7 +261,7 @@ fn run(base: &Path, token: &str, scope: &str, edit: &LiveEdit) -> Result<Option<
         "OK" => Ok(created),
         "REJECTED" => Err(REJECTED.into()),
         "MATCH" => Err("Go back to Rocket League's main menu to change loadouts while the game is running.".into()),
-        _ => Err("Rocket League couldn't make that change. Reopen the editor and try again.".into()),
+        _ => Err(FAILED.into()),
     }
 }
 
@@ -273,10 +325,8 @@ pub fn preview(save: &Path, position: usize, changes: &[(usize, usize, u64, u64)
         if !journal.originals.iter().any(|&(team, slot, ..)| (team, slot) == (original.0, original.1)) { journal.originals.push(original); }
     }
     write_journal(&base, &journal)?;
-    for step in plan(&Edit::Equip { position, changes: changes.to_vec() })? {
-        run(&base, &token, &scope, &step)?;
-    }
-    Ok(())
+    let rejected = run_all(plan(&Edit::Equip { position, changes: changes.to_vec() })?, |step| run(&base, &token, &scope, step))?;
+    if rejected.is_empty() { Ok(()) } else { Err(REJECTED.into()) }
 }
 
 /// Keeps what the preview equipped: the editor is saving it.
@@ -319,9 +369,8 @@ pub fn revert_preview_until_done(owner: impl Fn(u32) -> bool, stop: impl Fn() ->
 fn create(base: &Path, token: &str, scope: &str, preset: &Preset, paint: bool) -> Result<usize, String> {
     let created = run(base, token, scope, &LiveEdit::Create { name: preset.name.clone() })?
         .ok_or("Reinstall Live Cosmetics to create presets while Rocket League is running.")?;
-    for step in fill(created, preset)?.into_iter().filter(|step| paint || !matches!(step, LiveEdit::Paint { .. })) {
-        run(base, token, scope, &step)?;
-    }
+    let steps = fill(created, preset)?.into_iter().filter(|step| paint || !matches!(step, LiveEdit::Paint { .. })).collect();
+    if !run_all(steps, |step| run(base, token, scope, step))?.is_empty() { return Err(REJECTED.into()); }
     Ok(created)
 }
 
@@ -335,24 +384,20 @@ pub fn import_and_select(save: &Path, preset: &Preset) -> Result<Vec<(usize, usi
     }
     let position = run(&base, &token, &scope, &LiveEdit::Create { name: preset.name.clone() })?
         .ok_or("Reinstall Live Cosmetics to create presets while Rocket League is running.")?;
-    let mut skipped = Vec::new();
-    for step in fill(position, preset)?.into_iter().filter(|step| !matches!(step, LiveEdit::Paint { .. })) {
-        match (run(&base, &token, &scope, &step), &step) {
-            (Err(error), LiveEdit::Equip { team, slot, upper, lower, .. }) if error == REJECTED => {
-                tracing::warn!(preset = %preset.name, team, slot, instance = %format!("{upper:016x}{lower:016x}"),
-                    "loadouts: import left out an item the game rejected");
-                skipped.push((*team, *slot));
-            }
-            (result, _) => { result?; }
-        }
-    }
+    let steps = fill(position, preset)?.into_iter().filter(|step| !matches!(step, LiveEdit::Paint { .. })).collect();
+    let skipped = run_all(steps, |step| run(&base, &token, &scope, step))?;
     run(&base, &token, &scope, &LiveEdit::Select { position })?;
     Ok(skipped)
 }
 
-/// Makes `edit` in the running game, one command at a time. Commands already
-/// made stay made if a later one fails, as they would in the garage.
+/// Makes `edit` in the running game. Commands already made stay made if a later
+/// one fails, as they would in the garage.
 pub fn apply(save: &Path, edit: &Edit) -> Result<(), String> {
+    if apply_accepted(save, edit)?.is_empty() { Ok(()) } else { Err(REJECTED.into()) }
+}
+
+/// `apply`, but items the game rejects are left out: returns the (team, slot) of each one.
+pub fn apply_accepted(save: &Path, edit: &Edit) -> Result<Vec<(usize, usize)>, String> {
     let base = crate::config::base_dir();
     let (token, scope) = session(&base).ok_or_else(|| crate::i18n::t("loadouts-close-game"))?;
     if !same_account(save, &scope) {
@@ -362,10 +407,45 @@ pub fn apply(save: &Path, edit: &Edit) -> Result<(), String> {
         for preset in presets {
             create(&base, &token, &scope, preset, true)?;
         }
-        return Ok(());
+        return Ok(Vec::new());
     }
-    for step in plan(edit)? {
-        run(&base, &token, &scope, &step)?;
+    run_all(plan(edit)?, |step| run(&base, &token, &scope, step))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn preset(position: usize) -> Vec<LiveEdit> {
+        plan(&Edit::Equip { position, changes: vec![(0, 0, 1, 1), (0, 2, 1, 2), (1, 0, 1, 1), (1, 12, 1, 3)] }).unwrap()
     }
-    Ok(())
+
+    #[test]
+    fn a_preset_is_one_command() {
+        let mut sent = Vec::new();
+        run_all(preset(4), |step| { sent.push(fields(step).unwrap()); Ok(None) }).unwrap();
+        let entry = |team: u8, slot: &str, lower: u8| format!("{team}{slot}{:016X}{lower:016X}", 1);
+        assert_eq!(sent, [["EQUIPSET".to_owned(), "4".into(), "3".into(), [entry(0, "00", 1), entry(0, "02", 2), entry(1, "12", 3)].concat(), "-".into()]]);
+        // The largest set still fits the hook's command limit, with the longest header.
+        let full = LiveEdit::EquipSet { position: 999, changes: vec![(1, 12, u64::MAX, u64::MAX); MAX_SET] };
+        assert!(fields(&full).unwrap().iter().map(|field| field.len() + 1).sum::<usize>() + 6 + 129 + 80 + 33 < 2048);
+    }
+
+    #[test]
+    fn a_refused_set_goes_slot_by_slot() {
+        for answer in [REJECTED, FAILED] {
+            let mut equipped = Vec::new();
+            let rejected = run_all(preset(0), |step| match step {
+                LiveEdit::EquipSet { .. } => Err(answer.into()),
+                LiveEdit::Equip { slot: 2, .. } => Err(REJECTED.into()),
+                LiveEdit::Equip { team, slot, .. } => { equipped.push((*team, *slot)); Ok(None) }
+                _ => unreachable!(),
+            }).unwrap();
+            assert_eq!((equipped, rejected), (vec![(0, 0), (1, 12)], vec![(0, 2)]));
+        }
+        // A match, or no answer, is not about one item.
+        let mut tries = 0;
+        assert!(run_all(preset(0), |_| { tries += 1; Err("match".into()) }).is_err());
+        assert_eq!(tries, 1);
+    }
 }

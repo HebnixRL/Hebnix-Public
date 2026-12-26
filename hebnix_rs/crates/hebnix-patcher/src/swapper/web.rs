@@ -21,7 +21,7 @@ pub fn web_category(index: usize) -> Option<SwapCategory> {
 }
 
 impl SwapperState {
-    pub fn take_spawn_request(&mut self) -> Option<(SwapCategory, String)> { self.spawn_request.take() }
+    pub fn take_spawn_request(&mut self) -> Option<(SwapCategory, Vec<String>)> { self.spawn_request.take() }
 
     pub fn spawn_item_details(&self, category: SwapCategory, source: &str) -> Option<(String, bool)> {
         let item = self.catalogs.get(&category)?.iter().find(|item| item_identity(item) == source)?;

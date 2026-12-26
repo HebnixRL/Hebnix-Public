@@ -558,7 +558,7 @@ impl HebnixApp {
                 if let Some(file) = crate::file_pick::file("ui/dialogs:531", picker) {
                     match super::install_zip(&file, &self.plugin_dir) {
                         Ok(()) => {
-                            self.plugin_mgr.refresh(&mut self.config, true);
+                            self.plugin_mgr.reload_all(&mut self.config);
                             self.save_config();
                             self.install_modal.open = false;
                         }

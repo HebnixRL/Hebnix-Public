@@ -14,7 +14,7 @@ pub use colour_rows::{colour_sections, ColourPage};
 pub use vanity_textures::{set_vanity_image, Vanity};
 pub use bag_input::{bag_capture_start, bag_capturing, bag_clear_binding};
 pub use lifecycle::{start, cleanup_after_exit, reinstall_async, uninstall_async, legacy_claims};
-pub use runtime::LOADOUT_MAGIC;
+pub use runtime::{LOADOUT_ENTRY, LOADOUT_MAGIC, RULE_DIGITS};
 use serde::{Deserialize, Serialize};
 use std::{fs, path::{Path, PathBuf}, sync::Mutex};
 

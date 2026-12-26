@@ -2227,7 +2227,7 @@ impl HebnixApp {
                     self.save_config();
                 }
                 "refresh_installed" => {
-                    self.plugin_mgr.refresh(&mut self.config, true);
+                    self.plugin_mgr.reload_all(&mut self.config);
                     self.save_config();
                 }
                 "zip" => {
@@ -2236,7 +2236,7 @@ impl HebnixApp {
                     if let Some(file) = crate::file_pick::file("ui/manage:1854", dialog) {
                         match install_zip(&file, &self.plugin_dir) {
                             Ok(()) => {
-                                self.plugin_mgr.refresh(&mut self.config, true);
+                                self.plugin_mgr.reload_all(&mut self.config);
                                 self.save_config();
                             }
                             Err(error) => self.console.write(format!("[Plugins] {error}")),

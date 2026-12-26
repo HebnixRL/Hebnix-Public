@@ -294,12 +294,14 @@ fn equip_remembered(base: &Path, scope: &str, account: &str) -> Result<usize, St
             finish_instances.get(&finish.product).and_then(|id| split(id))) else { continue };
         changes.entry(position).or_default().push((finish.team, if finish.accent { 12 } else { 7 }, upper, lower));
     }
-    let mut count = 0;
+    let (mut count, mut left_out) = (0, 0);
     for (position, changes) in changes {
         count += changes.len();
-        super::delivery::live_loadout::apply(save, &Edit::Equip { position, changes })?;
+        left_out += super::delivery::live_loadout::apply_accepted(save, &Edit::Equip { position, changes })?.len();
     }
-    Ok(count)
+    // Trying again would be refused again, and rebuild the car each time.
+    if left_out > 0 { crate::toast::console(format!("[Items] Rocket League wouldn't put {left_out} spawned items back on your presets.")); }
+    Ok(count - left_out)
 }
 
 /// What to remember for an account from its newest save. A stripped group whose items

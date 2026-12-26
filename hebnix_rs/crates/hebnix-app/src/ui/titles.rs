@@ -18,7 +18,7 @@ pub(super) struct TitleEditorState {
     #[serde(skip)]
     spawn_filter: String,
     #[serde(skip)]
-    spawn_selected: Option<String>,
+    spawn_selected: crate::swapper::Selection<String>,
     #[serde(skip)]
     next_sync: Option<std::time::Instant>,
     custom: TitleDraft,
@@ -347,8 +347,8 @@ impl HebnixApp {
         use crate::modern_ui::TitlesAction;
         let ready = !self.last_rl_open && !self.first_status && !self.title_patcher.busy();
         match action {
-            TitlesAction::Spawn { id, scope } => {
-                self.title_editor.spawn_status = match self.spawn_title_selection(&id, &scope) {
+            TitlesAction::Spawn { ids, scope } => {
+                self.title_editor.spawn_status = match item_spawn::spawn_each(&ids, |id| self.spawn_title_selection(id, &scope)) {
                     Ok(()) => String::new(),
                     Err(error) => error,
                 };
@@ -541,7 +541,7 @@ impl HebnixApp {
         let ready = self.config.settings.live_cosmetics_enabled && native.ready && !self.catalogs_loading
             && self.owned_inventory.selected_account_scope().as_deref() == Some(native.scope.as_str());
         self.render_custom_title(&ui.ctx().clone(), ready, &native.scope);
-        ui.label("Select a title, then Spawn, or make your own. Manage retained titles in Items > Active Spawned.");
+        ui.label("Select a title, then Spawn, or make your own. Hold Ctrl to select several, or Ctrl+Shift for everything in between. Manage retained titles in Items > Active Spawned.");
         if ui.add(egui::TextEdit::singleline(&mut self.title_editor.spawn_filter).hint_text("Search titles")).changed() {
             self.title_editor.spawn_page = 0;
         }
@@ -576,13 +576,14 @@ impl HebnixApp {
                         if index % columns == columns - 1 { ui.end_row(); }
                         continue;
                     };
-                    let selected = self.title_editor.spawn_selected.as_deref() == Some(title.id.as_str());
+                    let selected = self.title_editor.spawn_selected.contains(&title.id);
                     let fill = if selected { ui.visuals().selection.bg_fill } else { ui.visuals().faint_bg_color };
                     let tile = egui::Frame::new().fill(fill).corner_radius(6).show(ui, |ui| {
                         title_text_layout(ui, &title.text, title.game_color(), title.glow.as_deref().map(parse_hex_color).map(rgb), egui::vec2(width, tile_height), Some(1));
                     }).response;
                     if ui.interact(tile.rect, tile.id.with("select"), egui::Sense::click()).on_hover_text(&title.text).clicked() {
-                        self.title_editor.spawn_selected = Some(title.id.clone());
+                        let order: Vec<_> = titles.iter().flatten().map(|title| title.id.clone()).collect();
+                        self.title_editor.spawn_selected.click(title.id.clone(), &order, ui.input(|input| input.modifiers));
                     }
                     if index % columns == columns - 1 { ui.end_row(); }
                 }
@@ -599,9 +600,11 @@ impl HebnixApp {
             }));
             let rect = egui::Rect::from_min_size(egui::pos2(footer.right() - 100.0, footer.center().y - 16.0), egui::vec2(100.0, 32.0));
             ui.scope_builder(egui::UiBuilder::new().max_rect(rect), |ui| {
-                if ui.add_enabled(ready && self.title_editor.spawn_selected.is_some(), egui::Button::new("Spawn").min_size(rect.size())).clicked() {
-                    let id = self.title_editor.spawn_selected.clone().unwrap();
-                    self.title_editor.spawn_status = match self.spawn_title_selection(&id, &native.scope) {
+                let count = self.title_editor.spawn_selected.len();
+                let label = if count > 1 { format!("Spawn ({count})") } else { "Spawn".to_owned() };
+                if ui.add_enabled(ready && count > 0, egui::Button::new(label).min_size(rect.size())).clicked() {
+                    let ids: Vec<_> = self.title_editor.spawn_selected.iter().cloned().collect();
+                    self.title_editor.spawn_status = match item_spawn::spawn_each(&ids, |id| self.spawn_title_selection(id, &native.scope)) {
                         Ok(()) => String::new(), Err(error) => error,
                     };
                 }

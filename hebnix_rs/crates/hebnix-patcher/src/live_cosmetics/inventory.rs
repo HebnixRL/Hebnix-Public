@@ -68,9 +68,27 @@ pub(super) fn title_attributes(p: &UpkPackage, base: usize) -> R<Script> {
 fn element_script(index: Script, array: Script) -> Script {
     let mut value = raw(&[0x57, 0, 0]); value.append(&index).append(&array); value
 }
+/// Digits of a product ID in a command's rule list, which is `PPPPPPPPFFFFFFFF` per rule.
+pub const RULE_DIGITS: usize = 8;
+/// Keeps where the rules start, right after `count`'s line. The command itself is too long for a saved value.
+fn rules_start(p: &UpkPackage, header: Script, count: Script) -> R<Script> {
+    set(p, "HbxInventoryRulesAt", cast(INT_TO_STRING, native(0x92, &[native(0xef, &[header]), native(0x92, &[native(0xef, &[count]), int(1)])])))
+}
+fn number(p: &UpkPackage, key: &str) -> R<Script> { Ok(cast(0x44, cast(STRING_TO_FLOAT, get(p, key)?))) }
+/// Reads rule `index` of the command in `output` into HbxInventoryProduct and HbxInventoryFallback.
+fn read_rule(p: &UpkPackage, output: &Script, index: &Script) -> R<Script> {
+    let digits = |offset: usize| -> R<Script> {
+        let start = native(0x92, &[number(p, "HbxInventoryRulesAt")?, native(0x90, &[index.clone(), int(2 * RULE_DIGITS as i32)])]);
+        virtual_call(p, "Mid", &[output.clone(), native(0x92, &[start, int(offset as i32)]), int(RULE_DIGITS as i32)])
+    };
+    let mut rule = set(p, "HbxInventoryProduct", digits(0)?)?;
+    rule.append(&set(p, "HbxInventoryFallback", digits(RULE_DIGITS)?)?);
+    Ok(rule)
+}
+/// Adds or updates the display rule for HbxInventoryProduct. The caller applies the config once after the last one.
 fn retention(p: &UpkPackage, base: usize) -> R<Script> {
     let config = products_config(p)?;
-    let rules = field(p, config.clone(), "ProductsConfig_TA.ProhibitedProducts")?;
+    let rules = field(p, config, "ProductsConfig_TA.ProhibitedProducts")?;
     let scratch = dynamic(p, "ProductPaint_TA", slot(p, 2)?)?;
     let index_text = field(p, scratch, "ProductPaint_TA.Label")?;
     let index = cast(0x44, cast(STRING_TO_FLOAT, index_text.clone()));
@@ -93,7 +111,6 @@ fn retention(p: &UpkPackage, base: usize) -> R<Script> {
     code.append(&show);
     let replacement = member(p, "ProductsConfig_TA.ReplacementProduct", "Replacement", entry, true)?;
     code.append(&assign(member(p, "_Types_TA.OnlineProductData", "ProductID", replacement, true)?, fallback));
-    code.append(&context(p, config, call(p, "ProductsConfig_TA.Apply", &[])?, None)?);
     Ok(code)
 }
 fn object(p: &UpkPackage, class: &str, name: &str) -> R<Script> {
@@ -208,7 +225,7 @@ pub(super) fn body(p: &UpkPackage, base: usize, directory: &std::path::Path) -> 
             let session = native(0xf8, &[native(0xf8, &[session, text("#")]), epoch]);
             let prefix = native(0xf8, &[native(0xf8, &[native(0xf8, &[text("HBXI2\n"), session]), text("\n")]),
                 native(0xf8, &[scope, text("\n")])]);
-            let mut code = save(p, &directory.join("heartbeat.ini"), native(0xf8, &[prefix.clone(), text("READY\n")]))?;
+            let mut code = save(p, &directory.join("heartbeat.ini"), native(0xf8, &[prefix.clone(), text("READY BATCH\n")]))?;
             let complete = items::choose(nonnull(task.clone()), bool_field(p, task.clone(), "Core.AsyncTask.bComplete")?, raw(&[0x28]))?;
             let delivery_ok = native(0x81, &[nonnull(field(p, task.clone(), "Core.AsyncTask.Error")?)]);
             let real_product = native(0x97, &[cast(0x44, cast(STRING_TO_FLOAT, get(p, "HbxInventoryProduct")?)), int(0)]);
@@ -259,17 +276,22 @@ pub(super) fn body(p: &UpkPackage, base: usize, directory: &std::path::Path) -> 
                 guarded(at, vec![native(0x9a, &[split.clone(), int(32)]),
                     native(0xc0, &[header.clone(), get(p, "HbxInventoryIssued")?])], |at| {
                     let fields = virtual_call(p, "Mid", &[remainder, native(0x92, &[split, int(1)]), int(8192)])?;
-                    let product = virtual_call(p, "Left", &[fields.clone(), virtual_call(p, "InStr", &[fields.clone(), text("\n")])?])?;
-                    let fields = virtual_call(p, "Mid", &[fields, native(0x92, &[native(0xef, &[product.clone()]), int(1)]), int(8192)])?;
-                    let fallback = virtual_call(p, "Left", &[fields.clone(), virtual_call(p, "InStr", &[fields.clone(), text("\n")])?])?;
-                    let body = virtual_call(p, "Mid", &[fields, native(0x92, &[native(0xef, &[fallback.clone()]), int(1)]), int(8192)])?;
-                    let mut send = set(p, "HbxInventoryProduct", product)?;
-                    send.append(&set(p, "HbxInventoryFallback", fallback)?);
+                    // The number of display rules, the rules, then the reward itself, which can hold many products.
+                    let count = virtual_call(p, "Left", &[fields.clone(), virtual_call(p, "InStr", &[fields.clone(), text("\n")])?])?;
+                    let fields = virtual_call(p, "Mid", &[fields, native(0x92, &[native(0xef, &[count.clone()]), int(1)]), int(8192)])?;
+                    let body = virtual_call(p, "Mid", &[fields.clone(), native(0x92, &[virtual_call(p, "InStr", &[fields, text("\n")])?, int(1)]), int(8192)])?;
+                    let mut send = set(p, "HbxInventoryRules", count.clone())?;
+                    send.append(&rules_start(p, header.clone(), count)?);
+                    send.append(&set(p, "HbxInventoryProduct", text("0"))?);
                     send.append(&title_attributes(p, at + send.mem_size())?);
-                    let retain = native(0x97, &[cast(0x44, cast(STRING_TO_FLOAT, get(p, "HbxInventoryProduct")?)), int(0)]);
-                    let retain_base = at + send.mem_size();
-                    let retention = retention(p, retain_base + 3 + retain.mem_size())?;
-                    send.append(&guard(retain_base, retain, retention)?);
+                    let real = || -> R<Script> { Ok(native(0x97, &[number(p, "HbxInventoryProduct")?, int(0)])) };
+                    send.append(&boost::repeat(p, at + send.mem_size(), "inventory.rules", number(p, "HbxInventoryRules")?, |base, index| {
+                        let mut rule = read_rule(p, &output, &index)?;
+                        rule.append(&guarded(base + rule.mem_size(), vec![real()?], |base| retention(p, base))?);
+                        Ok(rule)
+                    })?);
+                    // Once for all rules: it rebuilds every one of them.
+                    send.append(&guard(at + send.mem_size(), real()?, context(p, products_config(p)?, call(p, "ProductsConfig_TA.Apply", &[])?, None)?)?);
                     // Fresh messages avoid retaining any native parsed-body
                     // cache from the probe or the previous delivery.
                     send.append(&assign(slot(p, 0)?, object(p, "ProjectX.PsyNetMessage_X", "")?));
@@ -294,4 +316,17 @@ pub(super) fn body(p: &UpkPackage, base: usize, directory: &std::path::Path) -> 
         code.append(&ret(text("")));
         Ok(code)
     })
+}
+
+#[cfg(test)]
+pub(super) mod test_scripts {
+    use super::*;
+    /// Loads `live.ini` as a command and reads rule `index` from it, as the inbox does.
+    pub fn rule(p: &UpkPackage, header: &str, count: &str, index: i32) -> R<Script> {
+        let output = var(p, 0x2b, "GFxShell_TA.GetKeyForAction.ReturnValue")?;
+        let mut code = static_call(p, "Core.FileSystem", virtual_call(p, "LoadFileToString", &[text("live.ini"), output.clone()])?, None)?;
+        code.append(&rules_start(p, text(header), text(count))?);
+        code.append(&read_rule(p, &output, &int(index))?);
+        Ok(code)
+    }
 }
