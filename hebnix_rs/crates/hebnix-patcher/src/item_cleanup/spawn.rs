@@ -7,6 +7,33 @@ use std::{path::Path, time::{SystemTime, UNIX_EPOCH}};
 // Verified against ProductAttribute_TitleID_TA inventory members in a native save.
 pub(super) const TITLE_PRODUCT_ID: i32 = 3036;
 
+/// Rarities a spawned item can be given: the `Quality` attribute value the game
+/// reads (EProductQuality without its EPQ_ prefix) and the name players know.
+pub const QUALITIES: [(&str, &str); 10] = [
+    ("Common", "Common"), ("Uncommon", "Uncommon"), ("Rare", "Rare"), ("VeryRare", "Very Rare"),
+    ("Import", "Import"), ("Exotic", "Exotic"), ("BlackMarket", "Black Market"),
+    ("Premium", "Premium"), ("Limited", "Limited"), ("Legacy", "Legacy"),
+];
+/// The game's value for a rarity typed or picked by the user, or None when unknown.
+pub fn quality_value(name: &str) -> Option<&'static str> {
+    let plain = |text: &str| text.chars().filter(char::is_ascii_alphanumeric).collect::<String>().to_ascii_lowercase();
+    QUALITIES.iter().find(|(value, _)| plain(value) == plain(name)).map(|(value, _)| *value)
+}
+fn attribute<'a>(product: &'a serde_json::Value, key: &str) -> Option<&'a serde_json::Value> {
+    product["Attributes"].as_array().into_iter().flatten()
+        .find(|attribute| attribute["Key"] == key).map(|attribute| &attribute["Value"])
+}
+pub(super) fn quality_of(product: &serde_json::Value) -> Option<&str> {
+    attribute(product, "Quality").and_then(|value| value.as_str())
+}
+fn attributes(paint: u8, quality: Option<&str>, title: Option<&str>) -> Vec<serde_json::Value> {
+    let mut attributes = Vec::new();
+    if paint != 0 { attributes.push(json!({"Key": "Painted", "Value": paint})); }
+    if let Some(quality) = quality { attributes.push(json!({"Key": "Quality", "Value": quality})); }
+    if let Some(title) = title { attributes.push(json!({"Key": "TitleId", "Value": title})); }
+    attributes
+}
+
 fn staging_instances(save: &Path, live: bool) -> Result<Vec<(i32, u64, u64, i64)>, String> {
     // The live account is authenticated by the native inbox. Its selected save
     // is only an account identifier and may have rotated since discovery.
@@ -17,23 +44,25 @@ fn staging_instances(save: &Path, live: bool) -> Result<Vec<(i32, u64, u64, i64)
 
 impl Cleaner {
     pub fn spawn_saved_item(&self, save: &Path, product: i32, paint: u8, label: &str) -> Result<String, String> {
-        self.stage_product(save, product, paint, label, false, false, false, None)
+        self.stage_product(save, product, paint, None, label, false, false, false, None)
     }
-    pub fn spawn_native_item(&self, save: &Path, product: i32, paint: u8, label: &str, finish: bool) -> Result<String, String> {
-        self.stage_product(save, product, paint, label, true, finish, false, None)
+    /// `quality` is a value from [`QUALITIES`], or None for the item's own rarity.
+    pub fn spawn_native_item(&self, save: &Path, product: i32, paint: u8, quality: Option<&str>, label: &str, finish: bool) -> Result<String, String> {
+        self.stage_product(save, product, paint, quality, label, true, finish, false, None)
     }
     /// A native spawn delivered without the game's new-item popup, for preset imports.
     pub fn spawn_quiet_item(&self, save: &Path, product: i32, paint: u8, label: &str, finish: bool) -> Result<String, String> {
-        self.stage_product(save, product, paint, label, true, finish, true, None)
+        self.stage_product(save, product, paint, None, label, true, finish, true, None)
     }
     pub fn spawn_native_title(&self, save: &Path, title: &str, label: &str, color: Option<&str>, glow: Option<&str>) -> Result<String, String> {
         if title.is_empty() || title.len() > 256 || title.chars().any(char::is_control) {
             return Err("Invalid title ID".into());
         }
-        self.stage_product(save, TITLE_PRODUCT_ID, 0, label, true, false, false, Some((title, color, glow)))
+        self.stage_product(save, TITLE_PRODUCT_ID, 0, None, label, true, false, false, Some((title, color, glow)))
     }
-    fn stage_product(&self, save: &Path, product: i32, paint: u8, label: &str, live: bool, finish: bool, quiet: bool, title: Option<(&str, Option<&str>, Option<&str>)>) -> Result<String, String> {
+    fn stage_product(&self, save: &Path, product: i32, paint: u8, quality: Option<&str>, label: &str, live: bool, finish: bool, quiet: bool, title: Option<(&str, Option<&str>, Option<&str>)>) -> Result<String, String> {
         if product <= 0 || paint > 18 { return Err("Invalid item or paint".into()); }
+        let quality = quality.map(|name| quality_value(name).ok_or("Invalid rarity")).transpose()?;
         if !live && hebnix_sdk::process::detector::rocket_league_running_checked()? {
             return Err("Close Rocket League before adding an item to its save".into());
         }
@@ -59,12 +88,9 @@ impl Cleaner {
         }
         let (path, registry) = session.stores.first_mut().ok_or("No local inventory store")?;
         let existing = registry.active.iter().find(|(_, item)| {
-            let item_paint = item.product["Attributes"].as_array().into_iter().flatten()
-                .find(|attribute| attribute["Key"] == "Painted")
-                .and_then(|attribute| attribute["Value"].as_u64()).unwrap_or(0);
-            let item_title = item.product["Attributes"].as_array().into_iter().flatten()
-                .find(|attribute| attribute["Key"] == "TitleId").and_then(|attribute| attribute["Value"].as_str());
-            item_title == title.map(|title| title.0) && item.scope == scope && item.product["ProductID"] == product && item_paint == u64::from(paint)
+            let item_paint = attribute(&item.product, "Painted").and_then(|value| value.as_u64()).unwrap_or(0);
+            let item_title = attribute(&item.product, "TitleId").and_then(|value| value.as_str());
+            item_title == title.map(|title| title.0) && quality_of(&item.product) == quality && item.scope == scope && item.product["ProductID"] == product && item_paint == u64::from(paint)
         }).map(|(id, _)| id.clone());
         let id = if let Some(id) = existing { id } else {
             let id = loop {
@@ -76,8 +102,7 @@ impl Cleaner {
                 }
             };
             let now = SystemTime::now().duration_since(UNIX_EPOCH).map_err(|e| e.to_string())?.as_secs();
-            let mut attributes = if paint == 0 { vec![] } else { vec![json!({"Key": "Painted", "Value": paint})] };
-            if let Some((title, _, _)) = title { attributes.push(json!({"Key": "TitleId", "Value": title})); }
+            let attributes = attributes(paint, quality, title.map(|title| title.0));
             registry.active.insert(id.clone(), store::SyntheticItem {
                 provenance: "Hebnix.local.synthetic".into(), scope: scope.clone(), created_at: now as i64,
                 product: json!({"InstanceID": id, "ProductID": product, "SeriesID": 0,

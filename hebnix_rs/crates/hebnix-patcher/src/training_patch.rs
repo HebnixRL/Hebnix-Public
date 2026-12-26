@@ -13,12 +13,22 @@ const FREEPLAY_ENABLED: &str = "Freeplay.enabled";
 /// Whether the package's freeplay tick is this patch, which calls the file loader by name,
 /// so the loader must keep its name when the features that renamed it are removed.
 pub(super) fn has_native_bridge(upk: &UpkPackage) -> bool {
-    const FILE: &[u8] = b"HbxTraining.ini";
+    tick_has(upk, b"HbxTraining.ini")
+}
+
+/// Whether freeplay's tick has these bytes in it.
+fn tick_has(upk: &UpkPackage, part: &[u8]) -> bool {
     upk.find_object("GameEvent_Tutorial_FreePlay_TA.Active.Tick")
         .and_then(|index| usize::try_from(index).ok()?.checked_sub(1))
         .and_then(|index| upk.exports.get(index))
         .is_some_and(|export| upk.image[export.serial_offset..export.serial_offset + export.serial_size]
-            .windows(FILE.len()).any(|bytes| bytes == FILE))
+            .windows(part.len()).any(|bytes| bytes == part))
+}
+
+/// Whether the patch in the game's own package holds a played shot until you drive. An older
+/// one doesn't know such a shot. Reads all of TAGame.upk, so not for every frame.
+pub fn waits_for_driver(cooked: &Path) -> bool {
+    UpkPackage::load(&super::game_path::resolve(cooked, "TAGame.upk")).is_ok_and(|upk| tick_has(&upk, b"HbxShot2"))
 }
 
 pub fn enabled(cooked: &Path) -> bool {

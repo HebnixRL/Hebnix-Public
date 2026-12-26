@@ -14,7 +14,7 @@ crossbeam-channel.workspace = true
 dirs = "6.0.0"
 encoding_rs = "0.8"
 egui_extras = { version = "0.35.0", features = ["image", "svg", "gif"] }
-hebnix-sdk = { version = "2.5.2", path = "../hebnix-sdk" }
+hebnix-sdk = { version = "2.5.4", path = "../hebnix-sdk" }
 image = { version = "0.25.10", default-features = false, features = ["png", "jpeg", "ico", "bmp", "webp", "gif"] }
 # zune-jpeg 0.5.15 corrupts non-interleaved baseline JPEG banners (#419).
 jpeg-decoder = { version = "0.3.2", default-features = false }
@@ -35,13 +35,14 @@ serde_json.workspace = true
 thiserror.workspace = true
 toml = "1.1.2"
 fontdb = "0.24"
+memmap2 = "0.9"
 time ={ version = "0.3.55", features = ["local-offset"] }
 tracing.workspace = true
 tracing-subscriber = { version = "0.3.23", features = ["env-filter"] }
 tray-icon = "0.24.1"
 ureq = { workspace = true, features = ["json"] }
 zip = { version = "8.6.0", default-features = false, features = ["deflate"] }
-reqwest = { version = "0.11", features = ["blocking", "multipart", "json"] }
+reqwest = { version = "0.13", features = ["blocking", "multipart", "json", "query", "form"] }
 base64 = "0.21"
 flate2 = "1.0"
 hmac = "0.12"

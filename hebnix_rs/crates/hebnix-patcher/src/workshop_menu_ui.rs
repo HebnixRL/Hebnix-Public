@@ -5,7 +5,6 @@
 //! vanilla movie is patched; the original package is kept in the backups
 //! folder and put back on restore.
 use super::{backup_guard, game_path, upk_package::UpkPackage};
-use sha2::{Digest, Sha256};
 use std::fs;
 use std::path::Path;
 
@@ -13,9 +12,9 @@ pub(super) struct Movie {
     pub(super) package: &'static str,
     pub(super) export: &'static str,
     /// the patched movie, built from the vanilla one (see assets/*/README.md)
-    pub(super) patched: &'static [u8],
-    /// sha256 of the vanilla movie this was built from
-    pub(super) vanilla: &'static str,
+    pub(super) patched: &'static super::packed_movies::Packed,
+    /// a name only Hebnix's ActionScript uses, which marks an edited movie
+    pub(super) marker: &'static str,
 }
 
 
@@ -23,36 +22,15 @@ const MOVIES: [Movie; 2] = [
     Movie {
         package: "GFX_WorkshopMenu_SF.upk",
         export: "GFX_WorkshopMenu.WorkshopMenu",
-        patched: include_bytes!("../../hebnix-app/assets/workshop-menu/workshop_menu_ui.swf"),
-        vanilla: "c0fcdf7ae15e167708ce92a52a01fe9d448e3718231f793dc1f114b1c4aa0ec4",
+        patched: &super::packed_movies::WORKSHOP_MENU,
+        marker: "hbx",
     },
     Movie {
         package: "GFX_ServerBrowserMenu_SF.upk",
         export: "GFX_ServerBrowserMenu.ServerBrowserMenu",
-        patched: include_bytes!("../../hebnix-app/assets/lan-browser/lan_browser_ui.swf"),
-        vanilla: "49cb7605a97ae0a5da10b975fca1220f0a61d281fca98c976c260613a65913ac",
+        patched: &super::packed_movies::LAN_BROWSER,
+        marker: "hbx",
     },
-];
-
-/// Earlier Hebnix builds of these movies, with and without the downloader (it
-/// could be turned off before v28).
-/// They differ from the current build in the constant pool, which the ABC
-/// merge cannot carry over, so they are replaced outright.
-const OLD_BUILDS: [&str; 8] = [
-    // workshop menu v32, whose downloader search only filtered the maps Hebnix had listed
-    "0eebd200f0408b8ccc3f70dc44b5ea7257d9dfaa3971f4cf850488afd60ea803",
-    // workshop menu v31
-    "53810c75ac32b7c7c51cd6c1576fd4266ebbca0a9c2df13f3a84a04f3a63f25e",
-    // workshop menu v26
-    "6e04c6d0cc9c8869c8193587d13e3ca4c712211596606d51b27c706eb6787a7d",
-    "e2068f6d87aa6104dd99f97172316ad691d2994de8c54f9e2f4778057a690bdf",
-    // workshop menu v27, also shipped as v30
-    "30f5385a098aaf86a0c6094a2f4f149b81adeb9d61e82d481482f1f06bf50fc9",
-    "22721be897c265656226a4c86b0ff67e8dec790fb57b4ef715ac9ebc7debe5f7",
-    // workshop menu v28
-    "7a5bcdb9f4bca33dfea35f1a37c007bdf07001a6823c9cefaaabccc0db555462",
-    // workshop menu v29
-    "8e256378a082401468014d7708a2264c2cd64b443f7e53c0c0e346348ee1a66b",
 ];
 
 pub(super) fn managed_movie(file: &str, upk: &UpkPackage, index: usize) -> Option<&'static Movie> {
@@ -122,27 +100,63 @@ pub(super) fn swap_movie(upk: &mut UpkPackage, package: &str, export: &str, swf:
     upk.replace_title_export(index, &bytes)
 }
 
-pub(super) fn digest(swf: &[u8]) -> String {
-    Sha256::digest(normal(swf))
-        .iter()
-        .map(|b| format!("{b:02x}"))
-        .collect()
+/// Whether two movies are the same one, compressed or not as the package stores it.
+pub(super) fn same(a: &[u8], b: &[u8]) -> bool {
+    normal(a) == normal(b)
+}
+
+fn has_title_code(swf: &[u8]) -> bool {
+    super::title_patcher::movie::has_title_patch(swf).unwrap_or(false)
 }
 
 impl Movie {
-    fn is_patched(&self, current: &str) -> bool {
-        current == digest(self.patched) || OLD_BUILDS.contains(&current)
+    fn marked(&self, block: &[u8]) -> bool {
+        block.windows(self.marker.len()).any(|name| name.eq_ignore_ascii_case(self.marker.as_bytes()))
+    }
+
+    /// Whether the movie's ActionScript holds Hebnix's code, this build's or another's.
+    pub(super) fn ours(&self, swf: &[u8]) -> bool {
+        super::title_patcher::movie::split(swf)
+            .is_ok_and(|(blocks, _)| blocks.iter().any(|block| self.marked(block)))
+    }
+
+    /// Whether Hebnix's code in the movie is exactly this build's.
+    pub(super) fn current(&self, swf: &[u8]) -> bool {
+        let split = super::title_patcher::movie::split;
+        let (Ok((live, _)), Ok((wanted, _))) = (split(swf), split(&self.patched.bytes())) else {
+            return false;
+        };
+        wanted.iter().filter(|block| self.marked(block)).all(|block| live.contains(block))
+    }
+
+    /// Whether this is the game's movie the patch was built from: none of Hebnix's
+    /// code, the same display tags, and ActionScript naming nothing the patched
+    /// movie does not. A game update that adds to the menu fails this.
+    pub(super) fn original(&self, swf: &[u8]) -> bool {
+        use super::title_patcher::movie::{split, strings};
+        let patched = self.patched.bytes();
+        let (Ok((_, shell)), Ok((_, wanted))) = (split(swf), split(&patched)) else {
+            return false;
+        };
+        shell == wanted
+            && !self.ours(swf)
+            && strings(swf).ok().zip(strings(&patched).ok())
+                .is_some_and(|(live, patched)| live.is_subset(&patched))
+    }
+
+    /// Whether the movie holds an earlier build of the patch: Hebnix's code which
+    /// is neither this build's nor this build's beside another feature's edits.
+    pub(super) fn earlier_build(&self, swf: &[u8], original: Option<&[u8]>) -> bool {
+        self.ours(swf)
+            && !self.current(swf)
+            && !original.is_some_and(|original| self.remove_from_movie(swf, original).is_ok_and(|edit| edit.is_some()))
     }
 
     pub(super) fn has_known_movie(&self, upk: &UpkPackage) -> bool {
-        self.movie(upk).is_ok_and(|swf| {
-            let current = digest(&swf);
-            current == self.vanilla || self.is_patched(&current)
-        })
+        self.movie(upk).is_ok_and(|swf| self.ours(&swf) || self.original(&swf))
     }
 
     /// Append-only updates can leave the original movie in the package.
-    /// Only recover bytes that match this patch's exact vanilla digest.
     fn retained_vanilla(&self, upk: &UpkPackage) -> Option<Vec<u8>> {
         for (at, signature) in upk.image.windows(3).enumerate() {
             if signature != b"GFX" && signature != b"FWS" {
@@ -158,7 +172,7 @@ impl Movie {
             let Some(bytes) = at.checked_add(size).and_then(|end| upk.image.get(at..end)) else {
                 continue;
             };
-            if digest(bytes) == self.vanilla {
+            if self.original(bytes) {
                 return Some(bytes.to_vec());
             }
         }
@@ -191,19 +205,12 @@ impl Movie {
     /// whether the live package holds the patched movie
     pub(super) fn status(&self, cooked: &Path) -> bool {
         UpkPackage::load(&game_path::resolve(cooked, self.package))
-            .and_then(|upk| {
-                let swf = self.movie(&upk)?;
-                if self.is_patched(&digest(&swf)) {
-                    return Ok(true);
-                }
-                Ok(self.clean_movie(&self.backup_path(&cooked.join("Backups")))
-                    .is_some_and(|vanilla| self.remove_from_movie(&swf, &vanilla).is_ok_and(|edit| edit.is_some())))
-            })
-            .unwrap_or(false)
+            .and_then(|upk| self.movie(&upk))
+            .is_ok_and(|swf| self.ours(&swf))
     }
 
-    fn remove_from_movie(&self, current: &[u8], vanilla: &[u8]) -> Result<Option<Vec<u8>>, String> {
-        super::title_patcher::movie::apply_template(current, self.patched, vanilla)
+    pub(super) fn remove_from_movie(&self, current: &[u8], vanilla: &[u8]) -> Result<Option<Vec<u8>>, String> {
+        super::title_patcher::movie::apply_template(current, &self.patched.bytes(), vanilla)
     }
 
     /// one marker per movie, so one movie's check can't vouch for the other's backup
@@ -229,7 +236,7 @@ impl Movie {
     pub(super) fn clean_movie(&self, path: &Path) -> Option<Vec<u8>> {
         let package = UpkPackage::load(path).ok()?;
         let movie = self.movie(&package).ok()?;
-        (digest(&movie) == self.vanilla).then_some(movie)
+        self.original(&movie).then_some(movie)
     }
 
     pub(super) fn recover_original(&self, cooked: &Path, backups: &Path, live: &UpkPackage) -> Option<Vec<u8>> {
@@ -246,33 +253,20 @@ impl Movie {
     /// Recover only the movie, keeping the live package's other exports.
     pub(super) fn apply(&self, cooked: &Path, backups: &Path) -> Result<(), String> {
         let live = game_path::resolve(cooked, self.package);
-        let source_digest = super::profile_pictures::file_digest(&live)?;
-        let desired = self.patched;
-        let cache_scope = format!("workshop-movie-v1-{}-{}", self.package, digest(desired));
+        let desired = &self.patched.bytes()[..];
         let backup = self.backup_path(backups);
-        if backup.is_file() && backup_guard::check(cooked, backups, &self.marker(), |name| self.is_backup(name)).is_ok() {
-            if let Some(bytes) = super::package_cache::get(&cache_scope, &source_digest) {
-                if hebnix_sdk::process::is_rocket_league_running() { return Err("Close Rocket League before changing the in-game menu".into()); }
-                if super::profile_pictures::file_digest(&live)? != source_digest { return Err("Menu package changed during cached preparation".into()); }
-                if digest(&bytes) != source_digest { super::upk_history::replace(&live, &bytes)?; }
-                return Ok(());
-            }
-        }
         let mut upk = UpkPackage::load(&live)?;
         let current = self.movie(&upk)?;
-        let current_hash = digest(&current);
-        let already_current = current_hash == digest(desired);
+        let already_current = self.current(&current);
         if already_current
             && backup_guard::check(cooked, backups, &self.marker(), |name| self.is_backup(name))
                 .is_ok()
             && self.clean_movie(&backup).is_some()
         {
-            if let Ok(bytes) = fs::read(&live) {
-                if digest(&bytes) == source_digest { super::package_cache::remember(&cache_scope, &source_digest, &bytes); }
-            }
             return Ok(());
         }
-        let vanilla = if current_hash == self.vanilla {
+        let is_original = self.original(&current);
+        let vanilla = if is_original {
             Some(current.clone())
         } else {
             self.clean_movie(&backup)
@@ -280,7 +274,7 @@ impl Movie {
                 .or_else(|| self.retained_vanilla(&upk))
                 .or_else(|| {
                     let recovery = super::game_update::Recovery::load(cooked).ok()??;
-                    if !self.is_patched(&current_hash) {
+                    if !self.ours(&current) {
                         return None;
                     }
                     self.clean_movie(&recovery.archive(cooked).join(format!("{}.bak", self.package)))
@@ -290,29 +284,37 @@ impl Movie {
                     let movie = super::title_patcher::legacy_workshop_movie(
                         cooked, self.package, &upk, index, offset,
                     )?;
-                    (digest(&movie) == self.vanilla).then_some(movie)
+                    self.original(&movie).then_some(movie)
                 })
                 .or_else(|| self.clean_movie(&super::title_patcher::original_movie_package(cooked, self.package)))
         }
         .ok_or_else(|| format!(
-            "{} has no recoverable original movie compatible with this patch (installed movie SHA-256 {}). With Rocket League closed, verify the game files in your launcher, then use Update Workshop patch.",
-            self.package, current_hash
+            "{} has no recoverable original movie compatible with this patch. With Rocket League closed, verify the game files in your launcher, then use Update Workshop patch.",
+            self.package
         ))?;
 
+        let merge = |base: &[u8]| {
+            super::title_patcher::movie::apply_template(base, &vanilla, desired)
+                .map_err(|error| format!("{}: {error}", self.package))
+        };
         let merged = if already_current {
             None
-        } else if current_hash == self.vanilla || self.is_patched(&current_hash) {
+        } else if is_original {
             Some(desired.to_vec())
+        } else if self.ours(&current) {
+            match self.remove_from_movie(&current, &vanilla) {
+                Ok(Some(base)) => merge(&base)?,
+                // an earlier build's code cannot be taken out piece by piece
+                _ if !has_title_code(&current) => Some(desired.to_vec()),
+                _ => merge(&current)?,
+            }
         } else {
-            let baseline = self.remove_from_movie(&current, &vanilla).ok().flatten();
-            super::title_patcher::movie::apply_template(
-                baseline.as_deref().unwrap_or(&current), &vanilla, desired,
-            ).map_err(|error| format!("{}: {error}", self.package))?
+            merge(&current)?
         };
         backup_guard::prepare(cooked, backups, &self.marker(), |name| self.is_backup(name))?;
         if self.clean_movie(&backup).is_none() {
             let temp = backup.with_extension("recovery.tmp");
-            let saved = if current_hash == self.vanilla {
+            let saved = if is_original {
                 fs::copy(&live, &temp)
                     .map(|_| ())
                     .map_err(|e| e.to_string())
@@ -330,7 +332,6 @@ impl Movie {
             result?;
         }
         if let Some(merged) = merged {
-            if super::profile_pictures::file_digest(&live)? != source_digest { return Err("Menu package changed during preparation".into()); }
             self.install_movie(cooked, &mut upk, &merged)?;
         }
         Ok(())
@@ -347,11 +348,8 @@ impl Movie {
         let before = fs::read(&live).map_err(|error| error.to_string())?;
         let result = self.with_movie(upk, desired, &temp).and_then(|()| {
             let saved = UpkPackage::load(&temp)?;
-            if digest(&self.movie(&saved)?) == digest(desired) {
+            if same(&self.movie(&saved)?, desired) {
                 drop(saved);
-                let staged = fs::read(&temp).map_err(|error| error.to_string())?;
-                let scope = format!("workshop-movie-v1-{}-{}", self.package, digest(desired));
-                super::package_cache::remember(&scope, &digest(&before), &staged);
                 if hebnix_sdk::process::is_rocket_league_running() { return Err("Close Rocket League before installing menu changes".into()); }
                 if fs::read(&live).map_err(|error| error.to_string())? != before {
                     return Err(format!("{} changed while preparing the menu patch", self.package));
@@ -371,28 +369,22 @@ impl Movie {
         let backup = self.backup_path(backups);
         let mut live = UpkPackage::load(&game_path::resolve(cooked, self.package))?;
         let current = self.movie(&live)?;
-        let current_hash = digest(&current);
-        if current_hash != self.vanilla {
-            let Some(vanilla) = self.recover_original(cooked, backups, &live) else {
-                if backup.is_file() || self.is_patched(&current_hash) {
-                    return Err(format!("No verified original menu for {} to restore", self.package));
-                }
-                return Ok(());
+        if self.ours(&current) {
+            let vanilla = self.recover_original(cooked, backups, &live)
+                .ok_or_else(|| format!("No verified original menu for {} to restore", self.package))?;
+            let restored = match self.remove_from_movie(&current, &vanilla) {
+                Ok(Some(rest)) => rest,
+                _ if !has_title_code(&current) => vanilla,
+                Ok(None) => vanilla,
+                Err(error) => return Err(format!("{}: {error}", self.package)),
             };
-            if self.is_patched(&current_hash) {
-                self.install_movie(cooked, &mut live, &vanilla)?;
-            } else if backup.is_file() {
-                if let Some(merged) = self.remove_from_movie(&current, &vanilla)? {
-                    self.install_movie(cooked, &mut live, &merged)?;
-                }
-            }
+            self.install_movie(cooked, &mut live, &restored)?;
         }
         let _ = fs::remove_file(backup);
         let _ = fs::remove_file(backups.join(self.marker()));
         Ok(())
     }
 }
-
 /// every menu is tried even when an earlier one fails; the errors come back together
 fn each(op: impl Fn(&Movie) -> Result<(), String>) -> Result<(), String> {
     let errors: Vec<String> = MOVIES.iter().filter_map(|movie| op(movie).err()).collect();
@@ -426,7 +418,10 @@ pub fn outdated(cooked: &Path) -> bool {
     MOVIES.iter().any(|movie| {
         UpkPackage::load(&game_path::resolve(cooked, movie.package))
             .and_then(|upk| movie.movie(&upk))
-            .is_ok_and(|swf| OLD_BUILDS.contains(&digest(&swf).as_str()))
+            .is_ok_and(|swf| {
+                let original = movie.clean_movie(&movie.backup_path(&cooked.join("Backups")));
+                movie.earlier_build(&swf, original.as_deref())
+            })
     })
 }
 

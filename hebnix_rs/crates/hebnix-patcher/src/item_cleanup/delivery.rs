@@ -14,16 +14,18 @@ const MAX_FRAME: usize = 8192;
 // The game-thread poll pauses during loading and synchronization. Keep the
 // PID/session/account checks, but tolerate brief stalls in its half-second poll.
 const HEARTBEAT_TIMEOUT: Duration = Duration::from_secs(15);
-/// How often the inbox is checked. The game's menu poll runs every 250 ms and each item takes two of them.
+/// Display rules sent in one command, well inside the frame limit.
+const MAX_RULES: usize = 200;
+/// How often the inbox is checked. The game's menu poll runs every 200 ms and each command takes two of them.
 const POLL: Duration = Duration::from_millis(125);
 static STATE: Mutex<Option<Session>> = Mutex::new(None);
 static ENABLED: AtomicBool = AtomicBool::new(false);
 static IN_MATCH: AtomicBool = AtomicBool::new(false);
 static REASSERT_REQUESTED: AtomicBool = AtomicBool::new(false);
 
-/// The app reports whether a match is being played (from the Stats API).
+/// The app reports whether the player is in a match, celebration included (from the Stats API).
 /// Loading a match is when the game may reload its product config, so one
-/// retention re-assert pass is queued as each match ends. Each command
+/// retention re-assert pass is queued as the player leaves each match. Each command
 /// rebuilds the loadout and saves the profile on the game thread, which
 /// hitched matches and reset the menu car when it ran every 30 seconds.
 pub fn set_in_match(in_match: bool) {
@@ -62,24 +64,46 @@ impl Status {
         Self { ready: false, scope: String::new(), message: message.into() }
     }
 }
-/// `rule` is a save-file item's `(product, fallback)`: only its owning-client display rule
-/// is sent, with an empty reward, as the probe sends one.
-// A `reassert` command carries a real product ID so the game re-applies its
-// retention rule, but an empty product list so nothing is added to inventory.
-struct Pending { instance: String, request: String, sent: Instant, attempts: u8, probe: bool, rule: Option<(i64, i64)>, reassert: bool }
-struct Session {
+enum Kind {
+    Probe,
+    /// Spawned items to add. Several go in one reward, so the game applies its config and saves once for all.
+    Items(Vec<String>),
+    /// Save-file products: only their owning-client display rules are sent, with an empty reward.
+    Rules(Vec<i64>),
+    /// The display rules of delivered items again, with an empty reward so nothing is added to inventory.
+    Reassert,
+}
+/// `frame` is the whole command, so a retry sends exactly the same one.
+struct Pending { kind: Kind, request: String, sent: Instant, attempts: u8, frame: String }
+impl Pending {
+    fn items(&self) -> &[String] { if let Kind::Items(items) = &self.kind { items } else { &[] } }
+}struct Session {
     base: PathBuf, pid: u32, observed: SystemTime, token: String, scope: String,
-    delivered: BTreeSet<String>, failed: BTreeSet<String>, late: BTreeMap<String, String>, pending: Option<Pending>, error: Option<String>, probed: bool,
+    delivered: BTreeSet<String>, failed: BTreeSet<String>, late: BTreeMap<String, Vec<String>>, pending: Option<Pending>, error: Option<String>, probed: bool,
     /// Save-file products whose display rule this game session already has, and when the rule files last had nothing new.
     ruled: BTreeSet<i64>, rules_idle: Option<Instant>,
     checked: Instant, connected: Instant, status: Status,
     reassert_todo: Vec<String>,
     /// Whether this session's presets got their spawned items back after delivery.
     reequipped: bool,
+    /// Whether this Hebnix connected to a login that may already have its items back.
+    resumed: bool,
     /// Whether every spawned item has been delivered this session.
     delivered_all: bool,
     /// Spawned instances the presets need back, delivered first (lowercase IDs).
     needed: Option<BTreeSet<String>>,
+    /// Whether the running game's hook takes several items per command (Live Cosmetics 152).
+    batch: bool,
+    /// Items of a batch the game failed or never answered: sent one at a time, so a bad one can't block the rest.
+    single: BTreeSet<String>,
+}
+impl Session {
+    fn new(base: &Path, pid: u32, checked: Instant, status: Status) -> Self {
+        Self { base: base.to_owned(), pid, observed: SystemTime::now(), token: String::new(), scope: String::new(),
+            delivered: BTreeSet::new(), failed: BTreeSet::new(), late: BTreeMap::new(), pending: None, error: None, probed: false,
+            ruled: BTreeSet::new(), rules_idle: None, checked, connected: Instant::now(), status, reassert_todo: Vec::new(),
+            reequipped: false, resumed: false, delivered_all: false, needed: None, batch: false, single: BTreeSet::new() }
+    }
 }
 
 pub fn folder(base: &Path) -> PathBuf { base.join("state/live-cosmetics/inventory") }
@@ -99,6 +123,15 @@ fn reequip(base: &Path) {
     });
 }
 
+/// Checks the presets the game left when it closed, before its session files are removed:
+/// Hebnix itself has exited, and those files say which launch wrote the saves.
+pub fn check_closed_presets(base: &Path) {
+    match super::reequip::run(base) {
+        Ok(count) => tracing::info!(count, "items: presets checked after the game closed"),
+        Err(error) => tracing::warn!("items: re-equip check failed: {error}"),
+    }
+}
+
 /// Set when the live re-equip failed (say, a match started), so the next idle poll tries again.
 static REEQUIP_FAILED: AtomicBool = AtomicBool::new(false);
 
@@ -112,11 +145,12 @@ pub fn session_has_items(scope: &str) -> bool {
 static RUNNING_REEQUIP: AtomicBool = AtomicBool::new(false);
 
 /// Equips remembered spawned items again in the running game, off the heartbeat thread.
-fn reequip_live(base: &Path, scope: &str) {
+fn reequip_live(base: &Path, scope: &str, token: &str, resumed: bool) {
     if RUNNING_REEQUIP.swap(true, Ordering::AcqRel) { return; }
     let (base, scope) = (base.to_owned(), scope.to_owned());
+    let launch = super::reequip::launch(token).to_owned();
     std::thread::spawn(move || {
-        match super::reequip::run_live(&base, &scope) {
+        match super::reequip::run_live(&base, &scope, &launch, resumed) {
             Ok(0) => {},
             Ok(count) => tracing::info!(count, "items: spawned items equipped again in game after login"),
             Err(error) => {
@@ -186,7 +220,7 @@ pub(super) fn cancel_queued(base: &Path) -> Result<(), String> {
         if let Some(pending) = session.pending.take() {
             // A consumed reward can finish while removal waits for the native
             // task. Keep its ACK correlation, especially for an unselected item.
-            if !pending.probe && !pending.reassert && pending.rule.is_none() { session.late.insert(pending.request, pending.instance); }
+            if let Kind::Items(items) = pending.kind { session.late.insert(pending.request, items); }
         }
         session.error = None;
         session.status = Status::unavailable("Finish or cancel the pending item removal first");
@@ -206,11 +240,13 @@ fn read_frame(path: &Path) -> Result<String, String> {
     Ok(frame)
 }
 
-fn heartbeat(frame: &str) -> Option<(&str, &str)> {
+/// The session token, the account scope, and whether the hook takes several items per command.
+fn heartbeat(frame: &str) -> Option<(&str, &str, bool)> {
     let fields: Vec<_> = frame.lines().collect();
-    let [MAGIC, token, scope, "READY"] = fields.as_slice() else { return None; };
+    let [MAGIC, token, scope, state] = fields.as_slice() else { return None; };
+    let batch = match *state { "READY BATCH" => true, "READY" => false, _ => return None };
     if token.is_empty() || token.len() > 128 || token.chars().any(char::is_control) || !store::valid_scope(scope) { return None; }
-    Some((token, scope))
+    Some((token, scope, batch))
 }
 
 fn acknowledged(frame: &str, token: &str, scope: &str, request: &str) -> Option<bool> {
@@ -219,37 +255,99 @@ fn acknowledged(frame: &str, token: &str, scope: &str, request: &str) -> Option<
     match fields[4] { "OK" => Some(true), "ERROR" => Some(false), _ => None }
 }
 
-fn notification_body(product: &Value, empty: bool) -> Result<String, String> {
+/// NoNotify makes the game add the item without the new-item popup: kept for an item's
+/// first delivery from a manual spawn, left out of import spawns and every later launch.
+fn quiet(product: &Value) -> bool { product["DeliveryPending"] != true || product["HebnixQuiet"] == true }
+
+/// A tracked item as the game's reward lists it.
+fn reward_product(product: &Value) -> Result<Value, String> {
     let mut clean = serde_json::Map::new();
     for key in ["InstanceID", "ProductID", "SeriesID", "Attributes", "AddedTimestamp", "UpdatedTimestamp", "TradeHold"] {
         let value = product.get(key).ok_or_else(|| format!("Tracked product is missing {key}"))?;
         clean.insert(key.into(), value.clone());
     }
-    // NoNotify makes the game add the item without the new-item popup: kept for an item's
-    // first delivery from a manual spawn, left out of import spawns and every later launch.
-    let quiet = product["DeliveryPending"] != true || product["HebnixQuiet"] == true;
-    if quiet && let Some(attributes) = clean.get_mut("Attributes").and_then(Value::as_array_mut)
+    if quiet(product) && let Some(attributes) = clean.get_mut("Attributes").and_then(Value::as_array_mut)
         && !attributes.iter().any(|attribute| attribute["Key"] == "NoNotify") {
         attributes.push(json!({"Key": "NoNotify", "Value": ""}));
     }
-    let products = if empty || product["ProductID"] == 0 { vec![] } else { vec![Value::Object(clean)] };
-    serde_json::to_string(&json!({"ProductData": products, "RewardDrops": [], "ChallengeRewards": [],
-        "CurrencyDrops": [], "Source": "Hebnix", "MatchGUID": ""})).map_err(|e| e.to_string())
+    Ok(Value::Object(clean))
 }
 
-fn write_command(base: &Path, session: &Session, pending: &Pending, product: &Value) -> Result<(), String> {
-    let payload = notification_body(product, pending.reassert || pending.rule.is_some())?;
-    let (product_id, fallback) = if let Some((product_id, fallback)) = pending.rule {
-        if product["ProductID"] != 0 || !(1..=16_777_216).contains(&product_id) { return Err("Invalid save-file item rule".into()); }
-        (product_id, fallback)
+/// The display rule of a tracked item: its product, and what others see instead.
+fn product_rule(product: &Value) -> Result<(i64, i64), String> {
+    let id = product["ProductID"].as_i64().filter(|id| (1..=16_777_216).contains(id)).ok_or("Product ID is outside the native retention range")?;
+    Ok((id, retention_fallback(id, product["HebnixPaintFinish"] == true)))
+}
+
+/// One command: display rules, then a reward with `products`. A hook older than batches
+/// takes one rule, in two fields of its own.
+fn command_frame(token: &str, scope: &str, request: &str, batch: bool, rules: &[(i64, i64)], products: &[Value]) -> Result<String, String> {
+    if rules.iter().any(|(product, fallback)| !(1..=16_777_216).contains(product) || !(0..=16_777_216).contains(fallback)) {
+        return Err("Invalid item display rule".into());
+    }
+    let rules = if batch {
+        let width = crate::live_cosmetics::RULE_DIGITS;
+        let list: String = rules.iter().map(|(product, fallback)| format!("{product:0width$}{fallback:0width$}")).collect();
+        format!("{}\n{list}", rules.len())
     } else {
-        let product_id = product["ProductID"].as_i64().filter(|id| (0..=16_777_216).contains(id))
-            .ok_or("Product ID is outside the native retention range")?;
-        if (product_id == 0) != pending.probe { return Err("Invalid inventory probe or product".into()); }
-        (product_id, retention_fallback(product_id, product["HebnixPaintFinish"] == true))
+        match rules {
+            [] => "0\n0".into(),
+            [(product, fallback)] if products.len() < 2 => format!("{product}\n{fallback}"),
+            _ => return Err("This Live Cosmetics version takes one item at a time".into()),
+        }
     };
-    let frame = format!("{MAGIC}\n{}\n{}\n{}\n{product_id}\n{fallback}\n{payload}\n", session.token, session.scope, pending.request);
+    let payload = serde_json::to_string(&json!({"ProductData": products, "RewardDrops": [], "ChallengeRewards": [],
+        "CurrencyDrops": [], "Source": "Hebnix", "MatchGUID": ""})).map_err(|e| e.to_string())?;
+    let frame = format!("{MAGIC}\n{token}\n{scope}\n{request}\n{rules}\n{payload}\n");
     if frame.len() > MAX_FRAME { return Err("Inventory delivery exceeds the native frame limit".into()); }
+    Ok(frame)
+}
+
+/// The next items to send together, from `waiting` in order, and their command. The first
+/// one always goes. It goes alone when it shows a new-item popup, or when a batch with it failed.
+fn next_items(session: &Session, items: &BTreeMap<String, store::SyntheticItem>, waiting: &[String], request: &str) -> Result<(Vec<String>, String), String> {
+    let (mut ids, mut rules, mut products) = (Vec::new(), BTreeMap::new(), Vec::new());
+    let mut frame = Err("No item to deliver".to_owned());
+    let together = |id: &String| session.batch && !session.single.contains(id) && quiet(&items[id].product) && !old_title(&items[id].product);
+    for (index, id) in waiting.iter().enumerate() {
+        if index > 0 && !together(id) { continue; }
+        let product = &items[id].product;
+        // A broken item gets its own turn, where its error is reported.
+        let (rule, reward) = match (product_rule(product), reward_product(product)) {
+            (Ok(rule), Ok(reward)) => (rule, reward),
+            (Err(error), _) | (_, Err(error)) if index == 0 => return Err(error),
+            _ => continue,
+        };
+        // Items of one product share its rule.
+        rules.entry(rule.0).or_insert(rule.1);
+        products.push(reward);
+        let list: Vec<_> = rules.iter().map(|(product, fallback)| (*product, *fallback)).collect();
+        match command_frame(&session.token, &session.scope, request, session.batch, &list, &products) {
+            Ok(built) => { ids.push(id.clone()); frame = Ok(built); }
+            Err(error) if index == 0 => return Err(error),
+            // Full. What was added before this one is still in `frame`.
+            Err(_) => break,
+        }
+        if index == 0 && !together(id) { break; }
+    }
+    frame.map(|frame| (ids, frame))
+}
+
+/// A title spawned with the decal product ID older versions used.
+fn old_title(product: &Value) -> bool {
+    product["ProductID"] == 303 && product["Attributes"].as_array().into_iter().flatten().any(|a| a["Key"] == "TitleId")
+}
+
+fn new_request() -> String { format!("{:032x}", rand::random::<u128>()) }
+
+/// Publishes a command and waits for its answer from the next poll on.
+fn send(base: &Path, session: &mut Session, kind: Kind, request: String, frame: String) -> Result<(), String> {
+    write_command(base, &frame)?;
+    session.pending = Some(Pending { kind, request, sent: Instant::now(), attempts: 1, frame });
+    Ok(())
+}
+
+fn write_command(base: &Path, frame: &str) -> Result<(), String> {
     let directory = folder(base);
     fs::create_dir_all(&directory).map_err(|e| e.to_string())?;
     let target = directory.join("command.ini");
@@ -265,60 +363,80 @@ fn write_command(base: &Path, session: &Session, pending: &Pending, product: &Va
     result.map_err(|error: String| format!("Cannot publish native inventory command {}: {error}", target.display()))
 }
 
-/// The first save-file item rule (`product fallback` lines in `savefile-rules-*.txt`,
-/// written by the Save file tab) that this game session does not have yet.
-fn next_rule(directory: &Path, ruled: &BTreeSet<i64>) -> Option<(i64, i64)> {
-    let entries = fs::read_dir(directory).ok()?;
+/// The save-file item rules (`product fallback` lines in `savefile-rules-*.txt`, written
+/// by the Save file tab) that this game session does not have yet, up to `limit`.
+fn next_rules(directory: &Path, ruled: &BTreeSet<i64>, limit: usize) -> Vec<(i64, i64)> {
+    let mut found = BTreeMap::new();
+    let Ok(entries) = fs::read_dir(directory) else { return Vec::new() };
     for entry in entries.filter_map(Result::ok) {
         let name = entry.file_name().to_string_lossy().into_owned();
         if !name.starts_with("savefile-rules-") || !name.ends_with(".txt") { continue; }
         let Ok(text) = fs::read_to_string(entry.path()) else { continue; };
         for line in text.lines() {
+            if found.len() >= limit { break; }
             let mut fields = line.split_whitespace().map(str::parse::<i64>);
             if let (Some(Ok(product)), Some(Ok(fallback))) = (fields.next(), fields.next())
                 && (1..=16_777_216).contains(&product) && (0..=16_777_216).contains(&fallback) && !ruled.contains(&product) {
-                return Some((product, fallback));
+                found.entry(product).or_insert(fallback);
             }
         }
     }
-    None
+    found.into_iter().collect()
 }
 
 pub(super) fn retention_fallback(product: i64, finish: bool) -> i64 {
     if finish { match product { 270 => 273, 273 => 0, _ => 270 } } else if product == 23 { 24 } else { 0 }
 }
 
-fn fail_delivery(path: &Path, registry: &mut store::ItemStore, session: &mut Session, message: &str) -> Result<(), String> {
-    let pending = session.pending.as_ref().ok_or("Missing failed delivery")?;
-    let item = registry.active.get_mut(&pending.instance).ok_or("Delivery was removed")?;
+/// Marks one item as undeliverable, for the Items page to show.
+fn fail_item(path: &Path, registry: &mut store::ItemStore, session: &mut Session, id: &str, message: &str) -> Result<(), String> {
+    let item = registry.active.get_mut(id).ok_or("Delivery was removed")?;
     item.product["DeliveryError"] = json!(message);
     registry.generation = registry.generation.checked_add(1).ok_or("Inventory generation exhausted")?;
     store::atomic_save(path, registry)?;
-    session.failed.insert(pending.instance.clone());
-    session.late.insert(pending.request.clone(), pending.instance.clone());
+    session.failed.insert(id.to_owned());
+    Ok(())
+}
+
+/// The pending items did not arrive. A batch goes again one item at a time; a single item has failed.
+fn fail_delivery(path: &Path, registry: &mut store::ItemStore, session: &mut Session, message: &str) -> Result<(), String> {
+    let (request, items) = session.pending.as_ref().map(|pending| (pending.request.clone(), pending.items().to_vec())).ok_or("Missing failed delivery")?;
+    match items.as_slice() {
+        [id] => fail_item(path, registry, session, id, message)?,
+        _ => {
+            tracing::warn!(count = items.len(), "inventory: a batch failed; sending its items one at a time: {message}");
+            session.single.extend(items.iter().cloned());
+        }
+    }
+    session.late.insert(request, items);
     session.pending = None;
     session.error = None;
     Ok(())
 }
 
-fn delivered(path: &Path, registry: &mut store::ItemStore, session: &mut Session, instance: &str) -> Result<(), String> {
-    let item = registry.active.get_mut(instance).filter(|item| item.scope == session.scope).ok_or("Delivery was removed")?;
-    item.product["DeliveryPending"] = Value::Bool(false);
-    item.product.as_object_mut().unwrap().remove("DeliveryError");
+fn delivered(path: &Path, registry: &mut store::ItemStore, session: &mut Session, instances: &[String]) -> Result<(), String> {
+    for instance in instances {
+        let item = registry.active.get_mut(instance).filter(|item| item.scope == session.scope).ok_or("Delivery was removed")?;
+        item.product["DeliveryPending"] = Value::Bool(false);
+        item.product.as_object_mut().unwrap().remove("DeliveryError");
+    }
     registry.generation = registry.generation.checked_add(1).ok_or("Inventory generation exhausted")?;
     store::atomic_save(path, registry)?;
-    session.delivered.insert(instance.to_owned());
-    session.failed.remove(instance);
+    for instance in instances {
+        session.delivered.insert(instance.clone());
+        session.failed.remove(instance);
+    }
     Ok(())
 }
 
 fn accept_late_ack(path: &Path, registry: &mut store::ItemStore, session: &mut Session, frame: &str) -> Result<(), String> {
-    let Some((request, instance)) = session.late.iter().find(|(request, _)|
+    let Some((request, mut instances)) = session.late.iter().find(|(request, _)|
         acknowledged(frame, &session.token, &session.scope, request) == Some(true))
-        .map(|(request, instance)| (request.clone(), instance.clone())) else { return Ok(()); };
-    if registry.active.get(&instance).is_some_and(|item| item.scope == session.scope) && !registry.tombstones.contains(&instance) {
-        delivered(path, registry, session, &instance)?;
-        if session.pending.as_ref().is_some_and(|pending| !pending.probe && pending.instance == instance) {
+        .map(|(request, instances)| (request.clone(), instances.clone())) else { return Ok(()); };
+    instances.retain(|id| registry.active.get(id).is_some_and(|item| item.scope == session.scope) && !registry.tombstones.contains(id));
+    if !instances.is_empty() {
+        delivered(path, registry, session, &instances)?;
+        if session.pending.as_ref().is_some_and(|pending| !pending.items().is_empty() && pending.items().iter().all(|id| instances.contains(id))) {
             session.pending = None;
         }
     }
@@ -335,8 +453,8 @@ impl Cleaner {
         let mut locked = self.acquire()?;
         let (path, registry) = locked.stores.first_mut().ok_or("No primary inventory store")?;
         let item = registry.active.get_mut(id).filter(|item| item.scope == scope).ok_or("Spawned item unavailable for this account")?;
-        if session.pending.as_ref().is_some_and(|pending| pending.instance == id) { return Err("This delivery is still in progress".into()); }
-        if item.product["ProductID"] == 303 && item.product["Attributes"].as_array().into_iter().flatten().any(|a| a["Key"] == "TitleId") {
+        if session.pending.as_ref().is_some_and(|pending| pending.items().iter().any(|item| item == id)) { return Err("This delivery is still in progress".into()); }
+        if old_title(&item.product) {
             return Err("This was created with the old decal product ID. Remove it and spawn the title again.".into());
         }
         item.product["DeliveryPending"] = json!(true);
@@ -365,20 +483,14 @@ impl Cleaner {
                 // First check, or the game just closed: re-equip spawned items the
                 // game stripped from presets, and remember what is equipped now.
                 if state.as_ref().is_none_or(|session| session.pid != 0 || session.base != *base) { reequip(base); }
-                *state = Some(Session { base: base.clone(), pid: 0, observed: SystemTime::now(), token: String::new(),
-                    scope: String::new(), delivered: BTreeSet::new(), failed: BTreeSet::new(), late: BTreeMap::new(), pending: None, error: None, probed: false, ruled: BTreeSet::new(), rules_idle: None,
-                    checked: Instant::now(), connected: Instant::now(), status: status.clone(),
-                    reassert_todo: Vec::new(), reequipped: false, delivered_all: false, needed: None });
+                *state = Some(Session::new(base, 0, Instant::now(), status.clone()));
             }
             return status;
         };
         let Ok(mut state) = STATE.lock() else { return Status::unavailable("Inventory session lock is unavailable"); };
         if !state.as_ref().is_some_and(|s| s.pid == game.pid && s.base == *base) {
-            *state = Some(Session { base: base.clone(), pid: game.pid, observed: SystemTime::now(),
-                token: String::new(), scope: String::new(), delivered: BTreeSet::new(), failed: BTreeSet::new(), late: BTreeMap::new(), pending: None,
-                error: None, probed: false, ruled: BTreeSet::new(), rules_idle: None, checked: Instant::now() - Duration::from_secs(1), connected: Instant::now(),
-                status: Status::unavailable("Waiting for the game's inventory inbox"),
-                reassert_todo: Vec::new(), reequipped: false, delivered_all: false, needed: None });
+            *state = Some(Session::new(base, game.pid, Instant::now() - Duration::from_secs(1),
+                Status::unavailable("Waiting for the game's inventory inbox")));
         }
         let session = state.as_mut().unwrap();
         if session.checked.elapsed() < POLL { return session.status.clone(); }
@@ -408,7 +520,8 @@ impl Cleaner {
             return Err("Waiting for Rocket League to resume its inventory connection. If this persists in the main menu, close RL, apply the live cosmetics patch, and relaunch.".into());
         }
         let frame = read_frame(&path)?;
-        let (token, scope) = heartbeat(&frame).ok_or("Invalid native inventory heartbeat")?;
+        let (token, scope, batch) = heartbeat(&frame).ok_or("Invalid native inventory heartbeat")?;
+        session.batch = batch;
         if token != session.token || scope != session.scope {
             tracing::info!(old = %session.token, new = %token, old_scope = %session.scope, new_scope = %scope,
                 delivered = session.delivered.len(), had_pending = session.pending.is_some(),
@@ -419,6 +532,7 @@ impl Cleaner {
             // the probe round-trip that would otherwise delay it.
             let game = |t: &str| t.split_once('#').map_or(t.to_owned(), |(g, _)| g.to_owned());
             let resync = !session.token.is_empty() && session.scope == scope && game(&session.token) == game(token);
+            if !resync { session.resumed = session.token.is_empty(); }
             session.token = token.into(); session.scope = scope.into();
             session.connected = Instant::now();
             session.delivered.clear(); session.failed.clear(); session.late.clear(); session.pending = None; session.error = None;
@@ -426,7 +540,7 @@ impl Cleaner {
             session.ruled.clear(); session.rules_idle = None;
             session.reassert_todo.clear();
             // Once per login: a sync in the same launch keeps what the player changed since.
-            if !resync { session.reequipped = false; }
+            if !resync { session.reequipped = false; session.single.clear(); }
             session.delivered_all = false;
             session.needed = None;
         }
@@ -448,74 +562,59 @@ impl Cleaner {
         }
         let (registry_path, registry) = locked.stores.first_mut().ok_or("No primary inventory store")?;
         publish_retained(base, session, registry)?;
-        let probe_product = json!({"InstanceID": "00000000000000000000000000000000", "ProductID": 0,
-            "SeriesID": 0, "Attributes": [], "AddedTimestamp": 0, "UpdatedTimestamp": 0, "TradeHold": 0});
-        if let Ok(frame) = read_frame(&directory.join("ack.ini")) {
-            accept_late_ack(registry_path, registry, session, &frame)?;
-        }
-        if let Some((product_id, request, sent, attempts)) = session.pending.as_ref()
-            .and_then(|pending| pending.rule.map(|(id, _)| (id, pending.request.clone(), pending.sent, pending.attempts))) {
-            let ack = read_frame(&directory.join("ack.ini")).ok()
-                .and_then(|frame| acknowledged(&frame, &session.token, &session.scope, &request));
-            match ack {
-                Some(ok) => {
-                    if !ok { tracing::warn!(product_id, "The game refused a save-file item display rule"); }
-                    session.ruled.insert(product_id);
-                    session.pending = None;
-                }
-                None if sent.elapsed() >= Duration::from_secs(20) => {
-                    if attempts >= 3 {
-                        tracing::warn!(product_id, "Save-file item display rule timed out");
-                        session.ruled.insert(product_id);
-                        session.pending = None;
-                    } else {
-                        write_command(base, session, session.pending.as_ref().unwrap(), &probe_product)?;
-                        let pending = session.pending.as_mut().unwrap();
-                        pending.sent = Instant::now(); pending.attempts += 1;
-                    }
-                    return Ok(());
-                }
-                None => return Ok(()),
-            }
-        }
+        let ack = read_frame(&directory.join("ack.ini")).ok();
+        if let Some(frame) = &ack { accept_late_ack(registry_path, registry, session, frame)?; }
         if let Some(pending) = session.pending.as_ref() {
-            let active = registry.active.get(&pending.instance).filter(|item| item.scope == session.scope);
-            if !pending.probe && (active.is_none() || registry.tombstones.contains(&pending.instance)) {
+            if pending.items().iter().any(|id| registry.tombstones.contains(id) || registry.active.get(id).is_none_or(|item| item.scope != session.scope)) {
                 session.pending = None;
                 session.error = None;
                 return Err("Pending delivery was removed; waiting for the next poll".into());
             }
-            let ack = read_frame(&directory.join("ack.ini")).ok()
-                .and_then(|frame| acknowledged(&frame, &session.token, &session.scope, &pending.request));
-            match ack {
-                Some(true) => {
-                    if pending.probe { session.probed = true; } else if pending.reassert || pending.rule.is_some() {} else {
-                        let instance = pending.instance.clone();
-                        delivered(registry_path, registry, session, &instance)?;
+            match ack.and_then(|frame| acknowledged(&frame, &session.token, &session.scope, &pending.request)) {
+                Some(ok) => {
+                    match &pending.kind {
+                        Kind::Probe if ok => session.probed = true,
+                        Kind::Probe => { session.error = Some("The game rejected the inventory connection probe".into()); return Ok(()); }
+                        Kind::Items(items) if ok => {
+                            let items = items.clone();
+                            delivered(registry_path, registry, session, &items)?;
+                            tracing::debug!(count = items.len(), "inventory: items delivered");
+                        }
+                        Kind::Items(_) => fail_delivery(registry_path, registry, session, "The game could not deliver or save this item. Retry delivery.")?,
+                        Kind::Rules(products) => {
+                            if !ok { tracing::warn!(?products, "The game refused save-file item display rules"); }
+                            session.ruled.extend(products);
+                        }
+                        Kind::Reassert if ok => {},
+                        Kind::Reassert => {
+                            tracing::warn!("inventory: game rejected a retention re-assert; will retry next pass");
+                            session.pending = None;
+                            return Ok(());
+                        }
                     }
                     session.pending = None; session.error = None;
                 }
-                Some(false) => {
-                    if pending.probe { session.error = Some("The game rejected the inventory connection probe".into()); return Ok(()); }
-                    if pending.reassert {
-                        tracing::warn!("inventory: game rejected a retention re-assert; will retry next pass");
-                        session.pending = None;
+                None => {
+                    if pending.sent.elapsed() < Duration::from_secs(20) { return Ok(()); }
+                    // One bad item can hang a batch, so it is split sooner than a single item is given up.
+                    let limit = if pending.items().len() > 1 { 2 } else { 3 };
+                    if pending.attempts < limit {
+                        write_command(base, &pending.frame)?;
+                        let pending = session.pending.as_mut().unwrap();
+                        pending.sent = Instant::now(); pending.attempts += 1;
                         return Ok(());
                     }
-                    fail_delivery(registry_path, registry, session, "The game could not deliver or save this item. Retry delivery.")?;
-                }
-                None => {
-                    if pending.sent.elapsed() >= Duration::from_secs(20) {
-                        if pending.attempts >= 3 && pending.reassert {
+                    match &pending.kind {
+                        Kind::Probe => session.error = Some("Inventory connection acknowledgement timed out".into()),
+                        Kind::Items(_) => fail_delivery(registry_path, registry, session, "Delivery acknowledgement timed out. Retry delivery.")?,
+                        Kind::Rules(products) => {
+                            tracing::warn!(?products, "Save-file item display rules timed out");
+                            session.ruled.extend(products);
+                            session.pending = None;
+                        }
+                        Kind::Reassert => {
                             tracing::warn!("inventory: retention re-assert timed out; dropping until next pass");
                             session.pending = None;
-                        } else if pending.attempts >= 3 {
-                            if pending.probe { session.error = Some("Inventory connection acknowledgement timed out".into()); }
-                            else { fail_delivery(registry_path, registry, session, "Delivery acknowledgement timed out. Retry delivery.")?; }
-                        } else {
-                            write_command(base, session, pending, if pending.probe { &probe_product } else { &active.unwrap().product })?;
-                            let pending = session.pending.as_mut().unwrap();
-                            pending.sent = Instant::now(); pending.attempts += 1;
                         }
                     }
                     return Ok(());
@@ -523,11 +622,9 @@ impl Cleaner {
             }
         }
         if !session.probed {
-            let pending = Pending { instance: String::new(), request: format!("{:032x}", rand::random::<u128>()),
-                sent: Instant::now(), attempts: 1, probe: true, rule: None, reassert: false };
-            write_command(base, session, &pending, &probe_product)?;
-            session.pending = Some(pending);
-            return Ok(());
+            let request = new_request();
+            let frame = command_frame(&session.token, &session.scope, &request, session.batch, &[], &[])?;
+            return send(base, session, Kind::Probe, request, frame);
         }
         // Presets lose spawned items at login: deliver the ones they need first, then
         // put them back while the rest arrive.
@@ -537,25 +634,21 @@ impl Cleaner {
         if !session.reequipped && !IN_MATCH.load(Ordering::Acquire)
             && !registry.active.iter().any(|(id, item)| waiting(id, item) && needed.contains(&id.to_ascii_lowercase())) {
             session.reequipped = true;
-            reequip_live(base, &session.scope);
+            reequip_live(base, &session.scope, &session.token, session.resumed);
         }
-        if let Some((id, item)) = registry.active.iter().filter(|(id, item)| waiting(id, item))
-            .min_by_key(|(id, _)| !needed.contains(&id.to_ascii_lowercase())) {
-            if item.product["ProductID"] == 303 && item.product["Attributes"].as_array().into_iter().flatten().any(|a| a["Key"] == "TitleId") {
-                let id = id.clone();
-                registry.active.get_mut(&id).unwrap().product["DeliveryError"] = json!("Old title spawn used a decal product. Remove it and spawn the title again.");
-                registry.generation = registry.generation.checked_add(1).ok_or("Inventory generation exhausted")?;
-                store::atomic_save(registry_path, registry)?;
-                session.failed.insert(id);
-                return Ok(());
+        let mut order: Vec<String> = registry.active.iter().filter(|(id, item)| waiting(id, item)).map(|(id, _)| id.clone()).collect();
+        order.sort_by_key(|id| !needed.contains(&id.to_ascii_lowercase()));
+        if let Some(id) = order.first() {
+            if old_title(&registry.active[id].product) {
+                return fail_item(registry_path, registry, session, id, "Old title spawn used a decal product. Remove it and spawn the title again.");
             }
-            let pending = Pending { instance: id.clone(), request: format!("{:032x}", rand::random::<u128>()),
-                sent: Instant::now(), attempts: 1, probe: false, rule: None, reassert: false };
-            write_command(base, session, &pending, &item.product)?;
-            session.pending = Some(pending);
-            return Ok(());
+            let request = new_request();
+            return match next_items(session, &registry.active, &order, &request) {
+                Ok((items, frame)) => send(base, session, Kind::Items(items), request, frame),
+                Err(error) => fail_item(registry_path, registry, session, id, &error),
+            };
         }
-        // Nothing left to deliver. Both passes below wait for the match to end:
+        // Nothing left to deliver. Both passes below wait until the player has left the match:
         // each command rebuilds the loadout and saves the profile on the game thread.
         session.delivered_all = true;
         if IN_MATCH.load(Ordering::Acquire) {
@@ -565,20 +658,18 @@ impl Cleaner {
         if REEQUIP_FAILED.swap(false, Ordering::AcqRel) { session.reequipped = false; }
         if !session.reequipped {
             session.reequipped = true;
-            reequip_live(base, &session.scope);
+            reequip_live(base, &session.scope, &session.token, session.resumed);
         }
         // Display rules for save-file items the game session does not have yet.
         if session.rules_idle.is_none_or(|idle| idle.elapsed() >= Duration::from_secs(5)) {
-            match next_rule(&directory, &session.ruled) {
-                Some(rule) => {
-                    session.rules_idle = None;
-                    let pending = Pending { instance: String::new(), request: format!("{:032x}", rand::random::<u128>()),
-                        sent: Instant::now(), attempts: 1, probe: false, rule: Some(rule), reassert: false };
-                    write_command(base, session, &pending, &probe_product)?;
-                    session.pending = Some(pending);
-                    return Ok(());
-                }
-                None => session.rules_idle = Some(Instant::now()),
+            let rules = next_rules(&directory, &session.ruled, if session.batch { MAX_RULES } else { 1 });
+            if rules.is_empty() {
+                session.rules_idle = Some(Instant::now());
+            } else {
+                session.rules_idle = None;
+                let request = new_request();
+                let frame = command_frame(&session.token, &session.scope, &request, session.batch, &rules, &[])?;
+                return send(base, session, Kind::Rules(rules.into_iter().map(|(product, _)| product).collect()), request, frame);
             }
         }
         // Retention re-assert after each match, once per delivered product ID.
@@ -591,14 +682,115 @@ impl Cleaner {
                 .map(|(id, _)| id.clone()).collect();
             tracing::debug!(count = session.reassert_todo.len(), "inventory: retention re-assert pass queued");
         }
-        while let Some(id) = session.reassert_todo.pop() {
+        let mut rules = Vec::new();
+        while rules.len() < if session.batch { MAX_RULES } else { 1 } && let Some(id) = session.reassert_todo.pop() {
             let Some(item) = registry.active.get(&id).filter(|item| item.scope == session.scope && !registry.tombstones.contains(&id)) else { continue };
-            let pending = Pending { instance: id, request: format!("{:032x}", rand::random::<u128>()),
-                sent: Instant::now(), attempts: 1, probe: false, rule: None, reassert: true };
-            write_command(base, session, &pending, &item.product)?;
-            session.pending = Some(pending);
-            break;
+            rules.push(product_rule(&item.product)?);
+        }
+        if !rules.is_empty() {
+            let request = new_request();
+            let frame = command_frame(&session.token, &session.scope, &request, session.batch, &rules, &[])?;
+            return send(base, session, Kind::Reassert, request, frame);
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn item(id: &str, product: i64, extra: Value) -> (String, store::SyntheticItem) {
+        let mut value = json!({"InstanceID": id, "ProductID": product, "SeriesID": 1, "Attributes": [{"Key": "Painted", "Value": "3"}],
+            "AddedTimestamp": 1, "UpdatedTimestamp": 1, "TradeHold": -2});
+        for (key, extra) in extra.as_object().unwrap() { value[key] = extra.clone(); }
+        (id.to_owned(), serde_json::from_value(json!({"provenance": "Hebnix.local.synthetic", "created_at": 1, "scope": "Steam|1|0", "product": value})).unwrap())
+    }
+    fn session(batch: bool) -> Session {
+        let mut session = Session::new(Path::new("x"), 1, Instant::now(), Status::unavailable(""));
+        (session.token, session.scope, session.batch) = ("token#1".into(), "Steam|1|0".into(), batch);
+        session
+    }
+    fn sent(frame: &str) -> (Vec<&str>, Value) {
+        let fields: Vec<_> = frame.lines().collect();
+        assert_eq!(fields.len(), 7);
+        (fields[4..6].to_vec(), serde_json::from_str(fields[6]).unwrap())
+    }
+
+    #[test]
+    fn many_items_take_few_commands() {
+        let items: BTreeMap<_, _> = (0..100).map(|i| item(&format!("{i:032X}"), 1000 + i / 2, json!({}))).collect();
+        let session = session(true);
+        let mut waiting: Vec<String> = items.keys().cloned().collect();
+        let mut commands = 0;
+        while !waiting.is_empty() {
+            let (ids, frame) = next_items(&session, &items, &waiting, &"a".repeat(32)).unwrap();
+            assert!(frame.len() <= MAX_FRAME);
+            assert_eq!(ids, waiting[..ids.len()], "items keep their order");
+            let ([count, rules], body) = (<[&str; 2]>::try_from(sent(&frame).0).unwrap(), sent(&frame).1);
+            assert_eq!(body["ProductData"].as_array().unwrap().len(), ids.len());
+            let products: BTreeSet<_> = ids.iter().map(|id| items[id].product["ProductID"].as_i64().unwrap()).collect();
+            assert_eq!(count.parse::<usize>().unwrap(), products.len(), "one rule per product");
+            assert_eq!(rules.len(), products.len() * 2 * crate::live_cosmetics::RULE_DIGITS);
+            waiting.drain(..ids.len());
+            commands += 1;
+        }
+        assert!(commands <= 5, "{commands} commands for 100 items");
+    }
+
+    #[test]
+    fn some_items_go_alone() {
+        let items: BTreeMap<_, _> = [item("A", 10, json!({})), item("B", 11, json!({"DeliveryPending": true})), item("C", 12, json!({})),
+            item("D", 13, json!({})), item("E", 0, json!({})), item("F", 14, json!({}))].into();
+        let order = |ids: &str| ids.chars().map(String::from).collect::<Vec<_>>();
+        let next = |session: &Session, ids: &str| next_items(session, &items, &order(ids), "r").map(|(ids, _)| ids.concat());
+        let mut session = session(true);
+        // B shows a popup, and E is broken: neither holds the others back.
+        assert_eq!(next(&session, "ABCDEF").unwrap(), "ACDF");
+        assert_eq!(next(&session, "BCD").unwrap(), "B");
+        assert!(next(&session, "EF").is_err());
+        // After a failed batch its items go one at a time, and new ones still go together.
+        session.single.extend(order("AC"));
+        assert_eq!(next(&session, "ACDF").unwrap(), "A");
+        assert_eq!(next(&session, "DACF").unwrap(), "DF");
+        // The older hook takes one item, in the older format.
+        session.batch = false;
+        let (ids, frame) = next_items(&session, &items, &order("DF"), "r").unwrap();
+        assert_eq!((ids.concat().as_str(), sent(&frame).0), ("D", vec!["13", "0"]));
+    }
+
+    #[test]
+    fn a_failed_batch_is_split_and_a_late_answer_still_counts() {
+        let base = std::env::temp_dir().join(format!("hbx-delivery-{:032x}", rand::random::<u128>()));
+        fs::create_dir_all(&base).unwrap();
+        let path = base.join("items.json");
+        let mut registry = store::ItemStore::default();
+        registry.active = [item("A", 10, json!({})), item("B", 11, json!({}))].into();
+        let mut session = session(true);
+        let both = vec!["A".to_owned(), "B".to_owned()];
+        let pending = |items: &[String], request: &str| Some(Pending { kind: Kind::Items(items.to_vec()), request: request.into(), sent: Instant::now(), attempts: 1, frame: String::new() });
+
+        session.pending = pending(&both, "one");
+        fail_delivery(&path, &mut registry, &mut session, "no").unwrap();
+        assert!(session.pending.is_none() && session.failed.is_empty() && session.single.len() == 2);
+        assert!(registry.active.values().all(|item| item.product.get("DeliveryError").is_none()));
+
+        session.pending = pending(&both[..1], "two");
+        fail_delivery(&path, &mut registry, &mut session, "no").unwrap();
+        assert_eq!(registry.active["A"].product["DeliveryError"], "no");
+        assert!(session.failed.contains("A") && !session.failed.contains("B"));
+
+        session.pending = pending(&both[1..], "three");
+        accept_late_ack(&path, &mut registry, &mut session, "HBXI2\ntoken#1\nSteam|1|0\none\nOK\n").unwrap();
+        assert!(session.pending.is_none() && session.failed.is_empty() && session.delivered.len() == 2);
+        assert!(registry.active["A"].product.get("DeliveryError").is_none());
+        fs::remove_dir_all(base).unwrap();
+    }
+
+    #[test]
+    fn both_hook_versions_are_recognised() {
+        assert_eq!(heartbeat("HBXI2\nt\nSteam|76561198000000000|0\nREADY\n").map(|h| h.2), Some(false));
+        assert_eq!(heartbeat("HBXI2\nt\nSteam|76561198000000000|0\nREADY BATCH\n").map(|h| h.2), Some(true));
+        assert_eq!(heartbeat("HBXI2\nt\nSteam|76561198000000000|0\nBUSY\n"), None);
     }
 }

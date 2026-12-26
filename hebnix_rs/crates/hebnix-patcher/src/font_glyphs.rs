@@ -17,7 +17,8 @@ const BACKUP: &str = "GFX_Fonts_SF.upk.bak";
 const MARKER: &str = "GFX_Fonts_SF.upk.build.sha256";
 
 const fn movie(export: &'static str) -> Movie {
-    Movie { package: PACKAGE, export, patched: &[], vanilla: "" }
+    // Fonts carry no script: `is_merged` reads the glyph tables instead.
+    Movie { package: PACKAGE, export, patched: &super::packed_movies::NONE, marker: "" }
 }
 
 const TARGET: Movie = movie("GFX_Fonts.Fonts_EFIGS");

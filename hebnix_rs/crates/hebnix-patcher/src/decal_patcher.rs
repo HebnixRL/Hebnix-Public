@@ -2595,7 +2595,7 @@ impl DecalPatcherState {
             let fields_clone = entry.fields;
             let field_labels_clone = entry.field_labels;
             let mut live_revision = None;
-            // Receipt verification hashes/reads large packages. Never run it
+            // Receipt verification reads large packages. Never run it
             // on the UI thread when Apply is clicked.
             if live_apply {
                 let ready = super::live_cosmetics::require_live_decals(&cooked_clone).and_then(|()| {

@@ -419,6 +419,42 @@ function playerName() {
   rows.append(card);
 }
 
+/* The text friends see under your name in the game's own friends list. */
+function friendStatus() {
+  const card = panel();
+  card.classList.add("player-name-panel");
+  let status = { ...state.friendStatus };
+  let waiting;
+  const save = values => {
+    clearTimeout(waiting);
+    status = { ...status, ...values };
+    send({ type: "friend_status", status });
+  };
+  card.append(element("h2", "h6", "Friends list status"), element("p", "text-body-secondary small", state.statusHint));
+  if (!state.statusLive) card.append(element("p", "small", "Turn on Live Cosmetics on the Dashboard to use this."));
+  card.append(toggle("Use my own status", status.enabled, enabled => save({ enabled })));
+  for (const [key, label, placeholder] of [["menu", "At the menu", "Menu"], ["game", "In a match", "{status}"]]) {
+    const row = element("label", "d-grid gap-1 mb-2");
+    const input = element("input", "form-control");
+    input.type = "text";
+    input.value = status[key];
+    input.maxLength = state.statusMax;
+    input.placeholder = placeholder;
+    input.disabled = !status.enabled;
+    // Saved while typing too: clicking another part of Hebnix may not end the edit.
+    input.addEventListener("input", () => {
+      status = { ...status, [key]: input.value };
+      clearTimeout(waiting);
+      waiting = setTimeout(() => save({}), 600);
+    });
+    input.addEventListener("change", () => save({ [key]: input.value }));
+    row.append(element("span", "small", label), input);
+    card.append(row);
+  }
+  rows.classList.add("player-name-layout");
+  rows.append(card);
+}
+
 function friendNames() {
   query.hidden = false;
   query.placeholder = state.search;
@@ -458,7 +494,18 @@ function friendNames() {
 function scoreboard() {
   const labels = state.labels;
   const set = (key, value) => send({ type: "scoreboard", key, value });
-  const names = panel(), ratings = panel();
+  const names = panel(), ratings = panel(), clubs = panel();
+  clubs.append(element("h2", "h6", labels.club));
+  [labels.clubShow, labels.clubSelf, labels.clubAll].forEach((text, mode) => {
+    const label = element("label", "d-flex gap-2 align-items-center mb-2");
+    const radio = element("input", "form-check-input mt-0");
+    radio.type = "radio";
+    radio.name = "club-tags";
+    radio.checked = state.clubTags === mode;
+    radio.addEventListener("change", () => set("club_tags", mode));
+    label.append(radio, text);
+    clubs.append(label);
+  });
   names.append(element("h2", "h6", labels.names),
     toggle(labels.enableNames, state.names, value => set("names", value), !state.ready),
     toggle(labels.ignore, state.ignore, value => set("ignore", value)));
@@ -485,7 +532,7 @@ function scoreboard() {
   }
   status.textContent = state.status || (state.loading ? "Loading…" : "");
   status.hidden = !status.textContent;
-  rows.append(names, ratings);
+  rows.append(names, ratings, clubs);
 }
 
 function actionButtons() {
@@ -678,6 +725,14 @@ function replayTrack(timeline, call) {
     marker.classList.add("replay-key-marker");
     place(marker, key.at);
   }
+  const camera = state.dolly?.keys || [];
+  if (camera.length) track.classList.add("with-camera");
+  camera.forEach((key, index) => {
+    if (fraction(key.at) < 0 || fraction(key.at) > 1) return;
+    const marker = icon("◆", "Camera keyframe " + (index + 1) + " · Frame " + key.frame, () => callDolly("go", { index }), !state.dolly.open);
+    marker.classList.add("replay-camera-marker");
+    place(marker, key.at);
+  });
   for (const marker of timeline.markers) {
     if (fraction(marker.at) < 0 || fraction(marker.at) > 1) continue;
     const label = marker.event === "Goal" ? "G" : marker.event.toLowerCase().includes("save") ? "S" : "•";
@@ -730,6 +785,250 @@ window.addEventListener("keydown", event => {
   }
 });
 
+// Replays > Replay Training. While a replay plays, a snapshot arrives many times a second, so
+// the page is only rebuilt when something on it is different and otherwise moved in place.
+const replayTrainingView = { search: "", key: "", live: null, drag: null };
+const teamName = team => team === 0 ? "blue" : "orange";
+
+function replayTrainingKey() {
+  const { session, files, ...page } = state;
+  if (!session) return JSON.stringify([page, files]);
+  const { now, clock, range, start, end, paused, live, ...fixed } = session;
+  return JSON.stringify([page, fixed]);
+}
+
+function updateReplayTraining() {
+  const view = replayTrainingView;
+  if (view.drag) return true;
+  if (!view.live?.isConnected || view.key !== replayTrainingKey()) return false;
+  if (state.session) view.live.update(state.session);
+  return true;
+}
+
+function replayTraining() {
+  const view = replayTrainingView;
+  const call = (type, data = {}) => send({ type: "replay_training", action: { type, ...data } });
+  const page = element("div", "d-grid gap-3");
+  view.key = replayTrainingKey();
+  view.live = page;
+  page.update = () => {};
+  rows.append(page);
+  const note = text => element("p", "small text-body-secondary mb-0", text);
+
+  if (state.installed === null) {
+    const card = panel();
+    card.append(element("p", "text-body-secondary mb-0", "Checking the game…"));
+    page.append(card);
+    return;
+  }
+  if (!state.installed) {
+    const card = panel();
+    card.append(element("h2", "h5", state.outdated ? "Replay Training has an update" : "Play inside your own replays"),
+      element("p", "", "Pick a replay and its match opens in the game, with bots driving as the players did. Take over anyone, at any moment, or just watch."),
+      button(state.outdated ? "Update" : "Set up", () => call("install"), state.busy || state.gameRunning, "primary"));
+    const why = note(state.gameRunning ? "Close Rocket League first."
+      : "One time only. It needs Live Cosmetics, and turns on the Freeplay patch that opens the match.");
+    why.classList.add("mt-2");
+    card.append(why);
+    if (state.status) card.append(element("p", "mt-2 mb-0", state.status));
+    page.append(card);
+    return;
+  }
+
+  const session = state.session;
+  if (!session) {
+    const card = panel();
+    card.append(element("h2", "h5", "Pick a replay"));
+    if (state.error) card.append(element("p", "text-warning", state.error));
+    if (state.status) card.append(element("p", "", state.status));
+    const search = element("input", "form-control mb-2");
+    search.type = "search";
+    search.value = view.search;
+    search.placeholder = "Search by name, map or player";
+    search.setAttribute("aria-label", "Search replays");
+    const files = element("div", "replay-training-files");
+    const fill = () => {
+      const words = view.search.toLowerCase().split(/\s+/).filter(Boolean);
+      const found = state.files.map((file, index) => ({ ...file, index })).filter(file => {
+        const text = [file.title, file.detail, file.players].join(" ").toLowerCase();
+        return words.every(word => text.includes(word));
+      });
+      files.replaceChildren(...found.map(file => {
+        const row = element("button", "replay-training-file");
+        row.type = "button";
+        row.disabled = state.busy;
+        row.append(element("strong", "", file.title), element("span", "", file.detail), element("small", "", file.players));
+        row.addEventListener("click", () => call("pick", { index: file.index }));
+        return row;
+      }));
+      if (!found.length) files.append(note(state.listing ? "Looking for replays…" : "No replays found."));
+    };
+    search.addEventListener("input", () => { view.search = search.value; fill(); });
+    fill();
+    card.append(search, files);
+    const foot = element("div", "d-flex justify-content-end mt-2");
+    foot.append(button("Remove Replay Training", () => call("remove"), state.busy || state.gameRunning));
+    card.append(foot);
+    page.append(card);
+    return;
+  }
+
+  const head = panel();
+  const line = element("div", "d-flex flex-wrap align-items-center gap-2");
+  const name = element("div", "me-auto");
+  name.append(element("h2", "h5 mb-0", session.title), note(session.mode + " · " + session.map));
+  line.append(name);
+  if (!session.playing) line.append(button("Open match", () => call("open"), state.opening || !state.gameRunning, "primary"));
+  line.append(button("Choose another replay", () => call("close")));
+  head.append(line);
+  for (const text of new Set([session.waiting, state.status])) if (text) head.append(element("p", "mt-2 mb-0", text));
+
+  const who = panel();
+  who.append(element("h2", "h6", "Play as"));
+  const players = element("div", "replay-training-players");
+  const seat = (label, player, team) => {
+    const chosen = session.taken === player;
+    const node = button(label, () => call("take", { player }), false, chosen ? "primary" : "outline-secondary");
+    if (team) node.classList.add("replay-team-" + team);
+    node.setAttribute("aria-pressed", String(chosen));
+    return node;
+  };
+  players.append(seat("Watch", null));
+  session.players.forEach((player, index) => players.append(seat(player.name, index, teamName(player.team))));
+  who.append(players);
+
+  const time = panel();
+  const tools = element("div", "d-flex flex-wrap align-items-center gap-2 mb-2");
+  const play = button("Play", () => call("toggle"), !session.playing, "primary");
+  const clock = element("strong", "replay-training-clock");
+  const range = element("span", "small text-body-secondary");
+  const overlay = button(state.overlay ? "Hide in-game timeline" : "Show in-game timeline", () => call("overlay", { on: !state.overlay }));
+  overlay.classList.add("ms-auto");
+  tools.append(play, button("Restart", () => call("restart"), !session.playing), clock, range, overlay);
+  // The looped part gets the wide bar to scrub on; the whole replay is below, to move it along.
+  const clip = element("div", "replay-training-clip");
+  const fill = element("span", "replay-training-fill");
+  clip.append(fill);
+  clip.setAttribute("role", "slider");
+  clip.setAttribute("aria-label", "Position");
+  clip.tabIndex = 0;
+  const whole = element("div", "replay-training-whole");
+  whole.setAttribute("aria-label", "Whole replay");
+  const windowBar = element("div", "replay-training-window");
+  windowBar.append(element("i", "start"), element("i", "end"));
+  const head2 = element("span", "replay-training-head");
+  const percent = at => Math.max(0, Math.min(100, at / session.duration * 100)) + "%";
+  const clipGoals = session.goals.map(goal => {
+    const mark = element("span", "replay-training-goal replay-team-" + teamName(goal.team));
+    clip.append(mark);
+    const dot = element("span", "replay-training-goal replay-team-" + teamName(goal.team));
+    dot.style.left = percent(goal.time);
+    whole.append(dot);
+    return mark;
+  });
+  whole.append(windowBar, head2);
+
+  let shown = session;
+  const place = now => {
+    shown = now;
+    const long = Math.max(0.1, now.end - now.start);
+    fill.style.width = Math.max(0, Math.min(1, (now.now - now.start) / long)) * 100 + "%";
+    windowBar.style.left = percent(now.start);
+    windowBar.style.width = (now.end - now.start) / session.duration * 100 + "%";
+    head2.style.left = percent(now.now);
+    clipGoals.forEach((mark, index) => {
+      const at = (session.goals[index].time - now.start) / long;
+      mark.hidden = at < 0 || at > 1;
+      mark.style.left = at * 100 + "%";
+    });
+    play.textContent = now.paused ? "Play" : "Pause";
+    clock.textContent = now.clock;
+    range.textContent = now.range;
+    clip.setAttribute("aria-valuemin", now.start.toFixed(1));
+    clip.setAttribute("aria-valuemax", now.end.toFixed(1));
+    clip.setAttribute("aria-valuenow", now.now.toFixed(1));
+    clip.setAttribute("aria-valuetext", now.clock);
+  };
+  place(session);
+  page.update = place;
+
+  // Drag on `node`: move(seconds of the replay) at every step, at most one message a frame.
+  const drag = (node, seconds, begin) => node.addEventListener("pointerdown", event => {
+    if (event.button) return;
+    event.preventDefault();
+    const move = begin(seconds(event), event);
+    let waiting = false, last = event;
+    const step = () => { waiting = false; move(seconds(last)); };
+    const onMove = next => { last = next; if (!waiting) { waiting = true; requestAnimationFrame(step); } };
+    const stop = () => {
+      window.removeEventListener("pointermove", onMove);
+      window.removeEventListener("pointerup", stop);
+      window.removeEventListener("pointercancel", stop);
+      if (waiting) step();
+      view.drag = null;
+    };
+    view.drag = node;
+    window.addEventListener("pointermove", onMove);
+    window.addEventListener("pointerup", stop);
+    window.addEventListener("pointercancel", stop);
+    step();
+  });
+  const along = (node, from, to) => event => {
+    const box = node.getBoundingClientRect();
+    return from() + Math.max(0, Math.min(1, (event.clientX - box.left) / box.width)) * (to() - from());
+  };
+  drag(clip, along(clip, () => shown.start, () => shown.end), () => at => {
+    place({ ...shown, now: at });
+    call("seek", { time: at });
+  });
+  clip.addEventListener("keydown", event => {
+    const by = { ArrowLeft: -0.5, ArrowRight: 0.5 }[event.key];
+    if (!by) return;
+    event.preventDefault();
+    call("seek", { time: shown.now + by });
+  });
+  drag(whole, along(whole, () => 0, () => session.duration), (from, event) => {
+    const { start, end } = shown;
+    const long = end - start;
+    const edge = event.target.classList.contains("start") ? "start" : event.target.classList.contains("end") ? "end" : "";
+    const inside = event.target === windowBar;
+    // a click elsewhere brings the window there
+    const offset = inside ? from - start : long / 2;
+    return at => {
+      let next;
+      if (edge === "start") next = [Math.max(end - session.longest, Math.min(at, end - 1)), end];
+      else if (edge === "end") next = [start, Math.min(start + session.longest, Math.max(at, start + 1))];
+      else {
+        const left = Math.max(0, Math.min(session.duration - long, at - offset));
+        next = [left, left + long];
+      }
+      place({ ...shown, start: next[0], end: next[1], now: Math.max(next[0], Math.min(next[1], shown.now)) });
+      call("clip", { start: next[0], end: next[1] });
+    };
+  });
+  time.append(tools, clip, whole, note("Top: scrub the part that plays. Below: drag the window anywhere in the replay, or its edges to set the start and stop, up to " + session.longest + " seconds."));
+  if (session.goals.length) {
+    const goals = element("div", "replay-training-players mt-3");
+    session.goals.forEach((goal, index) => {
+      const node = button(goal.clock.split(".")[0] + "  " + goal.player, () => call("goal", { index }));
+      node.classList.add("replay-team-" + teamName(goal.team));
+      node.title = "Play up to this goal";
+      goals.append(node);
+    });
+    time.append(element("h3", "h6 mt-3 mb-0", "Goals"), goals);
+  }
+
+  const keys = panel();
+  keys.append(element("h2", "h6", "Keys in the game"));
+  const list = element("div", "replay-training-keys");
+  for (const [key, what] of state.hints) {
+    const entry = element("span", "");
+    entry.append(element("kbd", "", key), " " + what);
+    list.append(entry);
+  }
+  keys.append(list, note("As a player you start held still: steer to scrub, then drive to play on from there. At the end it starts over."));
+  page.append(head, who, time, keys);
+}
 function replayLibrary() {
   const call = (type, data = {}) => send({ type: "replay_library", action: { type, ...data } });
   const header = panel();
@@ -773,8 +1072,75 @@ function replayLibrary() {
       tools, keys, model.selected ? replayCommandEditor(model, call) :
         element("p", "small text-body-secondary", "Select a frame and add a keyframe, or select a diamond to edit its commands."));
   }
-  rows.append(header, editor);
+  rows.append(header, editor, dollyCam(state.dolly));
   if (model) rows.append(replayTrack(model, call));
+}
+
+const callDolly = (type, data = {}) => send({ type: "dolly_cam", action: { type, ...data } });
+
+// The camera's own keyframes; they also sit on the replay's track.
+function dollyCam(dolly) {
+  const card = panel();
+  card.append(element("h2", "h6", "Dolly Cam"));
+  const note = text => element("p", "small text-body-secondary mb-0 mt-2", text);
+  if (dolly.installed === null) {
+    card.append(note("Checking the game…"));
+    return card;
+  }
+  if (!dolly.installed) {
+    card.append(element("p", "", dolly.outdated ? "The dolly cam has an update." : "Set camera keyframes in a replay and the camera flies smoothly along them."),
+      button(dolly.outdated ? "Update" : "Set up", () => callDolly("install"), dolly.busy || dolly.gameRunning, "primary"),
+      note(dolly.gameRunning ? "Close Rocket League first." : "One time only. It needs Live Cosmetics."));
+    if (dolly.status) card.append(element("p", "mt-2 mb-0", dolly.status));
+    return card;
+  }
+  if (!dolly.open) card.append(element("p", "small text-body-secondary", "Open a replay in Rocket League to place camera keyframes."));
+  else if (!dolly.fly) card.append(element("p", "text-warning", "Switch the replay camera to Fly: only the free camera can follow a path."));
+
+  const tools = element("div", "d-flex gap-2 flex-wrap");
+  tools.append(button(dolly.on ? "Stop following" : "Follow path", () => callDolly("play", { on: !dolly.on }), !dolly.open || dolly.keys.length < 2, "primary"),
+    button("+ Camera keyframe", () => callDolly("add"), !dolly.open),
+    button("Clear", () => callDolly("clear"), !dolly.open || !dolly.keys.length),
+    button("Export path…", () => callDolly("save"), !dolly.keys.length),
+    button("Import path…", () => callDolly("load"), !dolly.open),
+    button(dolly.overlay ? "Hide path in game" : "Show path in game", () => callDolly("overlay", { on: !dolly.overlay }), !dolly.open));
+  card.append(tools);
+
+  const curves = element("div", "d-flex gap-3 flex-wrap align-items-center my-2");
+  for (const [key, label] of [["location", "Movement"], ["rotation", "Rotation"]]) {
+    const wrap = element("label", "d-flex gap-2 align-items-center", label);
+    const select = element("select", "form-select form-select-sm w-auto");
+    for (const [value, name] of [["spline", "Spline"], ["catmull_rom", "Catmull-Rom"], ["bezier", "Bézier"], ["cosine", "Cosine"], ["linear", "Linear"]]) {
+      const option = element("option", "", name);
+      option.value = value;
+      select.append(option);
+    }
+    select.value = dolly[key];
+    select.disabled = !dolly.open;
+    select.addEventListener("change", () => callDolly("curves", { location: dolly.location, rotation: dolly.rotation, [key]: select.value }));
+    wrap.append(select);
+    curves.append(wrap);
+  }
+  card.append(curves);
+
+  dolly.keys.forEach((key, index) => {
+    const row = element("div", "d-flex gap-2 align-items-center mb-1");
+    row.append(element("span", "me-auto", (index + 1) + ". " + key.clock + " · frame " + key.frame + " · FOV " + key.fov),
+      button("Go", () => callDolly("go", { index }), !dolly.open),
+      button("Delete", () => callDolly("delete", { index }), !dolly.open, "outline-danger"));
+    card.append(row);
+  });
+  if (dolly.open) card.append(note("Keyframes and settings are saved automatically for this replay."));
+  if (dolly.note) card.append(element("p", "my-2", dolly.note));
+  const hints = element("div", "replay-training-keys mt-2");
+  for (const [key, what] of dolly.hints) {
+    const entry = element("span", "small");
+    entry.append(element("kbd", "", key), " " + what);
+    hints.append(entry);
+  }
+  card.append(hints, button("Remove Dolly Cam", () => callDolly("remove"), dolly.busy || dolly.gameRunning));
+  if (dolly.status) card.append(note(dolly.status));
+  return card;
 }
 
 // A key picker and a controller button binder for the binding `id` (a mod, or one of its actions).
@@ -1046,9 +1412,10 @@ function menuMap() {
   main.append(selection);
 
   const details = (title, description, open, onToggle) => {
-    const panel = element("details", "tracker-detail p-3");
+    const panel = element("details", "tracker-detail p-3 menu-map-tweaks");
     panel.open = open;
-    panel.append(element("summary", "fw-semibold", title), element("p", "small text-body-secondary mt-2", description));
+    panel.append(element("summary", "fw-semibold", title), element("p", "small text-body-secondary mt-2", description),
+      element("p", "small", state.liveNote));
     panel.addEventListener("toggle", () => onToggle(panel.open));
     return panel;
   };
@@ -1061,27 +1428,31 @@ function menuMap() {
     if (min !== undefined) input.min = String(min);
     if (max !== undefined) input.max = String(max);
     input.disabled = disabled;
+    // Every keystroke and arrow press counts: the running game follows along.
+    input.addEventListener("input", () => { if (input.value !== "" && input.checkValidity()) sendValue(Number(input.value)); });
     input.addEventListener("change", () => { if (input.value !== "") sendValue(Number(input.value)); });
     row.append(element("span", "", title), input);
     return row;
   };
-  const offsets = (section, tweak, change, disabled) => {
-    ["X", "Y", "Z"].forEach((axis, index) => section.append(numeric(labels.move + " " + axis, tweak.offset[index], value => {
-      const offset = [...tweak.offset];
+  const offsets = (section, start, change, disabled) => {
+    const offset = [...start];
+    ["X", "Y", "Z"].forEach((axis, index) => section.append(numeric(labels.move + " " + axis, offset[index], value => {
       offset[index] = value;
-      change({ ...tweak, offset });
+      change({ offset: [...offset] });
     }, disabled, undefined, undefined, "any")));
   };
   const position = coords => coords.map((value, index) => ["X", "Y", "Z"][index] + " " + value.toFixed(0)).join("  ");
   const carSection = details(labels.carTitle, labels.carDescription, carPanelOpen, value => { carPanelOpen = value; });
   if (!car) carSection.append(element("p", "text-body-secondary", labels.carNone));
   else {
-    const change = tweak => call("car", { tweak });
+    // Kept here because the page isn't redrawn while a number is being edited.
+    let tweak = { ...car.tweak };
+    const change = values => { tweak = { ...tweak, ...values }; call("car", { tweak }); };
     const disabled = !car.on || !state.ready;
     carSection.append(toggle(labels.carEnable, car.on, enabled => call("car_toggle", { enabled })),
       element("p", "small text-body-secondary", labels.original + ": " + position(car.position) + " · " + labels.yaw + " " + car.yaw.toFixed(1) + "°"));
-    offsets(carSection, car.tweak, change, disabled);
-    carSection.append(numeric(labels.yaw, car.tweak.yaw, yaw => change({ ...car.tweak, yaw }), disabled, -180, 180, ".5"),
+    offsets(carSection, tweak.offset, change, disabled);
+    carSection.append(numeric(labels.yaw, car.tweak.yaw, yaw => change({ yaw }), disabled, -180, 180, ".5"),
       button(labels.reset, () => change({ offset: [0, 0, 0], yaw: 0 }), disabled));
   }
   main.append(carSection);
@@ -1106,11 +1477,11 @@ function menuMap() {
     }
     if (selected) {
       const defaults = { camera: selected.id, offset: [0, 0, 0], pitch: 0, yaw: 0, fov: null };
-      const tweak = camera.tweak || defaults;
-      const change = values => call("camera", { tweak: { ...tweak, ...values } });
+      let tweak = camera.tweak || defaults;
+      const change = values => { tweak = { ...tweak, ...values }; call("camera", { tweak }); };
       cameras.append(element("p", "small text-body-secondary", labels.original + ": " + position(selected.position) +
         " · " + labels.pitch + " " + selected.rotation[0].toFixed(1) + "° · " + labels.yaw + " " + selected.rotation[1].toFixed(1) + "°"));
-      offsets(cameras, tweak, change, disabled);
+      offsets(cameras, tweak.offset, change, disabled);
       cameras.append(numeric(labels.pitch, tweak.pitch, pitch => change({ pitch }), disabled, -89, 89, ".5"),
         numeric(labels.yaw, tweak.yaw, yaw => change({ yaw }), disabled, -180, 180, ".5"));
       if (selected.fov !== null) cameras.append(toggle(labels.fov, tweak.fov !== null,
@@ -1229,83 +1600,37 @@ function goalMarkerRow(checked, disabled, change) {
   return row;
 }
 
-// Freeplay > Training. The page is rebuilt on every snapshot, so what is being typed or
-// dragged is kept here, and no rebuild happens while a slider is held.
-const trainingView = { dragging: false, name: null, code: "" };
+// Freeplay > Training. The page is rebuilt on every snapshot, so what is being typed is
+// kept here. The shot editor stays one element while it is open, and is only updated.
+const trainingView = { dragging: false, code: "", dialog: null, sync: null };
 window.addEventListener("pointerup", () => {
   if (!trainingView.dragging) return;
   trainingView.dragging = false;
   setTimeout(() => { if (state?.page === "freeplay") render(); }, 150);
 });
+window.addEventListener("pointercancel", () => { trainingView.dragging = false; });
+const trainingAct = (op, data = {}) => send({ type: "freeplay_training", action: { op, ...data } });
 
 function trainingPanel(training) {
-  const act = (op, data = {}) => send({ type: "freeplay_training", action: { op, ...data } });
+  const act = trainingAct;
   const card = panel();
   card.append(element("h2", "h6 mb-3", "Training"));
   if (!training.installed) card.append(
     element("p", "small text-body-secondary", "Training isn't installed. Close Rocket League, then turn Enable Training off and on again. The Console shows why if it stays uninstalled."));
-  const modes = element("div", "btn-group mb-2");
+  const top = element("div", "d-flex flex-wrap align-items-center justify-content-between gap-2 mb-3");
+  const modes = element("div", "btn-group");
   for (const [label, heatseeker] of [["Soccar", false], ["Heatseeker", true]]) modes.append(
-    button(label, () => { trainingView.name = null; act("mode", { heatseeker }); }, false,
-      training.heatseeker === heatseeker ? "primary" : "outline-secondary"));
+    button(label, () => act("mode", { heatseeker }), false, training.heatseeker === heatseeker ? "primary" : "outline-secondary"));
+  top.append(modes, button("New shot", () => act("new"), false, "primary"));
   const keyControls = (key, index) => {
     const group = element("span", "d-inline-flex gap-1");
     group.append(button(key || "Set key", () => act("bind", { index }), training.capturing));
     if (key) group.append(icon("×", "Clear key", () => act("unbind", { index })));
     return group;
   };
-  const reset = element("div", "d-flex align-items-center gap-2 mb-2");
-  reset.append(element("span", "small", "Reset shot key"), keyControls(training.resetKey, null));
-  card.append(modes, reset, toggle("Show live in game", training.preview, on => act("preview", { on })),
-    element("p", "small text-body-secondary",
-      "Holds the ball and your car where the sliders put them, with a line showing the ball's velocity."));
-  for (const item of training.sliders) {
-    const row = element("label", "freeplay-setting");
-    const value = element("span", "small text-end", String(item.value));
-    const slider = element("input", "form-range");
-    slider.type = "range";
-    slider.min = item.min; slider.max = item.max; slider.step = item.step; slider.value = item.value;
-    slider.setAttribute("aria-label", item.label);
-    slider.addEventListener("pointerdown", () => { trainingView.dragging = true; });
-    slider.addEventListener("input", () => {
-      value.textContent = slider.value;
-      act("set", { field: item.id, value: Number(slider.value) });
-    });
-    const name = element("span", "d-flex justify-content-between gap-2");
-    name.append(element("span", "", item.label), value);
-    row.append(name, slider);
-    card.append(row);
-  }
-  const aims = element("div", "d-flex flex-wrap gap-1 mb-3");
-  aims.append(element("span", "small align-self-center me-1", "Send the ball at"));
-  training.aims.forEach((label, index) => aims.append(button(label, () => act("aim", { index }))));
-  const name = element("input", "form-control form-control-sm mb-2");
-  name.id = "training-name";
-  name.maxLength = 40;
-  name.placeholder = training.nextName;
-  name.setAttribute("aria-label", "Shot name");
-  name.value = trainingView.name ?? training.name;
-  name.addEventListener("input", () => { trainingView.name = name.value; });
-  const save = copy => {
-    act("name", { name: trainingView.name ?? training.name });
-    act("save", { copy });
-    trainingView.name = null;
-  };
-  const actions = element("div", "d-flex flex-wrap gap-1 mb-3");
-  actions.append(button("Save", () => save(false), false, "primary"));
-  if (training.editing) actions.append(button("Save as new", () => save(true)));
-  actions.append(button("New", () => { trainingView.name = null; act("new"); }),
-    button("Shoot", () => act("shoot")));
-  card.append(aims);
-  if (training.heatseeker) {
-    const net = element("div", "d-flex flex-wrap align-items-center gap-1 mb-3");
-    net.append(element("span", "small me-1", "Heatseeker ball goes for"));
-    for (const [label, orange] of [["Orange net", true], ["Blue net", false]]) net.append(
-      button(label, () => act("target", { orange }), false,
-        training.targetOrange === orange ? "primary" : "outline-secondary"));
-    card.append(net);
-  }
-  card.append(name, actions);
+  card.append(top);
+  if (!training.shots.length) card.append(element("p", "small text-body-secondary",
+    "No shots yet. Make one with New shot, or import a code below."));
   for (const shot of training.shots) {
     const row = element("div", "d-flex flex-wrap align-items-center gap-1 mb-2");
     const on = element("input", "form-check-input mt-0");
@@ -1313,15 +1638,17 @@ function trainingPanel(training) {
     on.checked = shot.enabled;
     on.setAttribute("aria-label", "Enable " + shot.name);
     on.addEventListener("change", () => act("enable", { index: shot.index, on: on.checked }));
-    row.append(on, element("span", "me-auto text-break" + (shot.editing ? " fw-bold" : ""), shot.name),
+    row.append(on, element("span", "me-auto text-break", shot.name),
       keyControls(shot.key, shot.index),
       button("Play", () => act("play", { index: shot.index })),
-      button("Edit", () => { trainingView.name = null; act("load", { index: shot.index }); }),
+      button("Edit", () => act("load", { index: shot.index })),
       button("Copy code", () => act("copy", { index: shot.index })),
       shot.deleting ? button("Confirm delete", () => act("delete", { index: shot.index }), false, "outline-danger")
         : icon("🗑", "Delete " + shot.name, () => act("delete", { index: shot.index }), false, "outline-danger"));
     card.append(row);
   }
+  const reset = element("div", "d-flex align-items-center justify-content-between gap-2 my-3");
+  reset.append(element("span", "small", "Key to play the last shot again"), keyControls(training.resetKey, null));
   const share = element("div", "d-flex gap-1");
   const code = element("input", "form-control form-control-sm");
   code.id = "training-code";
@@ -1334,9 +1661,208 @@ function trainingPanel(training) {
     act("import", { code: trainingView.code });
     trainingView.code = "";
   }));
-  card.append(share);
-  if (training.status) card.append(element("p", "small mt-2 mb-0", training.status));
+  card.append(reset, share);
+  if (training.status && !training.editor) card.append(element("p", "small mt-2 mb-0", training.status));
   return card;
+}
+
+function closeShotEditor() {
+  trainingView.dialog?.remove();
+  trainingView.dialog = trainingView.sync = null;
+}
+
+// The field from above: orange's goal on the right. A point is [game Y, -game X].
+const SHOT_FIELD = { x: -6150, y: -4350, w: 12300, h: 8700 };
+function shotField(act) {
+  const svg = document.createElementNS("http://www.w3.org/2000/svg", "svg");
+  svg.setAttribute("viewBox", [SHOT_FIELD.x, SHOT_FIELD.y, SHOT_FIELD.w, SHOT_FIELD.h].join(" "));
+  svg.setAttribute("class", "shot-field");
+  svg.setAttribute("role", "img");
+  svg.setAttribute("aria-label", "Field from above. The exact numbers below set the same positions.");
+  const draw = (tag, attributes, parent = svg) => {
+    const node = document.createElementNS(svg.namespaceURI, tag);
+    for (const [key, value] of Object.entries(attributes)) node.setAttribute(key, value);
+    parent.append(node);
+    return node;
+  };
+  draw("rect", { x: -6000, y: -893, width: 880, height: 1786, class: "shot-goal blue" });
+  draw("rect", { x: 5120, y: -893, width: 880, height: 1786, class: "shot-goal orange" });
+  draw("path", { d: "M-5120-2944L-3968-4096H3968L5120-2944V2944L3968 4096H-3968L-5120 2944Z", class: "shot-pitch" });
+  draw("path", { d: "M0-4096V4096", class: "shot-line" });
+  draw("circle", { r: 1000, class: "shot-line" });
+  const line = draw("path", { class: "shot-path" });
+  const car = draw("g", { class: "shot-car shot-drag" });
+  draw("circle", { r: 520, class: "shot-hit" }, car);
+  draw("path", { d: "M330 0L120-190H-270V190H120Z" }, car);
+  const tip = draw("g", { class: "shot-tip shot-drag" });
+  draw("circle", { r: 420, class: "shot-hit" }, tip);
+  draw("path", { d: "M260 0L-170-210V210Z" }, tip);
+  const ball = draw("g", { class: "shot-ball shot-drag" });
+  draw("circle", { r: 420, class: "shot-hit" }, ball);
+  draw("circle", { r: 190 }, ball);
+  for (const [node, title] of [[ball, "Drag the ball"], [car, "Drag your car"], [tip, "Drag to turn the shot"]]) draw("title", {}, node).textContent = title;
+
+  let shot = null;
+  const place = () => {
+    const turn = angle => angle - 90;
+    const [bx, by] = [shot.ball_y, -shot.ball_x];
+    const radians = turn(shot.heading) * Math.PI / 180;
+    let length = 900 + shot.speed * 10;
+    const inside = () => Math.abs(bx + Math.cos(radians) * length) < 5900 && Math.abs(by + Math.sin(radians) * length) < 4150;
+    while (length > 700 && !inside()) length -= 50;
+    const [tx, ty] = [bx + Math.cos(radians) * length, by + Math.sin(radians) * length];
+    line.setAttribute("d", `M${bx} ${by}L${tx} ${ty}`);
+    tip.setAttribute("transform", `translate(${tx} ${ty}) rotate(${turn(shot.heading)})`);
+    ball.setAttribute("transform", `translate(${bx} ${by})`);
+    car.setAttribute("transform", `translate(${shot.car_y} ${-shot.car_x}) rotate(${turn(shot.car_yaw)})`);
+  };
+  const drag = (node, move) => {
+    node.addEventListener("pointerdown", event => {
+      if (event.button) return;
+      event.preventDefault();
+      node.setPointerCapture(event.pointerId);
+      trainingView.dragging = true;
+    });
+    node.addEventListener("pointermove", event => {
+      if (!node.hasPointerCapture(event.pointerId)) return;
+      const point = new DOMPoint(event.clientX, event.clientY).matrixTransform(svg.getScreenCTM().inverse());
+      move(Math.round(-point.y), Math.round(point.x));
+      place();
+    });
+  };
+  const limit = (value, most) => Math.max(-most, Math.min(most, value));
+  const moved = (name, isCar) => (x, y) => {
+    shot[name + "_x"] = limit(x, isCar ? 4080 : 4000);
+    shot[name + "_y"] = limit(y, isCar ? 5100 : 5020);
+    act("move", { car: isCar, x: shot[name + "_x"], y: shot[name + "_y"] });
+  };
+  drag(ball, moved("ball", false));
+  drag(car, moved("car", true));
+  drag(tip, (x, y) => {
+    shot.heading = (Math.round(Math.atan2(y - shot.ball_y, x - shot.ball_x) * 180 / Math.PI) + 360) % 360;
+    act("set", { field: "heading", value: shot.heading });
+  });
+  return { svg, show: values => { shot = values; place(); } };
+}
+
+function shotEditor(training) {
+  if (trainingView.dialog?.isConnected) { trainingView.sync(training); return; }
+  const act = trainingAct;
+  const dialog = element("dialog", "tracker-detail loadout-dialog shot-editor");
+  const heading = element("h2", "h5 mb-0", (training.editing ? "Edit " : "New ") + (training.heatseeker ? "Heatseeker" : "Soccar") + " shot");
+  heading.id = "shot-editor-title";
+  dialog.setAttribute("aria-labelledby", heading.id);
+  const leave = (op, data) => dismissDialog(dialog, () => { closeShotEditor(); act(op, data); });
+  const close = () => leave("close");
+  const header = element("div", "d-flex align-items-center justify-content-between mb-3");
+  header.append(heading, icon("×", "Close", close));
+
+  const name = element("input", "form-control form-control-sm");
+  name.maxLength = 40;
+  name.placeholder = training.nextName;
+  name.setAttribute("aria-label", "Shot name");
+  name.value = training.name;
+  name.addEventListener("input", () => act("name", { name: name.value }));
+
+  const field = shotField(act);
+  const inputs = [];
+  // A slider with a number box next to it; both set the same value.
+  const control = (item, slider) => {
+    const row = element("label", "shot-control");
+    row.append(element("span", "shot-control-label", item.label));
+    const number = element("input", "form-control form-control-sm");
+    number.type = "number";
+    const all = [number];
+    if (slider) {
+      const range = element("input", "form-range");
+      range.type = "range";
+      range.setAttribute("aria-label", item.label);
+      range.addEventListener("pointerdown", () => { trainingView.dragging = true; });
+      all.unshift(range);
+    }
+    for (const input of all) {
+      input.min = item.min; input.max = item.max; input.step = input.type === "range" ? item.step : "any";
+      const set = () => {
+        if (input.value === "") return;
+        const value = Math.max(Number(input.min), Math.min(item.max, Math.round(Number(input.value))));
+        for (const other of all) if (other !== input) other.value = value;
+        act("set", { field: item.id, value });
+      };
+      // Typing sends the number when it is finished, not each digit.
+      input.addEventListener(input.type === "range" ? "input" : "change", set);
+    }
+    number.setAttribute("aria-label", item.label);
+    row.append(...all);
+    inputs.push([item.id, all]);
+    return row;
+  };
+  const group = title => {
+    const box = element("section", "shot-group");
+    box.append(element("h3", "h6", title));
+    return box;
+  };
+  const controls = (id, slider = true) => training.controls.filter(item => item.group === id).map(item => control(item, slider));
+  const choices = (items, run) => {
+    const box = element("div", "d-flex flex-wrap gap-1 mb-2");
+    const nodes = items.map((label, index) => button(label, () => run(index)));
+    box.append(...nodes);
+    return { box, pick: chosen => nodes.forEach((node, index) => {
+      node.classList.toggle("btn-primary", index === chosen);
+      node.classList.toggle("btn-outline-secondary", index !== chosen);
+      node.setAttribute("aria-pressed", String(index === chosen));
+    }) };
+  };
+  const ball = group("Ball");
+  ball.append(...controls("ball"));
+  const shot = group("Shot");
+  const aims = choices(training.aims, index => act("aim", { index }));
+  shot.append(element("p", "small text-body-secondary mb-1", "Aim at"), aims.box, ...controls("shot"));
+  const nets = choices(["Orange net", "Blue net"], index => act("target", { orange: index === 0 }));
+  if (training.heatseeker) shot.append(element("p", "small text-body-secondary mb-1", "Heatseeker ball goes for"), nets.box);
+  const car = group("Your car");
+  car.append(button("Face the ball", () => act("face_ball")), ...controls("car"));
+  const exact = element("details", "shot-exact mt-2");
+  const exactGrid = element("div", "shot-exact-grid mt-2");
+  exactGrid.append(...controls("exact", false));
+  exact.append(element("summary", "small", "Exact positions"), exactGrid);
+
+  const map = element("div", "shot-map");
+  map.append(name, field.svg, element("p", "small text-body-secondary mb-0", "Drag the ball, your car, or the arrow. At the edge of the field your car tilts onto the curve; raise its height to move it up the wall."), exact);
+  const settings = element("div", "shot-settings");
+  settings.append(ball, shot, car);
+  const layout = element("div", "shot-layout");
+  layout.append(map, settings);
+
+  const live = element("div", "mt-3");
+  const status = element("p", "small text-warning mb-0 mt-2");
+  const footer = element("div", "d-flex flex-wrap align-items-center gap-2 mt-3");
+  footer.append(button("Test shot", () => act("shoot")), element("span", "me-auto"), button("Cancel", close));
+  if (training.editing) footer.append(button("Save as new", () => leave("save", { copy: true })));
+  footer.append(button(training.editing ? "Save changes" : "Save shot", () => leave("save", { copy: false }), false, "primary"));
+  dialog.append(header, layout, live, status, footer);
+
+  trainingView.sync = data => {
+    const values = Object.fromEntries(data.controls.map(item => [item.id, item.value]));
+    field.show(values);
+    // On a surface the nose can't go below it, so that control's lowest value changes.
+    const lowest = Object.fromEntries(data.controls.map(item => [item.id, item.min]));
+    for (const [id, all] of inputs) for (const input of all) input.min = lowest[id];
+    // What is being typed in stays; the rest follows the app.
+    for (const [id, all] of inputs) for (const input of all)
+      if (input.type === "range" || input !== document.activeElement) input.value = values[id];
+    aims.pick(data.aimed);
+    nets.pick(data.targetOrange ? 0 : 1);
+    const focused = live.contains(document.activeElement);
+    live.replaceChildren(toggle("Show in game while editing", data.preview, on => act("preview", { on })),
+      element("p", "small text-body-secondary mb-0", "Holds the ball and your car in place in freeplay. A test turns it off until your next change."));
+    if (focused) live.querySelector("input")?.focus();
+    status.textContent = data.status || "";
+  };
+  trainingView.sync(training);
+  dialog.addEventListener("cancel", event => { event.preventDefault(); close(); });
+  trainingView.dialog = dialog;
+  document.body.append(dialog);
+  dialog.showModal();
 }
 
 function freeplay() {
@@ -1390,6 +1916,7 @@ function freeplay() {
   ballColumn.append(ball);
   if (block) ballColumn.append(block);
   ballColumn.append(trainingPanel(state.training));
+  if (state.training.editor) shotEditor(state.training);
   columns.append(ballColumn, rules);
   rows.append(setup, columns);
 }
@@ -1479,7 +2006,9 @@ function rankDialog() {
 }
 
 const titleSearch = { library: "", target: "", spawning: "" };
-const titleSpawnView = { selected: null, scope: null, page: 0 };
+const titleSpawnView = { selected: window.hebnixSelection(), scope: null, page: 0 };
+const customTitle = { dialog: null, text: "", color: "#e8e8e8", glow: false, glowColor: "#e8e8e8" };
+const TITLE_COLOURS = [["White", "#e8e8e8"], ["Gold", "#ffb74d"], ["Red", "#ff5c5c"], ["Pink", "#ff7ad9"], ["Purple", "#b388ff"], ["Blue", "#5cb8ff"], ["Teal", "#4dd6c1"], ["Green", "#7bd65a"]];
 window.addEventListener("resize", () => { if (state?.page === "titles" && state.spawning) render(); });
 
   const flatten = value => String(value || "").replace(/^#/, "");
@@ -1499,6 +2028,94 @@ window.addEventListener("resize", () => { if (state?.page === "titles" && state.
     }
     return preview;
   }
+
+// The dialog stays one element outside the page while it is open, so app updates
+// neither replay its opening animation nor interrupt typing.
+function closeCustomTitle() {
+  customTitle.dialog?.remove();
+  customTitle.dialog = null;
+}
+const customTitleReady = () => state.spawnEnabled && state.native?.ready && !state.loading;
+function customTitleDialog() {
+  if (customTitle.dialog) return;
+  const dialog = element("dialog", "tracker-detail loadout-dialog custom-title-dialog");
+  const close = () => dismissDialog(dialog, closeCustomTitle);
+  const heading = element("h2", "h5 mb-0", "Custom title"); heading.id = "custom-title-heading";
+  dialog.setAttribute("aria-labelledby", heading.id);
+  const header = element("div", "d-flex align-items-center justify-content-between");
+  const dismiss = button("×", close); dismiss.setAttribute("aria-label", "Close custom title");
+  header.append(heading, dismiss);
+
+  const art = element("div", "custom-title-art");
+  const label = element("label", "custom-title-label", "Text"); label.htmlFor = "custom-title-text";
+  const count = element("span", "custom-title-count");
+  label.append(count);
+  const text = element("input", "form-control");
+  text.id = label.htmlFor; text.value = customTitle.text; text.maxLength = 64; text.placeholder = "Type your title";
+  text.autocomplete = "off"; text.spellcheck = false; text.setAttribute("aria-describedby", "custom-title-note");
+
+  // Returns the picker and its swatches, kept in step with each other.
+  const colourField = (key, name) => {
+    const field = element("div", "custom-title-colours");
+    field.setAttribute("role", "group"); field.setAttribute("aria-label", name);
+    const picker = element("input", "form-control form-control-color");
+    picker.type = "color"; picker.setAttribute("aria-label", "Pick another " + name.toLowerCase());
+    const swatches = TITLE_COLOURS.map(([swatchName, value]) => {
+      const swatch = element("button", "custom-title-swatch");
+      swatch.type = "button"; swatch.title = swatchName; swatch.dataset.value = value;
+      swatch.setAttribute("aria-label", swatchName);
+      swatch.style.backgroundColor = value;
+      swatch.addEventListener("click", () => { customTitle[key] = value; refresh(); });
+      return swatch;
+    });
+    picker.addEventListener("input", () => { customTitle[key] = picker.value; refresh(); });
+    field.append(...swatches, picker);
+    field.refresh = () => {
+      picker.value = customTitle[key];
+      swatches.forEach(swatch => swatch.setAttribute("aria-pressed", String(swatch.dataset.value === customTitle[key])));
+    };
+    return field;
+  };
+  const textColours = colourField("color", "Text colour");
+  const glowColours = colourField("glowColor", "Glow colour");
+  const glow = toggle("Glow", customTitle.glow, on => { customTitle.glow = on; refresh(); });
+  const note = element("p", "small mb-0"); note.id = "custom-title-note"; note.setAttribute("role", "status");
+  const bytes = value => value.slice(1).match(/.{2}/g).map(part => parseInt(part, 16));
+  const spawn = button("Spawn title", () => {
+    send({ type: "titles", action: { type: "spawn_custom", text: customTitle.text, rgb: bytes(customTitle.color),
+      glow: customTitle.glow ? bytes(customTitle.glowColor) : null, scope: state.native?.scope || "" } });
+    close();
+  }, false, "primary");
+  const refresh = () => {
+    const plain = /^[ -~]*$/.test(customTitle.text);
+    const blank = !customTitle.text.trim();
+    const ready = customTitleReady();
+    count.textContent = customTitle.text.length + " / 64";
+    art.classList.toggle("is-empty", blank);
+    art.replaceChildren(titleArt(blank ? "Your title" : customTitle.text, customTitle.color, customTitle.glow ? customTitle.glowColor : null));
+    textColours.refresh(); glowColours.refresh();
+    glowColours.hidden = !customTitle.glow;
+    text.setAttribute("aria-invalid", String(!plain));
+    note.className = "small mb-0 " + (plain ? "text-body-secondary" : "text-warning");
+    note.textContent = !plain ? "Use plain English letters, numbers and symbols only."
+      : !ready ? "Open Rocket League with Live Cosmetics installed to spawn this title." : "";
+    spawn.disabled = !ready || blank || !plain;
+  };
+  text.addEventListener("input", () => { customTitle.text = text.value; refresh(); });
+  text.addEventListener("keydown", event => { if (event.key === "Enter" && !spawn.disabled) spawn.click(); });
+  const colourLabel = element("div", "custom-title-label", "Text colour");
+  const words = element("section", ""); words.append(label, text);
+  const colours = element("section", ""); colours.append(colourLabel, textColours);
+  const glowing = element("section", "custom-title-glow"); glowing.append(glow, glowColours);
+  const footer = element("div", "custom-title-footer");
+  footer.append(note, button("Cancel", close), spawn);
+  dialog.append(header, art, words, colours, glowing, footer);
+  dialog.refresh = refresh;
+  refresh();
+  customTitle.dialog = dialog;
+  openLoadoutModal(dialog, close, document.body);
+  text.focus();
+}
 
 function titles() {
   titles.resizeObserver?.disconnect();
@@ -1522,19 +2139,21 @@ function titles() {
   };
   if (state.spawning) {
     const scope = state.native?.scope || "";
-    if (titleSpawnView.scope !== scope) { titleSpawnView.selected = null; titleSpawnView.scope = scope; }
+    if (titleSpawnView.scope !== scope) { titleSpawnView.selected.clear(); titleSpawnView.scope = scope; }
     const box = panel();
     box.classList.add("title-spawn-panel");
     const grid = element("div", "title-spawn-grid");
     const footer = element("div", "title-spawn-footer");
     const pagination = element("div", "title-spawn-pagination");
     const ready = state.spawnEnabled && state.native?.ready && !state.loading;
-    const spawn = button("Spawn", () => action("spawn", { id: titleSpawnView.selected, scope }),
-      !ready || !titleSpawnView.selected, "success");
+    // Titles stay picked while a search hides them; the button counts them all.
+    const chosen = () => state.catalog.filter(item => titleSpawnView.selected.ids.has(item.id)).map(item => item.id);
+    const spawn = button("Spawn", () => action("spawn", { ids: chosen(), scope }), true, "success");
     const show = query => {
       grid.replaceChildren();
       pagination.replaceChildren();
-      const matches = state.catalog.filter(item => item.text.toLowerCase().includes(query) || item.id.toLowerCase().includes(query));
+      // The custom title always leads the first page, whatever the search.
+      const matches = [null, ...state.catalog.filter(item => item.text.toLowerCase().includes(query) || item.id.toLowerCase().includes(query))];
       const canvas = document.createElement("canvas");
       const measure = canvas.getContext("2d");
       measure.font = "13px " + getComputedStyle(grid).fontFamily;
@@ -1551,9 +2170,20 @@ function titles() {
       titleSpawnView.page = Math.min(titleSpawnView.page, pages - 1);
       grid.style.gridTemplateColumns = "repeat(" + columns + ", minmax(" + tileWidth + "px, 1fr))";
       for (const item of matches.slice(titleSpawnView.page * pageSize, (titleSpawnView.page + 1) * pageSize)) {
-        const selected = titleSpawnView.selected === item.id;
-        const tile = button("", () => { titleSpawnView.selected = item.id; show(titleSearch.spawning.trim().toLowerCase()); }, false,
-          selected ? "primary" : "outline-secondary");
+        if (!item) {
+          const tile = button("", customTitleDialog, false, "outline-secondary");
+          tile.classList.add("title-spawn-tile", "title-custom-tile");
+          tile.setAttribute("aria-haspopup", "dialog");
+          tile.append(element("span", "title-custom-plus", "+"), element("span", "", "Custom title"));
+          grid.append(tile);
+          continue;
+        }
+        const selected = titleSpawnView.selected.ids.has(item.id);
+        const tile = button("", () => {}, false, selected ? "primary" : "outline-secondary");
+        tile.addEventListener("click", event => {
+          titleSpawnView.selected.click(item.id, matches.slice(1).map(other => other.id), event);
+          show(titleSearch.spawning.trim().toLowerCase());
+        });
         tile.classList.add("title-spawn-tile");
         tile.setAttribute("aria-pressed", String(selected));
         tile.title = item.text;
@@ -1564,15 +2194,17 @@ function titles() {
         button("Previous", () => { titleSpawnView.page--; show(query); }, titleSpawnView.page === 0),
         element("span", "small", (titleSpawnView.page + 1) + " / " + pages),
         button("Next", () => { titleSpawnView.page++; show(query); }, titleSpawnView.page + 1 >= pages));
-      spawn.disabled = !ready || !state.catalog.some(item => item.id === titleSpawnView.selected);
-      if (!grid.childElementCount) grid.append(element("p", "small text-body-secondary", state.loading ? "Loading titles…" : "No matching titles."));
+      const count = chosen().length;
+      spawn.disabled = !ready || !count;
+      spawn.textContent = count > 1 ? "Spawn (" + count + ")" : "Spawn";
+      if (matches.length === 1) grid.append(element("p", "small text-body-secondary align-self-center mb-0", state.loading ? "Loading titles…" : "No matching titles."));
     };
     const searchRow = element("div", "plugin-search-row mb-2");
     const titleSearchInput = search("spawning", "Search titles", query => { titleSpawnView.page = 0; show(query); });
     titleSearchInput.classList.remove("mb-2");
     searchRow.append(titleSearchInput, pluginAction("refresh", "Refresh", () => action("reload"), state.loading));
     box.append(element("h2", "h6", "Title Spawning"),
-      element("p", "small text-body-secondary", "Select a title to spawn. Manage retained titles in Items > Active Spawned."), searchRow);
+      element("p", "small text-body-secondary", "Select a title to spawn, or make your own. Hold Ctrl to select several, or Ctrl+Shift for everything in between. Manage retained titles in Items > Active Spawned."), searchRow);
     if (state.spawnStatus) box.append(element("p", "small", state.spawnStatus));
     if (state.catalogError) box.append(element("p", "text-warning small", state.catalogError));
     footer.append(pagination, spawn);
@@ -1715,6 +2347,40 @@ function titles() {
       button("Restore titles", () => dismiss("confirm"), state.busy || !state.ready, "danger"));
     openLoadoutModal(dialog, () => dismiss("cancel"));
   }
+}
+
+function bannerBorder() {
+  const set = (key, kind = null, id = null) => send({ type: "banner_border", key, value: { kind, id } });
+  const intro = element("div", "d-flex justify-content-between align-items-center gap-2 mb-3");
+  intro.append(element("p", "mb-0", "Replaces the art of whichever banner or border you have equipped. Only you see it."),
+    button("Update", () => set("update"), state.busy));
+  rows.append(intro);
+  const columns = element("div", "live-columns");
+  for (const section of state.sections) {
+    const box = panel();
+    const buttons = element("div", "d-flex flex-wrap gap-2");
+    buttons.append(button("Import picture…", () => set("import", section.kind), state.busy),
+      button("Revert to Default", () => set("off", section.kind), state.busy || !section.on));
+    box.append(element("h2", "h6", section.name), element("p", "small text-body-secondary", section.hint), buttons);
+    const gallery = element("div", "profile-gallery mt-3");
+    gallery.classList.add(section.kind === "banner" ? "banner-gallery" : "border-gallery");
+    for (const entry of section.rows) {
+      const tile = element("div", "profile-tile");
+      const active = entry.id === section.active;
+      const apply = button("", () => set("apply", section.kind, entry.id), state.busy, active ? "primary" : "outline-secondary");
+      apply.setAttribute("aria-label", active ? "Apply current picture again" : "Use picture");
+      const picture = element("img", "");
+      picture.src = entry.image;
+      picture.alt = "";
+      apply.append(picture);
+      tile.append(apply, icon("×", "Remove from recent pictures", () => set("remove", section.kind, entry.id), state.busy));
+      gallery.append(tile);
+    }
+    box.append(gallery);
+    columns.append(box);
+  }
+  rows.append(columns);
+  if (state.status || state.busy) rows.append(element("p", state.error ? "text-warning" : "text-body-secondary", state.status || "Working…"));
 }
 
 function profilePictures() {
@@ -1988,14 +2654,14 @@ function closeLoadoutImport(dialog) {
   });
 }
 
-function openLoadoutModal(dialog, dismiss) {
+function openLoadoutModal(dialog, dismiss, parent = rows) {
   dialog.addEventListener("cancel", event => { event.preventDefault(); dismiss(); });
   dialog.addEventListener("click", event => {
     if (event.target !== dialog) return;
     const box = dialog.getBoundingClientRect();
     if (event.clientX < box.left || event.clientX > box.right || event.clientY < box.top || event.clientY > box.bottom) dismiss();
   });
-  rows.append(dialog);
+  parent.append(dialog);
   dialog.showModal();
 }
 
@@ -3560,11 +4226,14 @@ function gradientAt(stops, at) {
   return sorted[sorted.length - 1].rgb.slice();
 }
 function paintMode(paint) {
-  if (!paint.enabled) return "default";
+  if (!paint.enabled) return paint.unpainted ? "unpainted" : "default";
   if (paint.rainbow) return paint.gradient?.length >= 2 ? "custom-rainbow" : "rainbow";
   if (paint.preset && state.live.paints?.some(item => item.id === paint.preset)) return "paint-" + paint.preset;
   return "custom";
 }
+
+// Shown under Cosmetics > Visual > Car Lighting.
+const LIGHTING_KEYS = ["headlights", "taillights", "underglow"];
 
 function liveColourRow(key, label, settings, save) {
   const paint = settings[key];
@@ -3583,7 +4252,8 @@ function liveColourRow(key, label, settings, save) {
     node.disabled = disabled;
     select.append(node);
   };
-  option("default", "Default");
+  option("default", LIGHTING_KEYS.includes(key) ? "Off" : "Actual item colour");
+  if ((state.live.unpainted_keys || []).includes(key)) option("unpainted", "Unpainted");
   for (const item of [...(state.live.paints || [])].sort((a, b) => a.name.localeCompare(b.name))) option("paint-" + item.id, item.name);
   option("", "──────────", true);
   option("custom", "Custom");
@@ -3764,8 +4434,9 @@ function liveColourRow(key, label, settings, save) {
 
   select.addEventListener("change", () => {
     const mode = select.value;
-    paint.enabled = mode !== "default";
-    if (mode === "default") {
+    paint.enabled = mode !== "default" && mode !== "unpainted";
+    paint.unpainted = mode === "unpainted";
+    if (!paint.enabled) {
       // Fully off, so no hook keeps treating the item as live or animated.
       paint.rainbow = false;
       paint.preset = 0;
@@ -3796,6 +4467,56 @@ function liveColourRow(key, label, settings, save) {
   return wrapper;
 }
 
+// A second alignment the car eases into while the toggle is on. Height only goes down.
+function baggedControls(settings, save) {
+  const bag = settings.bagged;
+  const wrapper = element("div");
+  wrapper.append(element("h3", "h6 mb-3", "Bagged Suspension"),
+    element("p", "small text-body-secondary", "With Hebnix running, press your key or button in a menu or match to ease down to these settings, and again to return to the normal alignment above. Wheels stay on the ground while the body lowers and tilts."));
+  const row = (label, control) => {
+    const line = element("label", "appearance-row");
+    control.setAttribute("aria-label", label);
+    line.append(element("span", "", label), control);
+    wrapper.append(line);
+  };
+  const enabled = element("input", "form-check-input");
+  enabled.type = "checkbox";
+  enabled.checked = bag.enabled;
+  enabled.addEventListener("change", () => { bag.enabled = enabled.checked; save(); });
+  row("Enable", enabled);
+  for (const [key, label, min, max, unit] of [["camber", "Camber", -30, 30, "°"], ["lateral", "Track width", -15, 15, ""],
+    ["front", "Front drop", 0, 15, ""], ["rear", "Rear drop", 0, 15, ""], ["seconds", "Transition", 0.5, 8, " s"]]) {
+    const controls = element("div", "live-alignment-controls");
+    const slider = element("input", "form-range");
+    const output = element("output", "small text-nowrap");
+    slider.type = "range";
+    slider.min = min; slider.max = max; slider.step = "0.5";
+    slider.value = bag[key];
+    slider.setAttribute("aria-label", "Bagged " + label.toLowerCase());
+    output.textContent = slider.value + unit;
+    slider.addEventListener("input", () => { bag[key] = Number(slider.value); output.textContent = slider.value + unit; save(); });
+    controls.append(slider, output);
+    const line = element("label", "appearance-row");
+    line.append(element("span", "", label), controls);
+    wrapper.append(line);
+  }
+  // One binding, a key or a controller button. Hebnix listens for the press.
+  const bound = [bag.key, bag.pad && "Controller " + bag.pad].filter(Boolean).join(" / ");
+  const controls = element("div", "d-flex gap-2 align-items-center");
+  const set = element("button", "btn btn-sm btn-outline-secondary", state.live.bag_capturing ? "Press a key or button..." : "Set key");
+  const clear = element("button", "btn btn-sm btn-outline-secondary", "Clear");
+  set.type = clear.type = "button";
+  set.disabled = state.live.bag_capturing;
+  clear.disabled = state.live.bag_capturing || !bound;
+  set.addEventListener("click", () => send({type: "bag_binding", clear: false}));
+  clear.addEventListener("click", () => send({type: "bag_binding", clear: true}));
+  controls.append(element("span", "small", bound || "None"), set, clear);
+  const line = element("div", "appearance-row");
+  line.append(element("span", "", "Toggle"), controls);
+  wrapper.append(line);
+  return wrapper;
+}
+
 function liveCosmeticEditor(kind, settings = structuredClone(state.live.settings), scheduleSave) {
   const section = panel();
   section.classList.add("live-cosmetics");
@@ -3804,7 +4525,7 @@ function liveCosmeticEditor(kind, settings = structuredClone(state.live.settings
     clearTimeout(timer);
     timer = setTimeout(() => send({type: "live_cosmetics", settings}), 100);
   });
-    section.append(element("h2", "h6", kind === "alignment" ? "Live Wheel Alignment · All local cars" : kind === "heatseeker" ? "Heatseeker Ball" : "Colours"));
+    section.append(element("h2", "h6", kind === "alignment" ? "Live Wheel Alignment · All local cars" : kind === "heatseeker" ? "Heatseeker Ball" : kind === "lighting" ? "Car Lighting" : "Colours"));
   if (kind === "alignment") section.append(
     element("p", "small text-body-secondary", "Changes are saved automatically and update in Rocket League. Values remain available while Hebnix is closed."),
     element("p", "small text-body-secondary live-setup-status", "Live cosmetics: " + (state.live.status || "Starting…")));
@@ -3829,16 +4550,73 @@ function liveCosmeticEditor(kind, settings = structuredClone(state.live.settings
       save();
       document.activeElement?.blur();
     }));
+    section.append(element("hr", "my-4"), baggedControls(settings, save));
   } else {
     for (const [key, label] of [["primary", "Primary paint"], ["secondary", "Secondary paint"], ["trim", "Body / trim"], ["decal", "Decal"], ["wheels", "Wheels"],
       // ["antenna", "Antenna"],
-      ["topper", "Topper"], ["boost", "Boost"], ["trail", "Trail"], ["goal_explosion", "Goal explosion"], ["flip_reset", "Flip reset"], ["banner", "Player banner"], ["avatar_border", "Avatar border"], ["heatseeker", "Heatseeker ball"]]) {
-      if ((key === "heatseeker") !== (kind === "heatseeker")) continue;
+      ["topper", "Topper"], ["headlights", "Headlights"], ["taillights", "Taillights"], ["underglow", "Underglow"], ["boost", "Boost"], ["trail", "Trail"], ["goal_explosion", "Goal explosion"], ["flip_reset", "Flip reset"], ["banner", "Player banner"], ["avatar_border", "Avatar border"], ["heatseeker", "Heatseeker ball"]]) {
+      const page = key === "heatseeker" ? "heatseeker" : LIGHTING_KEYS.includes(key) ? "lighting" : "colours";
+      if (page !== kind) continue;
       if (key === "primary") section.append(element("h3", "h6 mt-3 mb-3", "Car Colours"));
       if (key === "boost") section.append(element("hr", "my-4"), element("h3", "h6 mb-3", "Effects"));
       if (key === "banner") section.append(element("hr", "my-4"), element("h3", "h6 mb-3", "Player Colours"));
       const row = liveColourRow(key, label, settings, save);
       section.append(row);
+      if (key === "decal") {
+        const line = element("div", "live-colour-row mb-3");
+        const name = element("label", "", "Decal speed");
+        const controls = element("div", "live-alignment-controls live-rainbow-speed live-decal-speed");
+        const slider = element("input", "form-range");
+        slider.type = "range"; slider.min = "0"; slider.max = "20"; slider.step = "0.25";
+        slider.id = "live-decal-speed";
+        slider.title = "Animated decals only. 1x is the decal's own speed.";
+        name.htmlFor = slider.id;
+        slider.value = String(settings.decal_speed ?? 1);
+        const output = element("output", "small text-nowrap", slider.value + "x");
+        slider.addEventListener("input", () => {
+          const speed = Number(slider.value);
+          settings.decal_speed = speed === 1 ? null : speed;
+          output.textContent = speed + "x";
+          save();
+        });
+        controls.append(slider, output);
+        line.append(name, controls);
+        section.append(line);
+      }
+      const brightness = {headlights: "Headlight brightness", taillights: "Taillight brightness", underglow: "Underglow brightness"}[key];
+      if (brightness) {
+        const setting = key + "_strength";
+        const line = element("div", "live-colour-row mb-3");
+        const name = element("label", "", brightness);
+        const controls = element("div", "live-alignment-controls live-rainbow-speed");
+        const slider = element("input", "form-range");
+        slider.type = "range"; slider.min = "1"; slider.max = "20"; slider.step = "1";
+        slider.id = "live-" + key + "-strength-" + kind;
+        name.htmlFor = slider.id;
+        slider.value = String(settings[setting] || state.live.default_light_strength || 5);
+        const output = element("output", "small text-nowrap", slider.value);
+        slider.addEventListener("input", () => {
+          settings[setting] = Math.round(Number(slider.value));
+          output.textContent = String(settings[setting]);
+          save();
+        });
+        controls.append(slider, output);
+        line.append(name, controls);
+        section.append(line);
+      }
+      if (key === "underglow") {
+        const line = element("div", "live-colour-row mb-3");
+        const name = element("label", "", "Underglow pulse");
+        const check = element("input", "form-check-input");
+        check.type = "checkbox";
+        check.id = "live-underglow-pulse-" + kind;
+        name.htmlFor = check.id;
+        name.title = check.title = "A ring keeps running outwards through the glow";
+        check.checked = !!settings.underglow_pulse;
+        check.addEventListener("change", () => { settings.underglow_pulse = check.checked; save(); });
+        line.append(name, check);
+        section.append(line);
+      }
       if (key === "goal_explosion") {
         row.classList.remove("mb-3");
         section.append(element("p", "small text-body-secondary mt-1 mb-3", "Only in game"));
@@ -4310,7 +5088,11 @@ function launchSetup(model) {
       fields.append(element("p", "small text-warning mb-0", labels.warning),
         button(labels.scan, () => sendSetup("scan")));
       if (!model.candidates.length) fields.append(element("p", "small text-body-secondary mb-0", labels.empty));
-      model.candidates.forEach((label, index) => fields.append(button(label, () => sendSetup("candidate", index))));
+      model.candidates.forEach((label, index) => fields.append(button(label, () => {
+        Object.assign(draft, model.picks[index]);
+        refreshFields();
+        sendSetup("candidate", index);
+      })));
       fields.append(input("steam_id", labels.shortcut));
       if (draft.shortcut_exe) fields.append(element("p", "small text-break mb-0", draft.shortcut_exe));
     }
@@ -4475,6 +5257,12 @@ function systemSettings() {
   slider.title = "How often the overlay and plugins update while Rocket League is open.";
   slider.append(element("span", "", "Overlay refresh rate"), fps, display);
   options.append(slider);
+  const gameDrawn = state.gameDrawn;
+  const interval = element("label", "d-flex flex-wrap align-items-center gap-3 mt-3");
+  interval.title = gameDrawn.hover;
+  interval.append(element("span", "", gameDrawn.label), loadoutSelect(gameDrawn.label, gameDrawn.options, gameDrawn.current,
+    value => command("game_drawn_interval:" + value)));
+  options.append(interval);
   const certificate = state.certificate;
   const proxy = panel();
   proxy.append(element("h2", "h6", "Account HTTPS proxy certificate"),
@@ -4722,6 +5510,10 @@ function activeSpawned() {
 
 function render() {
   if (trainingView.dragging && state.page === "freeplay") return;
+  if (state.page === "replay-training" && updateReplayTraining()) return;
+  if (customTitle.dialog) {
+    if (state.page === "titles" && state.spawning) customTitle.dialog.refresh(); else closeCustomTitle();
+  }
   const studio = state.page === "studio-asset" && state.kind === "decal";
   const scrollPositions = [];
   if (studio) {
@@ -4791,6 +5583,7 @@ function renderContent() {
   // The loadout dialogs live outside `rows`; close them when their page goes.
   if (state.page !== "loadouts" || loadoutView.importOpen) { loadoutView.dialogEl?.remove(); loadoutView.dialogEl = null; }
   if (state.page !== "loadouts" && state.page !== "preset-creator") { loadoutView.colourEl?.remove(); loadoutView.colourEl = null; }
+  if (state.page !== "freeplay" || !state.training?.editor) closeShotEditor();
   document.body.classList.toggle("preset-creator-page", state.page === "preset-creator");
   document.body.classList.toggle("active-spawned-page", state.page === "active-spawned");
   controls.replaceChildren();
@@ -4810,6 +5603,7 @@ function renderContent() {
 
   rows.classList.remove("player-name-layout");
   if (state.page === "player-name") return playerName();
+  if (state.page === "player-status") return friendStatus();
   if (state.page === "player-friends") return friendNames();
   if (state.page === "player-scoreboard") return scoreboard();
   if (state.page === "action-button") return actionButtons();
@@ -4822,7 +5616,9 @@ function renderContent() {
   if (state.page === "live-colours") return gameColours();
   if (state.page === "live-goal-explosion") return rows.append(liveGoalExplosion());
   if (state.page === "live-wheels") return rows.append(liveCosmeticEditor("alignment"));
+  if (state.page === "live-lighting") return rows.append(liveCosmeticEditor("lighting"));
   if (state.page === "replay-library") return replayLibrary();
+  if (state.page === "replay-training") return replayTraining();
   if (state.page === "presets") return presets();
   if (state.page === "discord-settings") return discordSettings();
   if (state.page === "system-settings") return systemSettings();
@@ -4847,6 +5643,7 @@ function renderContent() {
   if (state.page === "plugin-settings") return pluginSettings();
   if (state.page === "player-rank") return playerRank();
   if (state.page === "profile-pictures") return profilePictures();
+  if (state.page === "banner-border") return bannerBorder();
   if (state.page === "titles") return titles();
   if (state.page === "preset-creator") return presetCreator();
   if (state.page === "loadouts") {
@@ -4936,10 +5733,11 @@ window.showManager = data => {
       loadoutView.importOpen = false;
     }
   }
-  const editingName = state?.page === "player-name" && data.page === state.page &&
+  const editingName = ["player-name", "player-status"].includes(state?.page) && data.page === state.page &&
     rows.contains(document.activeElement) && document.activeElement.matches("input[type=text]");
   // A custom rainbow keeps its stop drag and colour picker through status updates.
   const editingLive = state?.page === data.page && (gradientView.dragging ||
+    (document.activeElement?.closest(".menu-map-tweaks") && document.activeElement.matches("input[type=number]")) ||
     (document.activeElement?.closest(".live-cosmetics") && document.activeElement.matches("input,select,.live-gradient-stop")) ||
     !!window.hebnixColourPicker?.input()?.closest(".live-gradient-editor"));
   const editingTheme = state?.page === data.page && state?.themePage === data.themePage && state?.theme === data.theme &&

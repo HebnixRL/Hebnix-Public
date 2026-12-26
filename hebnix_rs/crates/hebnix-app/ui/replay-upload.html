@@ -15,13 +15,11 @@
           <h2 class="h5 mb-0">Automatic replays</h2>
           <div class="form-check form-switch mb-0"><input class="form-check-input" type="checkbox" id="enabled"><label class="form-check-label" for="enabled">Enabled</label></div>
         </div>
-        <p class="small text-body-secondary">Save finished matches automatically. Upload them to ballchasing.com if you want to share or analyse them.</p>
+        <p class="small text-body-secondary">Save finished matches automatically. Upload them to ballchasing.com or fiftyfifty if you want to share or analyse them.</p>
         <p id="patch-status" class="text-warning small" role="status" hidden></p>
         <div class="replay-option-row"><div><label for="save_locally" class="fw-semibold">Save on this computer</label><p class="small text-body-secondary mb-0">Keep a local copy of each replay.</p></div><input class="form-check-input" type="checkbox" id="save_locally"></div>
         <div class="replay-option-row"><div><label for="upload_enabled" class="fw-semibold">Upload to ballchasing.com</label><p class="small text-body-secondary mb-0">Send replays to your ballchasing account.</p></div><input class="form-check-input" type="checkbox" id="upload_enabled"></div>
-        <div id="upload-options" class="mt-3" hidden>
-          <label for="provider" class="form-label small">Upload provider</label>
-          <select id="provider" class="form-select form-select-sm mb-3"><option value="ballchasing.com">ballchasing.com</option></select>
+        <div id="upload-options" class="mb-3" hidden>
           <label class="form-label" for="api_key">Ballchasing API key</label>
           <div class="input-group"><input class="form-control" id="api_key" type="password" autocomplete="off" spellcheck="false" aria-describedby="key-help"><button class="btn btn-outline-secondary" type="button" id="clear_key">Clear</button></div>
           <p class="form-text mb-0" id="key-help">Use the API key from your ballchasing account. It is saved when you leave this field.</p>
@@ -30,6 +28,17 @@
             <div class="col-sm-6"><label class="form-label" for="visibility">Who can see uploads?</label><select class="form-select form-select-sm" id="visibility"><option value="private">Only me</option><option value="unlisted">Anyone with the link</option><option value="public">Everyone</option></select></div>
             <div class="col-sm-6"><label class="form-label" for="group_id">Replay group <span class="text-body-secondary small">(optional)</span></label><input class="form-control form-control-sm" id="group_id" placeholder="Ballchasing group ID"></div>
           </div>
+        </div>
+        <div class="replay-option-row"><div><label for="fiftyfifty_enabled" class="fw-semibold">Upload to fiftyfifty</label><p class="small text-body-secondary mb-0">Send replays to your fiftyfifty account. They are always public there.</p></div><input class="form-check-input" type="checkbox" id="fiftyfifty_enabled"></div>
+        <div id="fiftyfifty-options" hidden>
+          <label class="form-label" for="fiftyfifty_api_key">fiftyfifty API key</label>
+          <div class="input-group"><input class="form-control" id="fiftyfifty_api_key" type="password" autocomplete="off" spellcheck="false" aria-describedby="fiftyfifty-key-help"><button class="btn btn-outline-secondary" type="button" id="clear_fiftyfifty_key">Clear</button></div>
+          <p class="form-text mb-0" id="fiftyfifty-key-help">Make a key under My replays on fiftyfifty. It is saved when you leave this field.</p>
+          <p class="text-warning small mt-2 mb-0" id="missing-fiftyfifty-key" hidden>Add an API key to enable uploads.</p>
+          <label class="form-label mt-3" for="fiftyfifty_group_id">Replay group <span class="text-body-secondary small">(optional)</span></label>
+          <input class="form-control form-control-sm" id="fiftyfifty_group_id" placeholder="Group ID or link" spellcheck="false" aria-describedby="fiftyfifty-group-help">
+          <p class="form-text mb-0" id="fiftyfifty-group-help">Use a public group, an unlisted group you belong to, or a private group you own. Replays stay public in any group.</p>
+          <p class="text-warning small mt-2 mb-0" id="invalid-fiftyfifty-group" hidden>This group ID is not valid. Copy it from the group's page.</p>
         </div>
       </section>
       <section class="tracker-detail p-3">

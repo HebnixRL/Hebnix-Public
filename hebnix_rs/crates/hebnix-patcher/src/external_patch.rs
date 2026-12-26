@@ -17,9 +17,8 @@
 //!   insert_before_tail(path, p, tail)   p goes before the last `tail` bytes
 //!   data(path)                an export's bytes, as a string (offsets count from 0)
 //!   write(path, offset, bytes)          overwrite bytes inside an export; its size never changes
-//!   movie(package, export, file, sha256)  swap a GFx movie: `file` (a .swf beside the patch)
-//!                             replaces `export` in `package`, only over the movie it holds (the
-//!                             sha256 given is the expected vanilla movie, not enforced); Remove
+//!   movie(package, export, file)        swap a GFx movie: `file` (a .swf beside the patch)
+//!                             replaces `export` in `package`, over the movie it holds; Remove
 //!                             puts back the movie that was there before
 //!
 //! Only `string`, `table` and `math` are loaded: a patch can't touch files or the OS.
@@ -42,7 +41,7 @@ pub enum Op {
     InsertBeforeTail { path: String, script: Script, tail: usize },
     Write { path: String, offset: usize, bytes: Vec<u8> },
     /// Not TAGame: a movie in a GFX package, see `install`.
-    Movie { package: String, export: String, file: String, vanilla: String },
+    Movie { package: String, export: String, file: String },
 }
 
 fn lua_err(text: impl Into<String>) -> mlua::Error {
@@ -200,9 +199,11 @@ pub fn run(upk: &UpkPackage, source: &str) -> Result<Vec<Op>, String> {
             ops.borrow_mut().push(Op::InsertBeforeTail { path, script: p.0.clone(), tail });
             Ok(())
         })?)?;
-        globals.set("movie", scope.create_function(|_, (package, export, file, vanilla): (String, String, String, String)| {
-            valid_movie(&package, &file, &vanilla).map_err(lua_err)?;
-            ops.borrow_mut().push(Op::Movie { package, export, file, vanilla: vanilla.to_ascii_lowercase() });
+        globals.set("movie", scope.create_function(|_, (package, export, file, vanilla): (String, String, String, Option<String>)| {
+            // older patch files pass a fourth argument, which is not used
+            let _ = vanilla;
+            valid_movie(&package, &file).map_err(lua_err)?;
+            ops.borrow_mut().push(Op::Movie { package, export, file });
             Ok(())
         })?)?;
         lua.load(source).exec()
@@ -289,21 +290,21 @@ struct Written {
     after: Vec<u8>,
 }
 
-/// A movie a patch swapped in a GFX package, by sha256. The vanilla movie is kept
-/// beside the receipt (`movie_backup`).
+/// A movie a patch swapped in a GFX package. The game's movie and the installed
+/// one are kept beside the receipt (`movie_backup`, `movie_installed`).
 #[derive(Clone, Serialize, Deserialize)]
 struct Swapped {
     package: String,
     export: String,
     file: String,
-    vanilla: String,
-    after: String,
 }
 
 #[derive(Serialize, Deserialize)]
 struct Receipt {
     id: String,
-    source_hash: u64,
+    /// The patch file as it was installed.
+    #[serde(default)]
+    source: String,
     functions: Vec<Changed>,
     #[serde(default)]
     data: Vec<Written>,
@@ -363,11 +364,6 @@ fn owner(id: &str) -> String {
     format!("external:{id}")
 }
 
-/// FNV-1a: enough to tell whether a patch file changed.
-fn hash(source: &str) -> u64 {
-    source.bytes().fold(0xcbf29ce484222325, |h, b| (h ^ b as u64).wrapping_mul(0x100000001b3))
-}
-
 fn valid_id(id: &str) -> Result<(), String> {
     if id.is_empty() || !id.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_') {
         return Err("a patch id may only hold letters, digits, '-' and '_'".into());
@@ -376,8 +372,8 @@ fn valid_id(id: &str) -> Result<(), String> {
 }
 
 /// A movie patch names a GFX_*_SF.upk package and a .swf file directly in the patches
-/// folder, and pins the vanilla movie by sha256.
-fn valid_movie(package: &str, file: &str, vanilla: &str) -> Result<(), String> {
+/// folder.
+fn valid_movie(package: &str, file: &str) -> Result<(), String> {
     let stem = package.strip_suffix(".upk").unwrap_or_default();
     if !(stem.starts_with("GFX_") && stem.ends_with("_SF") && stem.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')) {
         return Err(format!("{package}: movie() only takes a GFX_*_SF.upk package"));
@@ -385,14 +381,23 @@ fn valid_movie(package: &str, file: &str, vanilla: &str) -> Result<(), String> {
     if file.starts_with('.') || !file.ends_with(".swf") || !file.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.')) {
         return Err(format!("{file}: the movie must be a .swf file name in the patches folder"));
     }
-    if vanilla.len() != 64 || !vanilla.chars().all(|c| c.is_ascii_hexdigit()) {
-        return Err("movie(): the vanilla sha256 must be 64 hex digits".into());
-    }
     Ok(())
 }
 
 fn movie_backup(cooked: &Path, id: &str, export: &str) -> PathBuf {
     receipts(cooked).join(format!("{id}.{export}.vanilla.swf"))
+}
+
+fn movie_installed(cooked: &Path, id: &str, export: &str) -> PathBuf {
+    receipts(cooked).join(format!("{id}.{export}.installed.swf"))
+}
+
+/// The movie `m` wrote. A receipt from an older release kept no copy of it, so the
+/// patch's own .swf file stands in.
+fn installed_movie(cooked: &Path, id: &str, m: &Swapped) -> Option<Vec<u8>> {
+    std::fs::read(movie_installed(cooked, id, &m.export))
+        .or_else(|_| std::fs::read(patches_dir().join(&m.file)))
+        .ok()
 }
 
 /// The package and the movie it holds now.
@@ -419,7 +424,7 @@ fn stage_movie(cooked: &Path, mut upk: UpkPackage, package: &str, export: &str, 
         .and_then(|()| upk.save_fast(&temp))
         .and_then(|()| {
             let saved = UpkPackage::load(&temp)?;
-            if workshop_menu_ui::digest(&workshop_menu_ui::read_movie(&saved, package, export)?) == workshop_menu_ui::digest(swf) {
+            if workshop_menu_ui::same(&workshop_menu_ui::read_movie(&saved, package, export)?, swf) {
                 Ok(())
             } else {
                 Err(format!("The patched {package} failed validation, nothing was written."))
@@ -437,17 +442,14 @@ fn stage_movie(cooked: &Path, mut upk: UpkPackage, package: &str, export: &str, 
 /// Put `m`'s vanilla movie back, staged. None when the package already holds it.
 fn stage_restore(cooked: &Path, id: &str, m: &Swapped) -> Result<Option<Staged>, String> {
     let (upk, current) = movie_now(cooked, &m.package, &m.export)?;
-    let now = workshop_menu_ui::digest(&current);
-    if now == m.vanilla {
+    let vanilla = std::fs::read(movie_backup(cooked, id, &m.export))
+        .map_err(|_| format!("The original movie of {} is missing. Verify the game files.", m.package))?;
+    if workshop_menu_ui::same(&current, &vanilla) {
         return Ok(None);
     }
-    if now != m.after {
+    if !installed_movie(cooked, id, m).is_some_and(|ours| workshop_menu_ui::same(&current, &ours)) {
         return Err(format!("{} was changed by something else. Verify the game files, then apply the patch again.", m.package));
     }
-    let vanilla = std::fs::read(movie_backup(cooked, id, &m.export))
-        .ok()
-        .filter(|bytes| workshop_menu_ui::digest(bytes) == m.vanilla)
-        .ok_or_else(|| format!("The original movie of {} is missing. Verify the game files.", m.package))?;
     let temp = stage_movie(cooked, upk, &m.package, &m.export, &vanilla)?;
     Ok(Some(Staged { live: game_path::resolve(cooked, &m.package), temp, new: None, old: Some(m.clone()) }))
 }
@@ -488,11 +490,12 @@ fn swap_in(cooked: &Path, s: &Staged, label: &str) -> Result<(), String> {
 fn movies_status(cooked: &Path, receipt: &Receipt, files: bool) -> Status {
     for m in &receipt.movies {
         match movie_now(cooked, &m.package, &m.export) {
-            Ok((_, swf)) if workshop_menu_ui::digest(&swf) == m.after => {}
+            Ok((_, swf)) if installed_movie(cooked, &receipt.id, m).is_some_and(|ours| workshop_menu_ui::same(&swf, &ours)) => {}
             _ => return Status::Damaged,
         }
     }
-    let changed = |m: &Swapped| std::fs::read(patches_dir().join(&m.file)).map_or(true, |swf| workshop_menu_ui::digest(&swf) != m.after);
+    let changed = |m: &Swapped| std::fs::read(patches_dir().join(&m.file))
+        .map_or(true, |swf| installed_movie(cooked, &receipt.id, m).is_none_or(|ours| !workshop_menu_ui::same(&swf, &ours)));
     if files && receipt.movies.iter().any(changed) { Status::Outdated } else { Status::Installed }
 }
 
@@ -536,7 +539,7 @@ fn status_in(upk: &UpkPackage, receipt: &Receipt, source: Option<&str>) -> Statu
         && receipt.data.iter().all(|w| bytes_at(upk, w).as_deref() == Some(w.after.as_slice()));
     match (all, source) {
         (false, _) => Status::Damaged,
-        (true, Some(text)) if hash(text) != receipt.source_hash => Status::Outdated,
+        (true, Some(text)) if text != receipt.source => Status::Outdated,
         _ => Status::Installed,
     }
 }
@@ -571,7 +574,7 @@ pub fn reapply_with(cooked: &Path, id: &str, source: &str, files: &[(&str, &[u8]
     let Some(receipt) = load_receipt(cooked, id) else { return Ok(()) };
     let upk = UpkPackage::load(&game_path::resolve(cooked, PACKAGE))?;
     let movies_current = movies_status(cooked, &receipt, false) == Status::Installed
-        && receipt.movies.iter().all(|m| files.iter().find(|(name, _)| *name == m.file).is_none_or(|(_, swf)| workshop_menu_ui::digest(swf) == m.after));
+        && receipt.movies.iter().all(|m| files.iter().find(|(name, _)| *name == m.file).is_none_or(|(_, swf)| installed_movie(cooked, id, m).is_some_and(|ours| workshop_menu_ui::same(swf, &ours))));
     match status_in(&upk, &receipt, Some(source)) {
         Status::Installed if movies_current => return Ok(()),
         // the old receipt describes a package that no longer exists
@@ -675,7 +678,7 @@ fn install_checked(cooked: &Path, id: &str, source: &str, files: &[(&str, &[u8])
         staged.iter().for_each(|s| drop(std::fs::remove_file(&s.temp)));
         return Err(error);
     }
-    let mut receipt = Receipt { id: id.into(), source_hash: hash(source), functions, data, movies: Vec::new() };
+    let mut receipt = Receipt { id: id.into(), source: source.to_owned(), functions, data, movies: Vec::new() };
     if reverted || !receipt.functions.is_empty() || !receipt.data.is_empty() {
         let committed = commit(cooked, &live, &before, &upk, &format!("External patch {id}"), |staged| {
             status_in(staged, &receipt, None) == Status::Installed
@@ -688,6 +691,11 @@ fn install_checked(cooked: &Path, id: &str, source: &str, files: &[(&str, &[u8])
     ledger.save(cooked)?;
     let renamed;
     (receipt.movies, renamed) = finish(cooked, &format!("External patch {id}"), staged, movies);
+    for m in &receipt.movies {
+        if let Ok((_, swf)) = movie_now(cooked, &m.package, &m.export) {
+            upk_history::replace(&movie_installed(cooked, id, &m.export), &swf)?;
+        }
+    }
     let dir = receipts(cooked);
     std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
     upk_history::replace(&dir.join(format!("{id}.json")), &serde_json::to_vec(&receipt).map_err(|e| e.to_string())?)?;
@@ -701,7 +709,7 @@ fn stage_movies(cooked: &Path, id: &str, ops: &[Op], old: Option<&Receipt>, file
     let old_movies = old.map(|r| r.movies.as_slice()).unwrap_or_default();
     let mut packages = Vec::new();
     for op in ops {
-        let Op::Movie { package, export, file, vanilla } = op else { continue };
+        let Op::Movie { package, export, file } = op else { continue };
         if packages.contains(package) {
             return Err(format!("{package}: a patch can swap one movie per package"));
         }
@@ -714,30 +722,25 @@ fn stage_movies(cooked: &Path, id: &str, ops: &[Op], old: Option<&Receipt>, file
             return Err(format!("{file} is not a SWF movie"));
         }
         let (upk, current) = movie_now(cooked, package, export)?;
-        let (now, after) = (workshop_menu_ui::digest(&current), workshop_menu_ui::digest(&swf));
-        let backup = movie_backup(cooked, id, export);
         let earlier = old_movies.iter().find(|m| m.package == *package && m.export == *export);
-        // The pinned sha256 is only a hint: a game update may change the movie, and the
-        // patch is applied over whatever is there. `original` is the movie Remove puts back.
-        // ours from an earlier install (or one whose receipt a reapply dropped)
-        let ours = now != *vanilla && (now == after || earlier.is_some_and(|m| m.after == now));
-        let kept = if ours { std::fs::read(&backup).ok().map(|bytes| workshop_menu_ui::digest(&bytes)) } else { None };
-        let original = match kept {
-            Some(original) => original,
-            None if ours => earlier.map_or_else(|| vanilla.clone(), |m| m.vanilla.clone()),
-            None => {
-                std::fs::create_dir_all(receipts(cooked)).map_err(|e| e.to_string())?;
-                upk_history::replace(&backup, &current)?;
-                now.clone()
-            }
-        };
-        let new = Swapped { package: package.clone(), export: export.clone(), file: file.clone(), vanilla: original, after: after.clone() };
-        if now == after {
+        // The patch is applied over whatever is there; the backup is the movie Remove
+        // puts back, so one of ours is never saved as it.
+        let is = |path: PathBuf| std::fs::read(path).is_ok_and(|saved| workshop_menu_ui::same(&saved, &current));
+        let already = workshop_menu_ui::same(&current, &swf);
+        let ours = already
+            || is(movie_installed(cooked, id, export))
+            || earlier.and_then(|m| installed_movie(cooked, id, m)).is_some_and(|saved| workshop_menu_ui::same(&saved, &current));
+        if !ours {
+            std::fs::create_dir_all(receipts(cooked)).map_err(|e| e.to_string())?;
+            upk_history::replace(&movie_backup(cooked, id, export), &current)?;
+        }
+        let new = Swapped { package: package.clone(), export: export.clone(), file: file.clone() };
+        if already {
             movies.push(new);
             continue;
         }
         let temp = stage_movie(cooked, upk, package, export, &swf)?;
-        staged.push(Staged { live: game_path::resolve(cooked, package), temp, new: Some(new), old: earlier.filter(|m| m.after == now).cloned() });
+        staged.push(Staged { live: game_path::resolve(cooked, package), temp, new: Some(new), old: earlier.filter(|_| ours).cloned() });
     }
     for m in old_movies.iter().filter(|m| !packages.contains(&m.package)) {
         staged.extend(stage_restore(cooked, id, m)?);
@@ -789,6 +792,7 @@ pub fn remove(cooked: &Path, id: &str) -> Result<String, String> {
     }
     for m in &receipt.movies {
         let _ = std::fs::remove_file(movie_backup(cooked, id, &m.export));
+        let _ = std::fs::remove_file(movie_installed(cooked, id, &m.export));
     }
     let _ = std::fs::remove_file(receipts(cooked).join(format!("{id}.json")));
     Ok(format!("{id} removed"))

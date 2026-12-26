@@ -88,6 +88,9 @@ struct Player {
     presence: Option<Presence>,
     #[serde(default)]
     links: Vec<FriendLink>,
+    /// Their Discord display name. None until they sign in to a server that stores it.
+    #[serde(default)]
+    discord_name: Option<String>,
 }
 
 #[derive(Clone, Deserialize)]
@@ -97,6 +100,15 @@ struct FriendLink {
     platform_id: String,
     #[serde(default)]
     display_name: String,
+}
+
+impl FriendLink {
+    fn key(&self) -> String { link_key(&self.platform, &self.platform_id) }
+
+    /// Its name, or else its platform's.
+    fn label(&self) -> &str {
+        if self.display_name.is_empty() { platform_name(&self.platform) } else { &self.display_name }
+    }
 }
 
 #[derive(Clone, Deserialize)]
@@ -292,14 +304,76 @@ fn request(
     })
 }
 
+/// A Discord username as the user typed it, or None when Discord doesn't allow it.
+fn discord_username(text: &str) -> Option<String> {
+    let name = text.trim().trim_start_matches('@').to_ascii_lowercase();
+    let valid = (2..=32).contains(&name.len())
+        && !name.contains("..")
+        && name.bytes().all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || matches!(byte, b'.' | b'_'));
+    valid.then_some(name)
+}
+
+/// The player ID Rocket League's own servers use for a linked account. The server
+/// answers with its own platform names, such as `Epic`, so case and spelling vary.
+fn game_player_id(platform: &str, platform_id: &str) -> Option<String> {
+    let platform = match platform.trim().to_ascii_lowercase().as_str() {
+        "steam" => "Steam",
+        "epic" | "epicgames" => "Epic",
+        "psn" | "ps4" | "ps5" | "playstation" => "PS4",
+        "xbox" | "xbl" | "xboxone" => "XboxOne",
+        "switch" | "nintendo" => "Switch",
+        _ => return None,
+    };
+    let id = platform_id.trim();
+    (!id.is_empty() && !id.contains('|')).then(|| format!("{platform}|{id}|0"))
+}
+
+/// Which of a friend's accounts has its options open: the one picked, or their only one.
+fn open_link<'a>(picked: &HashMap<String, String>, player: &'a Player) -> Option<&'a FriendLink> {
+    match picked.get(&player.player_id) {
+        Some(key) => player.links.iter().find(|link| link.key() == *key),
+        None => player.links.first().filter(|_| player.links.len() == 1),
+    }
+}
+
 #[derive(Clone)]
 struct Avatar {
     uri: String,
     bytes: Arc<[u8]>,
 }
 
+/// Nobody has this ID, so the server answers with the picture it gives everyone without one.
+const NO_PICTURE: &str = "player-999999999999";
+
+/// The friend's own picture, or None when they have none.
 fn fetch_avatar(session: &Session, player_id: &str) -> Option<Avatar> {
+    static PLACEHOLDER: std::sync::OnceLock<Vec<u8>> = std::sync::OnceLock::new();
+    let picture = fetch_picture(session, player_id)?;
+    if PLACEHOLDER.get().is_none() {
+        if let Some(placeholder) = fetch_picture(session, NO_PICTURE) {
+            let _ = PLACEHOLDER.set(placeholder);
+        }
+    }
+    if PLACEHOLDER.get() == Some(&picture) {
+        return None;
+    }
+    avatar_from(&picture)
+}
+
+/// Sized for the friends list, as every header update carries all of them.
+fn avatar_from(picture: &[u8]) -> Option<Avatar> {
     use base64::Engine;
+    let mut png = std::io::Cursor::new(Vec::new());
+    image::load_from_memory(picture).ok()?.thumbnail(96, 96)
+        .write_to(&mut png, image::ImageFormat::Png).ok()?;
+    let bytes = png.into_inner();
+    Some(Avatar {
+        uri: format!("data:image/png;base64,{}", base64::engine::general_purpose::STANDARD.encode(&bytes)),
+        bytes: Arc::from(bytes),
+    })
+}
+
+fn fetch_picture(session: &Session, player_id: &str) -> Option<Vec<u8>> {
     if player_id.is_empty()
         || !player_id.bytes().all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_'))
     {
@@ -311,7 +385,7 @@ fn fetch_avatar(session: &Session, player_id: &str) -> Option<Avatar> {
         .build()
         .ok()?;
     let reply = client
-        .get(format!("{REQUEST}/players/{player_id}/avatar"))
+        .get(format!("{REQUEST}/avatars/{player_id}"))
         .bearer_auth(&session.token)
         .header("X-Hebnix-Device", &session.device)
         .header("X-App-Token", hebnix_sdk::req_auth::app_token().ok()?)
@@ -320,19 +394,9 @@ fn fetch_avatar(session: &Session, player_id: &str) -> Option<Avatar> {
     if !reply.status().is_success() {
         return None;
     }
-    let kind = reply
-        .headers()
-        .get(reqwest::header::CONTENT_TYPE)
-        .and_then(|value| value.to_str().ok())
-        .map(|value| value.split(';').next().unwrap_or_default().trim().to_ascii_lowercase())?;
-    if !matches!(kind.as_str(), "image/png" | "image/jpeg" | "image/webp" | "image/gif") {
-        return None;
-    }
-    let bytes = reply.bytes().ok().filter(|bytes| !bytes.is_empty() && bytes.len() <= 512 * 1024)?;
-    Some(Avatar {
-        uri: format!("data:{kind};base64,{}", base64::engine::general_purpose::STANDARD.encode(&bytes)),
-        bytes: Arc::from(bytes.as_ref()),
-    })
+    // The server keeps pictures up to 1 MB.
+    let bytes = reply.bytes().ok().filter(|bytes| !bytes.is_empty() && bytes.len() <= 1_000_000)?;
+    Some(bytes.to_vec())
 }
 
 fn local_player_link() -> Option<Value> {
@@ -390,7 +454,7 @@ fn refresh(
     }))
 }
 
-#[derive(Default, PartialEq)]
+#[derive(Clone, Copy, Default, PartialEq)]
 enum View {
     #[default]
     Friends,
@@ -404,8 +468,15 @@ enum View {
 struct PresenceNotificationSettings {
     hide_match_users: bool,
     hide: bool,
+    /// Neither send the equipped spawned title nor show other players'.
+    hide_titles: bool,
     /// Accounts the user unlinked; they are not linked again automatically.
     unlinked: Vec<String>,
+    /// Show friends by their Discord display name instead of their account's.
+    discord_names: bool,
+    /// The account each friend was last seen online with, as `link_key`, by player ID.
+    /// Kept here because the server only knows it while they are online.
+    last_accounts: HashMap<String, String>,
     #[serde(skip)]
     loaded: bool,
 }
@@ -438,6 +509,42 @@ impl PresenceNotificationSettings {
         }
         std::fs::write(path, serde_json::to_vec(self)?)
     }
+
+    /// Notes the account each online friend is on. True when that changed anything.
+    fn remember_accounts(&mut self, friends: &[Player]) -> bool {
+        let mut changed = false;
+        for player in friends.iter().filter(|player| player.status == "accepted" && player.online()) {
+            let Some(key) = player.links.first().map(FriendLink::key) else { continue };
+            if self.last_accounts.get(&player.player_id) != Some(&key) {
+                self.last_accounts.insert(player.player_id.clone(), key);
+                changed = true;
+            }
+        }
+        changed
+    }
+
+    /// The account this friend was last online with, if one was seen and is still linked.
+    fn last_account<'a>(&self, player: &'a Player) -> Option<&'a FriendLink> {
+        let key = self.last_accounts.get(&player.player_id)?;
+        player.links.iter().find(|link| link.key() == *key)
+    }
+
+    /// The name of the account they are or were last online with.
+    fn account_name<'a>(&self, player: &'a Player) -> &'a str {
+        // The server puts the account they are online with first.
+        let last = if player.online() { None } else { self.last_account(player) };
+        last.or_else(|| player.links.first())
+            .map(|link| link.display_name.as_str())
+            .filter(|name| !name.is_empty())
+            .unwrap_or(&player.username)
+    }
+
+    /// The name to show a friend by. Without a known Discord name it is the account's.
+    fn shown_name<'a>(&self, player: &'a Player) -> &'a str {
+        player.discord_name.as_deref()
+            .filter(|name| self.discord_names && !name.is_empty())
+            .unwrap_or_else(|| self.account_name(player))
+    }
 }
 
 #[derive(Default)]
@@ -467,6 +574,14 @@ pub(super) struct Network {
     session: Option<Session>,
     error: String,
     job: Option<mpsc::Receiver<Result<Update, Failure>>>,
+    /// Regular checks nobody asked for. They never disable the panel's buttons.
+    background: Option<mpsc::Receiver<Result<Update, Failure>>>,
+    /// The error shown and when it appeared, so an old one goes away by itself.
+    error_shown: Option<(String, Instant)>,
+    /// Why the game can't take a `GameAction` right now, from the app each frame.
+    game_blocked: Option<&'static str>,
+    /// What to ask the game, a name to show and the game's text for the player.
+    pending_game: Option<(GameAction, String, String)>,
     next_poll: Option<Instant>,
     rate_limited_until: Option<Instant>,
     next_heartbeat: Option<Instant>,
@@ -477,6 +592,9 @@ pub(super) struct Network {
     friend_ranks: HashMap<String, hebnix_sdk::tracker::PlayerStats>,
     match_players: Vec<(String, String, String)>,
     match_notified: std::collections::HashSet<(String, String)>,
+    /// Spawned titles of the Hebnix users in this match, by platform and ID.
+    match_titles: HashMap<(String, String), crate::patcher::live_cosmetics::SharedTitle>,
+    live_title: Arc<Mutex<Value>>,
     match_lookup: Option<mpsc::Receiver<Vec<(String, String, String)>>>,
     next_match_lookup: Option<Instant>,
     notification_settings: PresenceNotificationSettings,
@@ -484,13 +602,21 @@ pub(super) struct Network {
     account_settings_session: Option<String>,
     account_settings_requested: bool,
     friend_code_input: String,
+    /// The Add tab takes a friend code instead of a Discord username.
+    add_by_code: bool,
+    username_input: String,
+    /// Friend requests accepted by the server; the web panel clears its input when it changes.
+    requests_sent: u32,
     avatars: HashMap<String, Option<Avatar>>,
     avatar_job: Option<mpsc::Receiver<(String, Option<Avatar>)>>,
     friend_open: std::collections::HashSet<String>,
-    friend_link: HashMap<String, usize>,
+    /// The account whose options are open for a friend, as `link_key`. Empty when closed.
+    friend_link: HashMap<String, String>,
+    /// Accounts whose ranks were asked for, as `link_key`.
+    ranks_open: std::collections::HashSet<String>,
     friend_query: String,
     view: View,
-    confirm_block: Option<String>,
+    /// The friend the delete dialog is about.
     confirm_remove: Option<String>,
 }
 
@@ -501,14 +627,17 @@ impl Network {
         let settings = self.account_settings.as_ref().filter(|_| {
             session.is_some_and(|session| self.account_settings_session.as_ref() == Some(&session.token))
         });
+        let names = &self.notification_settings;
         let players: Vec<_> = self.snapshot.iter().flat_map(|snapshot| &snapshot.friends)
             .map(|player| {
+                let last = names.last_account(player).map(FriendLink::key);
                 let links: Vec<_> = player.links.iter().enumerate().map(|(index, link)| {
                     let stats = self.friend_ranks.get(&format!("{}:{}", link.platform, link.platform_id));
                     let mut ranks: Vec<_> = stats.into_iter().flat_map(|stats| stats.ranks.values()).collect();
                     ranks.sort_by_key(|rank| rank.playlist_id);
                     json!({
-                        "index": index, "platform": link.platform, "name": link.display_name,
+                        "key": link.key(), "platform": platform_name(&link.platform), "name": link.display_name,
+                        "online": player.online() && index == 0, "last": !player.online() && last.as_ref() == Some(&link.key()),
                         "loaded": stats.is_some(), "error": stats.and_then(|stats| stats.error.as_deref()),
                         "ranks": ranks.into_iter().map(|rank| json!({
                             "mode": rank.playlist_name, "rank": format!("{} {}", rank.tier_name, rank.division_name),
@@ -516,20 +645,25 @@ impl Network {
                     })
                 }).collect();
                 json!({
-                    "id": player.player_id, "name": player.username, "status": player.status,
+                    "id": player.player_id, "name": names.shown_name(player), "status": player.status,
+                    "account_name": names.account_name(player), "discord_name": player.discord_name,
                     "direction": player.direction, "presence": player.presence_label(), "online": player.online(),
                     "avatar": self.avatars.get(&player.player_id).and_then(|avatar| avatar.as_ref()).map(|avatar| avatar.uri.as_str()),
                     "links": links,
                 })
             }).collect();
         json!({
-            "signed_in": signed_in, "enabled": self.actions_enabled(), "busy": self.job.is_some(),
+            "signed_in": signed_in, "enabled": self.actions_enabled(), "busy": self.busy(),
             "error": self.error, "players": players,
             "warnings": self.snapshot.as_ref().filter(|_| self.rocket_league_running).map(|snapshot| &snapshot.unavailable_updates),
+            "game_blocked": self.game_blocked,
+            "discord_names": self.notification_settings.discord_names,
+            "requests_sent": self.requests_sent,
             "friend_code": settings.map(|settings| &settings.friend_code),
             "presence": settings.map(|settings| &settings.presence_visibility),
             "hide_match_users": self.notification_settings.hide_match_users,
             "hide_presence": self.notification_settings.hide,
+            "hide_titles": self.notification_settings.hide_titles,
             "links": settings.map(|settings| settings.links.iter().map(|link| json!({
                 "platform": link.platform, "platformId": link.platform_id, "name": link.display_name,
             })).collect::<Vec<_>>()),
@@ -542,12 +676,17 @@ impl Network {
     pub(super) fn web_action(&mut self, ctx: &egui::Context, action: WebAction) {
         use WebAction::*;
         match action {
-            Notifications { hide_match_users, hide_presence } => {
+            Notifications { hide_match_users, hide_presence, hide_titles } => {
+                self.notification_settings.hide_titles = hide_titles;
                 self.notification_settings.hide_match_users = hide_match_users;
                 self.notification_settings.hide = hide_presence;
                 if let Err(error) = self.notification_settings.save() {
                     self.error = error.to_string();
                 }
+                return;
+            }
+            NameMode { discord } => {
+                self.set_name_mode(discord);
                 return;
             }
             SignOut => {
@@ -585,45 +724,141 @@ impl Network {
             Unlink { platform, platform_id } => self.unlink(ctx, session, platform, platform_id),
             Relink { key } => self.relink(&key),
             Add { code } if code.len() == 8 && code.bytes().all(|byte| byte.is_ascii_alphanumeric()) => {
-                self.start(ctx, move |client| {
-                    request(&client, &session, reqwest::Method::POST, "friends", None,
-                        Some(json!({"operation": "send", "friendCode": code.to_ascii_uppercase()})))?;
-                    Ok(Update::FriendRequestSent)
-                });
+                self.send_request(ctx, session, "friendCode", code.to_ascii_uppercase());
             }
+            AddUsername { username } => match discord_username(&username) {
+                Some(username) => self.send_request(ctx, session, "username", username),
+                None => self.error = "That is not a Discord username.".into(),
+            },
+            Game { id, key, action } => self.game_action(&id, &key, action),
             Friend { id, operation } => {
                 let Some(player) = self.snapshot.as_ref().and_then(|snapshot| snapshot.friends.iter().find(|player| player.player_id == id)) else { return };
                 let valid = match operation.as_str() {
-                    "remove" => player.status == "accepted",
+                    "remove" | "remove_block" => player.status == "accepted",
                     "block" => matches!(player.status.as_str(), "accepted" | "pending"),
                     "accept" | "deny" => player.status == "pending" && player.direction == "incoming",
+                    "cancel" => player.status == "pending" && player.direction == "outgoing",
                     "unblock" => player.status == "blocked",
                     _ => false,
                 };
                 if valid {
-                    self.start(ctx, move |client| {
-                        request(&client, &session, reqwest::Method::POST, "friends", None,
-                            Some(json!({"peer": id, "operation": operation})))?;
-                        if operation == "remove" { Ok(Update::FriendRemoved(id)) } else { Ok(Update::Modified) }
-                    });
+                    self.friend_operation(ctx, session, id, operation);
                 }
             }
-            Ranks { id, index } => {
-                let Some(link) = self.snapshot.as_ref().and_then(|snapshot| snapshot.friends.iter()
-                    .find(|player| player.player_id == id && player.status == "accepted"))
-                    .and_then(|player| player.links.get(index)).cloned() else { return };
-                let key = format!("{}:{}", link.platform, link.platform_id);
-                if !self.friend_ranks.contains_key(&key) {
-                    self.start(ctx, move |_| {
-                        let stats = hebnix_sdk::tracker::TrackerClient::default()
-                            .fetch_profile(&link.platform, &link.platform_id)
-                            .unwrap_or_else(|error| hebnix_sdk::tracker::PlayerStats { error: Some(error), ..Default::default() });
-                        Ok(Update::FriendRanks(key, stats))
-                    });
+            Ranks { id, key } => {
+                if let Some(link) = self.friend_account(&id, &key).map(|(_, link)| link.clone()) {
+                    self.fetch_ranks(ctx, link);
                 }
             }
             _ => {}
         }
+    }
+
+    fn set_name_mode(&mut self, discord: bool) {
+        self.notification_settings.discord_names = discord;
+        if let Err(error) = self.notification_settings.save() {
+            self.error = error.to_string();
+        }
+    }
+
+    /// Changes a friendship. `remove_block` is both at once: the server keeps a friendship
+    /// under a block, so without the removal unblocking would bring them back.
+    fn friend_operation(&mut self, ctx: &egui::Context, session: Session, peer: String, operation: String) {
+        self.start(ctx, move |client| {
+            let send = |operation: &str| {
+                request(&client, &session, reqwest::Method::POST, "friends", None,
+                    Some(json!({"peer": peer, "operation": operation})))
+            };
+            match operation.as_str() {
+                "remove_block" => {
+                    // Blocked first, so they can't send a new request in between.
+                    send("block")?;
+                    send("remove")?;
+                }
+                "cancel" => {
+                    send("cancel").map_err(|mut failure| {
+                        // The operation is valid, so a server that rejects it doesn't have it.
+                        if failure.status == 400 {
+                            failure.message = "Hebnix Network can't cancel requests yet.".into();
+                        }
+                        failure
+                    })?;
+                }
+                operation => { send(operation)?; }
+            }
+            Ok(match operation.as_str() {
+                "remove" | "cancel" => Update::FriendRemoved(peer),
+                _ => Update::Modified,
+            })
+        });
+    }
+
+    /// An accepted friend and one of their accounts, by `link_key`.
+    fn friend_account(&self, id: &str, key: &str) -> Option<(&Player, &FriendLink)> {
+        let player = self.snapshot.as_ref()?.friends.iter()
+            .find(|player| player.player_id == id && player.status == "accepted")?;
+        Some((player, player.links.iter().find(|link| link.key() == key)?))
+    }
+
+    fn fetch_ranks(&mut self, ctx: &egui::Context, link: FriendLink) {
+        let key = format!("{}:{}", link.platform, link.platform_id);
+        if self.friend_ranks.contains_key(&key) {
+            return;
+        }
+        self.start(ctx, move |_| {
+            let stats = hebnix_sdk::tracker::TrackerClient::default()
+                .fetch_profile(&link.platform, &link.platform_id)
+                .unwrap_or_else(|error| hebnix_sdk::tracker::PlayerStats { error: Some(error), ..Default::default() });
+            Ok(Update::FriendRanks(key, stats))
+        });
+    }
+
+    /// Sends a friend request. `field` is how the player was named: "friendCode" or "username".
+    fn send_request(&mut self, ctx: &egui::Context, session: Session, field: &'static str, value: String) {
+        self.start(ctx, move |client| {
+            request(&client, &session, reqwest::Method::POST, "friends", None,
+                Some(json!({"operation": "send", field: value})))
+                .map_err(|mut failure| {
+                    // Usernames are checked before sending, so a server that rejects one doesn't take them.
+                    if field == "username" && failure.status == 400 {
+                        failure.message = "Hebnix Network can't add players by Discord username yet. Use their friend code.".into();
+                    }
+                    failure
+                })?;
+            Ok(Update::FriendRequestSent)
+        });
+    }
+
+    /// Whether anyone could be invited to a party, so whether it is worth finding out if the game can.
+    pub(super) fn has_friends(&self) -> bool {
+        self.snapshot.as_ref().is_some_and(|snapshot| snapshot.friends.iter().any(|player| player.status == "accepted"))
+    }
+
+    pub(super) fn set_game_blocked(&mut self, reason: Option<&'static str>) { self.game_blocked = reason; }
+
+    /// What the app should ask the game, the name to show and the game's text for the player.
+    pub(super) fn take_game_action(&mut self) -> Option<(GameAction, String, String)> { self.pending_game.take() }
+
+    pub(super) fn game_action_failed(&mut self, error: String) { self.error = error; }
+
+    /// Something the user is waiting for: their own action, or the first friends list.
+    fn busy(&self) -> bool { self.job.is_some() || self.background.is_some() && self.snapshot.is_none() }
+
+    fn game_action(&mut self, id: &str, key: &str, action: GameAction) {
+        if let Some(reason) = self.game_blocked {
+            self.error = reason.into();
+            return;
+        }
+        let Some((name, link)) = self.friend_account(id, key)
+            .map(|(player, link)| (player.username.clone(), link.clone()))
+        else { return };
+        let Some(player) = game_player_id(&link.platform, &link.platform_id) else {
+            self.error = format!("That {} account has no usable player ID.", platform_name(&link.platform));
+            return;
+        };
+        let name = if link.display_name.is_empty() { name } else { link.display_name };
+        self.error.clear();
+        self.pending_game = Some((action, name, player));
     }
 
     /// Removes an account from the signed-in Discord user. The server takes the
@@ -657,6 +892,8 @@ impl Network {
         }
         self.error.clear();
         self.job = None;
+        self.background = None;
+        self.pending_game = None;
         self.snapshot = None;
         self.last_online.clear();
         self.first_directory = None;
@@ -672,9 +909,10 @@ impl Network {
         self.avatar_job = None;
         self.friend_open.clear();
         self.friend_link.clear();
+        self.ranks_open.clear();
         self.friend_query.clear();
         self.friend_code_input.clear();
-        self.confirm_block = None;
+        self.username_input.clear();
         self.confirm_remove = None;
         self.view = View::Friends;
     }
@@ -684,9 +922,38 @@ impl Network {
         ctx: &egui::Context,
         work: impl FnOnce(reqwest::blocking::Client) -> Result<Update, Failure> + Send + 'static,
     ) {
-        let (tx, rx) = mpsc::channel();
-        self.job = Some(rx);
         self.error.clear();
+        self.job = Some(Self::run(ctx, work));
+    }
+
+    fn start_background(
+        &mut self,
+        ctx: &egui::Context,
+        work: impl FnOnce(reqwest::blocking::Client) -> Result<Update, Failure> + Send + 'static,
+    ) {
+        self.background = Some(Self::run(ctx, work));
+    }
+
+    /// The next finished request, the user's own first.
+    fn finished_job(&mut self) -> Option<Result<Update, Failure>> {
+        for slot in [&mut self.job, &mut self.background] {
+            let Some(job) = slot else { continue };
+            let result = match job.try_recv() {
+                Ok(result) => result,
+                Err(mpsc::TryRecvError::Empty) => continue,
+                Err(mpsc::TryRecvError::Disconnected) => Err("Network request stopped".to_owned().into()),
+            };
+            *slot = None;
+            return Some(result);
+        }
+        None
+    }
+
+    fn run(
+        ctx: &egui::Context,
+        work: impl FnOnce(reqwest::blocking::Client) -> Result<Update, Failure> + Send + 'static,
+    ) -> mpsc::Receiver<Result<Update, Failure>> {
+        let (tx, rx) = mpsc::channel();
         let ctx = ctx.clone();
         std::thread::spawn(move || {
             let result = reqwest::blocking::Client::builder()
@@ -698,6 +965,7 @@ impl Network {
             let _ = tx.send(result);
             ctx.request_repaint();
         });
+        rx
     }
 
     pub(super) fn tick(
@@ -762,18 +1030,11 @@ impl Network {
         self.poll_match_users(ctx, toasts, now);
         self.poll_live(ctx, toasts, now);
         self.poll_avatars(ctx);
-        if let Some(job) = &self.job {
-            let result = match job.try_recv() {
-                Ok(result) => result,
-                Err(mpsc::TryRecvError::Empty) => return,
-                Err(mpsc::TryRecvError::Disconnected) => {
-                    Err("Network request stopped".to_owned().into())
-                }
-            };
-            self.job = None;
+        while let Some(result) = self.finished_job() {
             match result {
                 Ok(Update::SignedIn(session)) => {
                     self.session = Some(session);
+                    self.background = None;
                     self.next_poll = None;
                     self.next_heartbeat = None;
                     self.linked = None;
@@ -785,7 +1046,9 @@ impl Network {
                     self.friend_ranks.insert(key, ranks);
                 }
                 Ok(Update::FriendRequestSent) => {
+                    self.requests_sent += 1;
                     self.friend_code_input.clear();
+                    self.username_input.clear();
                     self.error.clear();
                     self.next_poll = None;
                     toasts.push(
@@ -795,8 +1058,13 @@ impl Network {
                         Default::default(),
                     );
                 }
-                Ok(Update::Modified) => self.next_poll = None,
+                Ok(Update::Modified) => {
+                    // A refresh from before the change would bring the old list back.
+                    self.background = None;
+                    self.next_poll = None;
+                }
                 Ok(Update::FriendRemoved(peer)) => {
+                    self.background = None;
                     if let Some(snapshot) = &mut self.snapshot {
                         snapshot.friends.retain(|friend| friend.player_id != peer);
                     }
@@ -824,7 +1092,8 @@ impl Network {
                         }
                     }
                     self.linked = None;
-                }                Ok(Update::Snapshot(snapshot)) if !self.live_healthy => {
+                }
+                Ok(Update::Snapshot(snapshot)) if !self.live_healthy => {
                     self.apply_snapshot(snapshot, toasts, now)
                 }
                 Ok(Update::Snapshot(_)) => {}
@@ -857,29 +1126,33 @@ impl Network {
         if let Some(until) = self.rate_limited_until.filter(|until| *until > now) {
             ctx.request_repaint_after(until - now);
         }
-        if rocket_league_running
-            && self.actions_enabled()
-            && self.next_link_check.is_none_or(|next| next <= now)
+        match &self.error_shown {
+            _ if self.error.is_empty() => self.error_shown = None,
+            Some((shown, since)) if *shown == self.error => {
+                if now.duration_since(*since) > Duration::from_secs(20) { self.error.clear(); }
+            }
+            _ => self.error_shown = Some((self.error.clone(), now)),
+        }
+        if self.job.is_some() || self.background.is_some() {
+            return;
+        }
+        // Only when the game is signed in to an account that isn't linked yet.
+        let unlinked_account = self.presence_account.clone().filter(|account| {
+            self.linked.as_ref() != Some(account) && !self.notification_settings.unlinked.contains(&link_key(
+                account["platform"].as_str().unwrap_or_default(),
+                account["platformId"].as_str().unwrap_or_default(),
+            ))
+        });
+        if let Some(link) = unlinked_account.filter(|_| self.actions_enabled()
+            && self.next_link_check.is_none_or(|next| next <= now))
         {
             if let Some(session) = self
                 .session
                 .clone()
                 .filter(|session| !session.token.is_empty())
             {
-                self.next_link_check = Some(now + Duration::from_secs(5));
-                let last_link = self.linked.clone();
-                let unlinked = self.notification_settings.unlinked.clone();
-                self.start(ctx, move |client| {
-                    let Some(link) = local_player_link() else {
-                        return Ok(Update::GuestPresence);
-                    };
-                    let key = link_key(
-                        link["platform"].as_str().unwrap_or_default(),
-                        link["platformId"].as_str().unwrap_or_default(),
-                    );
-                    if last_link.as_ref() == Some(&link) || unlinked.contains(&key) {
-                        return Ok(Update::GuestPresence);
-                    }
+                self.next_link_check = Some(now + Duration::from_secs(30));
+                self.start_background(ctx, move |client| {
                     match request(
                         &client,
                         &session,
@@ -921,7 +1194,7 @@ impl Network {
             let Some(device) = self.session.as_ref().map(|session| session.device.clone()) else {
                 return;
             };
-            self.start(ctx, move |client| {
+            self.start_background(ctx, move |client| {
                 let reply = client
                     .put(format!("{REQUEST}/presence"))
                     .header("X-Hebnix-Device", device)
@@ -945,7 +1218,7 @@ impl Network {
             self.next_heartbeat = Some(now + HEARTBEAT);
         }
         self.next_poll = self.next_heartbeat.or(Some(now + HEARTBEAT));
-        self.start(ctx, move |client| {
+        self.start_background(ctx, move |client| {
             refresh(client, session, heartbeat.then_some(presence))
         });
     }
@@ -991,6 +1264,10 @@ impl Network {
         if !self.rocket_league_running {
             snapshot.unavailable_updates.clear();
         }
+        if self.notification_settings.remember_accounts(&snapshot.friends) {
+            // Only the name shown while they are offline is lost if this fails.
+            let _ = self.notification_settings.save();
+        }
         self.notify_online(&snapshot.friends, toasts, now);
         self.snapshot = Some(snapshot);
     }
@@ -1016,7 +1293,7 @@ impl Network {
                 toasts.push(
                     "hebnix-network",
                     "Network",
-                    &format!("{} is Online", player.username),
+                    &format!("{} is Online", self.notification_settings.shown_name(player)),
                     Default::default(),
                 );
             }
@@ -1047,6 +1324,8 @@ impl Network {
         let mut open = self.open ^ button.clicked();
         let width = (ui.ctx().content_rect().width() - 32.0).clamp(180.0, 400.0);
         let child_popup_open = egui::Popup::is_any_open(ui.ctx());
+        // The delete dialog sits on top: its clicks and Escape are not for this popup.
+        let dialog_open = self.open && self.confirm_remove.is_some();
         let popup = egui::Popup::from_response(&button)
             .open_bool(&mut open)
             .align(egui::RectAlign::BOTTOM_END)
@@ -1069,11 +1348,7 @@ impl Network {
                 let size = egui::vec2(width, crate::ui::toasts::toolbar_popup_body_height(ui) + 100.0);
                 ui.allocate_ui_with_layout(size, *ui.layout(), |ui| {
                     ui.set_height(size.y);
-                    egui::ScrollArea::vertical()
-                        .id_salt("network_popup_body")
-                        .max_height(size.y)
-                        .auto_shrink([false, false])
-                        .show(ui, |ui| self.render(ui));
+                    self.render(ui);
                 });
             });
         if self.open
@@ -1084,7 +1359,7 @@ impl Network {
         {
             open = false;
         }
-        self.open = open;
+        self.open = open || dialog_open;
     }
 
     fn account_settings_request(
@@ -1120,14 +1395,12 @@ impl Network {
             self.account_settings = None;
             self.account_settings_requested = false;
             self.friend_code_input.clear();
+            self.username_input.clear();
         }
         if signed_in.is_none() && self.view == View::AddFriend {
             self.view = View::Friends;
         }
 
-        if !self.error.is_empty() {
-            ui.colored_label(WARNING, &self.error);
-        }
         let incoming = self
             .snapshot
             .iter()
@@ -1164,6 +1437,17 @@ impl Network {
         });
         ui.add_space(2.0);
         ui.separator();
+        // The tabs stay put and only what's below them scrolls.
+        egui::ScrollArea::vertical()
+            .id_salt(("network_popup_body", self.view as u8))
+            .auto_shrink([false, false])
+            .show(ui, |ui| self.render_view(ui, signed_in));
+    }
+
+    fn render_view(&mut self, ui: &mut egui::Ui, signed_in: Option<Session>) {
+        if !self.error.is_empty() {
+            ui.colored_label(WARNING, &self.error);
+        }
         let can_act = self.actions_enabled();
         if self.view == View::AddFriend || self.view == View::Settings {
             if let Some(session) = signed_in.as_ref() {
@@ -1182,47 +1466,57 @@ impl Network {
                 return;
             };
             section_label(ui, "Add a friend");
-            let mut send = false;
+            ui.horizontal(|ui| {
+                let gap = ui.spacing().item_spacing.x;
+                let width = ((ui.available_width() - gap) / 2.0).floor();
+                for (by_username, label) in [(true, "Discord username"), (false, "Friend code")] {
+                    if ui.add_sized([width, 26.0], egui::Button::selectable(self.add_by_code != by_username, label)).clicked() {
+                        self.add_by_code = !by_username;
+                    }
+                }
+            });
+            ui.add_space(4.0);
+            let mut send = None;
             ui.horizontal(|ui| {
                 let button_width = 72.0;
                 let edit_width = (ui.available_width() - button_width - ui.spacing().item_spacing.x).max(60.0);
-                let edit = ui.add_sized(
-                    [edit_width, 26.0],
+                let edit = if !self.add_by_code {
+                    egui::TextEdit::singleline(&mut self.username_input).char_limit(33).hint_text("username")
+                } else {
                     egui::TextEdit::singleline(&mut self.friend_code_input)
                         .char_limit(8)
                         .hint_text("FRIEND CODE")
-                        .font(egui::TextStyle::Monospace),
-                );
-                if edit.changed() {
+                        .font(egui::TextStyle::Monospace)
+                };
+                let edit = ui.add_sized([edit_width, 26.0], edit);
+                if edit.changed() && self.add_by_code {
                     self.friend_code_input.retain(|ch| ch.is_ascii_alphanumeric());
                     self.friend_code_input.make_ascii_uppercase();
                 }
-                let ready = self.friend_code_input.len() == 8 && can_act;
+                let named = if !self.add_by_code {
+                    discord_username(&self.username_input).map(|name| ("username", name))
+                } else {
+                    (self.friend_code_input.len() == 8).then(|| ("friendCode", self.friend_code_input.clone()))
+                };
+                let ready = named.is_some() && can_act;
                 let submitted = edit.lost_focus() && ui.input(|input| input.key_pressed(egui::Key::Enter));
                 let clicked = ui
                     .add_enabled_ui(ready, |ui| {
                         ui.add_sized(
                             [button_width, 26.0],
-                            egui::Button::new(egui::RichText::new("Send").strong()).fill(ACCENT),
+                            accent_button(ui, "Send"),
                         )
                         .clicked()
                     })
                     .inner;
-                send = ready && (clicked || submitted);
+                send = named.filter(|_| ready && (clicked || submitted));
             });
-            if send {
-                let code = self.friend_code_input.clone();
-                self.start(ui.ctx(), move |client| {
-                    request(
-                        &client,
-                        &session,
-                        reqwest::Method::POST,
-                        "friends",
-                        None,
-                        Some(json!({"operation": "send", "friendCode": code})),
-                    )?;
-                    Ok(Update::FriendRequestSent)
-                });
+            if let Some((field, value)) = send {
+                self.send_request(ui.ctx(), session, field, value);
+            }
+            if !self.add_by_code {
+                ui.weak("Their @username, not their display name. They need to have signed in to Hebnix Network.");
+                return;
             }
             section_label(ui, "Your friend code");
             if let Some(settings) = &self.account_settings {
@@ -1298,22 +1592,29 @@ impl Network {
                     "Hide all presence notifications",
                 )
                 .changed();
-            if changed || hidden {
+            let titles = ui
+                .checkbox(
+                    &mut self.notification_settings.hide_titles,
+                    "Don’t share spawned titles with Hebnix users in game",
+                )
+                .changed();
+            if changed || hidden || titles {
                 if let Err(error) = self.notification_settings.save() {
                     self.error = error.to_string();
                 }
             }
             if let Some(session) = signed_in.clone() {
-                if let Some(current) = self.account_settings.as_ref()
-                    .map(|settings| settings.presence_visibility.clone())
-                    .filter(|value| value != "offline")
-                {
-                    let mut everyone = current == "everyone";
-                    if ui.add_enabled(can_act, egui::Checkbox::new(&mut everyone, "Show me to everyone online")).changed() {
-                        let value = if everyone { "everyone" } else { "friends" };
-                        self.account_settings_request(ui.ctx(), session.clone(), Some(value.to_owned()));
-                    }
-                }
+                // Hidden for now: the live server does not take "everyone" yet.
+                // if let Some(current) = self.account_settings.as_ref()
+                //     .map(|settings| settings.presence_visibility.clone())
+                //     .filter(|value| value != "offline")
+                // {
+                //     let mut everyone = current == "everyone";
+                //     if ui.add_enabled(can_act, egui::Checkbox::new(&mut everyone, "Show me to everyone online")).changed() {
+                //         let value = if everyone { "everyone" } else { "friends" };
+                //         self.account_settings_request(ui.ctx(), session.clone(), Some(value.to_owned()));
+                //     }
+                // }
                 if let Some(count) = self.online_count {
                     section_label(ui, "Online now");
                     ui.label(format!("{count} online"));
@@ -1333,7 +1634,7 @@ impl Network {
                     }
                 }
                 for key in self.notification_settings.unlinked.clone() {
-                    if ui.button(format!("Link again: {key}")).clicked() {
+                    if ui.button(format!("Link {key}")).clicked() {
                         self.relink(&key);
                     }
                 }
@@ -1372,14 +1673,14 @@ impl Network {
                         });
                     }
                 });
-                if self.job.is_some() {
+                if self.busy() {
                     ui.label("Waiting for Discord sign-in…");
                 }
             });
             return;
         };
         let Some(snapshot) = self.snapshot.as_ref() else {
-            if self.job.is_some() {
+            if self.busy() {
                 empty_state(ui, "Loading Network…", "Fetching your friends.");
             }
             return;
@@ -1389,25 +1690,39 @@ impl Network {
                 ui.colored_label(WARNING, warning);
             }
         }
-        if self.view == View::Friends
-            && snapshot.friends.iter().filter(|p| p.status == "accepted").count() > 6
-        {
-            ui.add(
-                egui::TextEdit::singleline(&mut self.friend_query)
-                    .hint_text("Search friends or linked accounts")
-                    .desired_width(f32::INFINITY),
-            );
+        let accepted = snapshot.friends.iter().filter(|p| p.status == "accepted").count();
+        let names = &self.notification_settings;
+        let mut name_mode = names.discord_names;
+        if self.view == View::Friends && accepted > 0 {
+            if accepted > 6 {
+                ui.add(
+                    egui::TextEdit::singleline(&mut self.friend_query)
+                        .hint_text("Search friends or linked accounts")
+                        .desired_width(f32::INFINITY),
+                );
+            }
+            ui.horizontal(|ui| {
+                ui.weak("Show names from");
+                ui.selectable_value(&mut name_mode, false, "Account")
+                    .on_hover_text("The account they are online with, or were last online with");
+                ui.selectable_value(&mut name_mode, true, "Discord").on_hover_text("Their Discord display name");
+            });
+            if names.discord_names && snapshot.friends.iter().any(|p| p.status == "accepted" && p.discord_name.is_none()) {
+                ui.weak("Some friends show their account name until they next sign in with Discord.");
+            }
             ui.add_space(2.0);
         }
-        let mut operation = None;
+        let mut operation: Option<(String, &str)> = None;
         let mut rank_lookup = None;
+        let mut game_action = None;
+        let game_blocked = self.game_blocked;
         let enabled = can_act;
         ui.scope(|ui| {
             ui.add_enabled_ui(enabled, |ui| match self.view {
                 View::Friends => {
                     let mut friends: Vec<&Player> =
                         snapshot.friends.iter().filter(|p| p.status == "accepted").collect();
-                    friends.sort_by_key(|player| player.username.to_lowercase());
+                    friends.sort_by_key(|player| names.shown_name(player).to_lowercase());
                     if friends.is_empty() {
                         empty_state(ui, "No friends yet", "Share your friend code or add someone from the Add tab.");
                         return;
@@ -1415,7 +1730,8 @@ impl Network {
                     let query = self.friend_query.trim().to_lowercase();
                     if !query.is_empty() {
                         friends.retain(|player| {
-                            player.username.to_lowercase().contains(&query)
+                            names.account_name(player).to_lowercase().contains(&query)
+                                || player.discord_name.as_ref().is_some_and(|name| name.to_lowercase().contains(&query))
                                 || player.links.iter().any(|link| link.display_name.to_lowercase().contains(&query))
                         });
                         if friends.is_empty() {
@@ -1436,7 +1752,7 @@ impl Network {
                             let mut toggle = false;
                             card_frame(ui).show(ui, |ui| {
                                 ui.set_width(ui.available_width());
-                                if player_header(ui, &self.avatars, player, Some(open)).clicked() {
+                                if player_header(ui, &self.avatars, player, names.shown_name(player), Some(open)).clicked() {
                                     toggle = true;
                                 }
                                 if !open {
@@ -1445,98 +1761,81 @@ impl Network {
                                 ui.separator();
                                 if player.links.is_empty() {
                                     ui.weak("No game accounts linked yet.");
-                                } else {
-                                    let wanted = self.friend_link.get(id).copied().unwrap_or(0);
-                                    let index = if wanted < player.links.len() { wanted } else { 0 };
-                                    if player.links.len() > 1 {
-                                        ui.horizontal_wrapped(|ui| {
-                                            for (i, link) in player.links.iter().enumerate() {
-                                                let label = if link.display_name.is_empty() {
-                                                    platform_name(&link.platform)
+                                }
+                                let picked = open_link(&self.friend_link, player).map(FriendLink::key);
+                                let last = names.last_account(player).map(FriendLink::key);
+                                for (index, link) in player.links.iter().enumerate() {
+                                    let key = link.key();
+                                    let selected = picked.as_ref() == Some(&key);
+                                    let note = if player.online() && index == 0 {
+                                        Some(("Online now", ONLINE))
+                                    } else if !player.online() && last.as_ref() == Some(&key) {
+                                        Some(("Last online", ui.visuals().weak_text_color()))
+                                    } else {
+                                        None
+                                    };
+                                    if account_row(ui, link, note, selected).clicked() {
+                                        // Empty matches no account, so a single one can be closed too.
+                                        self.friend_link.insert(id.clone(), if selected { String::new() } else { key.clone() });
+                                    }
+                                    if !selected {
+                                        continue;
+                                    }
+                                    ui.indent(("network_account", &key), |ui| {
+                                        for (action, label) in [
+                                            (GameAction::Invite, "Invite to party"),
+                                            (GameAction::Join, "Request to join party"),
+                                            (GameAction::AddFriend, "Add as friend in Rocket League"),
+                                        ] {
+                                            let row = ui.add_enabled_ui(game_blocked.is_none(), |ui| option_row(ui, label.into())).inner;
+                                            if row.on_disabled_hover_text(game_blocked.unwrap_or_default()).clicked() {
+                                                game_action = Some((id.clone(), key.clone(), action));
+                                            }
+                                        }
+                                        let shown = self.ranks_open.contains(&key);
+                                        if option_row(ui, if shown { "Hide ranks" } else { "View ranks" }.into()).clicked() {
+                                            if shown { self.ranks_open.remove(&key); } else { self.ranks_open.insert(key.clone()); }
+                                        }
+                                        if !shown {
+                                            return;
+                                        }
+                                        match self.friend_ranks.get(&format!("{}:{}", link.platform, link.platform_id)) {
+                                            Some(stats) => {
+                                                if let Some(error) = &stats.error {
+                                                    ui.colored_label(WARNING, error);
+                                                } else if stats.ranks.is_empty() {
+                                                    ui.weak("No ranked playlists");
                                                 } else {
-                                                    link.display_name.as_str()
-                                                };
-                                                let chip = ui.add(egui::Button::selectable(i == index, label));
-                                                if chip.on_hover_text(platform_name(&link.platform)).clicked() {
-                                                    self.friend_link.insert(id.clone(), i);
+                                                    let mut entries: Vec<_> = stats.ranks.values().collect();
+                                                    entries.sort_by_key(|rank| rank.playlist_id);
+                                                    let tiles: Vec<(String, String)> = entries
+                                                        .into_iter()
+                                                        .map(|rank| {
+                                                            (
+                                                                rank.playlist_name.clone(),
+                                                                format!("{} {}", rank.tier_name, rank.division_name),
+                                                            )
+                                                        })
+                                                        .collect();
+                                                    rank_grid(ui, &key, &tiles);
                                                 }
                                             }
-                                        });
-                                    }
-                                    let link = &player.links[index];
-                                    let account = if link.display_name.is_empty() {
-                                        platform_name(&link.platform).to_owned()
-                                    } else if player.links.len() > 1 {
-                                        platform_name(&link.platform).to_owned()
-                                    } else {
-                                        format!("{} · {}", link.display_name, platform_name(&link.platform))
-                                    };
-                                    ui.add(egui::Label::new(egui::RichText::new(account).weak()).truncate());
-                                    ui.add_space(2.0);
-                                    let key = format!("{}:{}", link.platform, link.platform_id);
-                                    match self.friend_ranks.get(&key) {
-                                        Some(stats) => {
-                                            if let Some(error) = &stats.error {
-                                                ui.colored_label(WARNING, error);
-                                            } else if stats.ranks.is_empty() {
-                                                ui.weak("No ranked playlists");
-                                            } else {
-                                                let mut entries: Vec<_> = stats.ranks.values().collect();
-                                                entries.sort_by_key(|rank| rank.playlist_id);
-                                                let tiles: Vec<(String, String)> = entries
-                                                    .into_iter()
-                                                    .map(|rank| {
-                                                        (
-                                                            rank.playlist_name.clone(),
-                                                            format!("{} {}", rank.tier_name, rank.division_name),
-                                                        )
-                                                    })
-                                                    .collect();
-                                                rank_grid(ui, &key, &tiles);
+                                            None => {
+                                                ui.horizontal(|ui| {
+                                                    ui.spinner();
+                                                    ui.weak("Loading ranks…");
+                                                });
+                                                if enabled && rank_lookup.is_none() {
+                                                    rank_lookup = Some(link.clone());
+                                                }
                                             }
                                         }
-                                        None => {
-                                            ui.horizontal(|ui| {
-                                                ui.spinner();
-                                                ui.weak("Loading ranks…");
-                                            });
-                                            if enabled && rank_lookup.is_none() {
-                                                rank_lookup = Some((key, link.clone()));
-                                            }
-                                        }
-                                    }
+                                    });
                                 }
-                                ui.add_space(4.0);
-                                ui.horizontal(|ui| {
-                                    if self.confirm_remove.as_deref() == Some(id.as_str()) {
-                                        ui.label("Remove this friend?");
-                                        if ui.add(danger_button("Confirm")).clicked() {
-                                            operation = Some((id.clone(), "remove"));
-                                            self.confirm_remove = None;
-                                        }
-                                        if ui.button("Cancel").clicked() {
-                                            self.confirm_remove = None;
-                                        }
-                                    } else if self.confirm_block.as_deref() == Some(id.as_str()) {
-                                        ui.label("Block this player?");
-                                        if ui.add(danger_button("Confirm")).clicked() {
-                                            operation = Some((id.clone(), "block"));
-                                            self.confirm_block = None;
-                                        }
-                                        if ui.button("Cancel").clicked() {
-                                            self.confirm_block = None;
-                                        }
-                                    } else {
-                                        if ui.button("Remove").clicked() {
-                                            self.confirm_remove = Some(id.clone());
-                                            self.confirm_block = None;
-                                        }
-                                        if ui.add(danger_button("Block")).clicked() {
-                                            self.confirm_block = Some(id.clone());
-                                            self.confirm_remove = None;
-                                        }
-                                    }
-                                });
+                                ui.separator();
+                                if option_row(ui, egui::RichText::new("Delete friend…").color(DANGER)).clicked() {
+                                    self.confirm_remove = Some(id.clone());
+                                }
                             });
                             if toggle {
                                 if open {
@@ -1574,7 +1873,7 @@ impl Network {
                             let id = &player.player_id;
                             card_frame(ui).show(ui, |ui| {
                                 ui.set_width(ui.available_width());
-                                player_header(ui, &self.avatars, player, None);
+                                player_header(ui, &self.avatars, player, &player.username, None);
                                 ui.add_space(2.0);
                                 ui.horizontal(|ui| {
                                     if player.status == "blocked" {
@@ -1585,7 +1884,7 @@ impl Network {
                                     }
                                     if player.direction == "incoming" {
                                         if ui
-                                            .add(egui::Button::new(egui::RichText::new("Accept").strong()).fill(ACCENT))
+                                            .add(accent_button(ui, "Accept"))
                                             .clicked()
                                         {
                                             operation = Some((id.clone(), "accept"));
@@ -1593,6 +1892,8 @@ impl Network {
                                         if ui.button("Deny").clicked() {
                                             operation = Some((id.clone(), "deny"));
                                         }
+                                    } else if ui.button("Cancel request").clicked() {
+                                        operation = Some((id.clone(), "cancel"));
                                     }
                                     if ui.add(danger_button("Block")).clicked() {
                                         operation = Some((id.clone(), "block"));
@@ -1605,34 +1906,44 @@ impl Network {
                 View::Settings | View::AddFriend => {}
             });
         });
-        if let Some((key, link)) = rank_lookup {
-            self.start(ui.ctx(), move |_| {
-                let stats = hebnix_sdk::tracker::TrackerClient::default()
-                    .fetch_profile(&link.platform, &link.platform_id)
-                    .unwrap_or_else(|error| hebnix_sdk::tracker::PlayerStats {
-                        error: Some(error),
-                        ..Default::default()
+        if let Some(id) = self.confirm_remove.clone() {
+            match snapshot.friends.iter().find(|player| player.player_id == id && player.status == "accepted") {
+                Some(player) => {
+                    let mut close = false;
+                    let dialog = egui::Modal::new(egui::Id::new("network_delete_friend")).show(ui.ctx(), |ui| {
+                        ui.set_width(300.0);
+                        ui.heading(format!("Delete {}?", names.shown_name(player)));
+                        ui.add_space(4.0);
+                        ui.label("You will no longer see each other in Hebnix Network. Blocking also stops them from sending you requests.");
+                        ui.add_space(10.0);
+                        ui.horizontal(|ui| {
+                            close |= ui.button("Cancel").clicked();
+                            ui.add_enabled_ui(enabled, |ui| {
+                                for (label, choice) in [("Delete", "remove"), ("Delete & Block", "remove_block")] {
+                                    if ui.add(danger_button(label)).clicked() {
+                                        operation = Some((id.clone(), choice));
+                                        close = true;
+                                    }
+                                }
+                            });
+                        });
                     });
-                Ok(Update::FriendRanks(key, stats))
-            });
-        } else if let Some((peer, operation)) = operation {
-            self.start(ui.ctx(), move |client| {
-                request(
-                    &client,
-                    &session,
-                    reqwest::Method::POST,
-                    "friends",
-                    None,
-                    Some(json!({
-                        "peer": peer, "operation": operation,
-                    })),
-                )?;
-                if operation == "remove" {
-                    Ok(Update::FriendRemoved(peer))
-                } else {
-                    Ok(Update::Modified)
+                    if close || dialog.should_close() {
+                        self.confirm_remove = None;
+                    }
                 }
-            });
+                None => self.confirm_remove = None,
+            }
+        }
+        if name_mode != self.notification_settings.discord_names {
+            self.set_name_mode(name_mode);
+        }
+        if let Some((id, key, action)) = game_action {
+            self.game_action(&id, &key, action);
+        } else if let Some((peer, operation)) = operation {
+            self.friend_operation(ui.ctx(), session, peer, operation.to_owned());
+        } else if let Some(link) = rank_lookup {
+            self.fetch_ranks(ui.ctx(), link);
         }
     }
 }
@@ -1640,17 +1951,46 @@ impl Network {
 const WARNING: egui::Color32 = egui::Color32::from_rgb(255, 196, 112);
 const DANGER: egui::Color32 = egui::Color32::from_rgb(255, 125, 125);
 const ONLINE: egui::Color32 = egui::Color32::from_rgb(95, 211, 141);
-const ACCENT: egui::Color32 = egui::Color32::from_rgb(38, 99, 170);
 
+/// The main action, in the theme's own selection colours.
+fn accent_button(ui: &egui::Ui, text: &str) -> egui::Button<'static> {
+    let selection = ui.visuals().selection;
+    egui::Button::new(egui::RichText::new(text).strong().color(selection.stroke.color)).fill(selection.bg_fill)
+}
+
+/// The app's and the server's platform names, as people write them.
 fn platform_name(platform: &str) -> &str {
-    match platform {
+    match platform.to_ascii_lowercase().as_str() {
         "steam" => "Steam",
-        "epic" => "Epic",
-        "psn" => "PlayStation",
-        "xbox" => "Xbox",
+        "epic" | "epicgames" => "Epic",
+        "psn" | "ps4" | "ps5" => "PlayStation",
+        "xbox" | "xbl" | "xboxone" => "Xbox",
         "switch" => "Switch",
-        other => other,
+        _ => platform,
     }
+}
+
+/// One of a friend's accounts: opens its options.
+fn account_row(ui: &mut egui::Ui, link: &FriendLink, note: Option<(&str, egui::Color32)>, selected: bool) -> egui::Response {
+    let mut label = egui::text::LayoutJob::default();
+    let style = ui.style();
+    let mut add = |text: String, font: egui::TextStyle, colour: egui::Color32| {
+        label.append(&text, 0.0, egui::TextFormat { font_id: font.resolve(style), color: colour, ..Default::default() });
+    };
+    add(link.label().to_owned(), egui::TextStyle::Button, style.visuals.text_color());
+    if !link.display_name.is_empty() {
+        add(format!("  {}", platform_name(&link.platform)), egui::TextStyle::Small, style.visuals.weak_text_color());
+    }
+    if let Some((text, colour)) = note {
+        add(format!("  • {text}"), egui::TextStyle::Small, colour);
+    }
+    let arrow = if selected { "⏷" } else { "⏵" };
+    ui.add(egui::Button::selectable(selected, label).right_text(arrow).truncate().min_size(egui::vec2(ui.available_width(), 28.0)))
+}
+
+/// A full width menu entry.
+fn option_row(ui: &mut egui::Ui, label: egui::RichText) -> egui::Response {
+    ui.add(egui::Button::selectable(false, label).right_text("").min_size(egui::vec2(ui.available_width(), 24.0)))
 }
 
 fn danger_button(text: &str) -> egui::Button<'_> {
@@ -1703,14 +2043,13 @@ fn rank_grid(ui: &mut egui::Ui, salt: &str, entries: &[(String, String)]) {
         });
 }
 
-fn avatar_ui(ui: &mut egui::Ui, avatars: &HashMap<String, Option<Avatar>>, player: &Player, size: f32) {
+fn avatar_ui(ui: &mut egui::Ui, avatars: &HashMap<String, Option<Avatar>>, player: &Player, name: &str, size: f32) {
     let (rect, _) = ui.allocate_exact_size(egui::vec2(size, size), egui::Sense::hover());
     if !ui.is_rect_visible(rect) {
         return;
     }
     let avatar = avatars.get(&player.player_id).and_then(|avatar| avatar.as_ref());
-    let hue = player
-        .username
+    let hue = name
         .chars()
         .fold(0u32, |hash, ch| hash.wrapping_mul(31).wrapping_add(ch as u32))
         % 360;
@@ -1726,7 +2065,7 @@ fn avatar_ui(ui: &mut egui::Ui, avatars: &HashMap<String, Option<Avatar>>, playe
         .corner_radius(size / 2.0)
         .paint_at(ui, rect);
     } else {
-        let letter = player.username.trim().chars().next().unwrap_or('?').to_uppercase().to_string();
+        let letter = name.trim().chars().next().unwrap_or('?').to_uppercase().to_string();
         painter.text(
             rect.center(),
             egui::Align2::CENTER_CENTER,
@@ -1750,14 +2089,15 @@ fn player_header(
     ui: &mut egui::Ui,
     avatars: &HashMap<String, Option<Avatar>>,
     player: &Player,
+    name: &str,
     open: Option<bool>,
 ) -> egui::Response {
     let width = ui.available_width();
     let row = ui.horizontal(|ui| {
-        avatar_ui(ui, avatars, player, 36.0);
+        avatar_ui(ui, avatars, player, name, 36.0);
         ui.vertical(|ui| {
             ui.set_width((width - 36.0 - 22.0 - ui.spacing().item_spacing.x * 2.0).max(40.0));
-            ui.add(egui::Label::new(egui::RichText::new(&player.username).strong()).truncate());
+            ui.add(egui::Label::new(egui::RichText::new(name).strong()).truncate());
             let (text, colour) = match player.status.as_str() {
                 "accepted" => (
                     player.presence_label(),
@@ -1786,20 +2126,7 @@ fn player_header(
     }
 }
 
-#[derive(Deserialize)]
-#[serde(tag = "type", rename_all = "snake_case")]
-pub(crate) enum WebAction {
-    SignIn,
-    SignOut,
-    LoadSettings,
-    Presence { value: String },
-    Notifications { hide_match_users: bool, hide_presence: bool },
-    Add { code: String },
-    Friend { id: String, operation: String },
-    Ranks { id: String, index: usize },
-    Unlink { platform: String, platform_id: String },
-    Relink { key: String },
-}
+pub(crate) use crate::web_actions::{NetworkGameAction as GameAction, NetworkWebAction as WebAction};
 #[derive(Deserialize)]
 struct LiveFrame {
     #[serde(rename = "type")]
@@ -1809,12 +2136,18 @@ struct LiveFrame {
     #[serde(rename = "playerId")]
     player_id: Option<String>,
     presence: Option<Presence>,
+    /// With `presence`, when the account a friend is online with changed.
+    username: Option<String>,
+    links: Option<Vec<FriendLink>>,
     players: Option<Vec<MatchedAccount>>,
     me: Option<Value>,
     online: Option<u64>,
     community: Option<Vec<CommunityMember>>,
     joined: Option<Vec<CommunityMember>>,
     left: Option<Vec<String>>,
+    /// Optional parts of the protocol the server offers, named in `ready`.
+    #[serde(default)]
+    features: Vec<String>,
 }
 
 #[derive(Clone, Deserialize)]
@@ -1829,6 +2162,8 @@ struct CommunityMember {
 struct MatchedAccount {
     platform: String,
     platform_id: String,
+    #[serde(default)]
+    title: Value,
 }
 
 enum LiveEvent {
@@ -1846,6 +2181,7 @@ fn live_connection(
     v2: bool,
     presence: Arc<Mutex<Value>>,
     match_roster: Arc<Mutex<Value>>,
+    match_title: Arc<Mutex<Value>>,
     tx: &mpsc::Sender<LiveEvent>,
     cancel: mpsc::Receiver<()>,
     ctx: &egui::Context,
@@ -1900,7 +2236,9 @@ fn live_connection(
     let mut sent = Value::Null;
     let mut last_ping = started;
     let mut snapshot = false;
-    let mut sent_match = Value::Null;
+    let mut sent_match = (Value::Null, Value::Null);
+    // Only a server that knows titles is sent one.
+    let mut titles = false;
     let mut heard = started;
     // v1 closes every minute; a v2 socket stays open while the server answers.
     while (if v2 { heard.elapsed() < Duration::from_secs(75) } else { started.elapsed() < HEARTBEAT })
@@ -1922,8 +2260,9 @@ fn live_connection(
         // v2 waits for `ready`, so the first status is not sent into the handshake.
         if changed != sent && (!v2 || snapshot) {
             let mut message = json!({"type": "presence", "presence": status});
-            if v2 && session.token.is_empty() && !current["account"].is_null() {
-                message["identity"] = current["account"].clone();
+            if v2 && !current["account"].is_null() {
+                // Signed in, it says which linked account friends see first.
+                message[if session.token.is_empty() { "identity" } else { "account" }] = current["account"].clone();
             }
             socket.send(Message::Text(message.to_string()))?;
             sent = changed;
@@ -1933,9 +2272,20 @@ fn live_connection(
                 .lock()
                 .map_err(|_| std::io::Error::other("Network match unavailable"))?
                 .clone();
-            if roster != sent_match && !roster.is_null() {
-                socket.send(Message::Text(json!({"type": "match", "players": roster}).to_string()))?;
-                sent_match = roster;
+            let in_match = titles && roster.as_array().is_some_and(|players| !players.is_empty());
+            let title = if in_match {
+                match_title.lock().map_err(|_| std::io::Error::other("Network title unavailable"))?.clone()
+            } else {
+                Value::Null
+            };
+            let current = (roster, title);
+            if current != sent_match && !current.0.is_null() {
+                let mut message = json!({"type": "match", "players": current.0});
+                if in_match {
+                    message["title"] = current.1.clone();
+                }
+                socket.send(Message::Text(message.to_string()))?;
+                sent_match = current;
             }
         }
         if last_ping.elapsed() >= Duration::from_secs(20) {
@@ -1950,6 +2300,7 @@ fn live_connection(
                         && matches!(frame.kind.as_str(), "update" | "friends" | "presence" | "match" | "me" | "community"))
                     {
                         snapshot = true;
+                        titles |= frame.features.iter().any(|feature| feature == "titles");
                         if tx.send(LiveEvent::Frame(frame)).is_err() {
                             return Ok(false);
                         }
@@ -2037,6 +2388,8 @@ impl Network {
                                 .find(|friend| Some(&friend.player_id) == frame.player_id.as_ref())
                             {
                                 friend.presence = frame.presence.take();
+                                if let Some(username) = frame.username.take() { friend.username = username; }
+                                if let Some(links) = frame.links.take() { friend.links = links; }
                             }
                             frame.friends = Some(friends);
                         }
@@ -2130,8 +2483,9 @@ impl Network {
         let presence = Arc::clone(&self.live_presence);
         let match_roster = Arc::clone(&self.live_match);
         let v2 = !self.live_legacy;
+        let match_title = self.live_title.clone();
         std::thread::spawn(move || {
-            let result = live_connection(session, v2, presence, match_roster, &tx, cancel_rx, &ctx);
+            let result = live_connection(session, v2, presence, match_roster, match_title, &tx, cancel_rx, &ctx);
             let status = match &result {
                 Err(tungstenite::Error::Http(response)) => Some(response.status().as_u16()),
                 _ => None,
@@ -2180,10 +2534,35 @@ impl Network {
             let Some((platform, id, name)) = self.match_players.iter()
                 .find(|(platform, id, _)| platform == &matched.platform && id == &matched.platform_id)
                 .cloned() else { continue };
+            // Each message says what the player wears now; none means no spawned title.
+            match crate::patcher::live_cosmetics::SharedTitle::from_wire(&matched.title) {
+                Some(title) => { self.match_titles.insert((platform.clone(), id.clone()), title); }
+                None => { self.match_titles.remove(&(platform.clone(), id.clone())); }
+            }
             if self.match_notified.insert((platform, id)) {
                 toasts.push("hebnix-network", "Network", &format!("{name} is using Hebnix"), Default::default());
             }
         }
+    }
+
+    /// The equipped spawned title, to send to the Hebnix users in the match.
+    pub(super) fn set_local_title(&self, title: Option<Value>) {
+        let title = title.filter(|_| !self.notification_settings.hide_titles).unwrap_or(Value::Null);
+        if let Ok(mut current) = self.live_title.lock() {
+            *current = title;
+        }
+    }
+    /// Titles of the Hebnix users in this match, by the player ID the game uses.
+    pub(super) fn shared_titles(&self) -> std::collections::BTreeMap<String, crate::patcher::live_cosmetics::SharedTitle> {
+        if self.notification_settings.hide_titles || self.notification_settings.hide_match_users {
+            return Default::default();
+        }
+        self.match_players.iter()
+            .filter_map(|(platform, id, _)| {
+                let title = self.match_titles.get(&(platform.clone(), id.clone()))?;
+                Some((format!("{platform}|{id}|0"), title.clone()))
+            })
+            .collect()
     }
 
     pub(super) fn set_match_kind(&mut self, game: Option<&hebnix_sdk::log::LogGameInfo>) {
@@ -2392,7 +2771,128 @@ impl Network {
         self.match_state = None;
         self.match_players.clear();
         self.match_notified.clear();
+        self.match_titles.clear();
         self.match_lookup = None;
         self.next_match_lookup = None;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn friend(value: Value) -> Player { serde_json::from_value(value).unwrap() }
+
+    /// Two accounts, in the order the server sends them.
+    fn two_accounts(first: &str, second: &str, state: &str) -> Player {
+        friend(json!({"playerId": "player-1", "username": first, "status": "accepted", "presence": {"state": state},
+            "links": [{"platform": "Epic", "platformId": first, "displayName": first}, {"platform": "Steam", "platformId": second, "displayName": second}]}))
+    }
+
+    #[test]
+    fn friends_go_by_their_last_online_account_or_discord_name() {
+        let mut settings = PresenceNotificationSettings::default();
+        // Never seen online: the server's order.
+        assert_eq!(settings.shown_name(&two_accounts("main", "alt", "offline")), "main");
+        let mut online = two_accounts("main", "alt", "in_game");
+        online.links.swap(0, 1);
+        assert!(settings.remember_accounts(std::slice::from_ref(&online)));
+        assert!(!settings.remember_accounts(std::slice::from_ref(&online)), "nothing new is not written again");
+        assert_eq!(settings.shown_name(&online), "alt");
+        let mut offline = two_accounts("main", "alt", "offline");
+        assert_eq!(settings.shown_name(&offline), "alt");
+        // Being online now beats what was remembered.
+        assert_eq!(settings.shown_name(&two_accounts("main", "alt", "main_menu")), "main");
+
+        settings.discord_names = true;
+        assert_eq!(settings.shown_name(&offline), "alt", "no Discord name known yet");
+        offline.discord_name = Some("Display".into());
+        assert_eq!(settings.shown_name(&offline), "Display");
+        settings.discord_names = false;
+        assert_eq!(settings.shown_name(&offline), "alt");
+        // An account they unlinked is not shown.
+        offline.links.pop();
+        assert_eq!(settings.shown_name(&offline), "main");
+    }
+
+    #[test]
+    fn older_settings_files_still_load() {
+        let settings: PresenceNotificationSettings = serde_json::from_str(r#"{"hide":true,"unlinked":["epic:1"]}"#).unwrap();
+        assert!(settings.hide && !settings.discord_names && settings.last_accounts.is_empty());
+    }
+
+    #[test]
+    fn a_single_account_opens_by_itself_and_can_be_closed() {
+        let mut picked = HashMap::new();
+        let two = two_accounts("main", "alt", "offline");
+        let mut one = two.clone();
+        one.links.pop();
+        assert!(open_link(&picked, &two).is_none());
+        assert_eq!(open_link(&picked, &one).map(FriendLink::key).as_deref(), Some("epic:main"));
+        picked.insert("player-1".to_owned(), String::new());
+        assert!(open_link(&picked, &one).is_none());
+        picked.insert("player-1".to_owned(), "steam:alt".to_owned());
+        assert_eq!(open_link(&picked, &two).map(FriendLink::key).as_deref(), Some("steam:alt"));
+    }
+
+    /// The panel in the native shell: the delete dialog is on top of it and Escape closes only that.
+    #[test]
+    fn escape_closes_the_delete_dialog_but_not_the_panel() {
+        let friend = two_accounts("main", "alt", "in_game");
+        let mut network = Network {
+            open: true,
+            session: Some(Session { device: "device".into(), token: "token".into(), player_id: None }),
+            confirm_remove: Some(friend.player_id.clone()),
+            snapshot: Some(Snapshot { unavailable_updates: Vec::new(), friends: vec![friend] }),
+            ..Default::default()
+        };
+        network.friend_open.insert("player-1".into());
+        network.friend_link.insert("player-1".into(), "epic:main".into());
+        let ctx = egui::Context::default();
+        let frame = |network: &mut Network, events: Vec<egui::Event>| {
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(900.0, 900.0))),
+                events,
+                ..Default::default()
+            };
+            let output = ctx.run_ui(input, |ui| network.render_button(ui));
+            let mut texts = Vec::new();
+            for shape in output.shapes {
+                if let egui::Shape::Text(text) = shape.shape { texts.push(text.galley.text().to_owned()); }
+            }
+            texts
+        };
+        let escape = || vec![egui::Event::Key { key: egui::Key::Escape, physical_key: None, pressed: true, repeat: false, modifiers: Default::default() }];
+        frame(&mut network, Vec::new());
+        let texts = frame(&mut network, Vec::new());
+        for text in ["Delete main?", "Cancel", "Delete", "Delete & Block", "Invite to party", "Request to join party", "Add as friend in Rocket League", "View ranks"] {
+            assert!(texts.iter().any(|shown| shown == text), "{text} is missing from {texts:?}");
+        }
+        assert!(network.job.is_none(), "nothing is looked up before it is asked for");
+        frame(&mut network, escape());
+        assert!(network.confirm_remove.is_none() && network.open);
+        frame(&mut network, Vec::new());
+        frame(&mut network, escape());
+        assert!(!network.open);
+    }
+
+    #[test]
+    fn pictures_are_shrunk_and_anything_else_is_refused() {
+        let mut png = std::io::Cursor::new(Vec::new());
+        image::DynamicImage::new_rgba8(512, 256).write_to(&mut png, image::ImageFormat::Png).unwrap();
+        let avatar = avatar_from(png.get_ref()).unwrap();
+        assert!(avatar.uri.starts_with("data:image/png;base64,"));
+        assert_eq!(image::load_from_memory(&avatar.bytes).unwrap().to_rgba8().dimensions(), (96, 48));
+        assert!(avatar_from(b"<svg/>").is_none());
+    }
+
+    /// The server answers with its own platform names, the app uses lowercase ones.
+    #[test]
+    fn every_platform_can_be_invited() {
+        for (platform, game) in [("Epic", "Epic"), ("epic", "Epic"), ("Steam", "Steam"), ("steam", "Steam"),
+            ("PS4", "PS4"), ("psn", "PS4"), ("XboxOne", "XboxOne"), ("xbox", "XboxOne"), ("Switch", "Switch")] {
+            assert_eq!(game_player_id(platform, "123"), Some(format!("{game}|123|0")), "{platform}");
+        }
+        assert_eq!(game_player_id("Epic", " "), None);
     }
 }

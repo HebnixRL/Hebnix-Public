@@ -114,20 +114,29 @@ impl Ledger {
             }
             let free = |ledger: &Self, i: usize, n: &str| i > 256 && !referenced.get(i).copied().unwrap_or(true)
                 && !ledger.claimed(i) && n.bytes().all(|b| b.is_ascii_alphanumeric()) && !wanted.contains(&n);
-            let index = names.iter().enumerate()
-                .filter(|(i, n)| free(self, *i, n) && n.len() > 4)
-                .min_by_key(|(_, n)| n.len().abs_diff(name.len()))
-                .map(|(i, _)| i)
-                .ok_or_else(|| format!("No unused name slot for {name}"))?;
+            let spare: Vec<(usize, usize)> = names.iter().enumerate()
+                .filter(|(i, n)| free(self, *i, n))
+                .map(|(i, n)| (i, n.len()))
+                .collect();
+            let mut slots: Vec<_> = spare.iter().copied().filter(|(_, len)| *len > 4).collect();
+            slots.sort_by_key(|(_, len)| len.abs_diff(name.len()));
+            let &nearest = slots.first().ok_or_else(|| format!("No unused name slot for {name}"))?;
+            // `None` needs no donor. `min` is the shortest name a donor may be left with.
+            let donor_for = |(slot, len): (usize, usize), min: &dyn Fn(usize) -> usize| {
+                if len == name.len() { return Some(None); }
+                spare.iter().find(|(i, n)| *i != slot && n + len >= name.len() + min(*i)).map(|(i, _)| Some(*i))
+            };
+            // Long donors run out when many names need one. A shorter donor still works
+            // if it has room for its replacement, and a longer slot gives it that room.
+            let fits = |i: usize| format!("HbxUnused{i}").len();
+            let (index, donor) = donor_for(nearest, &|_| min_donor).map(|donor| (nearest.0, donor))
+                .or_else(|| slots.iter().find_map(|slot| donor_for(*slot, &fits).map(|donor| (slot.0, donor))))
+                .ok_or_else(|| format!("No name-size donor for {name}"))?;
             let delta = name.len() as isize - names[index].len() as isize;
             self.names.push(NameClaim { index, original: names[index].clone(), current: name.to_string(), owners: vec![owner.into()], donor_for: None });
             names[index] = name.to_string();
             edits.push((index, name.to_string()));
-            if delta != 0 {
-                let donor = names.iter().enumerate()
-                    .find(|(i, n)| free(self, *i, n) && n.len() as isize - delta >= min_donor as isize)
-                    .map(|(i, _)| i)
-                    .ok_or_else(|| format!("No name-size donor for {name}"))?;
+            if let Some(donor) = donor {
                 let size = (names[donor].len() as isize - delta) as usize;
                 let mut replacement = format!("HbxUnused{donor}");
                 replacement.extend(std::iter::repeat_n('X', size.saturating_sub(replacement.len())));
@@ -302,4 +311,40 @@ pub fn referenced_names(p: &UpkPackage) -> Vec<bool> {
         }
     }
     used
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn plan(spare: &[&str], wanted: &[&str]) -> Result<(), String> {
+        let mut names: Vec<String> = (0..=256).map(|i| format!("Used{i}")).collect();
+        names.extend(spare.iter().map(|s| s.to_string()));
+        let stock = names.clone();
+        let size = |names: &[String]| names.iter().map(String::len).sum::<usize>();
+        let mut ledger = Ledger::default();
+        for (index, name) in ledger.plan_names(&names, &vec![false; names.len()], LIVE_COSMETICS, wanted, 24)? {
+            names[index] = name;
+        }
+        assert!(wanted.iter().all(|w| names.iter().any(|n| n == w)));
+        assert_eq!(size(&names), size(&stock));
+        for (index, name) in ledger.release_names(LIVE_COSMETICS) { names[index] = name; }
+        assert_eq!(names, stock);
+        Ok(())
+    }
+
+    #[test]
+    fn names_fit_without_long_donors() {
+        // nearest slot, long donor
+        plan(&["ThirteenChars", "ALongUnusedNameWithPlentyOfRoom"], &["ColorParamPair"]).unwrap();
+        // no name of 24 or more is left
+        plan(&["ThirteenChars", "FifteenLetters1"], &["ColorParamPair"]).unwrap();
+        // only a slot further from the wanted length leaves the donor enough room
+        plan(&["ThirteenChars", "TwentyCharactersLong", "Short"], &["ColorParamPair"]).unwrap();
+    }
+
+    #[test]
+    fn names_that_cannot_fit_fail() {
+        assert_eq!(plan(&["ThirteenChars", "Short"], &["ColorParamPair"]).unwrap_err(), "No name-size donor for ColorParamPair");
+    }
 }

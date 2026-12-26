@@ -13,7 +13,7 @@ programs connected to the Stats API see them too.
 
 These calls are part of the Extended Plugin API, which only the full Hebnix
 has: `hebnix.queue`, `hebnix.party`, `hebnix.settings`, `hebnix.game`,
-`hebnix.map`, `hebnix.workshop`, `hebnix.ball`,
+`hebnix.map`, `hebnix.workshop`, `hebnix.training`, `hebnix.ball`,
 and `hebnix.chat.msg`, `say` and `history`. Hebnix Lite won't
 turn on a plugin that uses them. It shows "Extended Plugin API is not available
 in Hebnix Lite" instead.
@@ -80,6 +80,25 @@ have seen `get` return.
 
 These need the Freeplay patch (Workshop Maps). Loading a map while connected to
 an online match leaves that match.
+
+## Training packs
+
+| Call | What it does |
+| --- | --- |
+| `hebnix.training.load(code)` | Open a custom training pack from its code, such as `"XXXX-XXXX-XXXX-XXXX"`. |
+
+It works from any menu, the way Play in the Training Browser does: the game
+downloads the pack, saves it and starts it. A code in the wrong format, a
+disconnected Stats API or a missing patch raises an error.
+
+The game answers with `"TrainingPackLaunch"`, `{Accepted}`, once it has taken
+the code. No answer within a second means the patch isn't in the game. A wrong
+code or an online error shows the game's own message after that answer.
+
+The patch goes in with Live Cosmetics, and this call doesn't need Chat functions.
+Loading a pack while in a match leaves that match, so check `hebnix.in_match()`
+first. `hebnix.stats_send("LoadReplay", { TrainingCode = code })` sends the same
+command without the checks, and isn't part of the Extended Plugin API.
 
 ## Ball
 

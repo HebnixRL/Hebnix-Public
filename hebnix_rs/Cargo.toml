@@ -1,9 +1,9 @@
 [workspace]
 resolver = "2"
-members = ["crates/hebnix-sdk", "crates/hebnix-assets", "crates/hebnix-kit", "crates/hebnix-patcher", "crates/hebnix-app", "crates/hebnix-mapview"]
+members = ["crates/hebnix-sdk", "crates/hebnix-assets", "crates/hebnix-kit", "crates/hebnix-patcher", "crates/hebnix-overlay", "crates/hebnix-lan", "crates/hebnix-ui", "crates/hebnix-app", "crates/hebnix-mapview"]
 
 [workspace.package]
-version = "2.5.2"
+version = "2.5.4"
 edition = "2021"
 authors = ["Hebbins", "nixvio64"]
 
@@ -20,9 +20,66 @@ codegen-units = 16
 debug = 1
 strip = "none"
 
+# build scripts pack the embedded files with it, which takes minutes unoptimized
+[profile.release.package.zstd-sys]
+opt-level = 3
+
+# Compiled for size: pages, menus and network code, which spend their time waiting. Drawing
+# (egui, egui-cpu), patching (hebnix-patcher), the overlay and image code stay at 3.
+[profile.release.package.hebnix-app]
+opt-level = "s"
+[profile.release.package.hebnix-ui]
+opt-level = "s"
+[profile.release.package.hebnix-kit]
+opt-level = "s"
+[profile.release.package.hebnix-lan]
+opt-level = "s"
+[profile.release.package.wgpu]
+opt-level = "s"
+[profile.release.package.wgpu-core]
+opt-level = "s"
+[profile.release.package.wgpu-hal]
+opt-level = "s"
+[profile.release.package.naga]
+opt-level = "s"
+[profile.release.package.reqwest]
+opt-level = "s"
+[profile.release.package.hyper]
+opt-level = "s"
+[profile.release.package.hyper-util]
+opt-level = "s"
+[profile.release.package.h2]
+opt-level = "s"
+[profile.release.package.ureq]
+opt-level = "s"
+[profile.release.package.rustls]
+opt-level = "s"
+[profile.release.package.steamroom]
+opt-level = "s"
+[profile.release.package.steamroom-client]
+opt-level = "s"
+[profile.release.package.rcgen]
+opt-level = "s"
+[profile.release.package.x509-parser]
+opt-level = "s"
+[profile.release.package.toml]
+opt-level = "s"
+[profile.release.package.accesskit_windows]
+opt-level = "s"
+[profile.release.package.accesskit_consumer]
+opt-level = "s"
+[profile.release.package.muda]
+opt-level = "s"
+[profile.release.package.winit]
+opt-level = "s"
+[profile.release.package.tracing-subscriber]
+opt-level = "s"
+
 # patched copy of egui-winit 0.35.0
 [patch.crates-io]
 egui-winit = { path = "patches/egui-winit" }
+# egui-wgpu 0.35.0 that draws the main window with Direct3D 11, see its src/d3d11.rs
+egui-wgpu = { path = "patches/egui-wgpu" }
 
 [workspace.dependencies]
 serde = { version = "1", features = ["derive"] }

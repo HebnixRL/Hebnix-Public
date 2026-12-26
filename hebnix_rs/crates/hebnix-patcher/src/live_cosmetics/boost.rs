@@ -134,6 +134,7 @@ fn parameter(p: &UpkPackage, base: usize, pair: Script, vector: bool, dispenser:
             cast(FLOAT_TO_STRING, member(p, ty, channel, value.clone(), false)?))?);
     }
     capture.append(&set_dynamic(p, marker.clone(), text("1"))?);
+    capture.append(&saved_keys::track(p, dispenser.clone())?);
     let enabled = flag(p, "boost.enabled")?;
     let mut apply = guard(base + 3 + enabled.mem_size(), native(0x81, &[cached.clone()]), capture)?;
     for (channel, rgb_channel) in channels[..3].iter().zip(["R", "G", "B"]) {
@@ -157,6 +158,29 @@ fn parameter(p: &UpkPackage, base: usize, pair: Script, vector: bool, dispenser:
     s.append(&guard(base + s.mem_size(), disabled, restore)?);
     leading.append(&s);
     Ok(leading)
+}
+
+/// Alpha Boost's particles take their colour from CoreColor, which only has a
+/// default inside the particle system: there is no paint setting, dispenser value
+/// or instance parameter for the scans in `actor` to find.
+const ALPHA_PARTICLES: &str = "Boost_AlphaReward.FX.";
+const ALPHA_CORE: [f32; 3] = [2.5, 1., 0.125];
+fn alpha_core(p: &UpkPackage, base: usize, psc: Script) -> R<Script> {
+    let present = native(0xce, &[psc.clone(), raw(&[0x2a])]);
+    let template = field(p, psc.clone(), "Engine.ParticleSystemComponent.Template")?;
+    let ours = native(0x9b, &[virtual_call(p, "InStr", &[call(p, "Core.Object.PathName", &[template])?, text(ALPHA_PARTICLES)])?, int(-1)]);
+    let enabled = flag(p, "boost.enabled")?;
+    // Same peak brightness as stock, keeping the chosen colour's own lightness.
+    let peak = ALPHA_CORE.into_iter().fold(0., f32::max);
+    let mut channels = Vec::new();
+    for (channel, stock) in ["R", "G", "B"].into_iter().zip(ALPHA_CORE) {
+        let live = native(0xab, &[cast(STRING_TO_FLOAT, get(p, &format!("HbxBoostLive.{channel}"))?), float(peak)]);
+        channels.push(super::items::choose(enabled.clone(), live, float(stock))?);
+    }
+    channels.push(float(1.));
+    let colour = call(p, "Core.Object.MakeLinearColor", &channels)?;
+    let apply = context(p, psc, virtual_call(p, "SetLinearColorParameter", &[cast(0x60, text("CoreColor")), colour])?, None)?;
+    guard(base, present.clone(), guard(base + 3 + present.mem_size(), ours, apply)?)
 }
 
 pub(super) fn actor(p: &UpkPackage, base: usize) -> R<Script> {
@@ -207,7 +231,7 @@ pub(super) fn actor(p: &UpkPackage, base: usize) -> R<Script> {
         let component = member(p, "ProjectX.FXActor_X.FXAttachment", "Component", attachment, false)?;
         let psc = dynamic(p, "Engine.ParticleSystemComponent", component)?;
         let array = field(p, psc.clone(), "Engine.ParticleSystemComponent.InstanceParameters")?;
-        each_owned(p, base, "HbxBoostParamIndex", psc.clone(), array, |base, pair| {
+        let mut out = each_owned(p, base, "HbxBoostParamIndex", psc.clone(), array, |base, pair| {
             let kind = member(p, "Engine.ParticleSystemComponent.ParticleSysParam", "ParamType", pair.clone(), false)?;
             // PSPT_Vector = 3. Scalar, random-vector, actor and material parameters stay intact.
             let vector = native(0x9a, &[cast(0x3a, kind), int(3)]);
@@ -224,12 +248,16 @@ pub(super) fn actor(p: &UpkPackage, base: usize) -> R<Script> {
             let named_base = base + 3 + vector.mem_size();
             let apply = parameter(p, named_base + 3 + named.mem_size(), pair, true, psc.clone(), true)?;
             guard(base, vector, guard(named_base, named, apply)?)
-        })
+        })?;
+        // Last, because the scan above treats an earlier CoreColor override as stock.
+        out.append(&alpha_core(p, base + out.mem_size(), psc)?);
+        Ok(out)
     })?);
     let mut remember = raw(&[0x45]);
     remember.append(&enabled).raw(&3u16.to_le_bytes()).append(&text("1"))
         .raw(&3u16.to_le_bytes()).append(&text("0"));
     body.append(&set_dynamic(p, active_key, remember)?);
+    body.append(&saved_keys::track(p, raw(&[0x17]))?);
     let mut out = guard(base, local.clone(), guard(active_base, active, body)?)?;
     let generation = cast(0x44, cast(STRING_TO_FLOAT, get(p, "HbxBoostNativeGeneration")?));
     out.append(&guard(base + out.mem_size(), native(0x81, &[local]), set(p, "HbxBoostNativeGeneration",
@@ -241,6 +269,7 @@ pub(super) fn prepare_imports(p: &mut UpkPackage) -> R<Vec<(usize, Vec<u8>, Vec<
     let mut edits = Vec::new();
     for (outer, name, kind) in [
         ("Engine.ParticleSystemComponent", "InstanceParameters", "ArrayProperty"),
+        ("Engine.ParticleSystemComponent", "Template", "ObjectProperty"),
         ("Engine.ParticleSystemComponent", "ParticleSysParam", "ScriptStruct"),
         ("Engine.ParticleSystemComponent.ParticleSysParam", "Name", "NameProperty"),
         ("Engine.ParticleSystemComponent.ParticleSysParam", "ParamType", "ByteProperty"),

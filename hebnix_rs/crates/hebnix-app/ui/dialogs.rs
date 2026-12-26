@@ -26,6 +26,12 @@ impl HebnixApp {
             }
             return;
         }
+        // a plugin zip picked from the web dialog arrives on a later frame
+        if dialog.as_ref().is_some_and(|dialog| dialog["id"] == "install-plugin") && crate::file_pick::ready("ui/dialogs:531") {
+            self.handle_global_dialog("install-plugin", "zip", ctx);
+            ctx.request_repaint();
+            return;
+        }
         if let Some(navigation) = &mut self.modern_navigation
             && let Err(error) = navigation.show_dialog(ctx, dialog.as_ref())
         {
@@ -272,7 +278,14 @@ impl HebnixApp {
             buttons.push(ok());
             return Some(prompt("patch-error", "Hebnix".into(), vec![error.text.clone()], &buttons));
         }
-        let items = self.spoofer_mgr.item_status();
+        // asked every frame, and each answer reads the item files again
+        static ITEMS: std::sync::Mutex<Option<(std::time::Instant, crate::item_cleanup::ItemStatus)>> = std::sync::Mutex::new(None);
+        let mut known = ITEMS.lock().unwrap_or_else(|error| error.into_inner());
+        if known.as_ref().is_none_or(|(at, _)| at.elapsed() >= std::time::Duration::from_millis(250)) {
+            *known = Some((std::time::Instant::now(), self.spoofer_mgr.item_status()));
+        }
+        let items = known.as_ref().map(|(_, items)| items.clone())?;
+        drop(known);
         if items.clearing && !self.item_clear_prompt_dismissed {
             let mut model = prompt("clear-items", "Clear Items".into(), vec![
                 "Removes tracked instances from the most recently saved Rocket League account’s inventory, equipped loadouts and rotating save copies. Hebnix backs up the original saves first.".into(),
@@ -443,6 +456,10 @@ impl HebnixApp {
                 &buttons,
             ));
         }
+        // last, so it never covers a prompt that needs an answer; the egui shell has its own window
+        if !self.egui_shell() {
+            return self.dev_patches.web_dialog();
+        }
         None
     }
 
@@ -458,6 +475,10 @@ impl HebnixApp {
             return;
         }
         match (id, key) {
+            ("dev-patches", key) => {
+                let cooked = self.swapper_cooked_path();
+                self.dev_patches.web_action(key, &cooked);
+            }
             ("update", "primary") if !self.update_downloading => {
                 if let Some(info) = self.update_info.clone() {
                     self.start_app_update(info, ctx);
@@ -537,7 +558,7 @@ impl HebnixApp {
                 if let Some(file) = crate::file_pick::file("ui/dialogs:531", picker) {
                     match super::install_zip(&file, &self.plugin_dir) {
                         Ok(()) => {
-                            self.plugin_mgr.refresh(&mut self.config, true);
+                            self.plugin_mgr.reload_all(&mut self.config);
                             self.save_config();
                             self.install_modal.open = false;
                         }

@@ -11,12 +11,14 @@ fn main() {
     println!("cargo:rerun-if-changed=assets/hebnix.ico");
 
     if std::env::var_os("CARGO_CFG_WINDOWS").is_some() {
-        use embed_manifest::{embed_manifest, manifest::{DpiAwareness, ExecutionLevel}, new_manifest};
+        use embed_manifest::{embed_manifest, manifest::{DpiAwareness, ExecutionLevel, HeapType}, new_manifest};
 
         embed_manifest(
             new_manifest("Hebnix.HebnixApp")
                 .requested_execution_level(ExecutionLevel::AsInvoker)
-                .dpi_awareness(DpiAwareness::PerMonitorV2Only),
+                .dpi_awareness(DpiAwareness::PerMonitorV2Only)
+                // about 10 MB less private memory than the default heap
+                .heap_type(HeapType::SegmentHeap),
         )
         .expect("failed to embed application manifest");
 

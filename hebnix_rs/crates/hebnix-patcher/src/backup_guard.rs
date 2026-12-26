@@ -1,12 +1,16 @@
-use sha2::{Digest, Sha256};
 use std::path::Path;
 use std::{fs, io::Read};
 
 const INSTALL_MARKER: &str = "hebnix-install-build.sha256";
+/// The digest-style build name of an older release, and the package ID it became.
+const LEGACY_BUILD: &str = "hebnix-legacy-build.txt";
 /// Where backups of files the game has since replaced are moved.
 const STALE_DIR: &str = "Stale";
 pub const STALE_RESTORE_MESSAGE: &str = "Rocket League files changed. Close Rocket League and run repatch in the Hebnix Console.";
 
+/// The installed game build: the package ID in TAGame.upk's header. The game
+/// cooks a new one for every update and Hebnix's script edits keep it. An install
+/// without a readable TAGame.upk is told apart by the executable's size and date.
 pub fn build_id(cooked_pc: &Path) -> Result<String, String> {
     let root = cooked_pc
         .parent()
@@ -22,39 +26,54 @@ pub fn build_id(cooked_pc: &Path) -> Result<String, String> {
     .into_iter()
     .find(|path| path.is_file())
     .ok_or_else(|| format!("Could not find RocketLeague.exe below {}", root.display()))?;
-    // every patch asks for this several times and hashing the exe is most of their wait,
-    // so it is remembered until the exe's size or modified time changes
-    static CACHE: std::sync::Mutex<
-        Option<(
-            std::path::PathBuf,
-            u64,
-            Option<std::time::SystemTime>,
-            String,
-        )>,
-    > = std::sync::Mutex::new(None);
-    let meta = fs::metadata(&exe).ok();
-    let stamp = (
-        meta.as_ref().map(|m| m.len()).unwrap_or(0),
-        meta.and_then(|m| m.modified().ok()),
-    );
-    if let Some((path, len, modified, id)) = CACHE.lock().ok().and_then(|c| c.clone()) {
-        if path == exe && (len, modified) == stamp && modified.is_some() {
-            return Ok(id);
+    let id = match package_id(&cooked_pc.join("TAGame.upk")) {
+        Some((_, guid)) => hex::encode(guid),
+        None => {
+            let meta = fs::metadata(&exe).map_err(|e| format!("Could not read {}: {e}", exe.display()))?;
+            let modified = meta.modified().ok()
+                .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok())
+                .map_or(0, |time| time.as_nanos());
+            format!("{:x}-{modified:x}", meta.len())
         }
-    }
-    let bytes = fs::read(&exe).map_err(|e| {
-        format!(
-            "Could not read {} to check backup compatibility: {e}",
-            exe.display()
-        )
-    })?;
-    let id = hex::encode(Sha256::digest(bytes));
-    if let Ok(mut cache) = CACHE.lock() {
-        *cache = Some((exe, stamp.0, stamp.1, id.clone()));
-    }
+    };
+    adopt_legacy_build(cooked_pc, &exe, &id);
     Ok(id)
 }
 
+/// Older releases named a build with a 64 digit digest of the executable. Records
+/// made under it still describe this install when the game has not been updated
+/// since they were written, so they are carried over to the package ID.
+fn adopt_legacy_build(cooked: &Path, exe: &Path, id: &str) {
+    let backups = cooked.join("Backups");
+    let marker = backups.join(INSTALL_MARKER);
+    let Ok(old) = fs::read_to_string(&marker) else { return };
+    let old = old.trim().to_owned();
+    if old.len() != 64 || !old.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+        return;
+    }
+    let modified = |path: &Path| fs::metadata(path).and_then(|meta| meta.modified()).ok();
+    if !matches!((modified(exe), modified(&marker)), (Some(exe), Some(saved)) if exe <= saved) {
+        return;
+    }
+    let history = backups.join(super::upk_history::DIR);
+    if history.join(&old).is_dir() && !history.join(id).exists()
+        && fs::rename(history.join(&old), history.join(id)).is_err()
+    {
+        return;
+    }
+    if fs::write(backups.join(LEGACY_BUILD), format!("{old} {id}")).is_ok() {
+        let _ = fs::write(&marker, id);
+    }
+}
+
+/// Whether a saved record was made for the installed build.
+pub fn same_build(cooked: &Path, recorded: &str) -> bool {
+    let recorded = recorded.trim();
+    let Ok(current) = build_id(cooked) else { return false };
+    recorded == current
+        || fs::read_to_string(cooked.join("Backups").join(LEGACY_BUILD))
+            .is_ok_and(|pair| pair.trim().split_once(' ') == Some((recorded, current.as_str())))
+}
 fn backup_root<'a>(backups_dir: &'a Path) -> &'a Path {
     backups_dir
         .ancestors()
@@ -111,7 +130,7 @@ pub(super) fn recorded_build(backups: &Path) -> Result<Option<String>, String> {
     match fs::read_to_string(&marker) {
         Ok(build) => {
             let build = build.trim();
-            if build.len() != 64 || !build.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+            if build.is_empty() || !build.bytes().all(|byte| byte.is_ascii_hexdigit() || byte == b'-') {
                 return Ok(None);
             }
             Ok(Some(build.to_owned()))
@@ -122,16 +141,17 @@ pub(super) fn recorded_build(backups: &Path) -> Result<Option<String>, String> {
 }
 
 pub(super) fn initialize_install(cooked: &Path, backups: &Path, build: &str) -> Result<(), String> {
-    if build_id(cooked)? != build {
+    if !same_build(cooked, build) {
         return Err(STALE_RESTORE_MESSAGE.into());
     }
+    let build = build_id(cooked)?;
     fs::create_dir_all(backups)
         .map_err(|e| format!("Could not create {}: {e}", backups.display()))?;
     super::upk_history::replace(&backups.join(INSTALL_MARKER), build.as_bytes())
 }
 
 /// A package's version and ID, from its header. None when it can't be read.
-fn package_id(path: &Path) -> Option<([u8; 4], [u8; 16])> {
+pub(super) fn package_id(path: &Path) -> Option<([u8; 4], [u8; 16])> {
     let mut header = Vec::new();
     fs::File::open(path)
         .and_then(|file| file.take(4096).read_to_end(&mut header))
@@ -310,7 +330,7 @@ fn has_backups(root: &Path) -> Result<bool, String> {
     };
     for entry in entries {
         let name = entry.map_err(|e| e.to_string())?.file_name();
-        if name != INSTALL_MARKER && name != STALE_DIR {
+        if name != INSTALL_MARKER && name != LEGACY_BUILD && name != STALE_DIR {
             return Ok(true);
         }
     }
@@ -417,11 +437,10 @@ pub fn update_required(cooked: &Path) -> Result<bool, String> {
     let Some(recorded) = recorded_build(&root)? else {
         return Ok(true);
     };
-    let current = build_id(cooked)?;
-    if recorded != current {
+    if !same_build(cooked, &recorded) {
         return Ok(true);
     }
-    let (tracked, replaced) = super::upk_history::replaced_packages(cooked, &root, &recorded)?;
+    let (tracked, replaced) = super::upk_history::replaced_packages(cooked, &root, &build_id(cooked)?)?;
     Ok(replaced > 0 || changed_backup_versions(cooked, &root, &tracked)? > 0)
 }
 

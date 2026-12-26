@@ -7,6 +7,8 @@ pub const CLEANUP_WATCHDOG_ARG: &str = "--cleanup-watchdog";
 
 pub static PREVIEW_WARM: OnceLock<fn()> = OnceLock::new();
 pub static REPLACEMENT_RUNNING: OnceLock<fn(u32) -> bool> = OnceLock::new();
+pub static WATCHDOG_READY: OnceLock<fn() -> bool> = OnceLock::new();
+pub static WATCHDOG_SPAWN: OnceLock<fn() -> bool> = OnceLock::new();
 
 /// the address the game downloads a map's preview from
 pub fn preview_url(id: &str) -> String {
@@ -31,4 +33,14 @@ pub fn parent_pid() -> Option<u32> {
         }
     }
     None
+}
+
+/// whether the cleanup watchdog child is still running
+pub fn watchdog_ready() -> bool {
+    WATCHDOG_READY.get().is_some_and(|ready| ready())
+}
+
+/// start the cleanup watchdog, false if it could not start
+pub fn watchdog_spawn() -> bool {
+    WATCHDOG_SPAWN.get().is_some_and(|spawn| spawn())
 }

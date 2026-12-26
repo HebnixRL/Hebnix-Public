@@ -8,7 +8,12 @@ pub const TARGETS: &[&str] = &["PlayerController_TA.NetClientInputRate", "Player
     "HUDBase_TA.AddChatMessage", "GFxData_TextModerationManager_TA.HandleMessageReceived", "TextChatActor_TA.ServerSendMessageToPlayers",
     "Car_TA.OnSuperSonicChanged", "Car_TA.OnGroundChanged", "CarComponent_Jump_TA.Active.BeginState", "Car_TA.OnJumpReleased",
     "CarComponent_DoubleJump_TA.Active.BeginState", "CarComponent_Dodge_TA.Active.BeginState", "Car_TA.SetVehicleInput",
-    DEV_LOG, REPLAY_TICK];
+    DEV_LOG, REPLAY_TICK, "CameraSettingsActor_TA.SetCameraRotation", "CameraSettingsActor_TA.SetUsingSecondaryCamera",
+    "CameraSettingsActor_TA.SetUsingBehindView", "GFxData_PRI_TA.HandleClub", "GFxData_PRI_TA.HandleClubID",
+    "ClubPersonas_TA.RefreshPersona", "ClubPersonas_TA.ClubTagWithNameSanitized"];
+/// The scoreboard row's club tag comes from the ClubID these two set: with the setting on they
+/// put the default (none) back before they return.
+const CLUB_TAG_HANDLERS: [&str; 2] = ["GFxData_PRI_TA.HandleClub", "GFxData_PRI_TA.HandleClubID"];
 /// The replay game's tick: the replay's playback frame goes out as a `ReplayFrame` event.
 const REPLAY_TICK: &str = "GameInfo_Replay_TA.Tick";
 /// The Workshop menus ask Hebnix for things (host a map, download one, sync a LAN
@@ -55,15 +60,21 @@ const CAR_EVENTS: [(&str, &str, Option<&str>, Parts, Parts, Parts); 8] = [
         let now = || var(p, 0x01, "Vehicle_TA.Input");
         let old = || var(p, 0x2b, "Car_TA.SetVehicleInput.OldInput");
         let step = |input: Script, name: &str| Ok::<_, String>(cast(0x53, cast(0x44, native(0xab, &[member(p, "_Types_TA.VehicleInputs", name, input, false)?, float(20.)]))));
-        let held = |input: Script| member(p, "_Types_TA.VehicleInputs", "bHoldingBoost", input, false);
-        let boost = choice(held(now()?)?, native(0x81, &[held(old()?)?]), held(old()?)?)?;
-        let moved = INPUT_AXES.iter().rev().try_fold(boost, |rest, axis| Ok::<_, String>(choice(native(0xc0, &[step(now()?, axis)?, step(old()?, axis)?]), raw(&[0x27]), rest)?))?;
+        let held = |input: Script, name: &str| member(p, "_Types_TA.VehicleInputs", name, input, false);
+        // a button that is held now and was not, or the other way round
+        let toggled = |name: &str| Ok::<_, String>(choice(held(now()?, name)?, native(0x81, &[held(old()?, name)?]), held(old()?, name)?)?);
+        let boost = toggled("bHoldingBoost")?;
+        let buttons = BUTTONS.iter().try_fold(boost, |rest, (name, _)| Ok::<_, String>(choice(toggled(name)?, raw(&[0x27]), rest)?))?;
+        let moved = INPUT_AXES.iter().rev().try_fold(buttons, |rest, axis| Ok::<_, String>(choice(native(0xc0, &[step(now()?, axis)?, step(old()?, axis)?]), raw(&[0x27]), rest)?))?;
         Ok(vec![flag(p, "input-events")?, moved])
     }, |p| {
         let axes = INPUT_AXES.iter().map(|axis| Ok::<_, String>(vec![text(&format!("\"{}\":", axis.to_lowercase())),
             cast(0x55, member(p, "_Types_TA.VehicleInputs", axis, var(p, 0x01, "Vehicle_TA.Input")?, false)?), text(",")])).collect::<R<Vec<_>>>()?;
         let mut data: Vec<Script> = axes.into_iter().flatten().collect();
         data.extend([text("\"boost\":"), choice(member(p, "_Types_TA.VehicleInputs", "bHoldingBoost", var(p, 0x01, "Vehicle_TA.Input")?, false)?, text("true"), text("false"))?]);
+        for (name, key) in BUTTONS {
+            data.extend([text(&format!(",\"{key}\":")), choice(member(p, "_Types_TA.VehicleInputs", name, var(p, 0x01, "Vehicle_TA.Input")?, false)?, text("true"), text("false"))?]);
+        }
         // the replay's NumFrames (30 a second while recording): the clock a replay plays on, 0 without one
         let game_event = field(p, var(p, 0x01, "Vehicle_TA.PRI")?, "PRI_TA.GameEvent")?;
         let director = field(p, dynamic(p, "GameEvent_Soccar_TA", game_event)?, "GameEvent_Soccar_TA.ReplayDirector")?;
@@ -72,8 +83,23 @@ const CAR_EVENTS: [(&str, &str, Option<&str>, Parts, Parts, Parts); 8] = [
         Ok(data)
     }),
 ];
+/// The right stick and the camera buttons, as a `CameraChange` event whenever one changes. These are
+/// the local player's own calls (the server ones are separate functions), and the event carries all of
+/// it: "pitch" and "yaw" (0 to 255, 127 centred), "ball_cam", "rear_view" and the replay clock.
+/// SetCameraRotation runs every tick, but only a change stamps LastRotationChangeTime with the
+/// current time, so that is what the event waits for.
+const CAMERA_EVENTS: [(&str, Parts); 3] = [
+    ("CameraSettingsActor_TA.SetCameraRotation", |p| {
+        let now = field(p, var(p, 0x01, "Engine.Actor.WorldInfo")?, "Engine.WorldInfo.RealTimeSeconds")?;
+        Ok(vec![native(0xb4, &[var(p, 0x01, "CameraSettingsActor_TA.LastRotationChangeTime")?, now])])
+    }),
+    ("CameraSettingsActor_TA.SetUsingSecondaryCamera", nothing),
+    ("CameraSettingsActor_TA.SetUsingBehindView", nothing),
+];
 /// The stick and throttle axes of `_Types_TA.VehicleInputs` an `InputChange` event carries.
 const INPUT_AXES: [&str; 5] = ["Pitch", "Yaw", "Roll", "Steer", "Throttle"];
+/// The buttons besides boost an `InputChange` event carries: the `VehicleInputs` flag, and its JSON key.
+const BUTTONS: [(&str, &str); 3] = [("bJump", "jump"), ("bHandbrake", "handbrake"), ("bAirRoll", "air_roll")];
 fn nothing(_: &UpkPackage) -> R<Vec<Script>> { Ok(Vec::new()) }
 fn self_bool(p: &UpkPackage, path: &str) -> R<Script> { let mut s = raw(&[0x2d]); s.append(&var(p, 0x01, path)?); Ok(s) }
 /// `[if (<only>)] if (Controller != None) if (Controller.IsLocalPlayerController()) if (Chat Functions on)
@@ -101,6 +127,52 @@ fn car_event(p: &UpkPackage, base: usize, name: &str, car: Option<&str>, only: P
     for (condition, start) in conditions.into_iter().zip(starts).rev() { body = guard(start, condition, body)?; }
     Ok(body)
 }
+/// The persona's own ClubTag, which the scoreboard text and chat read, is set by these two (the second after the
+/// word filter answers): with the setting on, `Persona.ClubTag = "";` follows. Yours is the persona whose
+/// PlayerID prints the same as the local player's.
+fn club_tag_persona(p: &UpkPackage, base: usize, path: &str) -> R<Script> {
+    let persona = if path.ends_with("RefreshPersona") { var(p, 0x2b, "ClubPersonas_TA.RefreshPersona.Persona")? }
+        else { field(p, var(p, 0x2b, "ClubPersonas_TA.ClubTagWithNameSanitized.PClub")?, "PersonaClubData.Persona")? };
+    let engine = static_call(p, "Engine.Engine", call(p, "Engine.Engine.GetEngine", &[])?, Some("Engine.Engine.GetEngine.ReturnValue"))?;
+    let local = dynamic(p, "LocalPlayer_TA", element(0, field(p, engine, "Engine.Engine.GamePlayers")?))?;
+    let online = field(p, local, "ProjectX.LocalPlayer_X.OnlinePlayer")?;
+    let id = |uid: Script| static_call(p, "ProjectX.Online_X", virtual_call(p, "UniqueNetIdToString", &[uid])?, Some("PlayerVanity_TA.PlayerName"));
+    let mine = native(0xcc, &[id(field(p, persona.clone(), "Persona_TA.PlayerID")?)?, id(field(p, online, "ProjectX.OnlinePlayer_X.PlayerID")?)?]);
+    let hidden = choice(flag(p, "scoreboard.club-self")?, mine, raw(&[0x28]))?;
+    let hidden = choice(flag(p, "scoreboard.club-all")?, raw(&[0x27]), hidden)?;
+    guard(base, hidden, assign(field(p, persona, "Persona_TA.ClubTag")?, text("")))
+}
+/// `if (club-all || (club-self && PRI == the local player's PRI)) ClubID = default.ClubID;`. The row's
+/// bLocalPlayer is not set yet when the first HandleClubID runs, so it compares the PRI itself.
+fn club_tag_hide(p: &UpkPackage, base: usize) -> R<Script> {
+    let shell = var(p, 0x01, "ProjectX.GFxDataRow_X.Shell")?;
+    let player = field(p, shell, "ProjectX.GFxShell_X.Player")?;
+    let local = field(p, field(p, player, "Engine.Player.Actor")?, "Engine.Controller.PlayerReplicationInfo")?;
+    let mine = native(0x81, &[native(0xce, &[var(p, 0x01, "GFxData_PRI_TA.PRI")?, local])]);
+    let hidden = choice(flag(p, "scoreboard.club-self")?, mine, raw(&[0x28]))?;
+    let hidden = choice(flag(p, "scoreboard.club-all")?, raw(&[0x27]), hidden)?;
+    let clear = assign(var(p, 0x01, "GFxData_PRI_TA.ClubID")?, default_value(p, "GFxData_PRI_TA", "GFxData_PRI_TA.ClubID")?);
+    guard(base, hidden, clear)
+}
+/// `if (only) if (Input events on) if (exporter != None) exporter.SendDataToSockets(CameraChange)`,
+/// before a CameraSettingsActor_TA function returns.
+fn camera_event(p: &UpkPackage, base: usize, only: Parts) -> R<Script> {
+    use crate::chat_test::{exporter, send_event_from, stats_event};
+    let byte = |name: &str| Ok::<_, String>(cast(0x52, var(p, 0x01, &format!("CameraSettingsActor_TA.{name}"))?));
+    let flag_json = |name: &str| Ok::<_, String>(choice(self_bool(p, &format!("CameraSettingsActor_TA.{name}"))?, text("true"), text("false"))?);
+    let game_event = field(p, var(p, 0x01, "CameraSettingsActor_TA.PRI")?, "PRI_TA.GameEvent")?;
+    let director = field(p, dynamic(p, "GameEvent_Soccar_TA", game_event)?, "GameEvent_Soccar_TA.ReplayDirector")?;
+    let replay = field(p, director, "ReplayDirector_TA.Replay")?;
+    let json = vec![text("\"pitch\":"), byte("CameraPitch")?, text(",\"yaw\":"), byte("CameraYaw")?,
+        text(",\"ball_cam\":"), flag_json("bUsingSecondaryCamera")?, text(",\"rear_view\":"), flag_json("bUsingBehindView")?,
+        text(",\"replay\":"), cast(0x53, field(p, replay, "Replay_TA.NumFrames")?)];
+    let mut body = send_event_from(p, stats_event("CameraChange", json))?;
+    let mut conditions = only(p)?;
+    conditions.extend([flag(p, "input-events")?, flag(p, "mods.chat-test")?, native(0xce, &[exporter(p)?, raw(&[0x2a])])]);
+    let starts: Vec<usize> = conditions.iter().scan(base, |at, c| { let start = *at; *at += 3 + c.mem_size(); Some(start) }).collect();
+    for (condition, start) in conditions.into_iter().zip(starts).rev() { body = guard(start, condition, body)?; }
+    Ok(body)
+}
 fn bytes(p: &UpkPackage, path: &str) -> R<(usize, Vec<u8>)> {
     let index = p.find_object(path).filter(|i| *i > 0).ok_or_else(|| format!("Missing {path}"))? as usize - 1;
     let e = &p.exports[index]; Ok((index, p.image[e.serial_offset..e.serial_offset + e.serial_size].to_vec()))
@@ -111,40 +183,43 @@ fn choice(condition: Script, yes: Script, no: Script) -> R<Script> {
         .raw(&u16::try_from(no.mem_size()).map_err(|_| "Conditional overflow")?.to_le_bytes()).append(&no);
     Ok(code)
 }
-fn save(p: &UpkPackage, key: &str, value: Script) -> R<Script> {
-    // Use the same provider as runtime::get. The private getter is a safe
-    // receiver for Set once evaluated through its saved-object expression.
-    super::runtime::set(p, key, value)
+/// The Game Mods with a key: their `NetClientInputRate` number and settings id.
+const KEYED: [(i32, &str); 3] = [(1, "forfeit"), (2, "celebration"), (3, "bots-freeplay")];
+/// Copy each enabled mod's key and button out of the live settings when those change. A HbxLive
+/// read searches the whole settings text, too slow for `key_presses` to do every frame.
+pub fn store_keys(p: &UpkPackage, base: usize) -> R<Script> {
+    let generation = live_generation(p)?;
+    let changed = native(0xc0, &[get(p, "HbxKeysGeneration")?, generation.clone()]);
+    let mut store = set(p, "HbxKeysGeneration", generation)?;
+    for (slot, id) in KEYED { for kind in ["key", "pad"] {
+        // None is never pressed
+        let bound = choice(flag(p, &format!("mods.{id}"))?, get(p, &format!("HbxLive.bind.{id}.{kind}"))?, text("None"))?;
+        store.append(&set(p, &format!("HbxKey{slot}.{kind}"), bound)?);
+    }}
+    guard(base, changed, store)
 }
-pub fn bindings(p: &UpkPackage, base: usize) -> R<Script> {
-    let input = var(p, 0x01, "Engine.PlayerController.PlayerInput")?;
-    let mut script = Script::new();
-    let owner = cast(0x56, input.clone());
-    let changed_owner = native(0xc0, &[get(p, "HbxBindOwner")?, owner.clone()]);
-    let mut reset = Script::new();
-    for id in ["forfeit", "celebration", "bots-freeplay"] { for kind in ["key", "pad"] {
-        reset.append(&save(p, &format!("HbxBound.{id}.{kind}"), text(""))?);
-    }}
-    reset.append(&save(p, "HbxBindOwner", owner)?);
-    script.append(&guard(base, changed_owner, reset)?);
-    for (slot, id) in [(1, "forfeit"), (2, "celebration"), (3, "bots-freeplay")] { for kind in ["key", "pad"] {
-        let bound_key = format!("HbxBound.{id}.{kind}");
-        let command_key = format!("HbxPriorBind.{id}.{kind}");
-        let previous = get(p, &bound_key)?;
-        let wanted = choice(flag(p, &format!("mods.{id}"))?, get(p, &format!("HbxLive.bind.{id}.{kind}"))?, text(""))?;
-        let changed = native(0xc0, &[previous.clone(), wanted.clone()]);
-        let body_base = base + script.mem_size() + 3 + changed.mem_size();
-        let mut body = Script::new();
-        let restore = context(p, input.clone(), virtual_call(p, "SetBind", &[cast(0x60, previous.clone()), get(p, &command_key)?])?, None)?;
-        body.append(&guard(body_base, native(0xc0, &[previous, text("")]), restore)?);
-        let read = context(p, input.clone(), virtual_call(p, "GetBind", &[cast(0x60, wanted.clone())])?, Some("UISavedValues_TA.Get.ReturnValue"))?;
-        let mut apply = save(p, &command_key, read)?;
-        apply.append(&context(p, input.clone(), virtual_call(p, "SetBind", &[cast(0x60, wanted.clone()), text(&format!("NetClientInputRate {slot}"))])?, None)?);
-        body.append(&guard(body_base + body.mem_size(), native(0xc0, &[wanted.clone(), text("")]), apply)?);
-        body.append(&save(p, &bound_key, wanted)?);
-        script.append(&guard(base + script.mem_size(), changed, body)?);
-    }}
-    Ok(script)
+/// Every frame of a match: run a mod's command when its key or button goes down. The keys are read
+/// here because binding them with PlayerInput.SetBind crashes the game (RocketLeague.exe+0x368445).
+pub fn key_presses(p: &UpkPackage, base: usize) -> R<Script> {
+    let input = dynamic(p, "PlayerInput_TA", var(p, 0x01, "Engine.PlayerController.PlayerInput")?)?;
+    let pressed = |slot: i32, kind: &str| {
+        let key = cast(0x60, get(p, &format!("HbxKey{slot}.{kind}"))?);
+        context(p, input.clone(), call(p, "PlayerInput_TA.IsKeyPressed", &[key])?, Some("PlayerInput_TA.IsKeyPressed.ReturnValue"))
+    };
+    let ready = native(0xce, &[input.clone(), raw(&[0x2a])]);
+    let body_base = base + 3 + ready.mem_size();
+    let mut body = Script::new();
+    for (slot, _) in KEYED {
+        let state = format!("HbxKeyDown{slot}");
+        let down = choice(choice(pressed(slot, "key")?, raw(&[0x27]), pressed(slot, "pad")?)?, text("1"), text("0"))?;
+        let changed = native(0xc0, &[get(p, &state)?, down.clone()]);
+        let change_base = body_base + body.mem_size() + 3 + changed.mem_size();
+        let mut change = set(p, &state, down)?;
+        let went_down = native(0xcc, &[get(p, &state)?, text("1")]);
+        change.append(&guard(change_base + change.mem_size(), went_down, call(p, "PlayerController_TA.NetClientInputRate", &[int(slot)])?)?);
+        body.append(&guard(body_base + body.mem_size(), changed, change)?);
+    }
+    guard(base, ready, body)
 }
 pub fn prepare(p: &mut UpkPackage, backups: &Path) -> R<Vec<(String, Vec<u8>, Vec<u8>)>> {
     crate::instant_suite::edit_bridge(p, false)?;
@@ -215,6 +290,30 @@ pub fn prepare(p: &mut UpkPackage, backups: &Path) -> R<Vec<(String, Vec<u8>, Ve
             Some(i) => compiled[i].2 = payload,
             None => compiled.push((path.into(), before, payload)),
         }
+    }
+    for path in ["ClubPersonas_TA.RefreshPersona", "ClubPersonas_TA.ClubTagWithNameSanitized"] {
+        let (_, before) = bytes(p, path)?;
+        let mut script = Script::of_function(&before)?;
+        if !script.bytes().ends_with(&[0x04, 0x0b, 0x4c]) { return Err(format!("Unexpected {path} ending")); }
+        let body = club_tag_persona(p, script.mem_size() - 3, path)?;
+        script.insert_before_tail(3, &body);
+        compiled.push((path.into(), before.clone(), function_payload(&before, &script)?));
+    }
+    for path in CLUB_TAG_HANDLERS {
+        let (_, before) = bytes(p, path)?;
+        let mut script = Script::of_function(&before)?;
+        if !script.bytes().ends_with(&[0x04, 0x0b, 0x4c]) { return Err(format!("Unexpected {path} ending")); }
+        let body = club_tag_hide(p, script.mem_size() - 3)?;
+        script.insert_before_tail(3, &body);
+        compiled.push((path.into(), before.clone(), function_payload(&before, &script)?));
+    }
+    for (path, only) in CAMERA_EVENTS {
+        let (_, before) = bytes(p, path)?;
+        let mut script = Script::of_function(&before)?;
+        if !script.bytes().ends_with(&[0x04, 0x0b, 0x4c]) { return Err(format!("Unexpected {path} ending")); }
+        let body = camera_event(p, script.mem_size() - 3, only)?;
+        script.insert_before_tail(3, &body);
+        compiled.push((path.into(), before.clone(), function_payload(&before, &script)?));
     }
     compiled.extend(workshop_requests(p)?);
     compiled.push(replay_frame(p)?);

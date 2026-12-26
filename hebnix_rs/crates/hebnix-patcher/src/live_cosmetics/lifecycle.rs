@@ -2,13 +2,12 @@ use super::*;
 use super::super::title_patcher;
 use super::super::slot_ledger;
 use super::super::upk_package::UpkPackage;
-use sha2::{Digest, Sha256};
 use std::sync::{atomic::{AtomicBool, Ordering}, OnceLock};
 
 static COOKED: OnceLock<Mutex<PathBuf>> = OnceLock::new();
 static BUSY: AtomicBool = AtomicBool::new(false);
 pub(super) fn busy() -> bool { BUSY.load(Ordering::Acquire) }
-// Set by `repatch all`: rebuild the hooks instead of trusting a matching hash.
+// Set by `repatch all`: rebuild the hooks instead of trusting matching bytes.
 static FORCE: AtomicBool = AtomicBool::new(false);
 #[cfg(windows)]
 #[path = "operation_recovery.rs"]
@@ -40,14 +39,12 @@ pub(super) fn runtime_report_path() -> Option<PathBuf> {
 #[derive(Serialize, Deserialize)]
 struct Function { path: String, before: Vec<u8>, after: Vec<u8>, #[serde(default)] older: Vec<Vec<u8>> }
 #[derive(Clone, Serialize, Deserialize)]
-struct Attachment { file: String, path: String, before: String, after: String, #[serde(default)] older: Vec<String>, #[serde(default)] before_hash: String, #[serde(default)] after_hash: String }
+struct Attachment { file: String, path: String, before: String, after: String, #[serde(default)] older: Vec<String> }
 #[derive(Serialize, Deserialize)]
 struct Receipt {
     version: u32,
     cooked: PathBuf,
     functions: Vec<Function>,
-    before_hash: String,
-    after_hash: String,
     names: Vec<(usize, String, String)>,
     imports: Vec<(usize, Vec<u8>, Vec<u8>)>,
     #[serde(default)]
@@ -144,18 +141,33 @@ pub fn legacy_claims(cooked: &Path) -> Result<Option<(Vec<(usize, String, String
     }
     Ok(None)
 }
-fn hash(bytes: &[u8]) -> String { format!("{:x}", Sha256::digest(bytes)) }
+/// Keep `bytes` in the journal and return the name it is kept under.
 fn blob(bytes: &[u8]) -> Result<String, String> {
-    let digest = hash(bytes);
-    let path = journal().join(format!("payload-{digest}.bin"));
-    if !path.is_file() { super::super::upk_history::replace(&path, bytes)?; }
-    Ok(digest)
+    use super::super::upk_history;
+    if let Some(id) = upk_history::find_copy(&journal(), "payload-", ".bin", bytes) {
+        return Ok(id);
+    }
+    let id = upk_history::new_id();
+    upk_history::replace(&journal().join(format!("payload-{id}.bin")), bytes)?;
+    Ok(id)
 }
-fn read_blob(digest: &str) -> Result<Vec<u8>, String> {
-    if digest.len() != 64 || !digest.bytes().all(|b| b.is_ascii_hexdigit()) { return Err("Invalid live movie journal reference".into()); }
-    let bytes = fs::read(journal().join(format!("payload-{digest}.bin"))).map_err(|e| e.to_string())?;
-    if hash(&bytes) != digest { return Err("Live movie recovery payload failed verification".into()); }
-    Ok(bytes)
+fn read_blob(id: &str) -> Result<Vec<u8>, String> {
+    if !matches!(id.len(), 32 | 64) || !id.bytes().all(|b| b.is_ascii_hexdigit()) { return Err("Invalid live movie journal reference".into()); }
+    fs::read(journal().join(format!("payload-{id}.bin"))).map_err(|e| e.to_string())
+}
+/// Whether `bytes` are exactly the journal copy `id`.
+fn is_blob(bytes: &[u8], id: &str) -> bool {
+    read_blob(id).is_ok_and(|saved| saved == bytes)
+}
+/// Whether `bytes` are exactly a whole package the journal keeps.
+fn is_kept(bytes: &[u8], name: &str) -> bool {
+    fs::read(journal().join(name)).is_ok_and(|saved| saved == bytes)
+}
+/// Cached whole movie packages only fit the pair of exports they were made from.
+fn drop_movie_cache(file: &str) {
+    for variant in ["enabled", "disabled"] {
+        let _ = fs::remove_file(journal().join(format!("{file}-{variant}.upk")));
+    }
 }
 fn prepare_movies(cooked: &Path, old: &[Attachment]) -> Result<Vec<Attachment>, String> {
     let mut attachments = Vec::new();
@@ -166,10 +178,10 @@ fn prepare_movies(cooked: &Path, old: &[Attachment]) -> Result<Vec<Attachment>, 
         let before = blob(&before)?; let after = blob(&after)?;
         let mut older = previous.map(|a| a.older.clone()).unwrap_or_default();
         if let Some(previous) = previous.filter(|a| a.after != after) { older.push(previous.after.clone()); }
-        let unchanged = previous.filter(|a| a.before == before && a.after == after);
-        attachments.push(Attachment { file: file.to_string(), path, before, after, older,
-            before_hash: unchanged.map(|a| a.before_hash.clone()).unwrap_or_default(),
-            after_hash: unchanged.map(|a| a.after_hash.clone()).unwrap_or_default() });
+        if previous.is_none_or(|a| a.before != before || a.after != after) {
+            drop_movie_cache(file);
+        }
+        attachments.push(Attachment { file: file.to_string(), path, before, after, older });
     }
     Ok(attachments)
 }
@@ -260,7 +272,7 @@ fn verify_installed_receipt(cooked: &Path, r: &Receipt) -> Result<(), String> {
     if r.cooked != cooked { return Err(format!("receipt is for {}", r.cooked.display())); }
     if r.runtime_revision < runtime::REVISION { return Err(format!("installed runtime revision {} is older than bundled {}", r.runtime_revision, runtime::REVISION)); }
     let bytes = fs::read(cooked.join("TAGame.upk")).map_err(|e| e.to_string())?;
-    if hash(&bytes) != r.after_hash {
+    if !is_kept(&bytes, "enabled.upk") {
         // Other Hebnix features may alter the same package. Verify
         // our owned functions rather than declaring those absent.
         let package = UpkPackage::from_bytes(bytes)?;
@@ -277,14 +289,14 @@ fn verify_installed_receipt(cooked: &Path, r: &Receipt) -> Result<(), String> {
     for attachment in &r.attachments {
         let path = super::super::game_path::resolve(cooked, &attachment.file);
         let bytes = fs::read(path).map_err(|e| e.to_string())?;
-        if hash(&bytes) != attachment.after_hash {
+        if !is_kept(&bytes, &format!("{}-enabled.upk", attachment.file)) {
             // Titles and Rank display sit on top of the live movies. Compare the
             // movie underneath them, as reconcile_movies does.
             let package = UpkPackage::from_bytes(bytes)?;
             let (slot, current) = payload(&package, &attachment.path)?;
             let layers = title_patcher::ui_layers(cooked, &attachment.file, &package, slot)?;
             let bottom = layers.last().map_or(current, |layer| &layer.original[..]);
-            if hash(bottom) != attachment.after { return Err(format!("attachment {} differs", attachment.path)); }
+            if !is_blob(bottom, &attachment.after) { return Err(format!("attachment {} differs", attachment.path)); }
         }
     }
     Ok(())
@@ -305,6 +317,7 @@ pub fn start(root: &str) {
     });
     *COOKED.get_or_init(|| Mutex::new(cooked.clone())).lock().unwrap_or_else(|e| e.into_inner()) = cooked.clone();
     let mut settings = values();
+    bag_input::listen(&cooked);
     let backups = cooked.join("Backups");
     for (id, marker) in [("forfeit", "ForfeitCommand/state.json"), ("celebration", "Celebration/state.json"),
         ("bots-freeplay", "BotsFreeplay/state.json"), ("chat-export", "ChatExport/state.json"),
@@ -475,7 +488,10 @@ pub fn reconcile_async() {
                     optional("Freeplay checkpoint", super::super::freeplay_checkpoint::reapply(&cooked));
                     optional("Goal block", super::super::goal_block::reapply(&cooked));
                     optional("Direct connect", super::super::direct_connect::reapply(&cooked));
+                    optional("Load training pack", super::super::load_training_pack::reapply(&cooked));
                     optional("Training", super::super::training_patch::reapply(&cooked));
+        optional("Replay Training", super::super::replay_training_patch::reapply(&cooked));
+        optional("Dolly Cam", super::super::dolly_cam_patch::reapply(&cooked));
                     optional("Startup music", super::super::startup_music::reapply(&cooked));
                     optional("Hebnix Settings in game", super::super::hebnix_settings::reapply(&cooked));
                     if installing { progress(0.98, "chat features"); }
@@ -532,6 +548,8 @@ pub fn cleanup_after_exit(owner: u32) {
         if crate::hooks::replacement_is_running(owner) { return; }
         std::thread::sleep(std::time::Duration::from_millis(500));
     }
+    if crate::hooks::replacement_is_running(owner) { return; }
+    crate::item_cleanup::delivery::check_closed_presets(&crate::config::base_dir());
     for attempt in 0..20 {
         if crate::hooks::replacement_is_running(owner) { return; }
         let result = (|| {
@@ -570,11 +588,10 @@ fn install_from_backup(cooked: &Path, owner: u32) -> Result<(), String> {
     if !backup.is_file() { return Err("there is no TAGame.upk.bak in Backups".into()); }
     let live = cooked.join("TAGame.upk");
     // The backup's own build marker, else the install-wide one, must name this game build.
-    let build = backup_guard::build_id(cooked)?;
     let recorded = fs::read_to_string(backups.join("colours-build.sha256")).ok()
         .map(|saved| saved.trim().to_owned())
         .or(backup_guard::recorded_build(&backups)?);
-    if recorded.as_deref() != Some(build.as_str()) {
+    if !recorded.is_some_and(|saved| backup_guard::same_build(cooked, &saved)) {
         return Err("TAGame.upk.bak was saved from a different Rocket League build".into());
     }
     if backup_guard::different_version(&backup, &live)? {
@@ -621,7 +638,6 @@ fn reconcile(cooked: &Path, install: bool, owner: u32) -> Result<(), String> {
     }
     let live = cooked.join("TAGame.upk");
     let raw = fs::read(&live).map_err(|e| e.to_string())?;
-    let current_hash = hash(&raw);
     let mut saved = receipt()?;
     if saved.as_ref().is_some_and(|r| r.version != 1) {
         return Err("Live cosmetic recovery belongs to another game installation. Restore it before changing installations".into());
@@ -639,17 +655,14 @@ fn reconcile(cooked: &Path, install: bool, owner: u32) -> Result<(), String> {
     let mut release = install && saved.as_ref().is_some_and(|r| r.names.iter()
         .any(|(_, before, after)| super::super::slot_ledger::is_hebnix_name(before) && after.starts_with("HbxLiveUnused")));
     if let Some(r) = saved.as_mut().filter(|_| !upgrade && !release) {
-        if &current_hash == if install { &r.after_hash } else { &r.before_hash } { return reconcile_movies(r, install, owner); }
-        let (expected, variant) = if install { (&r.before_hash, "enabled.upk") } else { (&r.after_hash, "disabled.upk") };
+        let (wanted, other) = if install { ("enabled.upk", "disabled.upk") } else { ("disabled.upk", "enabled.upk") };
+        if is_kept(&raw, wanted) { return reconcile_movies(r, install, owner); }
         // The fast path is valid only for this exact package, including other patches.
-        if &current_hash == expected {
-            if let Ok(bytes) = fs::read(journal().join(variant)) {
-                let wanted = if install { &r.after_hash } else { &r.before_hash };
-                if &hash(&bytes) == wanted {
-                    allowed(owner)?;
-                    super::super::upk_history::replace(&live, &bytes)?;
-                    return reconcile_movies(r, install, owner);
-                }
+        if is_kept(&raw, other) {
+            if let Ok(bytes) = fs::read(journal().join(wanted)) {
+                allowed(owner)?;
+                super::super::upk_history::replace(&live, &bytes)?;
+                return reconcile_movies(r, install, owner);
             }
         }
     } else if !install { return Ok(()); }
@@ -673,7 +686,7 @@ fn reconcile(cooked: &Path, install: bool, owner: u32) -> Result<(), String> {
         let cooked_root = r.cooked.clone();
         r.attachments.retain(|a| {
             UpkPackage::load(&super::super::game_path::resolve(&cooked_root, &a.file))
-                .and_then(|movie| payload(&movie, &a.path).map(|(_, bytes)| hash(bytes) == a.after))
+                .and_then(|movie| payload(&movie, &a.path).map(|(_, bytes)| is_blob(bytes, &a.after)))
                 .unwrap_or(false)
         });
         reconcile_movies(&mut r, false, owner)?;
@@ -684,7 +697,7 @@ fn reconcile(cooked: &Path, install: bool, owner: u32) -> Result<(), String> {
     }
     let previous_payloads: std::collections::HashMap<_, _> = runtime::TARGETS.iter().copied()
         .chain(super::game_mods::TARGETS.iter().copied())
-        .chain(["GFxData_PRI_TA.UpdatePlayerName", "GFxData_PRI_TA.UpdatePRIData", "GFxData_PRI_TA.SetPlayerTitle"])
+        .chain(["GFxData_PRI_TA.UpdatePlayerName", "GFxData_PRI_TA.UpdatePRIData", "GFxData_PRI_TA.SetPlayerTitle", "PRI_TA.ShouldAnonymize"])
         .map(|path| Ok((path.to_owned(), payload(&package, path)?.1.to_vec())))
         .collect::<Result<_, String>>()?;
     progress(0.20, "preparing hooks");
@@ -712,7 +725,7 @@ fn reconcile(cooked: &Path, install: bool, owner: u32) -> Result<(), String> {
             if let Some(previous) = previous_payloads.get(&f.path).filter(|old| **old != f.before) { f.older.push(previous.clone()); }
         }
         let attachments = prepare_movies(cooked, &[])?;
-        saved = Some(Receipt { version: 1, cooked: cooked.to_path_buf(), functions, names, imports, attachments, runtime_revision: runtime::REVISION, before_hash: String::new(), after_hash: String::new() });
+        saved = Some(Receipt { version: 1, cooked: cooked.to_path_buf(), functions, names, imports, attachments, runtime_revision: runtime::REVISION });
     }
     progress(0.40, "applying hooks");
     let mut r = saved.unwrap();
@@ -826,11 +839,12 @@ fn reconcile(cooked: &Path, install: bool, owner: u32) -> Result<(), String> {
     progress(0.80, "saving a restore copy");
     let opposite = package.repacked_fast()?;
     let (disabled, enabled) = if install { (&opposite, &bytes) } else { (&bytes, &opposite) };
-    r.before_hash = hash(disabled);
-    r.after_hash = hash(enabled);
+    // Both go before either is written, so a kept pair is never from two runs.
+    let _ = fs::remove_file(journal().join("disabled.upk"));
+    let _ = fs::remove_file(journal().join("enabled.upk"));
+    save(&r)?; // Durable ownership before the only write to the live package.
     super::super::upk_history::replace(&journal().join("disabled.upk"), disabled)?;
     super::super::upk_history::replace(&journal().join("enabled.upk"), enabled)?;
-    save(&r)?; // Durable ownership before the only write to the live package.
     ledger.save(cooked)?;
     allowed(owner)?;
     progress(0.90, "writing the game package");
@@ -846,18 +860,14 @@ fn reconcile_movies(r: &mut Receipt, install: bool, owner: u32) -> Result<(), St
         if !super::movies::FILES.iter().any(|(file, path)| *file == a.file && *path == a.path) { return Err("Unknown live movie recovery target".into()); }
         let live = super::super::game_path::resolve(&r.cooked, &a.file);
         let raw = fs::read(&live).map_err(|e| e.to_string())?;
-        let digest = hash(&raw);
-        let wanted_hash = if install { &a.after_hash } else { &a.before_hash };
-        if &digest == wanted_hash { continue; }
-        let other_hash = if install { &a.before_hash } else { &a.after_hash };
-        let cache = |on| journal().join(format!("{}-{}.upk", a.file, if on { "enabled" } else { "disabled" }));
-        if &digest == other_hash {
+        let variant = |on| format!("{}-{}.upk", a.file, if on { "enabled" } else { "disabled" });
+        if is_kept(&raw, &variant(install)) { continue; }
+        let cache = |on| journal().join(variant(on));
+        if is_kept(&raw, &variant(!install)) {
             if let Ok(bytes) = fs::read(cache(install)) {
-                if &hash(&bytes) == wanted_hash {
-                    allowed(owner)?;
-                    super::super::upk_history::replace(&live, &bytes)?;
-                    continue;
-                }
+                allowed(owner)?;
+                super::super::upk_history::replace(&live, &bytes)?;
+                continue;
             }
         }
         // Titles and Rank display sit on top of both live movies. Edit the movie underneath
@@ -868,10 +878,11 @@ fn reconcile_movies(r: &mut Receipt, install: bool, owner: u32) -> Result<(), St
         let layers = title_patcher::ui_layers(&r.cooked, &a.file, &p, slot)?;
         if let Some(bottom) = layers.last() { p.replace_export_payload(slot, &bottom.original)?; }
         let (slot, current) = payload(&p, &a.path)?;
-        let current_hash = hash(current);
         let wanted = if install { &a.after } else { &a.before };
-        if &current_hash == wanted { continue; }
-        if current_hash != a.before && current_hash != a.after && !a.older.contains(&current_hash) {
+        if is_blob(current, wanted) { continue; }
+        let current = current.to_vec();
+        let known = [&a.before, &a.after].into_iter().chain(&a.older).any(|id| is_blob(&current, id));
+        if !known {
             let before = read_blob(&a.before)?;
             let after = read_blob(&a.after)?;
             let conflict = |error: String| format!("{} has conflicting movie edits: {error}. Recovery kept them untouched. With Rocket League closed, verify the game files in your launcher, then try again", a.file);
@@ -887,12 +898,12 @@ fn reconcile_movies(r: &mut Receipt, install: bool, owner: u32) -> Result<(), St
                     (before, after)
                 }
             };
-            let mut known = vec![a.before.clone(), a.after.clone(), current_hash.clone()];
+            let mut known = vec![a.before.clone(), a.after.clone(), blob(&current)?];
             known.retain(|value| !a.older.contains(value));
             a.older.extend(known);
             a.before = blob(&rebased_before)?;
             a.after = blob(&rebased_after)?;
-            a.before_hash.clear(); a.after_hash.clear();
+            drop_movie_cache(&a.file);
             r.attachments[index] = a.clone();
             // Commit provenance before touching the game. A failed/stopped
             // recovery can recognise the old export and resume this exact pair.
@@ -907,16 +918,12 @@ fn reconcile_movies(r: &mut Receipt, install: bool, owner: u32) -> Result<(), St
         let check = UpkPackage::from_bytes(bytes.clone())?;
         if payload(&check, &a.path)?.1 != staged { return Err("Live movie staging verification failed".into()); }
         drop(check);
-        if !layers.is_empty() {
-            // Cached whole-package variants would skip the layers' restore records.
-            r.attachments[index].before_hash.clear();
-            r.attachments[index].after_hash.clear();
-        } else {
+        // Cached whole-package variants would skip the layers' restore records.
+        drop_movie_cache(&a.file);
+        if layers.is_empty() {
             p.replace_export_payload(slot, &read_blob(if install { &a.before } else { &a.after })?)?;
             let opposite = p.repacked_fast()?;
             let (disabled, enabled) = if install { (&opposite, &bytes) } else { (&bytes, &opposite) };
-            r.attachments[index].before_hash = hash(disabled);
-            r.attachments[index].after_hash = hash(enabled);
             super::super::upk_history::replace(&cache(false), disabled)?;
             super::super::upk_history::replace(&cache(true), enabled)?;
         }
@@ -944,16 +951,53 @@ mod build_tests {
         let mut ledger = slot_ledger::Ledger::default();
         runtime::prepare_names(&mut package, &mut ledger).unwrap();
         runtime::prepare_imports(&mut package).unwrap();
-        let (package_inner, ..) = super::super::super::profile_pictures::scoreboard::prepare_live(package).unwrap();
+        let (package_inner, scoreboard, _) = super::super::super::profile_pictures::scoreboard::prepare_live(package).unwrap();
+        // Chat, nameplates and avatars show anonymous players through this one.
+        assert!(scoreboard.iter().any(|(path, before, after)| path == "PRI_TA.ShouldAnonymize" && before != after), "no unanonymize hook");
         let mut package = package_inner;
         let mods = super::super::game_mods::prepare(&mut package, &scratch).unwrap();
         // it falls back quietly when the function's shape changes
         assert!(mods.iter().any(|(path, ..)| path == "GFxData_DevUtil_TA.Log"), "no Workshop request hook");
-        runtime::generate_with_paths(&package, &scratch.join("live.ini"), &scratch.join("runtime.ini")).unwrap();
+        let hooks = runtime::generate_with_paths(&package, &scratch.join("live.ini"), &scratch.join("runtime.ini")).unwrap();
+        // A PlayerTick section that doesn't fit is dropped silently, so look for it.
+        for path in ["PlayerController_TA.PlayerTick", "PlayerController_Menu_TA.PlayerTick", "UISavedValues_TA.Contains"] {
+            assert!(hooks.iter().any(|(name, bytes)| name == path && bytes.windows(10).any(|w| w == b"HbxBag.run")), "no bagged suspension in {path}");
+        }
+        // Spawned items show in matches through this one.
+        assert!(hooks.iter().any(|(name, bytes)| name == "PRI_TA.ValidateReplicatedLoadout" && bytes.windows(12).any(|w| w == b"retained.ini")), "no replicated loadout hook");
         // Folder paths are written into the hooks, so a long one must still fit.
         // This is about the length of a data folder under a long Windows user name, and then some.
         let long = PathBuf::from(format!("/{}", "d".repeat(119)));
         runtime::generate_with_paths(&package, &long.join("live.ini"), &long.join("runtime.ini")).unwrap();
+    }
+    /// An update over hooks that are already in, without writing anything: set HEBNIX_TEST_UPGRADE
+    /// to a folder with copies of the patched TAGame.upk and of its journal's transaction.json.
+    #[test]
+    fn upgrades_an_installed_package() {
+        let Ok(folder) = std::env::var("HEBNIX_TEST_UPGRADE") else { return };
+        let folder = PathBuf::from(folder);
+        let r: Receipt = serde_json::from_slice(&fs::read(folder.join("transaction.json")).unwrap()).unwrap();
+        let mut package = UpkPackage::load(&folder.join("TAGame.upk")).unwrap();
+        for f in &r.functions {
+            let (index, current) = payload(&package, &f.path).unwrap();
+            assert!(current == f.before || current == f.after || f.older.iter().any(|old| old == current), "{} is not ours", f.path);
+            package.replace_export_payload(index, &f.before).unwrap();
+        }
+        let mut ledger = slot_ledger::Ledger::default();
+        runtime::prepare_names(&mut package, &mut ledger).unwrap();
+        runtime::prepare_imports(&mut package).unwrap();
+        let (mut package, scoreboard, _) = super::super::super::profile_pictures::scoreboard::prepare_live(package).unwrap();
+        let mods = super::super::game_mods::prepare(&mut package, &std::env::temp_dir().join("hbx-live-build-test")).unwrap();
+        let settings = r.cooked.parent().unwrap().join("HbxLiveCosmetics.ini");
+        let mut hooks = runtime::generate_with_paths(&package, &settings, &directory().join("runtime.ini")).unwrap();
+        hooks.extend(scoreboard.into_iter().chain(mods).map(|(path, _, after)| (path, after)));
+        for (path, bytes) in &hooks {
+            if r.functions.iter().any(|f| f.path == *path && f.after != *bytes) { println!("changes {path}"); }
+            let index = payload(&package, path).unwrap().0;
+            package.replace_export_payload(index, bytes).unwrap();
+        }
+        let packed = UpkPackage::from_bytes(package.repacked_fast().unwrap()).unwrap();
+        for (path, bytes) in &hooks { assert_eq!(payload(&packed, path).unwrap().1, &bytes[..], "{path}"); }
     }
     #[test]
     fn builds_both_movies_for_an_installed_package() {

@@ -133,6 +133,12 @@ pub fn toggle_waiting_for_ui() -> bool {
     GATE.lock().unwrap().phase == Phase::Queued
 }
 
+/// No show or hide is under way.
+#[cfg(windows)]
+pub fn settled() -> bool {
+    GATE.lock().unwrap().phase == Phase::Idle
+}
+
 pub fn cancel_queued_toggle() {
     GATE.lock().unwrap().cancel_queued();
 }

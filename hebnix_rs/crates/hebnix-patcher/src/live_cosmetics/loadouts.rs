@@ -9,6 +9,9 @@
 //!   (CREATE and SELECT equip the preset and open it in the garage, as the garage does)
 //! - `EQUIP index team slot instance` (instance as 32 hex digits; a body is
 //!   equipped on both teams; paint finishes are slots 7 and 12)
+//! - `EQUIPSET index count list -`: `EQUIP` for many slots, in one save and one car
+//!   rebuild. Each entry of the list is `ENTRY` characters: the team, two slot digits
+//!   and the instance. The rest is still equipped when the game refuses one.
 //! - `PAINT index team field value` (`TeamColorID` or `CustomColorID`)
 //!
 //! Commands run only in the main menu, where the stock garage makes these
@@ -20,7 +23,8 @@
 //! `EQUIP` with 32 zeros empties an optional slot, as the garage does.
 //!
 //! Each menu poll also writes `loadouts/equipped.ini` (the header, then the
-//! equipped preset's name) when the equipped preset changes.
+//! equipped preset's name) when the equipped preset changes, and `loadouts/title.ini`
+//! (the header, then the equipped title's ID) when the title changes.
 use super::*;
 
 pub(super) const RUN: &str = "HbxLoadout.run";
@@ -29,9 +33,18 @@ pub const MAGIC: &str = "HBXL1";
 const CREATED: &str = "HbxLoadout.created";
 /// Saved value: the header and name last written to equipped.ini.
 const EQUIPPED: &str = "HbxLoadout.equipped";
+/// Saved value: the header and title ID last written to title.ini.
+const TITLE: &str = "HbxLoadout.title";
 /// Saved value: "1" while the poll runs from the main menu's PlayerTick.
 pub(super) const MENU: &str = "HbxLoadout.menu";
+/// Saved values of EQUIPSET: the list, its length, the outcome of one slot, and "1" once a slot changed.
+const LIST: &str = "HbxLoadout.list";
+const COUNT: &str = "HbxLoadout.slots";
+const ONE: &str = "HbxLoadout.one";
+const CHANGED: &str = "HbxLoadout.changed";
 const MAX_COMMAND: i32 = 2048;
+/// Characters per slot in an EQUIPSET list: team (1), slot (2), instance (32).
+pub const ENTRY: usize = 35;
 /// Request ID, operation and up to four arguments.
 const FIELDS: usize = 6;
 
@@ -58,7 +71,7 @@ fn player(p: &UpkPackage) -> R<Script> {
 }
 fn profile(p: &UpkPackage) -> R<Script> { field(p, player(p)?, "LocalPlayer_TA.Profile") }
 /// ProfileLoadoutSave is registered with the player's profile, as the title hook finds it.
-fn presets(p: &UpkPackage) -> R<Script> {
+pub(super) fn presets(p: &UpkPackage) -> R<Script> {
     let provider = field(p, profile(p)?, "Profile_TA.SaveObjectProvider")?;
     dynamic(p, "ProfileLoadoutSave_TA", context(p, provider,
         call(p, "Core.ObjectProvider.Get", &[var(p, 0x20, "ProfileLoadoutSave_TA")?])?, Some("Core.ObjectProvider.Get.ReturnValue"))?)
@@ -177,7 +190,9 @@ fn equip_product(p: &UpkPackage, target: Script) -> R<Script> {
     static_call(p, "Loadout_TA", call(p, "Loadout_TA.EquipProduct", &[instance(p)?, target, number(p, 4)?])?,
         Some("Loadout_TA.EquipProduct.ReturnValue"))
 }
-fn equip(p: &UpkPackage, base: usize) -> R<Script> {
+/// Equips the slot in `b`, `c` and `d`, unless it is right already, and leaves the outcome in `ONE`.
+fn equip_one(p: &UpkPackage, base: usize) -> R<Script> {
+    let outcome = |value: &str| set_self(p, ONE, text(value));
     let equipped = || -> R<Script> { field(p, loadout(p)?, "Loadout_TA.OnlineProducts128") };
     let slot = and(integer(p, 4)?, and(native(0x97, &[number(p, 4)?, int(-1)]), native(0x96, &[number(p, 4)?, length(equipped()?)]))?)?;
     let valid = static_call(p, "InstanceIDUtils_TA", call(p, "InstanceIDUtils_TA.IsValid", &[instance(p)?])?,
@@ -187,7 +202,7 @@ fn equip(p: &UpkPackage, base: usize) -> R<Script> {
     let exact = native(0xcc, &[hex(p, instance(p)?)?, virtual_call(p, "Caps", &[arg(p, 5)?])?]);
     let product = context(p, save_data(p)?, call(p, "SaveData_TA.GetProductIDFromOnlineID", &[instance(p)?])?,
         Some("SaveData_TA.GetProductIDFromOnlineID.ReturnValue"))?;
-    let conditions = vec![operation(p, "EQUIP")?, preset_index(p)?, team(p)?, nonnull(loadout(p)?), nonnull(other_loadout(p)?), slot,
+    let conditions = vec![team(p)?, nonnull(loadout(p)?), nonnull(other_loadout(p)?), slot,
         native(0x9a, &[native(0xef, &[arg(p, 5)?]), int(32)]), nonnull(save_data(p)?)];
     // As the garage checks: the product may go in this slot (an accent finish
     // is a paint finish in slot 12).
@@ -214,8 +229,20 @@ fn equip(p: &UpkPackage, base: usize) -> R<Script> {
     })?;
     let empty = and(native(0xcc, &[arg(p, 5)?, text(&"0".repeat(32))]), optional)?;
     guarded(base, conditions, |at| {
-        let mut code = result(p, "REJECTED")?;
-        let checks = vec![items::choose(empty.clone(), raw(&[0x27]), owned)?];
+        let mut code = outcome("REJECTED")?;
+        // Equipping an item again would only make the game work. Finishes are left out:
+        // the team paint keeps them too, and can be reset on its own.
+        let holds = |loadout: Script| -> R<Script> {
+            let product = at_slot(p, field(p, loadout.clone(), "Loadout_TA.Products")?)?;
+            let held = hex(p, at_slot(p, field(p, loadout, "Loadout_TA.OnlineProducts128")?)?)?;
+            and(native(0x97, &[product, int(0)]), native(0xcc, &[held, virtual_call(p, "Caps", &[arg(p, 5)?])?]))
+        };
+        let slot_is = |slot: i32| -> R<Script> { Ok(native(0x9a, &[number(p, 4)?, int(slot)])) };
+        let finish = items::choose(slot_is(7)?, raw(&[0x27]), slot_is(12)?)?;
+        let both = items::choose(slot_is(0)?, holds(other_loadout(p)?)?, raw(&[0x27]))?;
+        let held = items::choose(finish, raw(&[0x28]), and(holds(loadout(p)?)?, both)?)?;
+        code.append(&guard(at + code.mem_size(), held, outcome("OK")?)?);
+        let checks = vec![native(0xc0, &[value(p, ONE)?, text("OK")]), items::choose(empty.clone(), raw(&[0x27]), owned)?];
         code.append(&guarded(at + code.mem_size(), checks, |at| {
             // The stock garage route (GFxData_Garage_TA.EquipProduct). EquipProduct
             // sets the slot, runs the stock validation through SetData, fires the
@@ -232,9 +259,46 @@ fn equip(p: &UpkPackage, base: usize) -> R<Script> {
             let same = items::choose(same, raw(&[0x27]), and(stock()?, product)?)?;
             // Emptying a paint finish slot leaves its default finish, as in the garage.
             let same = items::choose(same, raw(&[0x27]), empty)?;
-            code.append(&guard(at + code.mem_size(), same, result(p, "OK")?)?);
+            let mut done = outcome("OK")?;
+            done.append(&set_self(p, CHANGED, text("1"))?);
+            code.append(&guard(at + code.mem_size(), same, done)?);
             Ok(code)
         })?);
+        Ok(code)
+    })
+}
+/// Reads entry `index` of the list into `b`, `c` and `d`, as an EQUIP has them.
+fn read_entry(p: &UpkPackage, index: &Script) -> R<Script> {
+    let part = |offset: i32, length: i32| -> R<Script> {
+        let start = native(0x92, &[native(0x90, &[index.clone(), int(ENTRY as i32)]), int(offset)]);
+        virtual_call(p, "Mid", &[value(p, LIST)?, start, int(length)])
+    };
+    let mut code = set_self(p, "HbxLoadout.f3", part(0, 1)?)?;
+    // Without the leading zero, as `integer` wants it.
+    code.append(&set_self(p, "HbxLoadout.f4", cast(INT_TO_STRING, cast(0x44, cast(STRING_TO_FLOAT, part(1, 2)?))))?);
+    code.append(&set_self(p, "HbxLoadout.f5", part(3, 32)?)?);
+    Ok(code)
+}
+/// EQUIP, and EQUIPSET as many of them. All changes land in one tick, so the game
+/// rebuilds the car once. The result is `OK` when every slot is, else the last refusal.
+fn equip(p: &UpkPackage, base: usize) -> R<Script> {
+    let many = || operation(p, "EQUIPSET");
+    guarded(base, vec![items::choose(operation(p, "EQUIP")?, raw(&[0x27]), many()?)?, preset_index(p)?], |at| {
+        let mut code = set_self(p, COUNT, text("1"))?;
+        let mut list = set_self(p, COUNT, arg(p, 3)?)?;
+        list.append(&set_self(p, LIST, arg(p, 4)?)?);
+        code.append(&guard(at + code.mem_size(), many()?, list)?);
+        let count = cast(0x44, cast(STRING_TO_FLOAT, value(p, COUNT)?));
+        code.append(&boost::repeat(p, at + code.mem_size(), "loadout.equip", count, |base, index| {
+            let mut one = guard(base, many()?, read_entry(p, &index)?)?;
+            one.append(&set_self(p, ONE, text("ERROR"))?);
+            one.append(&equip_one(p, base + one.mem_size())?);
+            let ok = native(0xcc, &[value(p, ONE)?, text("OK")]);
+            let kept = items::choose(native(0x9a, &[index, int(0)]), text("OK"), value(p, "HbxLoadout.result")?)?;
+            one.append(&set_self(p, "HbxLoadout.result", items::choose(ok, kept, value(p, ONE)?)?)?);
+            Ok(one)
+        })?);
+        code.append(&set_self(p, LIST, text(""))?);
         Ok(code)
     })
 }
@@ -308,6 +372,19 @@ fn report_equipped(p: &UpkPackage, base: usize, header: Script, directory: &std:
     })
 }
 
+/// Writes title.ini when the equipped title, or the session, changed since the last write.
+fn report_title(p: &UpkPackage, base: usize, header: Script, directory: &std::path::Path) -> R<Script> {
+    let title = cast(0x57, field(p, presets(p)?, "ProfileLoadoutSave_TA.PlayerTitle")?);
+    let report = native(0xf8, &[native(0xf8, &[header, title]), text("\n")]);
+    let conditions = vec![nonnull(player(p)?), nonnull(profile(p)?), nonnull(presets(p)?), native(0xc0, &[report.clone(), value(p, TITLE)?])];
+    guarded(base, conditions, |_| {
+        let mut code = set_self(p, TITLE, report)?;
+        code.append(&discard(p, "Core.FileSystem.SaveStringToFile.ReturnValue", static_call(p, "Core.FileSystem",
+            call(p, "Core.FileSystem.SaveStringToFile", &[path_text(&directory.join("title.ini")), value(p, TITLE)?])?, None)?)?);
+        Ok(code)
+    })
+}
+
 /// Contains prefix for `HbxLoadout.run`. `directory` holds command.ini and ack.ini.
 pub(super) fn dispatch(p: &UpkPackage, base: usize, directory: &std::path::Path) -> R<Script> {
     let key = cast(0x57, var(p, 0x2b, "UISavedValues_TA.Contains.Key")?);
@@ -324,6 +401,7 @@ pub(super) fn dispatch(p: &UpkPackage, base: usize, directory: &std::path::Path)
     let at = start + body.mem_size();
     body.append(&guarded(at, vec![nonnull(holder(p)?), native(0x97, &[native(0xef, &[removal]), int(6)])], |at| {
         let mut code = report_equipped(p, at, header.clone(), directory)?;
+        code.append(&report_title(p, at + code.mem_size(), header.clone(), directory)?);
         code.append(&assign(buffer(p)?, text("")));
         code.append(&static_call(p, "Core.FileSystem", virtual_call(p, "LoadFileToString", &[path_text(&directory.join("command.ini")), buffer(p)?])?, None)?);
         let size = native(0xef, &[buffer(p)?]);
@@ -339,6 +417,7 @@ pub(super) fn dispatch(p: &UpkPackage, base: usize, directory: &std::path::Path)
             let mut run = set_self(p, "HbxLoadout.issued", request(p, header.clone())?)?;
             run.append(&result(p, "ERROR")?);
             run.append(&set_self(p, CREATED, text("-"))?);
+            run.append(&set_self(p, CHANGED, text("0"))?);
             run.append(&set_self(p, "HbxLoadout.rest", virtual_call(p, "Mid", &[buffer(p)?, native(0xef, &[header.clone()])])?)?);
             for index in 0..FIELDS {
                 let rest = value(p, "HbxLoadout.rest")?;
@@ -359,7 +438,10 @@ pub(super) fn dispatch(p: &UpkPackage, base: usize, directory: &std::path::Path)
                 ops.append(&select(p, at + ops.mem_size())?);
                 ops.append(&equip(p, at + ops.mem_size())?);
                 ops.append(&paint(p, at + ops.mem_size())?);
-                let saved = and(native(0xcc, &[value(p, "HbxLoadout.result")?, text("OK")]), nonnull(save_data(p)?))?;
+                // A refused slot leaves the others of its set changed.
+                let done = items::choose(native(0xcc, &[value(p, "HbxLoadout.result")?, text("OK")]), raw(&[0x27]),
+                    native(0xcc, &[value(p, CHANGED)?, text("1")]))?;
+                let saved = and(done, nonnull(save_data(p)?))?;
                 let start = at + ops.mem_size();
                 ops.append(&guard(start, saved, persist(p)?)?);
                 Ok(ops)
@@ -374,4 +456,10 @@ pub(super) fn dispatch(p: &UpkPackage, base: usize, directory: &std::path::Path)
     })?);
     body.append(&ret(raw(&[0x28])));
     guard(base, requested, body)
+}
+
+#[cfg(test)]
+pub(super) mod test_scripts {
+    use super::*;
+    pub fn entry(p: &UpkPackage, index: i32) -> R<Script> { read_entry(p, &int(index)) }
 }

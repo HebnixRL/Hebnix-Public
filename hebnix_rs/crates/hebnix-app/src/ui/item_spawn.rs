@@ -3,14 +3,35 @@ use super::*;
 
 pub(super) struct SpawnPicker {
     category: crate::swapper::SwapCategory,
-    source: String,
+    sources: Vec<String>,
     scope: String,
     paint: usize,
+    /// A rarity value from `item_cleanup::QUALITIES`; empty keeps the item's own.
+    quality: &'static str,
     error: Option<String>,
 }
 
+/// Runs every spawn, so one bad entry does not stop the rest.
+pub(super) fn spawn_each(ids: &[String], mut spawn: impl FnMut(&str) -> Result<(), String>) -> Result<(), String> {
+    let errors: Vec<_> = ids.iter().filter_map(|id| spawn(id).err()).collect();
+    match errors.first() {
+        None => Ok(()),
+        Some(error) if ids.len() == 1 => Err(error.clone()),
+        Some(error) => Err(format!("{} of {} could not be spawned: {error}", errors.len(), ids.len())),
+    }
+}
+
 impl HebnixApp {
-    pub(super) fn spawn_inventory_selection(&mut self, category: crate::swapper::SwapCategory, source: &str, paint: usize, scope: &str) -> Result<(), String> {
+    /// Spawns several items with one colour and rarity. Those that cannot be painted keep their own colour.
+    pub(super) fn spawn_inventory_items(&mut self, category: crate::swapper::SwapCategory, sources: &[String], paint: usize, quality: Option<&str>, scope: &str) -> Result<(), String> {
+        spawn_each(sources, |source| {
+            let paintable = sources.len() == 1
+                || self.swapper.spawn_item_details(category, source).is_some_and(|(_, paintable)| paintable);
+            self.spawn_inventory_selection(category, source, if paintable { paint } else { 0 }, quality, scope)
+        })
+    }
+
+    pub(super) fn spawn_inventory_selection(&mut self, category: crate::swapper::SwapCategory, source: &str, paint: usize, quality: Option<&str>, scope: &str) -> Result<(), String> {
         if !self.config.settings.live_cosmetics_enabled { return Err("Install Live Cosmetics on Dashboard before spawning items".into()); }
         let native = self.spoofer_mgr.native_inventory_status();
         if !native.ready || native.scope != scope { return Err("The game account or native inventory connection changed; reopen Spawn".into()); }
@@ -18,13 +39,13 @@ impl HebnixApp {
         if !self.catalogs_loaded || self.catalogs_loading { return Err("Wait for the item catalogue to load".into()); }
         let save = self.owned_inventory.selected_save().ok_or("Select the account to receive this item first")?;
         let (product, paint, label) = self.swapper.web_spawn_selection(category, source, paint)?;
-        self.spoofer_mgr.spawn_native_item(save, product, paint, &label, category == crate::swapper::SwapCategory::Finishes)?;
+        self.spoofer_mgr.spawn_native_item(save, product, paint, quality, &label, category == crate::swapper::SwapCategory::Finishes)?;
         Ok(())
     }
 
-    pub(super) fn open_egui_spawn(&mut self, category: crate::swapper::SwapCategory, source: String) {
-        self.egui_spawn_picker = Some(SpawnPicker { category, source,
-            scope: self.owned_inventory.selected_account_scope().unwrap_or_default(), paint: 0, error: None });
+    pub(super) fn open_egui_spawn(&mut self, category: crate::swapper::SwapCategory, sources: Vec<String>) {
+        self.egui_spawn_picker = Some(SpawnPicker { category, sources,
+            scope: self.owned_inventory.selected_account_scope().unwrap_or_default(), paint: 0, quality: "", error: None });
     }
 
     pub(super) fn render_egui_spawn(&mut self, ctx: &egui::Context) {
@@ -35,7 +56,15 @@ impl HebnixApp {
             picker.scope = native.scope.clone();
         }
         if self.owned_inventory.selected_account_scope().as_deref().unwrap_or("") != picker.scope { return; }
-        let Some((label, paintable)) = self.swapper.spawn_item_details(picker.category, &picker.source) else { return; };
+        let details: Vec<_> = picker.sources.iter().filter_map(|source| self.swapper.spawn_item_details(picker.category, source)).collect();
+        let paintable = details.iter().filter(|(_, paintable)| *paintable).count();
+        let label = match &details[..] {
+            [] => return,
+            [(label, _)] => label.clone(),
+            _ if paintable > 0 && paintable < details.len() => format!("{} items. The colour applies to the {paintable} that can be painted.", details.len()),
+            _ => format!("{} items", details.len()),
+        };
+        let paintable = paintable > 0;
         if !self.config.settings.live_cosmetics_enabled {
             let mut open = true;
             egui::Window::new("Spawn item").id(egui::Id::new("inventory_spawn_picker")).collapsible(false).resizable(false).open(&mut open)
@@ -73,12 +102,18 @@ impl HebnixApp {
                         if position % 5 == 4 { ui.end_row(); }
                     }
                 });
+                egui::ComboBox::from_label("Rarity")
+                    .selected_text(crate::item_cleanup::QUALITIES.iter().find(|(value, _)| *value == picker.quality).map_or("Default", |(_, name)| *name))
+                    .show_ui(ui, |ui| {
+                        ui.selectable_value(&mut picker.quality, "", "Default");
+                        for (value, name) in crate::item_cleanup::QUALITIES { ui.selectable_value(&mut picker.quality, value, name); }
+                    });
                 if !ready { ui.label(if native.ready { "Select the account currently connected to Rocket League" } else { &native.message }); }
                 if let Some(error) = &picker.error { ui.colored_label(ui.visuals().error_fg_color, error); }
                 confirm = ui.add_enabled(ready, egui::Button::new("Spawn").fill(egui::Color32::from_rgb(30, 125, 70))).clicked();
             });
         if confirm {
-            match self.spawn_inventory_selection(picker.category, &picker.source, picker.paint, &picker.scope) {
+            match self.spawn_inventory_items(picker.category, &picker.sources, picker.paint, Some(picker.quality).filter(|quality| !quality.is_empty()), &picker.scope) {
                 Ok(()) => { self.owned_inventory.refresh_web(ctx, None); return; }
                 Err(error) => picker.error = Some(error),
             }

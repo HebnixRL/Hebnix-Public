@@ -15,8 +15,10 @@ use std::time::{Duration, Instant};
 mod browser;
 mod engine_ownership;
 mod item_name;
+mod selection;
 mod thumbnail_patcher;
 mod web;
+pub use selection::Selection;
 pub use web::{WebSwap, web_category};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -485,8 +487,8 @@ pub struct SwapperState {
     walkthrough_mode: bool,
     walkthrough_step: WalkthroughStep,
     walkthrough_category: Option<SwapCategory>,
-    walkthrough_source: Option<usize>,
-    spawn_request: Option<(SwapCategory, String)>,
+    walkthrough_source: Selection<usize>,
+    spawn_request: Option<(SwapCategory, Vec<String>)>,
     walkthrough_source_car: Option<String>,
     walkthrough_target: Option<usize>,
     walkthrough_search: HashMap<SwapCategory, String>,
@@ -606,7 +608,7 @@ impl SwapperState {
             walkthrough_mode: true,
             walkthrough_step: WalkthroughStep::SelectSource,
             walkthrough_category: None,
-            walkthrough_source: None,
+            walkthrough_source: Selection::default(),
             spawn_request: None,
             walkthrough_source_car: None,
             walkthrough_target: None,
@@ -2401,7 +2403,7 @@ impl SwapperState {
         tx: &Sender<AppMsg>,
         owned_ids: &HashSet<i64>,
     ) {
-        let Some(source_index) = self.walkthrough_source.filter(|index| *index < items.len())
+        let Some(source_index) = self.walkthrough_source.only().copied().filter(|index| *index < items.len())
         else {
             self.walkthrough_step = WalkthroughStep::SelectSource;
             self.walkthrough_target = None;
@@ -2574,7 +2576,7 @@ impl SwapperState {
                         self.page.insert(category, 0);
                     }
                     self.walkthrough_step = WalkthroughStep::SelectSource;
-                    self.walkthrough_source = None;
+                    self.walkthrough_source.clear();
                     self.walkthrough_source_car = None;
                     self.walkthrough_target = None;
                     self.walkthrough_search.entry(category).or_default().clear();
@@ -2636,7 +2638,7 @@ impl SwapperState {
         if self.walkthrough_mode && self.walkthrough_category != Some(category) {
             self.walkthrough_category = Some(category);
             self.walkthrough_step = WalkthroughStep::SelectSource;
-            self.walkthrough_source = None;
+            self.walkthrough_source.clear();
             self.walkthrough_source_car = None;
             self.walkthrough_target = None;
         }
@@ -2688,7 +2690,7 @@ impl SwapperState {
                     if self.walkthrough_mode != previous_mode {
                         self.walkthrough_category = Some(category);
                         self.walkthrough_step = WalkthroughStep::SelectSource;
-                        self.walkthrough_source = None;
+                        self.walkthrough_source.clear();
                         self.walkthrough_source_car = None;
                         self.walkthrough_target = None;
                     }
@@ -2921,12 +2923,8 @@ impl SwapperState {
             })
             .map(|(index, _)| index)
             .collect();
-        if self.walkthrough_mode
-            && self
-                .walkthrough_source
-                .is_some_and(|index| !filtered.contains(&index))
-        {
-            self.walkthrough_source = None;
+        if self.walkthrough_mode {
+            self.walkthrough_source.retain(|index| filtered.contains(index));
         }
         let column_count = browser::columns(ui, !self.walkthrough_mode);
         let page_size = column_count * browser::ROWS;
@@ -2951,19 +2949,26 @@ impl SwapperState {
             }
         }
         if self.walkthrough_mode {
-            if let Some(source_index) = self.walkthrough_source {
+            if !self.walkthrough_source.is_empty() {
+                let source = self.walkthrough_source.only().copied();
+                let label = source.map_or_else(|| format!("{} items", self.walkthrough_source.len()),
+                    |index| item_label(category, &items[index]).to_string());
+                let spawnable: Vec<_> = self.walkthrough_source.iter().map(|&index| &items[index])
+                    .filter(|item| item.product_id.is_some()).map(|item| item_identity(item)).collect();
                 ui.horizontal_wrapped(|ui| {
                     ui.strong(t_args(
                         "tab-walkthrough-selected",
-                        &[("item", item_label(category, &items[source_index]).into())],
+                        &[("item", label.into())],
                     ));
-                    if ui.add_enabled(items[source_index].product_id.is_some(), egui::Button::new("Spawn").fill(egui::Color32::from_rgb(30, 125, 70))).clicked() {
-                        self.spawn_request = Some((category, item_identity(&items[source_index])));
+                    if ui.add_enabled(!spawnable.is_empty(), egui::Button::new("Spawn").fill(egui::Color32::from_rgb(30, 125, 70))).clicked() {
+                        self.spawn_request = Some((category, spawnable));
                     }
+                    // Only a single item can be swapped in.
                     if ui
-                        .add_sized(
-                            [110.0, 28.0],
-                            egui::Button::new(t("ball-next")).fill(ui.visuals().selection.bg_fill),
+                        .add_enabled(
+                            source.is_some(),
+                            egui::Button::new(t("ball-next")).fill(ui.visuals().selection.bg_fill)
+                                .min_size(egui::vec2(110.0, 28.0)),
                         )
                         .clicked()
                     {
@@ -2996,7 +3001,7 @@ impl SwapperState {
                                     category,
                                     source,
                                     thumbnail,
-                                    self.walkthrough_source == Some(source_index),
+                                    self.walkthrough_source.contains(&source_index),
                                     self.active.iter().any(|swap| {
                                         swap.category == category.slug()
                                             && swap.source_matches(source)
@@ -3005,7 +3010,8 @@ impl SwapperState {
                                 )
                                 .clicked()
                                 {
-                                    self.walkthrough_source = Some(source_index);
+                                    let modifiers = columns[column].input(|input| input.modifiers);
+                                    self.walkthrough_source.click(source_index, &filtered, modifiers);
                                     self.walkthrough_source_car = self.selected_car.clone();
                                     self.walkthrough_target = None;
                                 }
@@ -3173,7 +3179,7 @@ impl SwapperState {
                                             ));
                                         });
                                         if ui.add_enabled(source.product_id.is_some(), egui::Button::new("Spawn").fill(egui::Color32::from_rgb(30, 125, 70))).clicked() {
-                                            self.spawn_request = Some((category, item_identity(source)));
+                                            self.spawn_request = Some((category, vec![item_identity(source)]));
                                         }
                                         if !has_target {
                                             ui.weak(t("tab-no-owned-replacement-is-available"));

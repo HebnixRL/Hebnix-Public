@@ -157,6 +157,13 @@ pub fn is_rocket_league_focused() -> bool {
     }
 }
 
+/// The game's window, when it is the one in front.
+pub fn focused_rocket_league_hwnd() -> Option<HWND> {
+    let pid = cached_rl_pid()?;
+    let front = unsafe { GetForegroundWindow() };
+    (!front.is_invalid() && window_pid(front) == pid).then_some(front)
+}
+
 /// (left, top, right, bottom) pixel rect of the RL window
 pub fn get_rocket_league_window_rect() -> Option<(i32, i32, i32, i32)> {
     let hwnd = rocket_league_hwnd()?;

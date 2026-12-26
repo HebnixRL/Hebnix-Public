@@ -2,7 +2,8 @@
 use super::*;
 use super::items::{choose, fixed_element, global_references, ensure_holder};
 
-const CHANNELS: &[&str] = &["primary", "secondary", "trim", "decal", "wheels", "antenna", "topper", "boost", "trail"];
+/// Each has one of the 12 slots in ProductPaint_TA.Colors.
+const CHANNELS: &[&str] = &["primary", "secondary", "trim", "decal", "wheels", "antenna", "topper", "boost", "trail", "headlights", "taillights"];
 fn join(a: Script, b: Script) -> Script { native(0xf8, &[a, b]) }
 fn length(array: Script) -> Script { let mut s = raw(&[0x57, 1]); s.append(&array); s }
 fn at(index: Script, array: Script) -> Script { let mut s = raw(&[0x57, 0, 0]); s.append(&index).append(&array); s }

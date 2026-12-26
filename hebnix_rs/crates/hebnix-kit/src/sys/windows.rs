@@ -18,7 +18,8 @@ use windows::Win32::System::Threading::{
 };
 #[cfg(target_os = "windows")]
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    KEYBD_EVENT_FLAGS, KEYEVENTF_KEYUP, VK_MENU, keybd_event,
+    HOT_KEY_MODIFIERS, KEYBD_EVENT_FLAGS, KEYEVENTF_KEYUP, RegisterHotKey, UnregisterHotKey, VK_MENU,
+    keybd_event,
 };
 #[cfg(target_os = "windows")]
 use windows::Win32::UI::Shell::{DefSubclassProc, SetWindowSubclass};
@@ -281,12 +282,61 @@ unsafe extern "system" fn minimize_proc(
             wake_ui();
             return LRESULT(0);
         }
+        if msg == WM_HOTKEY && wparam.0 == TOGGLE_HOTKEY_ID {
+            if let Some(action) = TOGGLE_ACTION.get() {
+                action();
+            }
+            return LRESULT(0);
+        }
         if msg == show_message() {
             SHOW_REQUESTED.store(true, Ordering::Relaxed);
             wake_ui();
             return LRESULT(0);
         }
         DefSubclassProc(hwnd, msg, wparam, lparam)
+    }
+}
+
+// Global show/hide key. RegisterHotKey reaches the window whatever has focus, which
+// GetAsyncKeyState polling never did while Rocket League was in front.
+const TOGGLE_HOTKEY_ID: usize = 1;
+const WM_HOTKEY: u32 = 0x0312;
+const MOD_NOREPEAT: u32 = 0x4000;
+static TOGGLE_ACTION: std::sync::OnceLock<Box<dyn Fn() + Send + Sync>> = std::sync::OnceLock::new();
+static TOGGLE_VK: std::sync::Mutex<Option<u32>> = std::sync::Mutex::new(None);
+
+pub fn set_toggle_action(action: impl Fn() + Send + Sync + 'static) {
+    let _ = TOGGLE_ACTION.set(Box::new(action));
+}
+
+/// Bind the show/hide key. False when the key is unknown, or the window is not up yet
+/// or another program holds the key; the key is then registered once the window exists.
+pub fn bind_toggle_key(key: &str) -> bool {
+    let Some(vk) = hebnix_sdk::input::name_to_vk(key) else {
+        tracing::warn!("cannot map '{key}' to a hotkey");
+        return false;
+    };
+    if let Ok(mut current) = TOGGLE_VK.lock() {
+        *current = Some(vk as u32);
+    }
+    main_window_hwnd().is_some_and(register_toggle_key)
+}
+
+/// Replace the registration on the main window. Runs on the UI thread, which owns the window.
+fn register_toggle_key(hwnd: HWND) -> bool {
+    let vk = TOGGLE_VK.lock().ok().and_then(|vk| *vk);
+    unsafe {
+        let _ = UnregisterHotKey(Some(hwnd), TOGGLE_HOTKEY_ID as i32);
+        let Some(vk) = vk else {
+            return true;
+        };
+        match RegisterHotKey(Some(hwnd), TOGGLE_HOTKEY_ID as i32, HOT_KEY_MODIFIERS(MOD_NOREPEAT), vk) {
+            Ok(()) => true,
+            Err(error) => {
+                tracing::warn!(%error, "could not register the show/hide key, another program may hold it");
+                false
+            }
+        }
     }
 }
 
@@ -297,6 +347,7 @@ pub fn install_minimize_hook(hwnd: HWND, ctx: &eframe::egui::Context) {
             tracing::warn!("minimize hook not installed, the button will still minimize");
         }
     }
+    register_toggle_key(hwnd);
 }
 
 const RUN_KEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Run";
@@ -446,10 +497,10 @@ fn configured_launch_uri(cfg: &crate::config::RlLaunchCfg, game_path: &std::path
     let steam = matches!(cfg.mode, RlLaunchMode::SteamNative | RlLaunchMode::SteamShortcut)
         || cfg.mode == RlLaunchMode::Unconfigured && is_steam_path(game_path);
     if steam {
-        if cfg.without_eac {
-            if cfg.mode == RlLaunchMode::SteamShortcut {
-                return Err(std::io::Error::other("Steam shortcuts cannot forward launch arguments. Add -noeac to the shortcut's launch options or select the native Steam setup."));
-            }
+        if cfg.mode == RlLaunchMode::SteamShortcut {
+            crate::rl_launch::set_no_eac_for_next_launch(cfg, cfg.without_eac)
+                .map_err(std::io::Error::other)?;
+        } else if cfg.without_eac {
             let id = if cfg.mode == RlLaunchMode::SteamNative { cfg.steam_id.as_str() } else { "252950" };
             return Ok(format!("steam://run/{id}//-noeac/"));
         }

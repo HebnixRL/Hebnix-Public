@@ -3,11 +3,9 @@
 use super::upk_package::UpkPackage as RawPackage;
 use super::slot_ledger::{Ledger, PROFILE_PICTURES};
 use serde::{Deserialize, Serialize};
-use sha2::{Digest, Sha256};
 use std::{
     collections::{HashMap, HashSet},
     fs,
-    io::Read,
     ops::{Deref, DerefMut},
     path::Path,
     time::Instant,
@@ -87,27 +85,13 @@ struct Receipt {
     exports: Vec<ExportSnapshot>,
     names: Vec<NameSnapshot>,
     #[serde(default)]
-    enabled_sha256: Option<String>,
-    #[serde(default)]
-    disabled_sha256: Option<String>,
-    #[serde(default)]
     active: Option<bool>,
 }
 
-pub fn file_digest(path: &Path) -> Result<String, String> {
-    let mut file = fs::File::open(path).map_err(|e| e.to_string())?;
-    let mut digest = Sha256::new();
-    let mut buffer = [0; 128 * 1024];
-    loop {
-        let count = file.read(&mut buffer).map_err(|e| e.to_string())?;
-        if count == 0 {
-            break;
-        }
-        digest.update(&buffer[..count]);
-    }
-    Ok(hex::encode(digest.finalize()))
+/// Whether the file still holds exactly `bytes`, read before a change was prepared.
+pub fn still_holds(path: &Path, bytes: &[u8]) -> Result<bool, String> {
+    fs::read(path).map(|now| now == bytes).map_err(|e| e.to_string())
 }
-
 fn cooked(game: &Path) -> std::path::PathBuf {
     game.join("TAGame/CookedPCConsole")
 }
@@ -267,8 +251,6 @@ pub(super) fn recover_after_update(cooked: &Path, archive: &Path) -> Result<(), 
         let mut saved = saved;
         saved.build = super::backup_guard::build_id(cooked)?;
         saved.source = live.to_string_lossy().into_owned();
-        saved.enabled_sha256 = None;
-        saved.disabled_sha256 = None;
         saved.active = Some(live_enabled);
         fs::create_dir_all(destination.parent().unwrap()).map_err(|error| error.to_string())?;
         let bytes = serde_json::to_vec(&saved).map_err(|error| error.to_string())?;
@@ -277,9 +259,7 @@ pub(super) fn recover_after_update(cooked: &Path, archive: &Path) -> Result<(), 
     if native::installed(&package)? {
         return Err("The installed avatar hooks do not match their archived restore data.".into());
     }
-    let was_enabled = saved.active.unwrap_or_else(|| {
-        saved.enabled_sha256.is_some() && saved.disabled_sha256.is_none()
-    });
+    let was_enabled = saved.active.unwrap_or(false);
     drop(package);
     if was_enabled {
         let game = cooked.parent().and_then(Path::parent).ok_or("Invalid Rocket League path")?;
@@ -349,8 +329,6 @@ fn create_receipt(
         source,
         exports,
         names,
-        enabled_sha256: None,
-        disabled_sha256: None,
         active: None,
     })
 }
@@ -376,7 +354,7 @@ fn retire_stale_receipt(directory: &Path) -> Result<bool, String> {
     }
     let saved: Receipt = serde_json::from_slice(&fs::read(&path).map_err(|e| e.to_string())?)
         .map_err(|e| e.to_string())?;
-    if saved.build == super::backup_guard::build_id(directory)? {
+    if super::backup_guard::same_build(directory, &saved.build) {
         return Ok(false);
     }
     let package = UpkPackage::load(&super::game_path::resolve(directory, "TAGame.upk"))?;
@@ -386,7 +364,7 @@ fn retire_stale_receipt(directory: &Path) -> Result<bool, String> {
     }
     fs::rename(&path, path.with_file_name("receipt.old-build.json")).map_err(|e| e.to_string())?;
     tracing::info!("profile pictures: set aside the receipt from an older Rocket League build");
-    Ok(saved.active.unwrap_or(saved.enabled_sha256.is_some() && saved.disabled_sha256.is_none()))
+    Ok(saved.active.unwrap_or(false))
 }
 
 fn workshop_baseline(directory: &Path) -> Result<(UpkPackage, Option<(Receipt, bool)>), String> {
@@ -450,11 +428,11 @@ fn edit_workshop_checked(
         }
     }
     let source = super::game_path::resolve(directory, "TAGame.upk");
-    let source_digest = file_digest(&source)?;
+    let before = fs::read(&source).map_err(|e| e.to_string())?;
     let (mut package, previous) = workshop_baseline(directory)?;
     let mut ledger = super::slot_ledger::open(directory, &package)?;
     if let Some((saved, _)) = &previous {
-        if saved.build != super::backup_guard::build_id(directory)? {
+        if !super::backup_guard::same_build(directory, &saved.build) {
             return Err("Rocket League changed since the avatar snapshot was saved.".into());
         }
     }
@@ -499,29 +477,15 @@ fn edit_workshop_checked(
         None
     };
     let expected_names = package.names.clone();
-    let fingerprints: Vec<[u8; 32]> = package
-        .exports
-        .iter()
-        .map(|e| {
-            Sha256::digest(&package.image[e.serial_offset..e.serial_offset + e.serial_size]).into()
-        })
-        .collect();
     let temporary = source.with_extension("workshop.tmp");
     package.save_fast(&temporary)?;
-    drop(package);
     let mut check = UpkPackage::load(&temporary)?;
     if check.names != expected_names
-        || check.exports.len() != fingerprints.len()
-        || check
-            .exports
-            .iter()
-            .zip(&fingerprints)
-            .any(|(e, expected)| {
-                let actual: [u8; 32] =
-                    Sha256::digest(&check.image[e.serial_offset..e.serial_offset + e.serial_size])
-                        .into();
-                &actual != expected
-            })
+        || check.exports.len() != package.exports.len()
+        || check.exports.iter().zip(&package.exports).any(|(a, b)| {
+            check.image[a.serial_offset..a.serial_offset + a.serial_size]
+                != package.image[b.serial_offset..b.serial_offset + b.serial_size]
+        })
     {
         let _ = fs::remove_file(&temporary);
         return Err("Workshop/avatar package validation failed.".into());
@@ -543,22 +507,17 @@ fn edit_workshop_checked(
         return Err("Workshop settings failed avatar staging validation.".into());
     }
     drop(check);
+    drop(package);
     if let Some(lan) = &lan {
         // persist the LAN originals before writing the game package
         lan.persist_originals()?;
     }
-    let staged_digest = file_digest(&temporary)?;
     ensure_closed()?;
-    if file_digest(&source)? != source_digest {
+    if !still_holds(&source, &before)? {
         return Err("Another operation changed TAGame.upk. Try again.".into());
     }
     if let Some((saved, enabled)) = &mut updated {
         saved.active = Some(*enabled);
-        if *enabled {
-            saved.enabled_sha256 = Some(staged_digest);
-        } else {
-            saved.disabled_sha256 = Some(staged_digest);
-        }
         fs::write(
             directory.join("Backups/ProfilePictures/receipt.json"),
             serde_json::to_vec_pretty(saved).map_err(|e| e.to_string())?,
@@ -592,7 +551,7 @@ fn set_enabled_checked(
         return Ok("Native profile pictures are disabled.".into());
     }
     let build = super::backup_guard::build_id(&directory)?;
-    let source_digest = file_digest(&source)?;
+    let before = fs::read(&source).map_err(|e| e.to_string())?;
     let receipt = if receipt_path(game).exists() {
         Some(read_receipt(game)?)
     } else {
@@ -601,41 +560,10 @@ fn set_enabled_checked(
     let mut upgrading = on && receipt.as_ref().is_some_and(|r| r.version < PATCH_VERSION);
     if let Some(saved) = &receipt {
         if !(1..=PATCH_VERSION).contains(&saved.version)
-            || saved.build != build
+            || !super::backup_guard::same_build(&directory, &saved.build)
             || !same_package(&saved.source, &source)
         {
             return Err("Rocket League changed since this profile picture patch was saved. Its old backup will not be restored.".into());
-        }
-        let known_digest = if on {
-            &saved.enabled_sha256
-        } else {
-            &saved.disabled_sha256
-        };
-        if !upgrading && known_digest.as_ref() == Some(&source_digest) {
-            timing("verified unchanged package", started);
-            return Ok(if on {
-                "Native profile pictures are enabled."
-            } else {
-                "Native profile pictures are disabled."
-            }
-            .into());
-        }
-    }
-    let cache_scope = format!("profile-pictures-v{PATCH_VERSION}-{on}");
-    if !upgrading {
-        if let Some(saved) = &receipt {
-            let wanted = if on { &saved.enabled_sha256 } else { &saved.disabled_sha256 };
-            if let Some(bytes) = super::package_cache::get(&cache_scope, &source_digest)
-                .filter(|bytes| wanted.as_ref().is_some_and(|wanted| hex::encode(Sha256::digest(bytes)) == *wanted)) {
-                ensure_closed()?;
-                if file_digest(&source)? != source_digest { return Err("Game package changed during cached avatar preparation".into()); }
-                let mut saved = saved.clone(); saved.active = Some(on);
-                super::upk_history::replace(&receipt_path(game), &serde_json::to_vec_pretty(&saved).map_err(|e| e.to_string())?)?;
-                ensure_closed()?;
-                super::upk_history::replace(&source, &bytes)?;
-                timing("restored verified cached package", started);
-                return Ok(if on { "Native profile pictures enabled." } else { "Native profile pictures disabled." }.into());
-            }
         }
     }
     let mut package = UpkPackage::load(&source)?;
@@ -679,17 +607,11 @@ fn set_enabled_checked(
             return Ok("Native profile pictures are disabled.".into());
         }
     }
-    // Fingerprint unchanged payloads once, rather than retaining/reloading a
-    // second decompressed package. Validation still checks every export.
-    let fingerprints: Vec<[u8; 32]> = package
+    // What every untouched export held, to check the staged package against.
+    let unchanged: Vec<Vec<u8>> = package
         .exports
         .iter()
-        .map(|entry| {
-            Sha256::digest(
-                &package.image[entry.serial_offset..entry.serial_offset + entry.serial_size],
-            )
-            .into()
-        })
+        .map(|entry| package.image[entry.serial_offset..entry.serial_offset + entry.serial_size].to_vec())
         .collect();
     if upgrading {
         let previous = receipt.as_ref().ok_or("Missing previous avatar receipt")?;
@@ -746,20 +668,16 @@ fn set_enabled_checked(
     }
     // Every untouched export must survive. Name-table edits are restricted to
     // unused slots and preserve indices and the total serialized table size.
-    if check.exports.len() != fingerprints.len() {
+    if check.exports.len() != unchanged.len() {
         let _ = fs::remove_file(&temporary);
         return Err("Profile picture staging changed the export count.".into());
     }
-    for (index, expected) in fingerprints.iter().enumerate() {
+    for (index, expected) in unchanged.iter().enumerate() {
         if targets.contains(&index) {
             continue;
         }
         let after = &check.exports[index];
-        let actual: [u8; 32] = Sha256::digest(
-            &check.image[after.serial_offset..after.serial_offset + after.serial_size],
-        )
-        .into();
-        if *expected != actual {
+        if expected[..] != check.image[after.serial_offset..after.serial_offset + after.serial_size] {
             let _ = fs::remove_file(&temporary);
             return Err(format!(
                 "Profile picture staging changed unrelated export {}",
@@ -769,15 +687,9 @@ fn set_enabled_checked(
     }
     timing("validate every export", started);
     drop(check);
-    let staged_digest = file_digest(&temporary)?;
-    if on {
-        saved.enabled_sha256 = Some(staged_digest);
-    } else {
-        saved.disabled_sha256 = Some(staged_digest);
-    }
     saved.active = Some(on);
     ensure_closed()?;
-    if file_digest(&source)? != source_digest {
+    if !still_holds(&source, &before)? {
         let _ = fs::remove_file(&temporary);
         return Err("Another operation changed the game package while profile pictures were being prepared. Try again.".into());
     }
@@ -786,9 +698,7 @@ fn set_enabled_checked(
     fs::create_dir_all(path.parent().ok_or("Invalid receipt path")?).map_err(|e| e.to_string())?;
     super::upk_history::replace(&path, &serde_json::to_vec_pretty(&saved).map_err(|e| e.to_string())?)?;
     let staged = fs::read(&temporary).map_err(|e| e.to_string())?;
-    super::package_cache::remember(&cache_scope, &source_digest, &staged);
     ensure_closed()?;
-    if file_digest(&source)? != source_digest { return Err("Game package changed while caching avatar preparation".into()); }
     super::upk_history::replace(&source, &staged)?;
     let _ = fs::remove_file(temporary);
     timing("complete", started);

@@ -444,7 +444,9 @@ pub fn parse_launch_log(log_path: Option<&Path>, verify: bool, lang: &str) -> Lo
         stats_available = avail;
     } else {
         verified = false;
-        stats_available = check_stats_port();
+        // only the game serves this port, and Windows takes the full second to
+        // give up on a closed one
+        stats_available = rl_running && check_stats_port();
     }
 
     // rl down means the log describes a session that already ended

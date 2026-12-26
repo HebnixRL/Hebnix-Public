@@ -11,24 +11,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-#[derive(Deserialize)]
-#[serde(tag = "type", rename_all = "snake_case")]
-pub(crate) enum WebAction {
-    Detect,
-    Capture,
-    Clear,
-    CancelScan,
-    RetryScan,
-    Toggle,
-    Scrub { frame: i64 },
-    AddKey,
-    PickKey { frame: i64 },
-    DeleteKey,
-    AddCommand { index: usize },
-    RemoveCommand { index: usize },
-    CommandValue { index: usize, value: serde_json::Value },
-    View { zoom: f64, start: f64 },
-}
+pub(crate) use crate::web_actions::ReplayWebAction as WebAction;
 
 #[derive(Clone, Serialize, Deserialize)]
 enum Command {
@@ -1146,7 +1129,8 @@ impl ReplayTimeline {
             })
             .sum()
     }
-    fn position(&self, frame: i64) -> f64 {
+    /// Where on the track a frame is, in seconds.
+    pub(crate) fn position(&self, frame: i64) -> f64 {
         self.replay_time(frame)
             + self
                 .keys
@@ -1711,7 +1695,7 @@ fn clock(seconds: f64) -> String {
         millis % 1000
     )
 }
-fn current_replay_from_log() -> Option<PathBuf> {
+pub(crate) fn current_replay_from_log() -> Option<PathBuf> {
     current_replay_map().flatten()
 }
 // Outer None means the log cannot establish a map. Some(None) confirms a non-replay map.

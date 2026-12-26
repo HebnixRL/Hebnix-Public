@@ -3,7 +3,6 @@ use super::{backup_guard, painted_swap, wheel_alignment};
 use crate::i18n::{t, t_args};
 use eframe::egui;
 use serde::{Deserialize, Serialize};
-use sha2::{Digest, Sha256};
 use std::{
     collections::HashMap,
     fs,
@@ -57,10 +56,6 @@ struct Entry {
     cleared: bool,
 }
 
-fn hash(bytes: &[u8]) -> String {
-    hex::encode(Sha256::digest(bytes))
-}
-
 fn root(cooked: &Path) -> Result<PathBuf, String> {
     Ok(cooked
         .join("Backups")
@@ -105,28 +100,42 @@ fn location(cooked: &Path, live: &Path) -> Option<String> {
 }
 
 fn blob_path(store: &Path, id: &str) -> Result<PathBuf, String> {
-    if id.len() != 64 || !id.bytes().all(|b| b.is_ascii_hexdigit()) {
+    if !matches!(id.len(), 32 | 64) || !id.bytes().all(|b| b.is_ascii_hexdigit()) {
         return Err("Invalid UPK restore point".into());
     }
     Ok(store.join("blobs").join(format!("{id}.upk.bak")))
 }
 
+/// The name of the file in `folder` ending in `suffix` which holds exactly `bytes`.
+/// Only files of the same length are read.
+pub(super) fn find_copy(folder: &Path, prefix: &str, suffix: &str, bytes: &[u8]) -> Option<String> {
+    fs::read_dir(folder).ok()?.flatten().find_map(|entry| {
+        let name = entry.file_name().into_string().ok()?;
+        let id = name.strip_prefix(prefix)?.strip_suffix(suffix)?;
+        (entry.metadata().ok()?.len() == bytes.len() as u64
+            && fs::read(entry.path()).is_ok_and(|saved| saved == bytes))
+        .then(|| id.to_owned())
+    })
+}
+
+/// A new name for a kept copy. It only identifies the file, it describes nothing.
+pub(super) fn new_id() -> String {
+    format!("{:032x}", rand::random::<u128>())
+}
+
 pub(super) fn store_blob(store: &Path, bytes: &[u8]) -> Result<String, String> {
-    let id = hash(bytes);
-    let path = blob_path(store, &id)?;
-    if !path.is_file() {
-        fs::create_dir_all(store.join("blobs")).map_err(|e| e.to_string())?;
-        replace(&path, bytes)?;
+    let folder = store.join("blobs");
+    if let Some(id) = find_copy(&folder, "", ".upk.bak", bytes) {
+        return Ok(id);
     }
+    let id = new_id();
+    fs::create_dir_all(&folder).map_err(|e| e.to_string())?;
+    replace(&blob_path(store, &id)?, bytes)?;
     Ok(id)
 }
 
 fn load_blob(store: &Path, id: &str) -> Result<Vec<u8>, String> {
-    let bytes = read(&blob_path(store, id)?)?;
-    if hash(&bytes) != id {
-        return Err("UPK restore point failed verification".into());
-    }
-    Ok(bytes)
+    read(&blob_path(store, id)?)
 }
 
 pub(super) fn baseline(cooked: &Path, bytes: &[u8]) -> Result<String, String> {
@@ -451,13 +460,14 @@ fn commit_locked(
         .iter()
         .filter(|row| row.file.eq_ignore_ascii_case(&file))
         .collect();
-    let after_hash = hash(after);
-    let cleared = restored_original(cooked, &history, &after_hash, swap.as_ref());
+    let before_id = store_blob(&store, before)?;
+    let after_id = store_blob(&store, after)?;
+    let cleared = restored_original(cooked, &history, &after_id, swap.as_ref());
     let entry = Entry {
         file,
         label: label.into(),
-        before: store_blob(&store, before)?,
-        after: store_blob(&store, after)?,
+        before: before_id,
+        after: after_id,
         recipe,
         swap,
         linked,
@@ -1444,7 +1454,9 @@ pub(super) fn carry_ui_history(
             .chain(entry.recipe.iter().map(|recipe| &recipe.baseline))
         {
             if !id.is_empty() && !blob_path(&destination, id)?.is_file() {
-                store_blob(&destination, &load_blob(&source, id)?)?;
+                // the events name this copy, so it keeps its name
+                fs::create_dir_all(destination.join("blobs")).map_err(|error| error.to_string())?;
+                fs::copy(blob_path(&source, id)?, blob_path(&destination, id)?).map_err(|error| error.to_string())?;
             }
         }
         let events = destination.join("events");
