@@ -64,7 +64,7 @@ use crate::ui::console::ConsoleState;
 use crate::ui::workshop::{ImageState, WorkshopState};
 use crate::winutil;
 
-pub const APP_VERSION: &str = "2.5.4";
+pub const APP_VERSION: &str = "2.5.5";
 
 /// draws toast cards on the overlay
 struct OverlayToastPainter;
