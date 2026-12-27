@@ -151,6 +151,23 @@ pub(super) fn trigger(p: &UpkPackage) -> R<Script> {
         Some("GFxShell_TA.GetKeyForAction.ReturnValue"))?)
 }
 
+/// Part of a GFxShell function. An item added without its popup (NoNotify) also skips
+/// the event an open garage redraws its list and filter counts on, so do both here.
+/// Without the menus there is nothing to redraw: the garage reads the inventory as it opens.
+pub(super) fn refresh_garage(p: &UpkPackage, base: usize) -> R<Script> {
+    let store = var(p, 0x01, "ProjectX.GFxShell_X.DataStore")?;
+    guarded(base, vec![nonnull(store.clone())], |at| {
+        let mut code = Script::new();
+        for (class, function) in [("GFxData_ProductFilter_TA", "HandleBatchPreviewQuantity"), ("GFxData_Products_TA", "OnProductsRefreshed")] {
+            let data = dynamic(p, class, context(p, store.clone(), call(p, "ProjectX.GFxDataStore_X.GetObject",
+                &[var(p, 0x20, class)?, raw(&[0x48])])?, Some("ProjectX.GFxDataStore_X.GetObject.ReturnValue"))?)?;
+            let refresh = context(p, data.clone(), call(p, &format!("{class}.{function}"), &[])?, None)?;
+            code.append(&guard(at + code.mem_size(), nonnull(data), refresh)?);
+        }
+        Ok(code)
+    })
+}
+
 pub(super) fn body(p: &UpkPackage, base: usize, directory: &std::path::Path) -> R<Script> {
     for (path, expected) in [
         ("LocalPlayer_TA.GetSaveData", "Function"), ("LocalPlayer_TA.GetSaveData.ReturnValue", "ObjectProperty"),
@@ -233,12 +250,13 @@ pub(super) fn body(p: &UpkPackage, base: usize, directory: &std::path::Path) -> 
             // save locks, throttling and asynchronous writes. Never rewrite an
             // externally opened save while RL owns it.
             code.append(&guarded(at + code.mem_size(), vec![complete.clone(), delivery_ok.clone(), real_product.clone(),
-                native(0xc0, &[get(p, "HbxInventorySaving")?, get(p, "HbxInventoryIssued")?])], |_| {
+                native(0xc0, &[get(p, "HbxInventorySaving")?, get(p, "HbxInventoryIssued")?])], |at| {
                 let mut persist = set(p, "HbxInventorySaving", get(p, "HbxInventoryIssued")?)?;
                 let mut dirty = raw(&[0x14]);
                 dirty.append(&bool_field(p, save_manager.clone(), "SaveGameManager_TA.bDirty")?).raw(&[0x27]);
                 persist.append(&dirty);
                 persist.append(&context(p, save_data(p)?, call(p, "SaveData_TA.Save", &[])?, None)?);
+                persist.append(&refresh_garage(p, at + persist.mem_size())?);
                 Ok(persist)
             })?);
             // Root the completed product before ACK; replay setup can happen

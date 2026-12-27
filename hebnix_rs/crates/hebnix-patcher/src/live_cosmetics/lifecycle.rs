@@ -710,7 +710,7 @@ fn reconcile(cooked: &Path, install: bool, owner: u32) -> Result<(), String> {
             }
         }
         let mut names = runtime::prepare_names(&mut package, &mut ledger)?;
-        let imports = runtime::prepare_imports(&mut package)?;
+        let imports = runtime::prepare_imports(&mut package, &ledger)?;
         let (prepared, scoreboard, scoreboard_names) = super::super::profile_pictures::scoreboard::prepare_live(package)?;
         package = prepared;
         names.extend(scoreboard_names);
@@ -773,7 +773,7 @@ fn reconcile(cooked: &Path, install: bool, owner: u32) -> Result<(), String> {
     }
     if upgrade {
         r.names.extend(runtime::prepare_names(&mut package, &mut ledger)?);
-        r.imports.extend(runtime::prepare_imports(&mut package)?);
+        r.imports.extend(runtime::prepare_imports(&mut package, &ledger)?);
         let (prepared, scoreboard, scoreboard_names) = super::super::profile_pictures::scoreboard::prepare_live(package)?;
         package = prepared;
         r.names.extend(scoreboard_names);
@@ -950,7 +950,7 @@ mod build_tests {
         let mut package = UpkPackage::load(&cooked.join("TAGame.upk")).unwrap();
         let mut ledger = slot_ledger::Ledger::default();
         runtime::prepare_names(&mut package, &mut ledger).unwrap();
-        runtime::prepare_imports(&mut package).unwrap();
+        runtime::prepare_imports(&mut package, &ledger).unwrap();
         let (package_inner, scoreboard, _) = super::super::super::profile_pictures::scoreboard::prepare_live(package).unwrap();
         // Chat, nameplates and avatars show anonymous players through this one.
         assert!(scoreboard.iter().any(|(path, before, after)| path == "PRI_TA.ShouldAnonymize" && before != after), "no unanonymize hook");
@@ -985,7 +985,7 @@ mod build_tests {
         }
         let mut ledger = slot_ledger::Ledger::default();
         runtime::prepare_names(&mut package, &mut ledger).unwrap();
-        runtime::prepare_imports(&mut package).unwrap();
+        runtime::prepare_imports(&mut package, &ledger).unwrap();
         let (mut package, scoreboard, _) = super::super::super::profile_pictures::scoreboard::prepare_live(package).unwrap();
         let mods = super::super::game_mods::prepare(&mut package, &std::env::temp_dir().join("hbx-live-build-test")).unwrap();
         let settings = r.cooked.parent().unwrap().join("HbxLiveCosmetics.ini");

@@ -1,8 +1,8 @@
 //! Independently assembled UnrealScript hooks. No new native-backed fields.
 use super::super::{script_patch::{Script, function_payload}, upk_package::UpkPackage};
-use super::super::slot_ledger::{LIVE_COSMETICS, Ledger, is_hebnix_name, referenced_names};
+use super::super::slot_ledger::{LIVE_COSMETICS, Ledger, NameUse, is_hebnix_name, referenced_names, spare_locals};
 // Bump whenever generated hooks or their Game Mods/scoreboard dependencies change.
-pub const REVISION: u32 = 152;
+pub const REVISION: u32 = 153;
 #[path = "inventory.rs"]
 mod inventory;
 #[path = "loadouts.rs"]
@@ -1538,11 +1538,12 @@ fn flip_reset(p: &UpkPackage) -> R<Script> {
     Ok(s)
 }
 
-fn size_donor(p: &UpkPackage, ledger: &Ledger, used: &[bool], skip: &[usize], delta: isize) -> Option<usize> {
-    let find = |min: &dyn Fn(usize) -> usize| p.names.iter().enumerate().find(|(i, s)| !skip.contains(i) && *i > 256 && !used[*i] && !ledger.claimed(*i)
+fn size_donor(p: &UpkPackage, ledger: &Ledger, uses: &[NameUse], skip: &[usize], delta: isize) -> Option<usize> {
+    let find = |kind: NameUse, min: &dyn Fn(usize) -> usize| p.names.iter().enumerate().find(|(i, s)| !skip.contains(i) && *i > 256 && uses[*i] == kind && !ledger.claimed(*i)
         && s.bytes().all(|b| b.is_ascii_alphanumeric()) && s.len() as isize - delta >= min(*i) as isize).map(|(i, _)| i);
     // Long names can run out; a shorter one works if its replacement fits.
-    find(&|_| 24).or_else(|| find(&|i| format!("HbxLiveUnused{i}").len()))
+    let fits = |i: usize| format!("HbxLiveUnused{i}").len();
+    find(NameUse::Free, &|_| 24).or_else(|| find(NameUse::Free, &fits)).or_else(|| find(NameUse::Local, &fits))
 }
 
 /// Re-apply journaled renames when only some of them still need it. Their partners
@@ -1613,7 +1614,25 @@ pub fn prepare_names(p: &mut UpkPackage, ledger: &mut Ledger) -> R<Vec<(usize, S
     p.rename_names_same_size(&renames)?;
     Ok(edits)
 }
-pub fn prepare_imports(p: &mut UpkPackage) -> R<Vec<(usize, Vec<u8>, Vec<u8>)>> {
+/// Blank import slots added to a package that runs out. The hooks bind about 50.
+const MORE_IMPORTS: usize = 64;
+
+/// Bind every native object the hooks need. Some game builds have too few blank import
+/// slots for that, so those get more. Returns (slot, before, after) for the journal.
+/// Call it after `prepare_names`, whose slots in `ledger` are left alone.
+pub fn prepare_imports(p: &mut UpkPackage, ledger: &Ledger) -> R<Vec<(usize, Vec<u8>, Vec<u8>)>> {
+    let blank = p.empty_import_slots().into_iter().map(|slot| Ok((slot, p.import_bytes(slot)?))).collect::<R<Vec<_>>>()?;
+    match bind_imports(p) {
+        Err(error) if p.empty_import_slots().is_empty() => {
+            for (slot, bytes) in &blank { p.restore_import_bytes(*slot, bytes)?; }
+            p.add_blank_imports(MORE_IMPORTS, &spare_locals(p, ledger)).map_err(|why| format!("{error} ({} blank). {why}", blank.len()))?;
+            tracing::info!("Live cosmetics: added {MORE_IMPORTS} import slots, the game had {} blank", blank.len());
+            bind_imports(p)
+        }
+        result => result,
+    }
+}
+fn bind_imports(p: &mut UpkPackage) -> R<Vec<(usize, Vec<u8>, Vec<u8>)>> {
     let outer = p.find_object("Engine.SkelControlSingleBone").ok_or("Missing native wheel controller class")?;
     let mut edits = Vec::new();
     for (name, kind) in [("bApplyRotation", "BoolProperty"), ("bAddRotation", "BoolProperty"), ("bApplyTranslation", "BoolProperty"), ("bAddTranslation", "BoolProperty"), ("BoneRotationSpace", "ByteProperty"), ("BoneTranslationSpace", "ByteProperty"), ("BoneRotation", "StructProperty"), ("BoneTranslation", "StructProperty")] {

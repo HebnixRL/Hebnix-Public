@@ -321,7 +321,7 @@ mod tests {
                 "Actor" => V::Obj(Some(self.controller.into())),
                 "Car" => V::Obj(self.car.map(Into::into)),
                 "Game" => V::Obj(Some(if self.controller == MATCH { "Level.GameInfo_Soccar_TA_0" } else { "Level.GameInfo_GFxMenu_TA_0" }.into())),
-                "CarPreviewSet" | "Player" => V::Obj(Some(path.into())),
+                "CarPreviewSet" | "Player" | "DataStore" =>V::Obj(Some(path.into())),
                 "CarMesh" => V::Obj(Some("Level.Car.Mesh".into())),
                 "RealTimeSeconds" => V::Float(self.time),
                 "Label" => V::Str(self.session.clone()),
@@ -407,6 +407,16 @@ mod tests {
                         || self.booted && path.contains("HbxLiveColourReferences"))),
                     "Core.Object.IsPendingKill" => V::Bool(false),
                     "CarPreviewSet_TA.GetPlayerCarPreviewActor" => V::Obj(Some("Level.Preview".into())),
+                    "ProjectX.GFxEngine_X.GetInstance" => V::Obj(Some("GFx".into())),
+                    "ProjectX.GFxEngine_X.FindShell" => V::Obj(self.objects.get("Shell").cloned()),
+                    "ProjectX.GFxDataStore_X.GetObject" => V::Obj(match a[0].obj().unwrap() {
+                        "GFxData_PlayerTitles_TA" => self.objects.get("TitleList").cloned(),
+                        class => self.objects.get(class).cloned(),
+                    }),
+                    "GFxData_PlayerTitles_TA.UpdatePlayerTitles" => { self.values.push(("Rebuilt".into(), String::new())); V::Nothing },
+                    "GFxData_Products_TA.OnProductsRefreshed" | "GFxData_ProductFilter_TA.HandleBatchPreviewQuantity" => {
+                        self.values.push(("Redrawn".into(), path)); V::Nothing
+                    },
                     "Engine.Engine.GetEngine" => V::Obj(Some("Engine".into())), SAVED_HELPER => V::Obj(Some("Saved".into())),
                     other => panic!("call {other}"),
                 } },
@@ -433,8 +443,9 @@ mod tests {
     fn keys_go_with_their_object_and_leftovers_at_start() {
         let Ok(cooked) = std::env::var("HEBNIX_TEST_COOKED") else { return };
         let mut p = UpkPackage::load(&std::path::Path::new(&cooked).join("TAGame.upk")).unwrap();
-        prepare_names(&mut p, &mut Ledger::default()).unwrap();
-        prepare_imports(&mut p).unwrap();
+        let mut ledger = Ledger::default();
+        prepare_names(&mut p, &mut ledger).unwrap();
+        prepare_imports(&mut p, &ledger).unwrap();
         let (set, clear) = (listed(&p, 0).unwrap(), dispatch(&p, 0).unwrap());
         validate(&set, 0).unwrap();
         validate(&clear, 0).unwrap();
@@ -505,8 +516,9 @@ mod tests {
     fn settings_reads_leave_nothing_behind() {
         let Ok(cooked) = std::env::var("HEBNIX_TEST_COOKED") else { return };
         let mut p = UpkPackage::load(&std::path::Path::new(&cooked).join("TAGame.upk")).unwrap();
-        prepare_names(&mut p, &mut Ledger::default()).unwrap();
-        prepare_imports(&mut p).unwrap();
+        let mut ledger = Ledger::default();
+        prepare_names(&mut p, &mut ledger).unwrap();
+        prepare_imports(&mut p, &ledger).unwrap();
         let lookup = settings_lookup(&p, 0, std::path::Path::new("live.ini"), std::path::Path::new("runtime.ini")).unwrap();
         validate(&lookup, 0).unwrap();
         let mut game = Game { p: &p, set: Script::new(), clear: Script::new(), values: vec![], objects: BTreeSet::new(), session: "today".into(),
@@ -538,8 +550,9 @@ mod tests {
     fn batch_lists_are_read_back() {
         let Ok(cooked) = std::env::var("HEBNIX_TEST_COOKED") else { return };
         let mut p = UpkPackage::load(&std::path::Path::new(&cooked).join("TAGame.upk")).unwrap();
-        prepare_names(&mut p, &mut Ledger::default()).unwrap();
-        prepare_imports(&mut p).unwrap();
+        let mut ledger = Ledger::default();
+        prepare_names(&mut p, &mut ledger).unwrap();
+        prepare_imports(&mut p, &ledger).unwrap();
         let mut game = Game { p: &p, set: Script::new(), clear: Script::new(), values: vec![], objects: BTreeSet::new(), session: "today".into(),
             booted: true, time: 0., steps: 0, file: String::new(), returned: V::Nothing, leaked: 0, controller: MATCH, car: None, warnings: 0 };
         let header = "HBXI2\ntoken#1\nSteam|1|0\n0123456789abcdef0123456789abcdef\n";
@@ -564,13 +577,63 @@ mod tests {
         }
     }
 
+    /// A title added while its item was already in the inventory: the garage lists it once it can.
+    #[test]
+    fn a_new_title_rebuilds_the_title_list_once() {
+        let Ok(cooked) = std::env::var("HEBNIX_TEST_COOKED") else { return };
+        let mut p = UpkPackage::load(&std::path::Path::new(&cooked).join("TAGame.upk")).unwrap();
+        let mut ledger = Ledger::default();
+        prepare_names(&mut p, &mut ledger).unwrap();
+        prepare_imports(&mut p, &ledger).unwrap();
+        let script = titles::rebuild_list(&p, 0).unwrap();
+        validate(&script, 0).unwrap();
+        let mut game = Game { p: &p, set: Script::new(), clear: Script::new(), values: vec![], objects: BTreeSet::new(), session: "today".into(),
+            booted: true, time: 0., steps: 0, file: String::new(), returned: V::Nothing, leaked: 0, controller: MATCH, car: None, warnings: 0 };
+        let rebuilt = |game: &mut Game| { game.run(script.clone(), "", ""); game.values.iter().filter(|(key, _)| key == "Rebuilt").count() };
+        for object in ["Shell", "TitleList"] { game.objects.insert(object.into()); }
+        assert_eq!(rebuilt(&mut game), 0, "nothing was added");
+        game.set(titles::REBUILD, "1");
+        // Loading screens have no menus, or menus without the list yet.
+        for object in ["Shell", "TitleList"] {
+            game.objects.remove(object);
+            assert_eq!(rebuilt(&mut game), 0, "no {object}");
+            assert_eq!(game.get(titles::REBUILD), "1", "forgotten without {object}");
+            game.objects.insert(object.into());
+        }
+        assert_eq!(rebuilt(&mut game), 1);
+        assert_eq!(rebuilt(&mut game), 1, "rebuilt again");
+        assert_eq!(game.warnings, 0);
+    }
+
+    /// Items added without a popup: an open garage redraws, and missing menus are left alone.
+    #[test]
+    fn quiet_items_redraw_the_garage() {
+        let Ok(cooked) = std::env::var("HEBNIX_TEST_COOKED") else { return };
+        let mut p = UpkPackage::load(&std::path::Path::new(&cooked).join("TAGame.upk")).unwrap();
+        let mut ledger = Ledger::default();
+        prepare_names(&mut p, &mut ledger).unwrap();
+        prepare_imports(&mut p, &ledger).unwrap();
+        let script = inventory::refresh_garage(&p, 0).unwrap();
+        validate(&script, 0).unwrap();
+        let (filter, products) = ("GFxData_ProductFilter_TA", "GFxData_Products_TA");
+        let (counts, list) = ("GFxData_ProductFilter_TA.HandleBatchPreviewQuantity", "GFxData_Products_TA.OnProductsRefreshed");
+        for (loaded, expected) in [(vec![], vec![]), (vec![products], vec![list]), (vec![filter], vec![counts]), (vec![filter, products], vec![counts, list])] {
+            let mut game = Game { p: &p, set: Script::new(), clear: Script::new(), values: vec![], objects: loaded.iter().map(|class| class.to_string()).collect(), session: "today".into(),
+                booted: true, time: 0., steps: 0, file: String::new(), returned: V::Nothing, leaked: 0, controller: MATCH, car: None, warnings: 0 };
+            game.run(script.clone(), "", "");
+            assert_eq!(game.values.iter().map(|(_, call)| call.as_str()).collect::<Vec<_>>(), expected, "{loaded:?}");
+            assert_eq!(game.warnings, 0, "{loaded:?} logs a warning");
+        }
+    }
+
     /// The menu has no match car. Looking for one there logged a warning every frame.
     #[test]
     fn no_match_car_is_no_warning() {
         let Ok(cooked) = std::env::var("HEBNIX_TEST_COOKED") else { return };
         let mut p = UpkPackage::load(&std::path::Path::new(&cooked).join("TAGame.upk")).unwrap();
-        prepare_names(&mut p, &mut Ledger::default()).unwrap();
-        prepare_imports(&mut p).unwrap();
+        let mut ledger = Ledger::default();
+        prepare_names(&mut p, &mut ledger).unwrap();
+        prepare_imports(&mut p, &ledger).unwrap();
         let other = "CarMeshComponent_TA";
         let mesh = bagged::match_car_mesh(&p, var(&p, 0x01, "Engine.Player.Actor").unwrap(), var(&p, 0x20, other).unwrap()).unwrap();
         let mut game = Game { p: &p, set: Script::new(), clear: Script::new(), values: vec![], objects: BTreeSet::new(), session: "today".into(),

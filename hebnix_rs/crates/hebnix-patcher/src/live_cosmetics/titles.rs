@@ -9,7 +9,9 @@ pub(super) const IMPORTS: &[(&str, &str, &str)] = &[("ProjectX.TitleConfig_X", "
 const SHARED: &str = "HbxTitle.shared";
 /// Saved value: the old and new `SHARED`, until the scoreboard rows caught up.
 const REFRESH: &str = "HbxTitle.refresh";
-const DATA: &str = "ProjectX._Types_X.PlayerTitleData";
+/// Saved value: "1" once a title was added, until the garage's title list was built again.
+pub(super) const REBUILD:&str = "HbxTitle.rebuild";
+const DATA: &str ="ProjectX._Types_X.PlayerTitleData";
 /// Layout of a published title: six three-digit colour channels, the ID, the text.
 pub(in super::super) const ID_AT: usize = 18;
 pub(in super::super) const ID_LENGTH: usize = 20;
@@ -56,6 +58,7 @@ pub(super) fn dispatch(p: &UpkPackage, base: usize) -> R<Script> {
     let mut update = set_self(p, "HbxTitle.next", cast(FLOAT_TO_STRING, native(0xae, &[time, float(1.)])))?;
     update.append(&boost::repeat(p, inner + update.mem_size(), "HbxTitleIndex", count()?, |base, index| entry(p, base, index, config))?);
     body.append(&guard(at_guard, wanted, update)?);
+    body.append(&rebuild_list(p, start + body.mem_size())?);
 
     // A row looks its title up only when the game says that title changed, and a
     // shared one arrives later. Say so for everyone, as a replicated title does.
@@ -71,6 +74,30 @@ pub(super) fn dispatch(p: &UpkPackage, base: usize) -> R<Script> {
     })?);
     body.append(&guard(at_guard, pending, refresh)?);
     guard(base, requested, body)
+}
+
+/// The garage lists owned titles when their item arrives, leaving out IDs the game
+/// does not know, and shows an equipped title it left out as none. A new title's item
+/// can arrive before the title does, so list them again once a title was added.
+pub(super) fn rebuild_list(p: &UpkPackage, base: usize) -> R<Script> {
+    let controller = menu_view::controller(p)?;
+    let gfx = static_call(p, "ProjectX.GFxEngine_X", call(p, "ProjectX.GFxEngine_X.GetInstance", &[raw(&[0x48])])?,
+        Some("ProjectX.GFxEngine_X.GetInstance.ReturnValue"))?;
+    let shell = context(p, gfx.clone(), call(p, "ProjectX.GFxEngine_X.FindShell", &[field(p, controller.clone(), "Engine.PlayerController.Player")?])?,
+        Some("ProjectX.GFxEngine_X.FindShell.ReturnValue"))?;
+    let store = field(p, shell.clone(), "ProjectX.GFxShell_X.DataStore")?;
+    let list = dynamic(p, "GFxData_PlayerTitles_TA", context(p, store.clone(), call(p, "ProjectX.GFxDataStore_X.GetObject",
+        &[var(p, 0x20, "GFxData_PlayerTitles_TA")?, raw(&[0x48])])?, Some("ProjectX.GFxDataStore_X.GetObject.ReturnValue"))?)?;
+    // Until the menus exist this stays pending.
+    let conditions = [native(0xcc, &[own(p, REBUILD)?, text("1")]), present(controller), present(gfx), present(shell), present(store), present(list.clone())];
+    let mut body = set_self(p, REBUILD, text("0"))?;
+    body.append(&context(p, list, call(p, "GFxData_PlayerTitles_TA.UpdatePlayerTitles", &[])?, None)?);
+    let mut start = base + conditions.iter().map(|condition| 3 + condition.mem_size()).sum::<usize>();
+    for condition in conditions.into_iter().rev() {
+        start -= 3 + condition.mem_size();
+        body = guard(start, condition, body)?;
+    }
+    Ok(body)
 }
 
 /// Add one published title to the game's list, or write its look again. The game
@@ -95,6 +122,7 @@ fn entry(p: &UpkPackage, base: usize, index: Script, config: Script) -> R<Script
     let start = base + out.mem_size() + 3 + valid.mem_size();
     let mut append = set_self(p, "HbxTitle.at", cast(INT_TO_STRING, length(titles.clone())))?;
     append.append(&assign(length(titles.clone()), native(0x92, &[length(titles.clone()), int(1)])));
+    append.append(&set_self(p, REBUILD, text("1"))?);
     let mut write = guard(start, native(0x96, &[position.clone(), int(0)]), append)?;
     let target = |name: &str| member(p, DATA, name, at(position.clone(), titles.clone()), true);
     write.append(&assign(target("Id")?, id()?));

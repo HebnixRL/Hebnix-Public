@@ -258,8 +258,9 @@ mod tests {
     fn both_looks_are_in_the_hook() {
         let Ok(cooked) = std::env::var("HEBNIX_TEST_COOKED") else { return };
         let mut package = UpkPackage::load(&std::path::Path::new(&cooked).join("TAGame.upk")).unwrap();
-        prepare_names(&mut package, &mut Ledger::default()).unwrap();
-        prepare_imports(&mut package).unwrap();
+        let mut ledger = Ledger::default();
+        prepare_names(&mut package, &mut ledger).unwrap();
+        prepare_imports(&mut package, &ledger).unwrap();
         let ini = std::path::Path::new("live.ini");
         let hooks = generate_with_paths(&package, ini, ini).unwrap();
         let (path, bytes) = hooks.iter().find(|(path, _)| path == "UISavedValues_TA.Clear").expect("no underglow hook");
