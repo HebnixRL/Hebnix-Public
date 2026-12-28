@@ -762,7 +762,12 @@ impl ReplayTraining {
 
     /// The timeline over the game: where you are, who you are, and the keys.
     pub fn draw(&self, width: f32, height: f32) {
-        use crate::overlay::{Rgba, rect, text};
+        use crate::overlay::{Rgba, text};
+        #[cfg(target_os = "windows")]
+        use crate::overlay::rect;
+        // Linux's `rect` is the plain one; this takes the same arguments as Windows'
+        #[cfg(target_os = "linux")]
+        use crate::overlay::rect_styled as rect;
         let shared = lock(&self.shared);
         let Some(s) = shared.session.as_ref() else { return };
         let report = shared.report.as_ref();
