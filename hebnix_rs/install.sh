@@ -177,6 +177,11 @@ fi
 if ! check_library gtk-layer-shell-0; then
     MISSING_DEPS=1
 fi
+
+# Check PipeWire (plugins capturing a window). Its bindings also need libclang.
+if ! check_library libpipewire-0.3; then
+    MISSING_DEPS=1
+fi
 echo ""
 
 # Check for optional dependencies
@@ -264,7 +269,8 @@ if [ $MISSING_DEPS -eq 1 ]; then
         arch|manjaro)
             echo -e "${YELLOW}Run the following command to install dependencies:${NC}"
             echo -e "${GREEN}sudo pacman -S --needed base-devel gtk3 libayatana-appindicator wayland libxkbcommon \\
-    systemd-libs alsa-lib openssl xdotool libx11 libxtst libxi webkit2gtk-4.1 libsoup3 gtk-layer-shell${NC}"
+    systemd-libs alsa-lib openssl xdotool libx11 libxtst libxi webkit2gtk-4.1 libsoup3 gtk-layer-shell \\
+    libpipewire clang${NC}"
             echo ""
             echo -e "${YELLOW}For Rust (if not installed):${NC}"
             echo -e "${GREEN}curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh${NC}"
@@ -273,7 +279,8 @@ if [ $MISSING_DEPS -eq 1 ]; then
             echo -e "${YELLOW}Run the following command to install dependencies:${NC}"
             echo -e "${GREEN}sudo apt install build-essential pkg-config libgtk-3-dev libayatana-appindicator3-dev \\
     libwayland-dev libxkbcommon-dev libudev-dev libasound2-dev libssl-dev libxdo-dev \\
-    libx11-dev libxtst-dev libxi-dev libwebkit2gtk-4.1-dev libsoup-3.0-dev libgtk-layer-shell-dev${NC}"
+    libx11-dev libxtst-dev libxi-dev libwebkit2gtk-4.1-dev libsoup-3.0-dev libgtk-layer-shell-dev \\
+    libpipewire-0.3-dev libclang-dev${NC}"
             echo ""
             echo -e "${YELLOW}For Rust (if not installed):${NC}"
             echo -e "${GREEN}curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh${NC}"
@@ -282,7 +289,8 @@ if [ $MISSING_DEPS -eq 1 ]; then
             echo -e "${YELLOW}Run the following command to install dependencies:${NC}"
             echo -e "${GREEN}sudo dnf install gcc gtk3-devel libappindicator-gtk3-devel wayland-devel libxkbcommon-devel \\
     systemd-devel alsa-lib-devel openssl-devel libxdo-devel libX11-devel libXtst-devel \\
-    libXi-devel webkit2gtk4.1-devel libsoup3-devel gtk-layer-shell-devel${NC}"
+    libXi-devel webkit2gtk4.1-devel libsoup3-devel gtk-layer-shell-devel \\
+    pipewire-devel clang-devel${NC}"
             echo ""
             echo -e "${YELLOW}For Rust (if not installed):${NC}"
             echo -e "${GREEN}curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh${NC}"
@@ -300,6 +308,7 @@ if [ $MISSING_DEPS -eq 1 ]; then
             echo "  - OpenSSL development libraries"
             echo "  - libxdo, libX11, libXtst, libXi development libraries (window focus + synthetic input)"
             echo "  - webkit2gtk-4.1, libsoup-3.0, gtk-layer-shell development libraries (html plugin overlay)"
+            echo "  - PipeWire development libraries and libclang (window capture for plugins)"
             ;;
     esac
     echo ""

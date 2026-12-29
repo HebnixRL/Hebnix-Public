@@ -198,6 +198,72 @@ fn hyprctl_lua(code: &str) {
     }
 }
 
+/// While this lives, Hyprland keeps a captured window painting even when it is
+/// covered or on a hidden workspace. See [`keep_painting`].
+pub struct KeepPainting {
+    rule: String,
+    /// the user's own `misc:render_unfocused_fps`
+    fps: i64,
+}
+
+/// Hyprland stops asking a window it doesn't show for new pictures, which would
+/// freeze a capture as soon as the game covers it. A window rule turns that off,
+/// for this session only: no config file is touched. The portal doesn't say which
+/// window was picked, so every window class with a window of that size in pixels
+/// gets the rule. None on anything but a Lua-config Hyprland, or without a match.
+pub fn keep_painting(width: u32, height: u32, fps: u32) -> Option<KeepPainting> {
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    if !is_hyprland() || !hyprland_lua() {
+        return None;
+    }
+    let monitors = hyprctl_json("monitors")?;
+    let scale_of = |id: Option<i64>| {
+        monitors
+            .as_array()
+            .into_iter()
+            .flatten()
+            .find(|monitor| monitor.get("id").and_then(Value::as_i64) == id)
+            .and_then(|monitor| monitor.get("scale")?.as_f64())
+            .unwrap_or(1.0)
+    };
+    let mut classes: Vec<String> = Vec::new();
+    for client in hyprctl_json("clients")?.as_array()? {
+        let scale = scale_of(client.get("monitor").and_then(Value::as_i64));
+        let side = |i: usize| client.get("size")?.get(i)?.as_f64().map(|v| v * scale);
+        let (Some(w), Some(h)) = (side(0), side(1)) else { continue };
+        let Some(class) = client.get("class").and_then(Value::as_str) else { continue };
+        let fits = (w - f64::from(width)).abs() <= 2.0 && (h - f64::from(height)).abs() <= 2.0;
+        // the class goes into a Lua string and a regex below
+        let plain = !class.is_empty() && class.chars().all(|c| c.is_ascii_alphanumeric() || " ._-".contains(c));
+        let class = class.replace('.', "[.]");
+        if fits && plain && !classes.contains(&class) {
+            classes.push(class);
+        }
+    }
+    if classes.is_empty() {
+        return None;
+    }
+    let own_fps = hyprctl_json("getoption misc:render_unfocused_fps")?.get("int")?.as_i64()?;
+    let rule = format!("hebnix_capture_{}", NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed));
+    hyprctl_lua(&format!(
+        "{rule} = hl.window_rule({{ name = '{rule}', match = {{ class = '^({})$' }}, render_unfocused = true }})",
+        classes.join("|")
+    ));
+    hyprctl_lua(&format!(
+        "hl.config({{ misc = {{ render_unfocused_fps = {} }} }})",
+        own_fps.max(i64::from(fps))
+    ));
+    Some(KeepPainting { rule, fps: own_fps })
+}
+
+impl Drop for KeepPainting {
+    fn drop(&mut self) {
+        let rule = &self.rule;
+        hyprctl_lua(&format!("if {rule} then {rule}:set_enabled(false); {rule} = nil end"));
+        hyprctl_lua(&format!("hl.config({{ misc = {{ render_unfocused_fps = {} }} }})", self.fps));
+    }
+}
+
 /// Move our own window to an absolute position on Hyprland. XWayland drags
 /// (winit's `drag_window`) are ignored by Hyprland, so the titlebar moves it
 /// itself. Selected by class, since XWayland windows don't match by pid.

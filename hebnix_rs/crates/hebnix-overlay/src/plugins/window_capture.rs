@@ -50,12 +50,28 @@ pub struct CapturedFrame {
     pub serial: u64,
     pub width: u32,
     pub height: u32,
+    /// Frame pixels per window pixel, below 1 when a big window was shrunk to the cap.
+    pub scale: f32,
     pub pixels: Vec<u8>,
 }
 
 struct WorkerShared {
     stop: AtomicBool,
     latest: Mutex<Option<Arc<CapturedFrame>>>,
+}
+
+/// A capture's frames, for reading on another thread.
+#[derive(Clone)]
+pub struct CaptureFeed(Arc<WorkerShared>);
+
+impl CaptureFeed {
+    /// The newest frame, None before the first one and once the capture ended.
+    pub fn latest(&self) -> Option<Arc<CapturedFrame>> {
+        if self.0.stop.load(Ordering::Acquire) {
+            return None;
+        }
+        self.0.latest.lock().ok()?.clone()
+    }
 }
 
 struct CaptureSession {
@@ -173,6 +189,19 @@ impl WindowCaptureRegistry {
         let shared = Arc::clone(&self.sessions.borrow().get(&handle)?.shared);
         let frame = shared.latest.lock().ok()?.clone();
         frame
+    }
+
+    pub fn feed(&self, handle: u64) -> Option<CaptureFeed> {
+        Some(CaptureFeed(Arc::clone(&self.sessions.borrow().get(&handle)?.shared)))
+    }
+
+    /// False once the window closed or the capture was stopped.
+    pub fn active(&self, handle: u64) -> bool {
+        self.sessions
+            .borrow()
+            .get(&handle)
+            .and_then(|session| session.worker.as_ref())
+            .is_some_and(|worker| !worker.is_finished())
     }
 
     pub fn stop(&self, handle: u64) -> bool {
@@ -423,6 +452,7 @@ fn capture_frame(raw: isize, include_cursor: bool) -> Option<CapturedFrame> {
             serial: NEXT_FRAME_SERIAL.fetch_add(1, Ordering::Relaxed),
             width,
             height,
+            scale: scale as f32,
             pixels,
         })
     }

@@ -531,6 +531,7 @@ impl PluginManager {
             }
         }
         let _ = Self::call_callback_on(plugin, "on_unload", ());
+        super::tv::release(&plugin.slug);
         if let Some(runtime) = &plugin.runtime {
             runtime
                 .host

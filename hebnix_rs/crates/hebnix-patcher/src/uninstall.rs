@@ -89,6 +89,7 @@ pub fn restore_group(
             super::goal_block::restore(&cooked)?;
             super::direct_connect::restore(&cooked)?;
             super::load_training_pack::restore(&cooked)?;
+            super::stadium_tv::restore(&cooked)?;
             super::training_patch::restore(&cooked)?;
         super::replay_training_patch::restore(&cooked)?;
         super::dolly_cam_patch::restore(&cooked)?;
@@ -206,6 +207,7 @@ pub fn remove_for_lite(
         step("Goal block", super::goal_block::restore(&cooked).map(drop));
         step("Direct connect", super::direct_connect::restore(&cooked).map(drop));
         step("Load training pack", super::load_training_pack::restore(&cooked).map(drop));
+        step("Stadium TV", super::stadium_tv::restore(&cooked).map(drop));
         step("Training", super::training_patch::restore(&cooked).map(drop));
     step("Replay Training", super::replay_training_patch::restore(&cooked).map(drop));
     step("Dolly Cam", super::dolly_cam_patch::restore(&cooked).map(drop));

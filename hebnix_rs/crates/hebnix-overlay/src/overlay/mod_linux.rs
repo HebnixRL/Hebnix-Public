@@ -594,17 +594,50 @@ fn to_pixmap(img: &::image::RgbaImage) -> Option<Pixmap> {
     Some(pixmap)
 }
 
-/// window capture isn't available on Linux (see plugins::window_capture),
-/// so there are never frames to draw
+/// `draw.capture_image`: the newest frame of a window capture. Not drawn while the game
+/// draws the overlay itself, which only knows image files.
 pub fn capture_image(
-    _handle: u64,
-    _frame: std::sync::Arc<crate::plugins::window_capture::CapturedFrame>,
-    _x: f32,
-    _y: f32,
-    _w: f32,
-    _h: f32,
-    _opacity: f32,
+    handle: u64,
+    frame: std::sync::Arc<crate::plugins::window_capture::CapturedFrame>,
+    x: f32,
+    y: f32,
+    w: f32,
+    h: f32,
+    opacity: f32,
 ) {
+    thread_local! {
+        /// the newest frame of each capture, converted once however often it is drawn
+        static CACHE: RefCell<std::collections::HashMap<u64, (u64, Pixmap)>> =
+            RefCell::new(std::collections::HashMap::new());
+    }
+    if game_list::recording() || frame.width == 0 || frame.height == 0 {
+        return;
+    }
+    CACHE.with(|cache| {
+        let mut cache = cache.borrow_mut();
+        if cache.get(&handle).is_none_or(|(serial, _)| *serial != frame.serial) {
+            let Some(mut pixmap) = Pixmap::new(frame.width, frame.height) else { return };
+            // opaque, so BGRA to premultiplied RGBA is only a swap
+            for (dst, src) in pixmap.data_mut().chunks_exact_mut(4).zip(frame.pixels.chunks_exact(4)) {
+                dst.copy_from_slice(&[src[2], src[1], src[0], 255]);
+            }
+            // handles are never reused: drop the frames of captures that have ended
+            if cache.len() >= 8 {
+                cache.clear();
+            }
+            cache.insert(handle, (frame.serial, pixmap));
+        }
+        let Some((_, src)) = cache.get(&handle) else { return };
+        with_canvas(|canvas| {
+            let transform = Transform::from_scale(w / src.width() as f32, h / src.height() as f32).post_translate(x, y);
+            let paint = tiny_skia::PixmapPaint {
+                opacity: opacity.clamp(0.0, 1.0),
+                quality: tiny_skia::FilterQuality::Bilinear,
+                ..Default::default()
+            };
+            canvas.draw_pixmap(0, 0, src.as_ref(), &paint, transform, None);
+        });
+    });
 }
 
 /// the platform backend: wlr-layer-shell on Wayland, an ARGB window on X11

@@ -95,5 +95,7 @@ gtk = "0.18"
 gio = "0.18"
 glib = "0.18"
 gtk-layer-shell = { version = "0.8.2", features = ["v0_6"] }
+# window capture: the screen sharing portal sends its frames over PipeWire
+pipewire = "0.10.1"
 webkit2gtk = { version = "2.0.2", features = ["v2_40"] }
 javascriptcore-rs = "1.1.2"

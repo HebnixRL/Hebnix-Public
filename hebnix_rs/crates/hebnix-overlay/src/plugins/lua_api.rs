@@ -496,6 +496,49 @@ fn import_asset(assets_dir: &std::path::Path, request: AssetImport) -> Result<Op
     Ok(Some(name))
 }
 
+/// `hebnix.tv.show`'s options: `areas` is a list of {from=, to=, fit=}, and without one the
+/// whole source fills the screen with `fit`. `page` is the page's pixel ratio.
+fn tv_options(opts: Option<&Table>) -> mlua::Result<(Vec<crate::plugins::tv::Area>, Option<f32>)> {
+    use crate::plugins::tv::{Area, Fit};
+    let bad = |text: &str| mlua::Error::RuntimeError(format!("hebnix.tv.show: {text}"));
+    let fit_of = |table: &Table, default: Fit| -> mlua::Result<Fit> {
+        match table.get::<Option<String>>("fit")? {
+            Some(name) => Fit::parse(&name).ok_or_else(|| bad("fit is \"stretch\", \"half\", \"whole\" or \"crop\"")),
+            None => Ok(default),
+        }
+    };
+    let box_of = |table: &Table, key: &str| -> mlua::Result<[f32; 4]> {
+        match table.get::<Option<Vec<f32>>>(key)? {
+            None => Ok([0.0, 0.0, 1.0, 1.0]),
+            Some(values) => <[f32; 4]>::try_from(values)
+                .ok()
+                .filter(|v| v.iter().all(|n| n.is_finite() && n.abs() < 20000.0) && v[2] > 0.0 && v[3] > 0.0)
+                .ok_or_else(|| bad(&format!("{key} is {{left, top, width, height}}"))),
+        }
+    };
+    let whole = |fit| vec![Area { from: [0.0, 0.0, 1.0, 1.0], to: [0.0, 0.0, 1.0, 1.0], fit }];
+    let Some(opts) = opts else { return Ok((whole(Fit::Stretch), None)) };
+    let fit = fit_of(opts, Fit::Stretch)?;
+    let page = opts.get::<Option<f32>>("page")?;
+    if page.is_some_and(|ratio| !(ratio.is_finite() && ratio > 0.0 && ratio < 20.0)) {
+        return Err(bad("page is the page's devicePixelRatio"));
+    }
+    let Some(list) = opts.get::<Option<Vec<Table>>>("areas")? else {
+        if page.is_some() {
+            return Err(bad("page needs areas"));
+        }
+        return Ok((whole(fit), None));
+    };
+    if list.is_empty() || list.len() > 8 {
+        return Err(bad("areas takes 1 to 8 areas"));
+    }
+    let areas = list
+        .iter()
+        .map(|area| Ok(Area { from: box_of(area, "from")?, to: box_of(area, "to")?, fit: fit_of(area, fit)? }))
+        .collect::<mlua::Result<Vec<_>>>()?;
+    Ok((areas, page))
+}
+
 fn asset_path(plugin_dir: &std::path::Path, rel: &str) -> Result<std::path::PathBuf, String> {
     let root = plugin_dir.join("assets");
     let cleaned = rel.replace('\\', "/");
@@ -1615,6 +1658,11 @@ pub fn install_api(lua: &Lua, host: Rc<HostCtx>) -> mlua::Result<()> {
             lua.create_function(move |_, ()| Ok(host.shared.borrow().rl_connected))?,
         )?;
     }
+    // whether the game's window has the focus, so a plugin's keys don't act while typing elsewhere
+    hebnix.set(
+        "rl_focused",
+        lua.create_function(|_, ()| Ok(hebnix_sdk::process::is_rocket_league_focused()))?,
+    )?;
 
     // Rocket League config editing. Only the allowlisted files in the same
     // directory as DefaultStatsAPI.ini are ever reachable from Lua.
@@ -1910,6 +1958,72 @@ pub fn install_api(lua: &Lua, host: Rc<HostCtx>) -> mlua::Result<()> {
             Ok(true)
         })?)?;
         hebnix.set("training", training)?;
+    }
+    // hebnix.tv: a picture on the screens outside the stadium. Needs the Stadium TV patch.
+    //   hebnix.tv.show(source, opts?)  source is an image in the plugin's assets folder, or a
+    //                                  hebnix.capture handle. opts: {fit=, areas=, page=}
+    //   hebnix.tv.off()
+    //   hebnix.tv.status()             {showing, game, fps, page, page_found}
+    //   hebnix.tv.script(asset)        serve a user script for the browser -> its address
+    //   hebnix.tv.send(text)           to that script -> whether one is listening
+    //   its answers arrive in on_ws_message("tv", text)
+    {
+        use crate::plugins::tv;
+        let tv_table = lua.create_table()?;
+        let h = Rc::clone(&host);
+        tv_table.set("show", lua.create_function(move |_, (source, opts): (LuaValue, Option<Table>)| {
+            if !crate::patcher::stadium_tv::installed(&h.shared.borrow().cooked_pc) {
+                return Err(mlua::Error::RuntimeError("The Stadium TV patch isn't installed. Turn on Live Cosmetics, then close Rocket League so Hebnix can install it.".into()));
+            }
+            let source = match &source {
+                LuaValue::String(rel) => {
+                    let path = asset_path(&h.dir, &rel.to_str()?).map_err(mlua::Error::RuntimeError)?;
+                    let image = image::open(&path)
+                        .map_err(|e| mlua::Error::RuntimeError(format!("{}: {e}", path.display())))?;
+                    // the screen shows far fewer pixels than this
+                    let image = if image.width().max(image.height()) > 2048 { image.thumbnail(2048, 2048) } else { image };
+                    tv::Source::Image(std::sync::Arc::new(image.to_rgb8()))
+                }
+                LuaValue::Integer(_) | LuaValue::Number(_) => {
+                    let handle = source.as_i64().or_else(|| source.as_f64().map(|n| n as i64)).unwrap_or(0) as u64;
+                    let feed = h.captures.feed(handle).ok_or_else(|| {
+                        mlua::Error::RuntimeError("hebnix.tv.show: that window capture has been stopped".into())
+                    })?;
+                    tv::Source::Window(handle, feed)
+                }
+                _ => return Err(mlua::Error::RuntimeError("hebnix.tv.show needs an image in the assets folder or a hebnix.capture handle".into())),
+            };
+            let (areas, page) = tv_options(opts.as_ref())?;
+            if page.is_some() && !matches!(source, tv::Source::Window(..)) {
+                return Err(mlua::Error::RuntimeError("hebnix.tv.show: `page` is only for a window capture".into()));
+            }
+            tv::show(&h.slug, &h.tx, tv::Show { source, areas, page }).map_err(mlua::Error::RuntimeError)
+        })?)?;
+        let h = Rc::clone(&host);
+        tv_table.set("off", lua.create_function(move |_, ()| {
+            tv::off(&h.slug);
+            Ok(())
+        })?)?;
+        let h = Rc::clone(&host);
+        tv_table.set("status", lua.create_function(move |lua, ()| {
+            let status = tv::status(&h.slug);
+            let t = lua.create_table()?;
+            t.set("showing", status.showing)?;
+            t.set("game", status.game)?;
+            t.set("fps", status.fps)?;
+            t.set("page", status.page)?;
+            t.set("page_found", status.page_found)?;
+            Ok(t)
+        })?)?;
+        let h = Rc::clone(&host);
+        tv_table.set("script", lua.create_function(move |_, rel: String| {
+            let path = asset_path(&h.dir, &rel).map_err(mlua::Error::RuntimeError)?;
+            let script = std::fs::read(&path).map_err(|e| mlua::Error::RuntimeError(format!("{rel}: {e}")))?;
+            tv::serve_script(&h.slug, &h.tx, script).map_err(mlua::Error::RuntimeError)
+        })?)?;
+        let h = Rc::clone(&host);
+        tv_table.set("send", lua.create_function(move |_, text: String| Ok(tv::send(&h.slug, text)))?)?;
+        hebnix.set("tv", tv_table)?;
     }
     // Matchmaking, party and settings through the game's own menus. They need
     // Chat functions and Extended plugins on. Answers come back as on_game_event:
@@ -3988,6 +4102,11 @@ pub fn install_api(lua: &Lua, host: Rc<HostCtx>) -> mlua::Result<()> {
     capture.set(
         "window_capture_stop",
         lua.create_function(move |_, handle: u64| Ok(capture_host.captures.stop(handle)))?,
+    )?;
+    let capture_host = Rc::clone(&host);
+    capture.set(
+        "window_capture_active",
+        lua.create_function(move |_, handle: u64| Ok(capture_host.captures.active(handle)))?,
     )?;
     hebnix.set("capture", capture)?;
 

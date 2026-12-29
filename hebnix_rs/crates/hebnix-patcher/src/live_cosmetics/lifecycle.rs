@@ -489,6 +489,7 @@ pub fn reconcile_async() {
                     optional("Goal block", super::super::goal_block::reapply(&cooked));
                     optional("Direct connect", super::super::direct_connect::reapply(&cooked));
                     optional("Load training pack", super::super::load_training_pack::reapply(&cooked));
+                    optional("Stadium TV", super::super::stadium_tv::reapply(&cooked));
                     optional("Training", super::super::training_patch::reapply(&cooked));
         optional("Replay Training", super::super::replay_training_patch::reapply(&cooked));
         optional("Dolly Cam", super::super::dolly_cam_patch::reapply(&cooked));

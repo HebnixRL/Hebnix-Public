@@ -13,4 +13,5 @@ runs:
           libayatana-appindicator3-dev libwayland-dev libxkbcommon-dev libudev-dev \
           libasound2-dev libssl-dev libxdo-dev libx11-dev libxtst-dev libxi-dev \
           libwebkit2gtk-4.1-dev libsoup-3.0-dev libgtk-layer-shell-dev \
-          libxcb1-dev libxcb-randr0-dev libxcb-shape0-dev libxcb-shm0-dev libcap-dev
+          libxcb1-dev libxcb-randr0-dev libxcb-shape0-dev libxcb-shm0-dev libcap-dev \
+          libpipewire-0.3-dev libclang-dev

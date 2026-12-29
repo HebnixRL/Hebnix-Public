@@ -18,6 +18,7 @@ pub mod media_session;
 pub mod media_session;
 mod rlapi;
 pub mod store;
+pub mod tv;
 #[cfg(target_os = "windows")]
 pub mod window_capture;
 #[cfg(target_os = "linux")]

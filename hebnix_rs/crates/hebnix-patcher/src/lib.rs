@@ -63,6 +63,7 @@ pub mod queue_both;
 pub mod goal_block;
 pub mod direct_connect;
 pub mod load_training_pack;
+pub mod stadium_tv;
 pub mod training_patch;
 pub mod replay_training_patch;
 pub mod dolly_cam_patch;
