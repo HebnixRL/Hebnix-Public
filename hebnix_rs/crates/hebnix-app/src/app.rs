@@ -1,4 +1,5 @@
 // crates/hebnix-app/src/app.rs
+mod cli_run;
 mod console_complete;
 mod game_update;
 
@@ -782,6 +783,12 @@ pub struct HebnixApp {
     tx: Sender<AppMsg>,
     rx: Receiver<AppMsg>,
     control_rx: Receiver<AppMsg>,
+    /// `hebnix <command>` runs still being answered
+    cli_sessions: Vec<cli_run::Session>,
+    /// a page message from the command line is being handled
+    cli_dispatch: bool,
+    /// `hebnix exit`
+    cli_quit_at: Option<std::time::Instant>,
 
     stats: Arc<StatsClient>,
     home: home::HomeState,
@@ -1253,7 +1260,8 @@ impl HebnixApp {
             winutil::set_minimize_to_tray(config.settings.minimize_to_tray);
         }
         crate::ui::save_file_items::set_unlocked(config.settings.save_file_items_unlocked);
-        let hidden = config.settings.start_in_tray && !crate::window_state::safe_rendering();
+        let hidden = (config.settings.start_in_tray || crate::cli::tray_requested())
+            && !crate::window_state::safe_rendering();
         tracing::info!(
             hidden,
             theme = %config.settings.theme,
@@ -1305,6 +1313,17 @@ impl HebnixApp {
         }
 
         let panel = crate::panel::Panel::new(control_tx.clone(), cc.egui_ctx.clone());
+        {
+            let (tx, ctx) = (control_tx.clone(), cc.egui_ctx.clone());
+            let served = crate::cli::serve(&base_dir, move |request, wait, reply| {
+                if let Ok(request) = serde_json::to_value(request) {
+                    let _ = crate::ui_work::send_control(&tx, &ctx, AppMsg::Cli { request, wait, reply });
+                }
+            });
+            if let Err(error) = served {
+                tracing::warn!("command line control is off: {error}");
+            }
+        }
 
         let secretsequence = crate::veryimportantfile::SecretSequenceListener::new();
         secretsequence.start();
@@ -1531,6 +1550,9 @@ impl HebnixApp {
             tx,
             rx,
             control_rx,
+            cli_sessions: Vec::new(),
+            cli_dispatch: false,
+            cli_quit_at: None,
             stats,
             home: home::HomeState::default(),
             home_tracker: home_tracker::Tracker::new(&base_dir),
@@ -2987,67 +3009,78 @@ impl HebnixApp {
             return;
         };
         for action in navigation.take_actions() {
-            match action {
-                Action::Select { tab, child } => self.select_modern_tab(tab, child),
-                Action::Nested { tab, child, leaf } => {
-                    self.select_modern_tab(tab, Some(child));
-                    self.select_modern_leaf(child, leaf);
+            self.dispatch_action(action, ctx);
+        }
+    }
+
+    /// One thing a page, or the command line, asked for.
+    fn dispatch_action(&mut self, action: crate::modern_ui::Action, ctx: &egui::Context) {
+        use crate::modern_ui::Action;
+
+        match action {
+            Action::Select { tab, child } => self.select_modern_tab(tab, child),
+            Action::Nested { tab, child, leaf } => {
+                self.select_modern_tab(tab, Some(child));
+                self.select_modern_leaf(child, leaf);
+            }
+            Action::Maintenance if self.tab == Tab::About => self.maintenance.tab = true,
+            Action::Onboarding => self.replay_onboarding(ctx),
+            Action::AboutLink(link) if self.tab == Tab::About && !self.maintenance.tab => {
+                if let Err(error) = open::that(link.url()) {
+                    tracing::warn!(%error, "could not open About link");
                 }
-                Action::Maintenance if self.tab == Tab::About => self.maintenance.tab = true,
-                Action::Onboarding => self.replay_onboarding(ctx),
-                Action::AboutLink(link) if self.tab == Tab::About && !self.maintenance.tab => {
-                    if let Err(error) = open::that(link.url()) {
-                        tracing::warn!(%error, "could not open About link");
-                    }
+            }
+            Action::ReplayUpload(action)
+                if self.tab == Tab::Replays && self.replays_subtab == ReplaysSubTab::AutoUploadReplays =>
+            {
+                self.handle_modern_replay_upload(action, ctx);
+            }
+            Action::BotDetection(action)
+                if self.tab == Tab::Replays && self.replays_subtab == ReplaysSubTab::BotDetection =>
+            {
+                self.handle_modern_bot_detection(action, ctx);
+            }
+            Action::Console(action) if self.tab == Tab::Console => {
+                self.handle_modern_console(action, ctx);
+            }
+            Action::Dialog { id, key } => self.handle_global_dialog(&id, &key, ctx),
+            Action::DevPatches => {
+                let cooked = self.swapper_cooked_path();
+                self.dev_patches.toggle(&cooked);
+            }
+            Action::PanelBack if self.panel.active => self.panel.pending_back = true,
+            Action::PanelSelect { index } if self.panel.active && self.panel.page.is_none()
+                && index < self.panel_pages().len() => self.panel.page = Some(index),
+            Action::PanelAdvanced { enabled } if self.panel.active && self.panel.page.is_none() => {
+                self.config.settings.panel_advanced = enabled;
+                self.save_config();
+            }
+            Action::Header(action) => self.handle_modern_header(action, ctx),
+            Action::Tracker(action) if self.on_tracker_page() => {
+                self.handle_modern_tracker(action, ctx);
+            }
+            Action::BrowseMaps(action) if self.on_browse_maps_page() => {
+                self.workshop.browse_web_action(action, &self.config.settings.rl_path, &self.tx, ctx);
+            }
+            Action::Arena(action) => {
+                if let Some(full) = self.arena_page() {
+                    self.workshop.background_changer.web_action(action, &self.config.settings.rl_path, full, &self.tx, ctx);
                 }
-                Action::ReplayUpload(action)
-                    if self.tab == Tab::Replays && self.replays_subtab == ReplaysSubTab::AutoUploadReplays =>
-                {
-                    self.handle_modern_replay_upload(action, ctx);
+            }
+            // a file picker opened by this action sends `message` again once it has a path
+            Action::Manage { action, message } => {
+                crate::file_pick::replaying(&message, || self.handle_modern_manager(action, ctx));
+            }
+            Action::RocketCreate(message) => self.handle_rocket_create(message),
+            Action::Swapper(action)
+                if self.on_active_garage_page() || self.tab == Tab::Items && self.items_subtab == ItemsSubTab::Swapper =>
+            {
+                self.handle_modern_swapper(action, ctx);
+            }
+            _ => {
+                if self.cli_dispatch {
+                    self.console.write("[CLI] Error: that action does nothing from here.");
                 }
-                Action::BotDetection(action)
-                    if self.tab == Tab::Replays && self.replays_subtab == ReplaysSubTab::BotDetection =>
-                {
-                    self.handle_modern_bot_detection(action, ctx);
-                }
-                Action::Console(action) if self.tab == Tab::Console => {
-                    self.handle_modern_console(action, ctx);
-                }
-                Action::Dialog { id, key } => self.handle_global_dialog(&id, &key, ctx),
-                Action::DevPatches => {
-                    let cooked = self.swapper_cooked_path();
-                    self.dev_patches.toggle(&cooked);
-                }
-                Action::PanelBack if self.panel.active => self.panel.pending_back = true,
-                Action::PanelSelect { index } if self.panel.active && self.panel.page.is_none()
-                    && index < self.panel_pages().len() => self.panel.page = Some(index),
-                Action::PanelAdvanced { enabled } if self.panel.active && self.panel.page.is_none() => {
-                    self.config.settings.panel_advanced = enabled;
-                    self.save_config();
-                }
-                Action::Header(action) => self.handle_modern_header(action, ctx),
-                Action::Tracker(action) if self.on_tracker_page() => {
-                    self.handle_modern_tracker(action, ctx);
-                }
-                Action::BrowseMaps(action) if self.on_browse_maps_page() => {
-                    self.workshop.browse_web_action(action, &self.config.settings.rl_path, &self.tx, ctx);
-                }
-                Action::Arena(action) => {
-                    if let Some(full) = self.arena_page() {
-                        self.workshop.background_changer.web_action(action, &self.config.settings.rl_path, full, &self.tx, ctx);
-                    }
-                }
-                // a file picker opened by this action sends `message` again once it has a path
-                Action::Manage { action, message } => {
-                    crate::file_pick::replaying(&message, || self.handle_modern_manager(action, ctx));
-                }
-                Action::RocketCreate(message) => self.handle_rocket_create(message),
-                Action::Swapper(action)
-                    if self.on_active_garage_page() || self.tab == Tab::Items && self.items_subtab == ItemsSubTab::Swapper =>
-                {
-                    self.handle_modern_swapper(action, ctx);
-                }
-                _ => {}
             }
         }
     }
@@ -3614,6 +3647,7 @@ impl HebnixApp {
         for msg in crate::ui_work::priority_messages(&self.control_rx, &self.rx, ctx) {
             match msg {
                 AppMsg::Log(s) => self.console.write(s),
+                AppMsg::Cli { request, wait, reply } => self.cli_request(request, wait, reply),
                 AppMsg::SpooferCertificateLost => {
                     self.disable_certificate_features();
                     self.spoofer_cert_installed = false;
@@ -9811,6 +9845,7 @@ impl eframe::App for HebnixApp {
         // a slow background task must not prevent the selected hotkey or tray
         // from delivering an already-queued visibility request.
         self.handle_messages(ctx);
+        self.tick_cli(ctx);
         if crate::edition::is_lite() {
             self.logic_lite(ctx);
             return;

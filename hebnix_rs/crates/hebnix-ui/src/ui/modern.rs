@@ -153,6 +153,34 @@ pub struct TabLabels {
     pub descendants: Vec<Vec<(usize, String)>>,
 }
 
+/// A page message sent from the command line, without the pages' visibility checks.
+pub fn parse_action(mut message: serde_json::Value) -> Result<Action, String> {
+    use serde::Deserialize;
+    let parsed = NavigationMessage::deserialize(&message).map_err(|error| format!("Not a page message: {error}"))?;
+    Ok(match parsed {
+        NavigationMessage::Nested { tab, child, leaf } => Action::Nested { tab, child, leaf },
+        NavigationMessage::Select { tab, child } => Action::Select { tab, child },
+        NavigationMessage::PanelBack => Action::PanelBack,
+        NavigationMessage::PanelSelect { index } => Action::PanelSelect { index },
+        NavigationMessage::PanelAdvanced { enabled } => Action::PanelAdvanced { enabled },
+        NavigationMessage::Dialog { id, key } => Action::Dialog { id, key },
+        NavigationMessage::DevPatches => Action::DevPatches,
+        NavigationMessage::Header { action } => Action::Header(action),
+        NavigationMessage::Manage { action } => Action::Manage { action, message: message["action"].take() },
+        NavigationMessage::Arena { action } => Action::Arena(action),
+        NavigationMessage::BrowseMaps { action } => Action::BrowseMaps(action),
+        NavigationMessage::Tracker { action } => Action::Tracker(action),
+        NavigationMessage::Swapper { action } => Action::Swapper(action),
+        NavigationMessage::Console { action } => Action::Console(action),
+        NavigationMessage::ReplayUpload { action } => Action::ReplayUpload(action),
+        NavigationMessage::BotDetection { action } => Action::BotDetection(action),
+        NavigationMessage::Maintenance => Action::Maintenance,
+        NavigationMessage::Onboarding => Action::Onboarding,
+        NavigationMessage::AboutLink { link } => Action::AboutLink(link),
+        _ => return Err("That message is only for a page to send".into()),
+    })
+}
+
 #[derive(serde::Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 enum NavigationMessage {
@@ -1808,3 +1836,23 @@ impl Navigation {
     }
 }
 
+
+#[cfg(test)]
+mod cli_message_tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn page_messages_parse_without_a_page() {
+        let message = json!({"type": "manage", "action": {"type": "freeplay_pick", "index": 1, "value": 2}});
+        match parse_action(message) {
+            Ok(Action::Manage { action: ManageAction::FreeplayPick { index: 1, value: 2 }, message }) => {
+                assert_eq!(message["value"], 2);
+            }
+            _ => panic!("not the manage action"),
+        }
+        assert!(matches!(parse_action(json!({"type": "dev_patches"})), Ok(Action::DevPatches)));
+        assert!(parse_action(json!({"type": "ready"})).is_err());
+        assert!(parse_action(json!({"type": "manage", "action": {"type": "nope"}})).is_err());
+    }
+}

@@ -1,5 +1,6 @@
 mod app;
 mod auto_upload_replays;
+mod cli;
 mod bot_detection;
 mod replay_metadata;
 mod replay_scan;
@@ -239,6 +240,10 @@ fn main() -> eframe::Result {
     unsafe {
         libc::mallopt(libc::M_ARENA_MAX, 2);
     }
+    // `hebnix <command>` talks to the running app and never opens a window
+    if let Some(invocation) = cli::parse(&std::env::args().skip(1).collect::<Vec<_>>()) {
+        std::process::exit(cli::run(invocation));
+    }
     register_hooks();
     unsafe {
         crate::webview::render_mode::init();
@@ -260,7 +265,10 @@ fn main() -> eframe::Result {
     let Some(_lock) = winutil::acquire_single_instance() else {
         // a deep link still has to reach the running instance
         deep_link::register_and_queue_from_args(&base_dir);
-        winutil::focus_existing_instance();
+        // the command line only wants it running, not raised
+        if !cli::tray_requested() {
+            winutil::focus_existing_instance();
+        }
         return Ok(());
     };
     setup_logging(&base_dir);
@@ -289,7 +297,7 @@ fn main() -> eframe::Result {
         .with_min_inner_size([app::MIN_WIDTH, app::MIN_HEIGHT])
         .with_transparent(true)
         .with_decorations(false)
-        .with_visible(!cfg.settings.start_in_tray);
+        .with_visible(!(cfg.settings.start_in_tray || cli::tray_requested()));
     #[cfg(target_os = "linux")]
     if let (Some(x), Some(y)) = (cfg.window.x, cfg.window.y) {
         viewport = viewport.with_position([x as f32, y as f32]);
@@ -343,6 +351,10 @@ fn main() -> eframe::Result {
             rl_launch::report_wrapper_error(&error);
         }
         return Ok(());
+    }
+    // `hebnix <command>` talks to the running app and never opens a window
+    if let Some(invocation) = cli::parse(&std::env::args().skip(1).collect::<Vec<_>>()) {
+        std::process::exit(cli::run(invocation));
     }
     register_hooks();
     // TEMP-HASHED-DUMP: remove after verification
@@ -441,7 +453,7 @@ fn main() -> eframe::Result {
         ])
         .with_min_inner_size([app::MIN_WIDTH, app::MIN_HEIGHT])
         .with_transparent(!window_state::safe_rendering())
-        .with_visible(!cfg.settings.start_in_tray || window_state::safe_rendering());
+        .with_visible(!(cfg.settings.start_in_tray || cli::tray_requested()) || window_state::safe_rendering());
     if let Some(icon) = load_window_icon(&base_dir) {
         viewport = viewport.with_icon(icon);
     }

@@ -1570,7 +1570,8 @@ impl HebnixApp {
 
     pub(super) fn handle_modern_manager(&mut self, action: ManageAction, ctx: &egui::Context) {
         let dashboard_action = self.tab == Tab::Home && action.is_dashboard_feature_action();
-        if !self.has_modern_manager() && !dashboard_action {
+        // the command line reaches pages that egui draws the old way too
+        if !self.cli_dispatch && !self.has_modern_manager() && !dashboard_action {
             return;
         }
         match action {
@@ -2245,7 +2246,11 @@ impl HebnixApp {
                 }
                 _ => {}
             },
-            _ => {}
+            _ => {
+                if self.cli_dispatch {
+                    self.console.write("[CLI] Error: that action does nothing right now. Its page or feature may not be ready.");
+                }
+            }
         }
     }
 }

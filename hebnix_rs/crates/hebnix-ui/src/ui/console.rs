@@ -32,6 +32,8 @@ fn timestamp_now(fallback: time::UtcOffset) -> String {
 
 pub struct ConsoleState {
     pub lines: Vec<ConsoleLine>,
+    /// lines ever written, which clearing and the scrollback limit leave alone
+    written: u64,
     pub input: String,
     pub history: Vec<String>,
     pub history_index: usize,
@@ -101,7 +103,7 @@ impl Default for ConsoleState {
     fn default() -> Self {
         let utc_offset = time::UtcOffset::current_local_offset().unwrap_or(time::UtcOffset::UTC);
         let time = timestamp_now(utc_offset);
-        let lines = [
+        let lines: Vec<ConsoleLine> = [
             "[Console] Hebnix Developer Console Initialized.",
             "[Console] Type 'info' for diagnostic details.",
             "[Console] Type 'help' for a list of commands.",
@@ -113,6 +115,7 @@ impl Default for ConsoleState {
         })
         .collect();
         Self {
+            written: lines.len() as u64,
             lines,
             input: String::new(),
             history: Vec::new(),
@@ -136,6 +139,7 @@ impl ConsoleState {
             if let Some(error) = patch_error(line) {
                 self.patch_error = Some(error);
             }
+            self.written += 1;
             self.lines.push(ConsoleLine {
                 time: time.clone(),
                 text: line.to_string(),
@@ -146,6 +150,17 @@ impl ConsoleState {
             self.lines.drain(0..excess);
         }
         self.stick_to_bottom = true;
+    }
+
+    /// Lines written so far, to ask for what comes after with `since`.
+    pub fn mark(&self) -> u64 {
+        self.written
+    }
+
+    /// The lines written after `mark` that are still in the scrollback.
+    pub fn since(&self, mark: u64) -> &[ConsoleLine] {
+        let new = self.written.saturating_sub(mark).min(self.lines.len() as u64) as usize;
+        &self.lines[self.lines.len() - new..]
     }
 
     pub fn clear(&mut self) {
@@ -401,5 +416,27 @@ impl ConsoleState {
         }
 
         submitted
+    }
+}
+
+#[cfg(test)]
+mod capture_tests {
+    use super::*;
+
+    #[test]
+    fn only_lines_after_the_mark_come_back() {
+        let mut console = ConsoleState::default();
+        let mark = console.mark();
+        assert!(console.since(mark).is_empty());
+        console.write("one\ntwo");
+        let texts: Vec<_> = console.since(mark).iter().map(|line| line.text.as_str()).collect();
+        assert_eq!(texts, ["one", "two"]);
+        // a full scrollback drops old lines, a clear drops all of them
+        for _ in 0..MAX_LINES {
+            console.write("more");
+        }
+        assert_eq!(console.since(mark).len(), MAX_LINES);
+        console.clear();
+        assert!(console.since(mark).is_empty());
     }
 }
