@@ -15,6 +15,7 @@
 //! like waybar live) specifically so it stays visible regardless of what
 //! else the compositor is hiding.
 
+mod area;
 mod game_list;
 pub mod gif;
 mod wayland;
@@ -41,6 +42,64 @@ thread_local! {
     /// set by any draw call during a frame, so an empty frame can hide the
     /// surface instead of presenting a fully transparent one
     static DREW: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// physical pixels per unit plugins draw in
+    static SCALE: std::cell::Cell<f32> = const { std::cell::Cell::new(1.0) };
+}
+
+/// the monitor an overlay covers
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct Screen {
+    /// its size as plugins see it: the desktop's, after scaling
+    pub width: u32,
+    pub height: u32,
+    /// the canvas: all of its physical pixels
+    pub pixels: (u32, u32),
+    pub scale: f32,
+}
+
+impl Screen {
+    /// `mode` is the monitor's physical size, None to leave it unscaled
+    fn new((width, height): (u32, u32), mode: Option<(u32, u32)>) -> Self {
+        // the size after scaling was rounded; compositors scale in 120ths
+        let scale = mode.map_or(1.0, |(w, _)| (w as f32 / width as f32 * 120.0).round() / 120.0);
+        match mode {
+            Some(pixels) if scale > 0.0 && scale != 1.0 => Screen { width, height, pixels, scale },
+            _ => Screen { width, height, pixels: (width, height), scale: 1.0 },
+        }
+    }
+
+    /// `area` of the canvas with its edges moved outward to multiples of
+    /// `grid` units, or to the edge of the screen
+    fn snapped(&self, area: &area::Area, grid: u32) -> area::Area {
+        let down = |at: u32| {
+            let units = (at as f32 / self.scale / grid as f32).floor() * grid as f32;
+            (units * self.scale).round() as u32
+        };
+        let up = |at: u32, end: u32| {
+            let units = (at as f32 / self.scale / grid as f32).ceil() * grid as f32;
+            ((units * self.scale).round() as u32).min(end)
+        };
+        area::Area {
+            left: down(area.left),
+            top: down(area.top),
+            right: up(area.right, self.pixels.0),
+            bottom: up(area.bottom, self.pixels.1),
+        }
+    }
+
+    /// a place on the canvas in the desktop's units
+    fn logical(&self, x: u32, y: u32) -> (u32, u32) {
+        let unit = |at: u32, end: u32, size: u32| {
+            if at >= end { size } else { (at as f32 / self.scale).round() as u32 }
+        };
+        (unit(x, self.pixels.0, self.width), unit(y, self.pixels.1, self.height))
+    }
+}
+
+/// from the units plugins draw in to the canvas's pixels
+fn scaled() -> Transform {
+    let scale = SCALE.with(|scale| scale.get());
+    Transform::from_scale(scale, scale)
 }
 
 fn with_canvas(f: impl FnOnce(&mut Pixmap)) {
@@ -74,7 +133,7 @@ pub fn line(x1: f32, y1: f32, x2: f32, y2: f32, color: Rgba, width: f32) {
             width: width.max(1.0),
             ..Default::default()
         };
-        canvas.stroke_path(&path, &paint, &stroke, Transform::identity(), None);
+        canvas.stroke_path(&path, &paint, &stroke, scaled(), None);
     });
 }
 
@@ -87,14 +146,14 @@ pub fn rect(x: f32, y: f32, w: f32, h: f32, color: Rgba, width: f32, filled: boo
         };
         let paint = paint_for(color);
         if filled {
-            canvas.fill_rect(r, &paint, Transform::identity(), None);
+            canvas.fill_rect(r, &paint, scaled(), None);
         } else {
             let pb = PathBuilder::from_rect(r);
             let stroke = Stroke {
                 width: width.max(1.0),
                 ..Default::default()
             };
-            canvas.stroke_path(&pb, &paint, &stroke, Transform::identity(), None);
+            canvas.stroke_path(&pb, &paint, &stroke, scaled(), None);
         }
     });
 }
@@ -146,14 +205,14 @@ pub fn rect_styled(
             return;
         };
         if filled {
-            canvas.fill_path(&path, &paint_for(fill), FillRule::Winding, Transform::identity(), None);
+            canvas.fill_path(&path, &paint_for(fill), FillRule::Winding, scaled(), None);
         }
         if width > 0.0 {
             let stroke = Stroke {
                 width,
                 ..Default::default()
             };
-            canvas.stroke_path(&path, &paint_for(border), &stroke, Transform::identity(), None);
+            canvas.stroke_path(&path, &paint_for(border), &stroke, scaled(), None);
         }
     });
 }
@@ -184,7 +243,7 @@ pub fn gradient(x: f32, y: f32, w: f32, h: f32, c1: Rgba, c2: Rgba, radius: f32,
         let mut paint = Paint::default();
         paint.shader = shader;
         paint.anti_alias = true;
-        canvas.fill_path(&path, &paint, FillRule::Winding, Transform::identity(), None);
+        canvas.fill_path(&path, &paint, FillRule::Winding, scaled(), None);
     });
 }
 
@@ -195,13 +254,13 @@ pub fn circle(x: f32, y: f32, radius: f32, color: Rgba, width: f32, filled: bool
         let Some(path) = pb.finish() else { return };
         let paint = paint_for(color);
         if filled {
-            canvas.fill_path(&path, &paint, FillRule::Winding, Transform::identity(), None);
+            canvas.fill_path(&path, &paint, FillRule::Winding, scaled(), None);
         } else {
             let stroke = Stroke {
                 width: width.max(1.0),
                 ..Default::default()
             };
-            canvas.stroke_path(&path, &paint, &stroke, Transform::identity(), None);
+            canvas.stroke_path(&path, &paint, &stroke, scaled(), None);
         }
     });
 }
@@ -372,20 +431,28 @@ pub fn text(
         _ => x,
     };
     let baseline_y = y + line.ascent;
+    // laid out in the plugin's units, rasterized at the canvas's own size
+    let scale = SCALE.with(|scale| scale.get());
     // (left, right, fade width, fade left edge, fade right edge)
     let clip = clip.map(|(left, width)| {
         let right = left + width.max(0.0);
         let fade = (size * 0.9).min(width / 4.0).max(1.0);
-        (left, right, fade, start_x < left - 0.5, start_x + line.width > right + 0.5)
+        (
+            left * scale,
+            right * scale,
+            fade * scale,
+            start_x < left - 0.5,
+            start_x + line.width > right + 0.5,
+        )
     });
 
     with_canvas(|canvas| {
         for g in &line.glyphs {
             let passes: &[f32] = if g.synthetic_bold { &[0.0, line.bold_extra] } else { &[0.0] };
             for dx in passes {
-                let glyph = g
-                    .id
-                    .with_scale_and_position(g.scale, ab_glyph::point(start_x + g.x + dx, baseline_y));
+                let px = ab_glyph::PxScale { x: g.scale.x * scale, y: g.scale.y * scale };
+                let at = ab_glyph::point((start_x + g.x + dx) * scale, baseline_y * scale);
+                let glyph = g.id.with_scale_and_position(px, at);
                 let Some(outlined) = g.font.outline_glyph(glyph) else {
                     continue;
                 };
@@ -481,7 +548,7 @@ pub fn polygon(points: &[(f32, f32)], color: Rgba) {
         pb.close();
         let Some(path) = pb.finish() else { return };
         let paint = paint_for(color);
-        canvas.fill_path(&path, &paint, FillRule::Winding, Transform::identity(), None);
+        canvas.fill_path(&path, &paint, FillRule::Winding, scaled(), None);
     });
 }
 
@@ -542,7 +609,7 @@ pub fn image(path: &str, x: f32, y: f32, w: f32, h: f32, opacity: f32, radius: f
             }
             let sx = w / src.width() as f32;
             let sy = h / src.height() as f32;
-            let transform = Transform::from_scale(sx, sy).post_translate(x, y);
+            let transform = Transform::from_scale(sx, sy).post_translate(x, y).post_concat(scaled());
             let paint = tiny_skia::PixmapPaint {
                 opacity: opacity.clamp(0.0, 1.0),
                 ..Default::default()
@@ -551,7 +618,7 @@ pub fn image(path: &str, x: f32, y: f32, w: f32, h: f32, opacity: f32, radius: f
             let mask = if radius > 0.0 {
                 rounded_rect_path(x, y, w, h, radius).and_then(|path| {
                     let mut mask = tiny_skia::Mask::new(canvas.width(), canvas.height())?;
-                    mask.fill_path(&path, FillRule::Winding, true, Transform::identity());
+                    mask.fill_path(&path, FillRule::Winding, true, scaled());
                     Some(mask)
                 })
             } else {
@@ -629,7 +696,9 @@ pub fn capture_image(
         }
         let Some((_, src)) = cache.get(&handle) else { return };
         with_canvas(|canvas| {
-            let transform = Transform::from_scale(w / src.width() as f32, h / src.height() as f32).post_translate(x, y);
+            let transform = Transform::from_scale(w / src.width() as f32, h / src.height() as f32)
+                .post_translate(x, y)
+                .post_concat(scaled());
             let paint = tiny_skia::PixmapPaint {
                 opacity: opacity.clamp(0.0, 1.0),
                 quality: tiny_skia::FilterQuality::Bilinear,
@@ -664,18 +733,18 @@ impl Backend {
         }
     }
 
-    fn poll_size(&mut self) -> Option<(u32, u32)> {
+    fn poll_screen(&mut self) -> Option<Screen> {
         match self {
-            Backend::Wayland(o) => o.poll_size(),
-            Backend::X11(o) => o.poll_size(),
+            Backend::Wayland(o) => o.poll_screen(),
+            Backend::X11(o) => o.poll_size().map(|size| Screen::new(size, None)),
         }
     }
 
     /// false when the frame wasn't put on screen (Wayland: surface not
     /// configured yet, or no free buffer)
-    fn present(&mut self, pixmap: &Pixmap) -> bool {
+    fn present(&mut self, pixmap: &Pixmap, changed: area::Area, drawn: area::Area) -> bool {
         match self {
-            Backend::Wayland(o) => o.present(pixmap),
+            Backend::Wayland(o) => o.present(pixmap, changed, drawn),
             Backend::X11(o) => {
                 o.present(pixmap);
                 true
@@ -796,17 +865,19 @@ impl NativeOverlay {
         if let Backend::Wayland(overlay) = backend {
             overlay.set_target(Some(rect));
         }
-        let Some((w, h)) = backend.poll_size() else {
+        let Some(screen) = backend.poll_screen() else {
             return;
         };
-        let Some(mut pixmap) = Pixmap::new(w, h) else {
+        // transparent to begin with
+        let Some(pixmap) = Pixmap::new(screen.pixels.0, screen.pixels.1) else {
             return;
         };
-        pixmap.fill(Color::TRANSPARENT);
 
         DREW.with(|drew| drew.set(false));
         CANVAS.with(|c| *c.borrow_mut() = Some(pixmap));
-        draw_fn(w as f32, h as f32);
+        SCALE.with(|scale| scale.set(screen.scale));
+        draw_fn(screen.width as f32, screen.height as f32);
+        SCALE.with(|scale| scale.set(1.0));
         let pixmap = CANVAS.with(|c| c.borrow_mut().take());
         let drew = DREW.with(|drew| drew.get());
 
@@ -814,15 +885,21 @@ impl NativeOverlay {
         // a mapped surface over a fullscreen game keeps the compositor from
         // scanning the game out directly, so: nothing drawn hides it, and an
         // unchanged frame isn't committed again
-        if !drew {
+        let last = self.last_frame.as_ref().filter(|_| drew && backend.is_shown());
+        let changed = match last {
+            Some(last) => match area::changed(last, &pixmap) {
+                Some(changed) => changed,
+                None => return,
+            },
+            None => area::Area::of(pixmap.width(), pixmap.height()),
+        };
+        let drawn = if drew { area::drawn(&pixmap) } else { None };
+        let Some(drawn) = drawn else {
             self.hide();
             return;
-        }
-        if backend.is_shown() && self.last_frame.as_ref().is_some_and(|last| last == &pixmap) {
-            return;
-        }
+        };
         // a frame that didn't make it on screen is tried again next tick
-        self.last_frame = backend.present(&pixmap).then_some(pixmap);
+        self.last_frame = backend.present(&pixmap, changed, drawn).then_some(pixmap);
     }
 
     pub fn hide(&mut self) {
@@ -898,4 +975,66 @@ pub fn set_allow_draw_on_hebnix_focus(_allow: bool) {}
 
 pub fn has_render_focus() -> bool {
     hebnix_sdk::process::is_rocket_league_focused()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// what `draw` leaves on a canvas for `screen`
+    fn painted(screen: Screen, draw: impl FnOnce()) -> area::Area {
+        CANVAS.with(|c| *c.borrow_mut() = Pixmap::new(screen.pixels.0, screen.pixels.1));
+        SCALE.with(|scale| scale.set(screen.scale));
+        draw();
+        SCALE.with(|scale| scale.set(1.0));
+        let canvas = CANVAS.with(|c| c.borrow_mut().take()).unwrap();
+        area::drawn(&canvas).expect("something drawn")
+    }
+
+    #[test]
+    fn a_scaled_monitor_is_drawn_with_all_of_its_pixels() {
+        let plain = Screen::new((1920, 1080), Some((1920, 1080)));
+        assert_eq!((plain.pixels, plain.scale), ((1920, 1080), 1.0));
+        // Hyprland's logical size of a 2560x1440 monitor at 1.5
+        let screen = Screen::new((1707, 960), Some((2560, 1440)));
+        assert_eq!((screen.pixels, screen.scale), ((2560, 1440), 1.5));
+
+        let white = Rgba(255, 255, 255, 255);
+        let boxed = painted(screen, || rect(100.0, 40.0, 20.0, 10.0, white, 0.0, true));
+        assert_eq!(boxed, area::Area { left: 150, top: 60, right: 180, bottom: 75 });
+
+        let words = || text(200.0, 100.0, "Boost 100", white, 20.0, "left", "", false, None);
+        let (small, large) = (painted(plain, words), painted(screen, words));
+        for (small, large) in [
+            (small.left, large.left),
+            (small.top, large.top),
+            (small.right, large.right),
+            (small.bottom, large.bottom),
+        ] {
+            assert!((small as f32 * 1.5 - large as f32).abs() <= 2.0, "{small} {large}");
+        }
+    }
+
+    #[test]
+    fn the_picture_keeps_whole_pixels_at_any_scale() {
+        for (logical, scale) in [
+            ((2560, 1440), 1.0),
+            ((2048, 1152), 1.25),
+            ((1707, 960), 1.5),
+            ((1600, 900), 1.6),
+            ((1280, 720), 2.0),
+        ] {
+            let screen = Screen::new(logical, Some((2560, 1440)));
+            assert!((screen.scale - scale).abs() < 0.001);
+            let drawn = area::Area { left: 333, top: 777, right: 901, bottom: 1003 };
+            let area = screen.snapped(&drawn, 120);
+            assert!(area.contains(&drawn));
+            let (left, top) = screen.logical(area.left, area.top);
+            assert_eq!((left as f32 * scale, top as f32 * scale), (area.left as f32, area.top as f32));
+            // up to the monitor's own edge, not past it
+            let all = area::Area::of(2560, 1440);
+            assert_eq!(screen.snapped(&all, 120), all);
+            assert_eq!(screen.logical(2560, 1440), logical);
+        }
+    }
 }
