@@ -494,6 +494,7 @@ pub fn reconcile_async() {
         optional("Replay Training", super::super::replay_training_patch::reapply(&cooked));
         optional("Dolly Cam", super::super::dolly_cam_patch::reapply(&cooked));
                     optional("Startup music", super::super::startup_music::reapply(&cooked));
+                    optional("Custom radio", super::super::custom_radio::reapply(&cooked));
                     optional("Hebnix Settings in game", super::super::hebnix_settings::reapply(&cooked));
                     if installing { progress(0.98, "chat features"); }
                     // Always in, switched by the chat-test live flag.

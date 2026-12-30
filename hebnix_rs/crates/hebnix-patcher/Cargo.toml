@@ -65,6 +65,7 @@ sysinfo = "0.38.4"
 steamroom = { version = "=0.3.0", features = ["serde"] }
 steamroom-client = "=0.3.0"
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync"] }
+lofty = "0.26.0"
 
 [target.'cfg(target_os = "windows")'.dependencies]
 eframe = "0.35.0"

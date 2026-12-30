@@ -387,6 +387,7 @@ pub enum ManageAction {
     SpawnedPreviews { ids: Vec<String> },
     MenuTextures { key: String, value: serde_json::Value },
     StartupMusic { key: String, value: serde_json::Value },
+    CustomRadio { key: String, value: serde_json::Value },
     UpkHistory { key: String, index: Option<usize>, value: serde_json::Value },
     Anthem { key: String, id: Option<String>, value: serde_json::Value },
     ItemArtwork { key: String, value: serde_json::Value },

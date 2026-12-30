@@ -90,6 +90,7 @@ pub mod patch_queue;
 pub mod hebnix_settings;
 pub mod menu_access;
 pub mod startup_music;
+pub mod custom_radio;
 pub mod font_glyphs;
 pub mod forfeit_command;
 pub mod chat_test_cleanup;

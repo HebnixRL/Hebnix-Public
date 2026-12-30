@@ -4967,6 +4967,107 @@ function startupMusic() {
   content.append(card);
 }
 
+function customRadio() {
+  const content = studioPage();
+  const labels = state.labels;
+  const busy = state.busy;
+  const action = (key, id = 0, text = "") => send({ type: "custom_radio", key, value: { id, text } });
+  const field = (value, label, key, id, className = "form-control form-control-sm") => {
+    const input = element("input", className);
+    input.value = value;
+    input.disabled = busy;
+    input.setAttribute("aria-label", label);
+    input.addEventListener("change", () => action(key, id, input.value));
+    return input;
+  };
+  const art = (source, size) => {
+    const image = element(source ? "img" : "div", "rounded flex-shrink-0 " + (source ? "object-fit-cover" : "bg-secondary-subtle"));
+    if (source) { image.src = source; image.alt = ""; }
+    image.style.width = image.style.height = size + "px";
+    return image;
+  };
+  const card = panel();
+  card.append(element("h2", "h6", state.title), element("p", "text-body-secondary", state.description));
+  if (state.error) {
+    card.append(element("p", "small text-danger", state.error));
+    content.append(card);
+    return;
+  }
+  const anySongs = state.playlists.some(playlist => playlist.count);
+  card.append(button(labels.apply, () => action("apply"), busy || !anySongs, "primary"), " ",
+    button(labels.restore, () => action("restore"), busy || !state.active));
+  if (state.status) card.append(element("p", "small mt-2 mb-0", state.status));
+  card.append(element("p", "small mt-1 mb-2 " + (state.warn ? "text-warning" : "text-body-secondary"), state.memory));
+
+  card.style.maxWidth = "900px";
+  const columns = element("div", "d-flex gap-3 align-items-start border-top pt-3");
+  const side = element("div", "d-grid gap-1 flex-shrink-0");
+  side.style.width = "190px";
+  for (const playlist of state.playlists) {
+    const row = element("button", "btn btn-sm d-flex align-items-center gap-2 text-start " + (playlist.id === state.selected ? "btn-primary" : "btn-outline-secondary"));
+    row.type = "button";
+    row.disabled = busy;
+    const name = element("span", "d-grid text-truncate");
+    name.append(element("span", "text-truncate", playlist.name), element("small", "opacity-75", String(playlist.count)));
+    row.append(art(playlist.image, 36), name);
+    row.addEventListener("click", () => action("select", playlist.id));
+    side.append(row);
+  }
+  side.append(button(labels.newPlaylist, () => action("new"), busy));
+
+  const main = element("div", "flex-grow-1");
+  main.style.minWidth = "0";
+  const open = state.playlist;
+  if (!open) {
+    main.append(element("p", "small text-body-secondary", labels.noPlaylist));
+  } else {
+    const header = element("div", "d-flex gap-3 mb-3");
+    const about = element("div", "flex-grow-1");
+    about.append(field(open.name, labels.name, "name", open.id, "form-control fs-5 fw-semibold mb-1"),
+      element("p", "small text-body-secondary mb-2", open.summary),
+      button(labels.cover, () => action("playlist_cover", open.id), busy), " ");
+    if (open.ownCover) about.append(button(labels.coverClear, () => action("playlist_cover_clear", open.id), busy), " ");
+    about.append(button(state.deleting === open.id ? labels.deleteConfirm : labels.delete,
+      () => action("delete", open.id), busy, "outline-danger"));
+    header.append(art(open.image, 112), about);
+    main.append(header, button(labels.add, () => action("add", open.id), busy, "primary"));
+    if (!open.songs.length) main.append(element("p", "small text-body-secondary mt-2", labels.noSongs));
+    const list = element("div", "list-group list-group-flush mt-2");
+    list.style.maxHeight = "440px";
+    list.style.overflowY = "auto";
+    open.songs.forEach((song, at) => {
+      const item = element("div", "list-group-item bg-transparent px-0");
+      const row = element("div", "d-flex align-items-center gap-2");
+      const text = element("div", "flex-grow-1");
+      text.style.minWidth = "0";
+      text.append(element("div", "text-truncate", song.title), element("div", "small text-body-secondary text-truncate", song.artist));
+      const up = button("↑", () => action("up", song.id), busy || at === 0);
+      up.title = labels.up;
+      const down = button("↓", () => action("down", song.id), busy || at === open.songs.length - 1);
+      down.title = labels.down;
+      const remove = button("🗑", () => action("remove", song.id), busy);
+      remove.title = labels.remove;
+      row.append(art(song.image, 40), text, element("span", "small text-body-secondary", song.length),
+        button(labels.edit, () => action("open", song.id), busy), up, down, remove);
+      item.append(row);
+      if (state.editing === song.id) {
+        const editor = element("div", "d-grid gap-2 mt-2 ms-5");
+        editor.append(field(song.title, labels.title, "title", song.id), field(song.artist, labels.artist, "artist", song.id));
+        const covers = element("div", "d-flex gap-2");
+        covers.append(button(labels.cover, () => action("song_cover", song.id), busy));
+        if (song.ownCover) covers.append(button(labels.coverClear, () => action("song_cover_clear", song.id), busy));
+        editor.append(covers);
+        item.append(editor);
+      }
+      list.append(item);
+    });
+    main.append(list);
+  }
+  columns.append(side, main);
+  card.append(columns);
+  content.append(card);
+}
+
 function speedPatch() {
   const labels = state.labels;
   const section = studioPage();
@@ -5633,6 +5734,7 @@ function renderContent() {
   if (state.page === "studio-asset") return studioAsset();
   if (state.page === "menu-textures") return menuTextures();
   if (state.page === "startup-music") return startupMusic();
+  if (state.page === "custom-radio") return customRadio();
   if (state.page === "maintenance") return maintenance();
   if (state.page === "controller-menu") return controllerMenu();
   if (state.page === "plugin-window") return floatingPlugin();

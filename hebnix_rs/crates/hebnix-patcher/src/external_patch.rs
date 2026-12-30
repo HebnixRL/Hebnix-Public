@@ -15,6 +15,7 @@
 //!   old_script(path)          the function's current script as a piece
 //!   replace(path, p)          the function's body becomes p (it may grow)
 //!   insert_before_tail(path, p, tail)   p goes before the last `tail` bytes
+//!   file(name)                bytes Hebnix hands a patch it carries
 //!   data(path)                an export's bytes, as a string (offsets count from 0)
 //!   write(path, offset, bytes)          overwrite bytes inside an export; its size never changes
 //!   movie(package, export, file)        swap a GFx movie: `file` (a .swf beside the patch)
@@ -137,6 +138,12 @@ fn assemble(list: &[Item], base: usize) -> Result<Script, String> {
 
 /// Run a patch against `upk` (read only) and return what it asks for.
 pub fn run(upk: &UpkPackage, source: &str) -> Result<Vec<Op>, String> {
+    run_with(upk, source, &[])
+}
+
+/// `run` where `file(name)` hands the patch one of `files`, for bytes too big to
+/// write into its source.
+fn run_with(upk: &UpkPackage, source: &str, files: &[(&str, &[u8])]) -> Result<Vec<Op>, String> {
     let lua = Lua::new_with(StdLib::STRING | StdLib::TABLE | StdLib::MATH, mlua::LuaOptions::new())
         .map_err(|e| e.to_string())?;
     let ops = RefCell::new(Vec::new());
@@ -183,6 +190,10 @@ pub fn run(upk: &UpkPackage, source: &str) -> Result<Vec<Op>, String> {
             Script::of_function(&upk.image[entry.serial_offset..entry.serial_offset + entry.serial_size])
                 .map(Piece)
                 .map_err(lua_err)
+        })?)?;
+        globals.set("file", scope.create_function(|lua, name: String| {
+            let (_, bytes) = files.iter().find(|(n, _)| *n == name).ok_or_else(|| lua_err(format!("no file '{name}'")))?;
+            lua.create_string(bytes)
         })?)?;
         globals.set("data", scope.create_function(|lua, path: String| {
             lua.create_string(export_bytes(upk, &path).map_err(lua_err)?)
@@ -556,6 +567,20 @@ pub fn status(cooked: &Path, id: &str) -> Status {
     }
 }
 
+/// The live package as it would be with `id` removed. Nothing is written.
+pub fn package_without(cooked: &Path, id: &str) -> Result<UpkPackage, String> {
+    let mut upk = UpkPackage::load(&game_path::resolve(cooked, PACKAGE))?;
+    if let Some(receipt) = load_receipt(cooked, id) {
+        revert(&mut upk, &receipt)?;
+    }
+    Ok(upk)
+}
+
+/// Drop `id`'s receipt: a verify or game update replaced the package it describes.
+pub fn forget(cooked: &Path, id: &str) {
+    let _ = std::fs::remove_file(receipts(cooked).join(format!("{id}.json")));
+}
+
 /// Whether `id` has a receipt, without loading the package: cheap enough for every frame.
 pub fn recorded(cooked: &Path, id: &str) -> bool {
     receipts(cooked).join(format!("{id}.json")).is_file()
@@ -636,7 +661,7 @@ fn install_checked(cooked: &Path, id: &str, source: &str, files: &[(&str, &[u8])
         None => false,
     };
     ledger.release_owner(&owner(id));
-    let ops = run(&upk, source)?;
+    let ops = run_with(&upk, source, files)?;
     if ops.is_empty() {
         return Err("The patch did not call replace, insert_before_tail, write or movie.".into());
     }

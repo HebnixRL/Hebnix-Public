@@ -3,7 +3,7 @@
 //! UPKs contain event references; media and clip timings belong to the BNK.
 use std::collections::{BTreeSet, HashMap};
 
-pub(super) fn u32_at(b: &[u8], p: usize) -> Result<u32, String> {
+pub(crate) fn u32_at(b: &[u8], p: usize) -> Result<u32, String> {
     Ok(u32::from_le_bytes(
         b.get(p..p + 4)
             .ok_or("Truncated sound bank")?
@@ -24,13 +24,13 @@ fn f64_at(b: &[u8], p: usize) -> Result<f64, String> {
     }
     Ok(v)
 }
-pub(super) fn event_id(s: &str) -> u32 {
+pub(crate) fn event_id(s: &str) -> u32 {
     s.bytes().fold(2166136261u32, |h, c| {
         h.wrapping_mul(16777619) ^ c.to_ascii_lowercase() as u32
     })
 }
 #[derive(Clone, Debug)]
-pub(super) struct Clip {
+pub(crate) struct Clip {
     pub track: u32,
     pub source: u32,
     pub start: f64,
@@ -38,18 +38,51 @@ pub(super) struct Clip {
     pub play_at: f64,
     pub playlist_offset: usize,
 }
+/// Replace every reference to `old` in an object's data, returning how many.
+fn swap_id(data: &mut [u8], old: u32, new: u32) -> usize {
+    let mut count = 0;
+    let mut at = 0;
+    while at + 4 <= data.len() {
+        if data[at..at + 4] == old.to_le_bytes() {
+            data[at..at + 4].copy_from_slice(&new.to_le_bytes());
+            count += 1;
+            at += 4;
+        } else {
+            at += 1;
+        }
+    }
+    count
+}
+
+/// Where a segment holds its length: its duration and its exit marker, the two
+/// equal millisecond doubles. `clip` picks between pairs.
+fn segment_lengths(data: &[u8], clip: f64) -> Result<[usize; 2], String> {
+    let mut found: HashMap<u64, Vec<usize>> = HashMap::new();
+    for at in 0..data.len().saturating_sub(7) {
+        let value = f64::from_le_bytes(data[at..at + 8].try_into().unwrap());
+        if (1000.0..3_600_000.0).contains(&value) {
+            found.entry(value.to_bits()).or_default().push(at);
+        }
+    }
+    found
+        .into_iter()
+        .filter_map(|(bits, at)| <[usize; 2]>::try_from(at).ok().map(|at| (f64::from_bits(bits), at)))
+        .min_by(|a, b| (a.0 - clip * 1000.0).abs().total_cmp(&(b.0 - clip * 1000.0).abs()))
+        .map(|(_, at)| at)
+        .ok_or_else(|| "Unexpected music segment length".into())
+}
 #[derive(Clone)]
 struct Object {
     kind: u8,
     data: Vec<u8>,
 }
-pub(super) struct Bank {
+pub(crate) struct Bank {
     chunks: Vec<([u8; 4], Vec<u8>)>,
     objects: Vec<(u32, Object)>,
     index: HashMap<u32, usize>,
 }
 impl Bank {
-    pub fn parse(bytes: &[u8]) -> Result<Self, String> {
+    pub(crate) fn parse(bytes: &[u8]) -> Result<Self, String> {
         let mut chunks = Vec::new();
         let mut p = 0usize;
         while p < bytes.len() {
@@ -182,8 +215,80 @@ impl Bank {
             kind => Err(format!("Unsupported anthem node type {kind}")),
         }
     }
-    pub fn clips(&self, event: &str) -> Result<Vec<Clip>, String> {
-        let mut pending = vec![event_id(event)];
+    /// The segment and its only track behind `event`, when the event is a single
+    /// Play of one segment with one clip: the shape a new song can be copied from.
+    fn song_graph(&self, event: &str) -> Result<(u32, u32, Clip), String> {
+        let event = event_id(event);
+        if self.object(event)?.data.len() != 5 {
+            return Err("The event plays more than one thing".into());
+        }
+        let action = self.children(event)?[0];
+        let segment = self.children(action)?[0];
+        if self.object(segment)?.kind != 10 {
+            return Err("The event does not play a music segment".into());
+        }
+        let tracks = self.children(segment)?;
+        if tracks.len() != 1 {
+            return Err("The segment has more than one track".into());
+        }
+        let mut clips = self.clips_under(tracks[0])?;
+        if clips.len() != 1 {
+            return Err("The track has more than one clip".into());
+        }
+        Ok((action, segment, clips.remove(0)))
+    }
+
+    pub(crate) fn has_event(&self, event: &str) -> bool {
+        self.index.contains_key(&event_id(event))
+    }
+
+    pub(crate) fn can_copy_song(&self, event: &str) -> bool {
+        self.song_graph(event).and_then(|(_, segment, clip)| {
+            segment_lengths(&self.object(segment)?.data, clip.duration).map(drop)
+        })
+        .is_ok()
+    }
+
+    /// Add `event`, a copy of `template`'s four objects that plays `wem` for
+    /// `duration` seconds. Every stock object and recording stays as it was.
+    pub(crate) fn add_song(&mut self, template: &str, event: &str, wem: &[u8], duration: f64) -> Result<(), String> {
+        let (action, segment, clip) = self.song_graph(template)?;
+        let new_id = |part: &str| event_id(&format!("{event}{part}"));
+        let ids = [new_id("_track"), new_id("_segment"), new_id("_action"), new_id("")];
+        if ids.iter().any(|id| self.index.contains_key(id)) {
+            return Err(format!("The sound bank already has {event}"));
+        }
+        let mut media = new_id("_media") | 0x80000000;
+        let used = self.media_ids();
+        while used.contains(&media) {
+            media = media.wrapping_add(1);
+        }
+        let template_event = self.object(event_id(template))?.clone();
+        let template_action = self.object(action)?.clone();
+        let mut new_segment = self.object(segment)?.clone();
+        let mut new_track = self.object(clip.track)?.clone();
+        for at in segment_lengths(&new_segment.data, clip.duration)? {
+            new_segment.data[at..at + 8].copy_from_slice(&(duration * 1000.0).to_le_bytes());
+        }
+        if swap_id(&mut new_segment.data, clip.track, ids[0]) != 1 || swap_id(&mut new_track.data, segment, ids[1]) != 1 {
+            return Err("Unexpected music segment layout".into());
+        }
+        let mut new_action = template_action;
+        new_action.data[2..6].copy_from_slice(&ids[1].to_le_bytes());
+        let mut new_event = template_event;
+        new_event.data[1..5].copy_from_slice(&ids[2].to_le_bytes());
+        for (id, object) in ids.into_iter().zip([new_track, new_segment, new_action, new_event]) {
+            self.index.insert(id, self.objects.len());
+            self.objects.push((id, object));
+        }
+        let clip = Clip { track: ids[0], play_at: 0.0, duration, ..clip };
+        self.replace_clip(&clip, media, wem)
+    }
+    pub(crate) fn clips(&self, event: &str) -> Result<Vec<Clip>, String> {
+        self.clips_under(event_id(event))
+    }
+    fn clips_under(&self, root: u32) -> Result<Vec<Clip>, String> {
+        let mut pending = vec![root];
         let mut visited = BTreeSet::new();
         let mut clips = Vec::new();
         while let Some(id) = pending.pop() {
@@ -241,7 +346,7 @@ impl Bank {
         clips.sort_by_key(|c| c.track);
         Ok(clips)
     }
-    pub fn embedded(&self, source: u32) -> Result<Vec<u8>, String> {
+    pub(crate) fn embedded(&self, source: u32) -> Result<Vec<u8>, String> {
         let idx = &self
             .chunks
             .iter()
@@ -266,7 +371,7 @@ impl Bank {
         }
         Err("Audio source not present in bank".into())
     }
-    pub fn replace_clip(&mut self, clip: &Clip, media_id: u32, wav: &[u8]) -> Result<(), String> {
+    pub(crate) fn replace_clip(&mut self, clip: &Clip, media_id: u32, wav: &[u8]) -> Result<(), String> {
         let o = &mut self.objects[*self
             .index
             .get(&clip.track)
@@ -315,7 +420,7 @@ impl Bank {
         }
         Ok(())
     }
-    pub fn media_ids(&self) -> BTreeSet<u32> {
+    pub(crate) fn media_ids(&self) -> BTreeSet<u32> {
         let mut ids: BTreeSet<_> = self
             .chunks
             .iter()
@@ -335,7 +440,7 @@ impl Bank {
         }
         ids
     }
-    pub fn encode(&self) -> Vec<u8> {
+    pub(crate) fn encode(&self) -> Vec<u8> {
         let mut hirc = (self.objects.len() as u32).to_le_bytes().to_vec();
         for (id, o) in &self.objects {
             hirc.push(o.kind);
@@ -381,7 +486,7 @@ impl Bank {
         }
         out
     }
-    pub fn validate_media_alignment(bytes: &[u8]) -> Result<(), String> {
+    pub(crate) fn validate_media_alignment(bytes: &[u8]) -> Result<(), String> {
         let bank = Self::parse(bytes)?;
         let header = &bank
             .chunks

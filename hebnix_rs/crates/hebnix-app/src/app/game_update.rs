@@ -97,6 +97,7 @@ impl HebnixApp {
             || self.bots_freeplay.busy()
             || self.freeplay_checkpoint.busy()
             || self.startup_music.busy()
+            || self.custom_radio.busy()
             || self.hebnix_settings.busy()
             || self.menu_access.busy()
             || self.font_glyphs.busy()

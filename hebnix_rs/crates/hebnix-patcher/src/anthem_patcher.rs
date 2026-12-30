@@ -1,5 +1,5 @@
 mod audio;
-mod bank;
+pub(crate) mod bank;
 
 use self::{
     audio::{Audio, Player},

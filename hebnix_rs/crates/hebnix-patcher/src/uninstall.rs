@@ -86,6 +86,7 @@ pub fn restore_group(
             super::freeplay_checkpoint::restore(&cooked)?;
             super::queue_both::restore(&cooked)?;
             super::startup_music::restore(&cooked, &backups)?;
+            super::custom_radio::restore(&cooked)?;
             super::goal_block::restore(&cooked)?;
             super::direct_connect::restore(&cooked)?;
             super::load_training_pack::restore(&cooked)?;
@@ -204,6 +205,7 @@ pub fn remove_for_lite(
         step("Freeplay checkpoint", super::freeplay_checkpoint::restore(&cooked).map(drop));
         step("Casual and competitive queue", super::queue_both::restore(&cooked).map(drop));
         step("Startup music", super::startup_music::restore(&cooked, &backups).map(drop));
+        step("Custom radio", super::custom_radio::restore(&cooked));
         step("Goal block", super::goal_block::restore(&cooked).map(drop));
         step("Direct connect", super::direct_connect::restore(&cooked).map(drop));
         step("Load training pack", super::load_training_pack::restore(&cooked).map(drop));

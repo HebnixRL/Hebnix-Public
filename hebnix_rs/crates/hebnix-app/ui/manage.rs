@@ -32,8 +32,9 @@ pub(super) const STUDIO_APPEARANCE: &[(super::ItemsMode, &str)] = &[
         "nav-menu-textures-experimental",
     ),
     (super::ItemsMode::StartupMusic, "nav-startup-music"),
-    // Last: the saved sidebar page is an index into this list.
+    // The saved sidebar page is an index into this list: only add at the end.
     (super::ItemsMode::CarLighting, "nav-car-lighting"),
+    (super::ItemsMode::CustomRadio, "nav-custom-radio"),
 ];
 
 /// Whether a Cosmetics list shows `mode`: Rocket Create needs the Wry layout.
@@ -106,7 +107,7 @@ impl HebnixApp {
             Tab::Patcher => matches!(
                 self.items_mode,
                 super::ItemsMode::SpeedPatch | super::ItemsMode::GoalExplosion | super::ItemsMode::Manage | super::ItemsMode::WheelAlignment
-                    | super::ItemsMode::GameColours | super::ItemsMode::CarLighting | super::ItemsMode::BallAppearance | super::ItemsMode::MenuTextures | super::ItemsMode::StartupMusic | super::ItemsMode::RocketCreate | super::ItemsMode::History
+                    | super::ItemsMode::GameColours | super::ItemsMode::CarLighting | super::ItemsMode::BallAppearance | super::ItemsMode::MenuTextures | super::ItemsMode::StartupMusic | super::ItemsMode::CustomRadio | super::ItemsMode::RocketCreate | super::ItemsMode::History
             ) || self.on_studio_asset_page(),
             Tab::Workshop => matches!(self.workshop.view, crate::ui::workshop::WorkshopView::InGameMenu | crate::ui::workshop::WorkshopView::Import | crate::ui::workshop::WorkshopView::Multiplayer | crate::ui::workshop::WorkshopView::MenuMap),
             Tab::Items => matches!(
@@ -159,6 +160,9 @@ impl HebnixApp {
                 } else if self.items_mode == super::ItemsMode::StartupMusic {
                     let cooked = self.swapper_cooked_path();
                     self.startup_music.web_snapshot(ctx, &cooked)
+                } else if self.items_mode == super::ItemsMode::CustomRadio {
+                    let cooked = self.swapper_cooked_path();
+                    self.custom_radio.web_snapshot(ctx, &cooked)
                 } else if matches!(self.items_mode, super::ItemsMode::GameColours | super::ItemsMode::BallAppearance) {
                     let backups = self.swapper_cooked_path().join("Backups");
                     self.colours.web_snapshot(self.items_mode == super::ItemsMode::BallAppearance, &backups)
@@ -1688,6 +1692,10 @@ impl HebnixApp {
             ManageAction::StartupMusic { key, value } if self.tab == Tab::Patcher && self.items_mode == super::ItemsMode::StartupMusic => {
                 let cooked = self.swapper_cooked_path();
                 self.startup_music.web_run(&cooked, &key, &value);
+            }
+            ManageAction::CustomRadio { key, value } if self.tab == Tab::Patcher && self.items_mode == super::ItemsMode::CustomRadio => {
+                let cooked = self.swapper_cooked_path();
+                self.custom_radio.web_run(&cooked, &key, &value);
             }
             ManageAction::MenuTextures { key, value } if self.tab == Tab::Patcher && self.items_mode == super::ItemsMode::MenuTextures => {
                 self.web_menu_texture_action(&key, value, ctx);

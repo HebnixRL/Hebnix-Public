@@ -43,6 +43,7 @@ thread_local! {
 #[derive(Clone, Copy)]
 enum Kind {
     File,
+    Files,
     Folder,
 }
 
@@ -76,6 +77,11 @@ pub fn file(key: &str, dialog: rfd::FileDialog) -> Option<PathBuf> {
     pick(key, dialog, Kind::File).and_then(|paths| paths.into_iter().next())
 }
 
+/// Several files at once. None until the picker has an answer.
+pub fn files(key: &str, dialog: rfd::FileDialog) -> Option<Vec<PathBuf>> {
+    pick(key, dialog, Kind::Files)
+}
+
 pub fn folder(key: &str, dialog: rfd::FileDialog) -> Option<PathBuf> {
     pick(key, dialog, Kind::Folder).and_then(|paths| paths.into_iter().next())
 }
@@ -84,6 +90,7 @@ fn show(dialog: rfd::FileDialog, kind: Kind) -> Option<Vec<PathBuf>> {
     let dialog = crate::winutil::parent_file_dialog(dialog);
     match kind {
         Kind::File => dialog.pick_file().map(|path| vec![path]),
+        Kind::Files => dialog.pick_files(),
         Kind::Folder => dialog.pick_folder().map(|path| vec![path]),
     }
 }

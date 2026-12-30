@@ -596,6 +596,7 @@ enum ItemsMode {
     GoalExplosion,
     MenuTextures,
     StartupMusic,
+    CustomRadio,
     RocketCreate,
     ItemNames,
     Manage,
@@ -618,7 +619,7 @@ impl ItemsMode {
             Self::Swapper | Self::Recolour | Self::ItemsActive | Self::Presets => return None,
             Self::SpeedPatch => StudioSection::Appearance,
             Self::Patching | Self::ItemNames | Self::RocketCreate => StudioSection::CustomAssets,
-            Self::WheelAlignment | Self::BallAppearance | Self::GameColours | Self::CarLighting | Self::ArenaBackgrounds | Self::GoalExplosion | Self::MenuTextures | Self::StartupMusic => StudioSection::Appearance,
+            Self::WheelAlignment | Self::BallAppearance | Self::GameColours | Self::CarLighting | Self::ArenaBackgrounds | Self::GoalExplosion | Self::MenuTextures | Self::StartupMusic | Self::CustomRadio => StudioSection::Appearance,
             Self::Manage => StudioSection::Active,
             Self::History => StudioSection::History,
         })
@@ -997,6 +998,7 @@ pub struct HebnixApp {
     freeplay_checkpoint: crate::patcher::freeplay_checkpoint::State,
     queue_both: crate::patcher::queue_both::State,
     startup_music: crate::patcher::startup_music::State,
+    custom_radio: crate::patcher::custom_radio::State,
     hebnix_settings: crate::patcher::hebnix_settings::State,
     menu_access: crate::patcher::menu_access::State,
     font_glyphs: crate::patcher::font_glyphs::State,
@@ -1737,6 +1739,7 @@ impl HebnixApp {
             freeplay_checkpoint: Default::default(),
             queue_both: Default::default(),
             startup_music: Default::default(),
+            custom_radio: Default::default(),
             hebnix_settings: Default::default(),
             menu_access: Default::default(),
             font_glyphs: Default::default(),
@@ -1942,7 +1945,7 @@ impl HebnixApp {
         || self.patcher_boost.processing_target.is_some()
         || self.patcher_decal.processing_target.is_some()
         || self.patcher_anthem.busy() || self.colours.busy()
-        || self.wheel_alignment.busy() || self.speed_patch.busy() || self.goal_explosion.busy() || self.goal_explosion_volume.busy() || self.forfeit_command.busy() || self.celebration.busy() || self.bots_freeplay.busy() || self.freeplay_checkpoint.busy() || self.startup_music.busy() || self.hebnix_settings.busy() || self.menu_access.busy() || self.font_glyphs.busy() || self.chat_export.busy() || self.chat_test.busy() || self.lan_commands.busy() || self.chat_paste.busy() || self.instant_suite.busy()
+        || self.wheel_alignment.busy() || self.speed_patch.busy() || self.goal_explosion.busy() || self.goal_explosion_volume.busy() || self.forfeit_command.busy() || self.celebration.busy() || self.bots_freeplay.busy() || self.freeplay_checkpoint.busy() || self.startup_music.busy() || self.custom_radio.busy() || self.hebnix_settings.busy() || self.menu_access.busy() || self.font_glyphs.busy() || self.chat_export.busy() || self.chat_test.busy() || self.lan_commands.busy() || self.chat_paste.busy() || self.instant_suite.busy()
         || self.title_patcher.busy() || self.rank_patch.busy() || self.swapper.busy()
         || self.scoreboard.busy()
         || self.workshop.maintenance_busy()
@@ -10720,6 +10723,7 @@ impl HebnixApp {
                                 (ItemsMode::GoalExplosion, "nav-goal-explosion"),
                                 (ItemsMode::MenuTextures, "nav-menu-textures-experimental"),
                                 (ItemsMode::StartupMusic, "nav-startup-music"),
+                                (ItemsMode::CustomRadio, "nav-custom-radio"),
                             ];
                             pages.sort_by_key(|(_, key)| t(key).to_lowercase());
                             for (value, key) in pages {
@@ -11234,6 +11238,13 @@ impl HebnixApp {
                     crate::i18n::layout::bordered_panel(ui, |ui| {
                         ui.add_enabled_ui(!locked || self.startup_music.busy(), |ui| {
                             self.startup_music.render(ui, &cooked_pc, &backups_dir);
+                        });
+                    });
+                } else if mode == ItemsMode::CustomRadio {
+                    let locked = self.any_patch_busy();
+                    crate::i18n::layout::bordered_panel(ui, |ui| {
+                        ui.add_enabled_ui(!locked || self.custom_radio.busy(), |ui| {
+                            self.custom_radio.render(ui, &cooked_pc);
                         });
                     });
                 } else if mode == ItemsMode::GoalExplosion {
