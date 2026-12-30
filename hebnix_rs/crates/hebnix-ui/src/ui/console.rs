@@ -213,6 +213,14 @@ impl ConsoleState {
                 {
                     ui.ctx().copy_text(self.text(timestamps));
                 }
+                if ui
+                    .button(t("console-copy-logs"))
+                    .on_hover_text(t("console-copy-logs-tooltip"))
+                    .clicked()
+                {
+                    // the same as typing it, so the app does the work
+                    submitted = Some("logs".into());
+                }
             });
         });
 

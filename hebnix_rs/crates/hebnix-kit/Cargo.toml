@@ -8,6 +8,8 @@ path = "src/lib.rs"
 
 [dependencies]
 ab_glyph = "0.2"
+# data control: the Wayland clipboard without needing window focus
+arboard = { version = "3.6", default-features = false, features = ["wayland-data-control"] }
 aes = "0.8"
 crc32fast = "1"
 crossbeam-channel.workspace = true
@@ -24,6 +26,7 @@ httparse = "1"
 url = "2"
 open = "5.3.6"
 rand = "0.8"
+regex = "1"
 rcgen = { version = "0.14", features = ["x509-parser"] }
 raw-window-handle = "0.6.2"
 rfd = "0.17.2"

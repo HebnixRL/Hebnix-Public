@@ -256,6 +256,13 @@ fn main() -> eframe::Result {
         watchdog::run(parent_pid);
         return Ok(());
     }
+    // before the log is rotated: a second launch must not wipe the running instance's log
+    let Some(_lock) = winutil::acquire_single_instance() else {
+        // a deep link still has to reach the running instance
+        deep_link::register_and_queue_from_args(&base_dir);
+        winutil::focus_existing_instance();
+        return Ok(());
+    };
     setup_logging(&base_dir);
     deep_link::register_and_queue_from_args(&base_dir);
     setup_panic_hook(&base_dir);
@@ -264,11 +271,6 @@ fn main() -> eframe::Result {
 
     let cfg = config::Config::load(&base_dir);
     i18n::init(&cfg.settings.language, Some(base_dir.join("locales")));
-
-    let Some(_lock) = winutil::acquire_single_instance() else {
-        winutil::focus_existing_instance();
-        return Ok(());
-    };
 
     spoofer::restore_if_crashed(&base_dir);
     if let Err(error) = spoofer::cleanup_websocket_once(&base_dir) {

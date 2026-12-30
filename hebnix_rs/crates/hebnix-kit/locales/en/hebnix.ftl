@@ -613,6 +613,8 @@ render-apply-alignment = Apply alignment
 render-enter-system-command = Enter system command...
 console-copy = Copy
 console-copy-tooltip = Copy the console output to the clipboard
+console-copy-logs = Copy logs for support
+console-copy-logs-tooltip = Copy Launch.log and hebnix.log as files to paste into Discord, with login secrets removed
 
 ## ui/rlapi.rs
 rlapi-enable-before-launching-rocket-league-to = Enable before launching Rocket League to capture its session. Requests share the game's connection.

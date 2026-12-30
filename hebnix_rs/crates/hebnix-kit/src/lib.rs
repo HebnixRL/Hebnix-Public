@@ -18,6 +18,7 @@ pub mod msg_types;
 pub mod notifications;
 pub mod panel;
 pub mod recent;
+pub mod support_logs;
 pub mod rl_launch_setup;
 #[cfg(target_os = "windows")]
 pub mod rl_launch;

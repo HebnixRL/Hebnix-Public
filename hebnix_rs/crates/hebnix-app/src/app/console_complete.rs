@@ -6,7 +6,7 @@ use crate::swapper::{SwapCategory, SwapperState};
 const MAX: usize = 8;
 
 /// A trailing space means the command takes something after it.
-const COMMANDS: [&str; 9] = ["help", "info", "server", "webview", "clear", "plugins list", "plugin ", "cvar ", "quit"];
+const COMMANDS: [&str; 10] = ["help", "info", "logs", "server", "webview", "clear", "plugins list", "plugin ", "cvar ", "quit"];
 /// Not in Hebnix Lite.
 const PATCH_COMMANDS: [&str; 8] = ["repatch", "find ", "spawn ", "swap ", "swaps", "unswap ", "account", "open "];
 

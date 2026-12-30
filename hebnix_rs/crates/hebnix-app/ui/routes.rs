@@ -884,8 +884,12 @@ impl HebnixApp {
             history: &'a [String],
             draft: &'a str,
             suggestions: &'a [String],
+            copy_logs: String,
+            copy_logs_tooltip: String,
         }
         let data = ConsoleData {
+            copy_logs: t("console-copy-logs"),
+            copy_logs_tooltip: t("console-copy-logs-tooltip"),
             placeholder: t("render-enter-system-command"),
             lines: self.console.lines.iter().map(|line| line.display(self.config.settings.console_timestamps)).collect(),
             history: &self.console.history,

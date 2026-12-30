@@ -63,6 +63,7 @@ input.addEventListener("keydown", (event) => {
     }
   }
 });
+field("copy-logs").addEventListener("click", () => send({ type: "submit", value: "logs" }));
 field("command-form").addEventListener("submit", (event) => {
   event.preventDefault();
   if (suggestionIndex >= 0) {
@@ -80,6 +81,8 @@ field("command-form").addEventListener("submit", (event) => {
 
 window.showConsole = (state) => {
   input.placeholder = state.placeholder;
+  field("copy-logs").textContent = state.copy_logs;
+  field("copy-logs").title = state.copy_logs_tooltip;
   if (!initialized) {
     input.value = state.draft;
     initialized = true;

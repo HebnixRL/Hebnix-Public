@@ -5142,6 +5142,8 @@ impl HebnixApp {
                     .write("  quit                 - force kills the Rocket League process");
                 self.console
                     .write("  restart              - restarts Rocket League through Steam or Epic");
+                self.console
+                    .write("  logs [path]          - copies Launch.log and hebnix.log to paste into Discord, secrets removed");
                 if lite {
                     return;
                 }
@@ -5156,6 +5158,21 @@ impl HebnixApp {
                 self.console.write("  account              - shows the selected account and inventory connection");
                 self.console.write("  open <game|config|plugins|logs> - opens a Hebnix or game folder");
             }
+            "logs" if parts.get(1).is_some_and(|arg| arg.eq_ignore_ascii_case("path")) => {
+                match hebnix_kit::support_logs::collect(&self.base_dir) {
+                    Ok((copies, _)) => for copy in copies {
+                        self.console.write(format!("[Logs] {}", copy.display()));
+                    },
+                    Err(error) => self.console.write(format!("[Logs] Failed: {error}")),
+                }
+            }
+            "logs" => match hebnix_kit::support_logs::copy_to_clipboard(&self.base_dir) {
+                Ok(said) => {
+                    self.toasts.push("hebnix-logs", "Logs", &said, Default::default());
+                    self.console.write(format!("[Logs] {said}"));
+                }
+                Err(error) => self.console.write(format!("[Logs] Copy failed: {error}")),
+            },
             "repatch" => match parts.get(1).map(String::as_str) {
                 None => self.repatch_from_console(ctx, false),
                 Some(arg) if arg.eq_ignore_ascii_case("all") => self.repatch_from_console(ctx, true),
