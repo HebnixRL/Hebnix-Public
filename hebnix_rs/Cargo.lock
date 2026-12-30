@@ -1260,6 +1260,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "cosmic-protocols"
+version = "0.2.0"
+source = "git+https://github.com/pop-os/cosmic-protocols.git?rev=7410f60f26c711ee4b69e42453cb913fbfeb1922#7410f60f26c711ee4b69e42453cb913fbfeb1922"
+dependencies = [
+ "bitflags 2.13.0",
+ "wayland-backend",
+ "wayland-client",
+ "wayland-protocols",
+ "wayland-protocols-wlr",
+ "wayland-scanner",
+]
+
+[[package]]
 name = "cpal"
 version = "0.15.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3486,6 +3499,7 @@ version = "2.5.5"
 dependencies = [
  "aes 0.8.4",
  "base64 0.21.7",
+ "cosmic-protocols",
  "crossbeam-channel",
  "dirs 6.0.0",
  "evdev",
@@ -3504,6 +3518,8 @@ dependencies = [
  "tracing",
  "tungstenite 0.21.0",
  "ureq",
+ "wayland-client",
+ "wayland-protocols",
  "windows 0.62.2",
  "x11rb",
 ]

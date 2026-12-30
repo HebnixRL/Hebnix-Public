@@ -136,7 +136,7 @@ pub fn note_foreground() {
 
 /// hand focus back to RL when Hebnix was opened from the game. A Wayland
 /// client can't focus another app's window itself, so the compositor does it
-/// (Hyprland, KWin and niri; elsewhere this does nothing).
+/// (Hyprland, KWin, niri and COSMIC; elsewhere this does nothing).
 pub fn restore_foreground() -> bool {
     CAME_FROM_GAME.load(Ordering::Relaxed)
         && hebnix_sdk::process::rocket_league_hwnd().is_some()

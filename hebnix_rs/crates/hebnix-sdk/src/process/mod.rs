@@ -1,5 +1,7 @@
 //! RL process detection + window helpers.
 
+#[cfg(target_os = "linux")]
+mod cosmic;
 #[cfg(target_os = "windows")]
 pub mod detector;
 #[cfg(target_os = "linux")]

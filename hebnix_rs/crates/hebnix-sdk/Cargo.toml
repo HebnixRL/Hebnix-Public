@@ -30,3 +30,6 @@ nix = { version = "0.29", features = ["process", "signal"] }
 evdev = "0.13"
 libloading = "0.8"
 x11rb = { version = "0.13", features = ["randr"] }
+wayland-client = "0.31"
+wayland-protocols = { version = "0.32", features = ["client", "staging", "unstable"] }
+cosmic-protocols = { git = "https://github.com/pop-os/cosmic-protocols.git", rev = "7410f60f26c711ee4b69e42453cb913fbfeb1922", default-features = false, features = ["client"] }

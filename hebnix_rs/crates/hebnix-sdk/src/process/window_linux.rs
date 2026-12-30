@@ -41,6 +41,10 @@
 //! commands over `$I3SOCK`. Written from the i3 IPC and EWMH specs and
 //! unit-tested against canned trees, not yet run against a live Sway/i3.
 //!
+//! COSMIC has no IPC socket: its windows are listed and controlled over
+//! Wayland protocols (`cosmic.rs`). Those give no pid, so Rocket League and
+//! our own window are matched by title and app id.
+//!
 //! On any other compositor we fall back to "always focused", and treat RL
 //! as covering the whole monitor (it's almost always fullscreen) so drawn
 //! overlays still show -- a warning is logged once.
@@ -50,7 +54,7 @@ use std::os::unix::net::UnixStream;
 use std::sync::{Mutex, Once, OnceLock};
 use std::time::{Duration, Instant};
 
-use super::{i3ipc, x11};
+use super::{cosmic, i3ipc, x11};
 use serde::Deserialize;
 use serde_json::Value;
 
@@ -59,6 +63,8 @@ enum Compositor {
     Hyprland,
     Kwin,
     Niri,
+    /// COSMIC: Wayland protocols (`cosmic.rs`)
+    Cosmic,
     /// Sway: i3's IPC protocol over `$SWAYSOCK`
     Sway,
     /// i3: window queries over EWMH, commands over i3's IPC
@@ -97,6 +103,8 @@ fn detect(is_set: impl Fn(&str) -> bool, desktop: &str) -> Compositor {
         Compositor::Sway
     } else if kde && wayland {
         Compositor::Kwin
+    } else if wayland && desktop.to_uppercase().contains("COSMIC") {
+        Compositor::Cosmic
     } else if !wayland && is_set("DISPLAY") {
         if is_set("I3SOCK") || desktop.to_lowercase().split(':').any(|part| part == "i3") {
             Compositor::I3
@@ -115,7 +123,7 @@ fn warn_unsupported_compositor_once() {
     static ONCE: Once = Once::new();
     ONCE.call_once(|| {
         tracing::warn!(
-            "process::window: no Hyprland, KDE, niri, Sway or X11 session detected, window focus/geometry \
+            "process::window: no Hyprland, KDE, niri, COSMIC, Sway or X11 session detected, window focus/geometry \
              tracking is unavailable -- assuming RL is always focused and fills the monitor"
         );
     });
@@ -843,6 +851,20 @@ fn generic_windows(compositor: Compositor) -> Option<Vec<GenWin>> {
                 })
                 .collect(),
         ),
+        Compositor::Cosmic => Some(
+            cosmic::windows()?
+                .into_iter()
+                .map(|w| GenWin {
+                    pid: None,
+                    class: w.app_id,
+                    title: w.title,
+                    rect: w.rect.unwrap_or_default(),
+                    focused: w.focused,
+                    workspace: None,
+                    desktop: None,
+                })
+                .collect(),
+        ),
         _ => None,
     }
 }
@@ -853,13 +875,18 @@ fn generic_outputs(compositor: Compositor) -> Vec<(i32, i32, i32, i32)> {
             .map(|tree| i3ipc::outputs_from_tree(&tree))
             .unwrap_or_default(),
         Compositor::I3 | Compositor::X11 => x11::monitors(),
+        Compositor::Cosmic => cosmic::outputs(),
         _ => Vec::new(),
     }
 }
 
 fn is_rl_window(window: &GenWin) -> bool {
-    let class = window.class.to_lowercase();
-    let title = window.title.to_lowercase();
+    is_rl(&window.class, &window.title)
+}
+
+fn is_rl(class: &str, title: &str) -> bool {
+    let class = class.to_lowercase();
+    let title = title.to_lowercase();
     class.contains("rocketleague")
         || class.contains("steam_app_252950")
         || title.starts_with("rocket league (")
@@ -958,7 +985,8 @@ fn cached_rl_pid() -> Option<u32> {
         Compositor::Kwin => kwin_rl_pid(),
         Compositor::Niri => niri_rl_pid(),
         c @ (Compositor::Sway | Compositor::I3 | Compositor::X11) => generic_rl_pid(c),
-        Compositor::Other => None,
+        // no pids over COSMIC's protocols: the process scan below finds it
+        Compositor::Cosmic | Compositor::Other => None,
     }
     .or_else(super::detector::rocket_league_pid);
     *cache = Some((
@@ -1013,7 +1041,7 @@ fn rocket_league_focused_now() -> bool {
             active_pid.parse::<u32>().map(|p| p == pid).unwrap_or(false)
         }
         Compositor::Niri => niri_focused_pid() == Some(pid as i64),
-        c @ (Compositor::Sway | Compositor::I3 | Compositor::X11) => {
+        c @ (Compositor::Sway | Compositor::I3 | Compositor::X11 | Compositor::Cosmic) => {
             match generic_windows(c) {
                 Some(windows) if !windows.is_empty() => {
                     generic_rl_window(&windows, Some(pid)).is_some_and(|w| w.focused)
@@ -1048,6 +1076,16 @@ pub fn is_pid_focused(pid: u32) -> bool {
             .and_then(|active| active.parse::<u32>().ok())
             == Some(pid),
         Compositor::Niri => niri_pid_focused(pid),
+        // only our own window and Rocket League's can be told apart by pid
+        Compositor::Cosmic => cosmic::windows().is_some_and(|windows| {
+            windows.iter().filter(|w| w.focused).any(|w| {
+                if pid == std::process::id() {
+                    w.title == OWN_TITLE
+                } else {
+                    Some(pid) == cached_rl_pid() && is_rl(&w.app_id, &w.title)
+                }
+            })
+        }),
         c @ (Compositor::Sway | Compositor::I3 | Compositor::X11) => generic_windows(c)
             .is_some_and(|windows| windows.iter().any(|w| w.focused && w.pid == Some(pid))),
         Compositor::Other => false,
@@ -1082,6 +1120,17 @@ pub fn get_rocket_league_window_rect() -> Option<(i32, i32, i32, i32)> {
             let windows = generic_windows(c)?;
             let rect = generic_rl_window(&windows, Some(pid))?.rect;
             (rect.2 > rect.0 && rect.3 > rect.1).then_some(rect)
+        }
+        Compositor::Cosmic => {
+            let windows = generic_windows(Compositor::Cosmic)?;
+            let rect = generic_rl_window(&windows, Some(pid))?.rect;
+            if rect.2 > rect.0 && rect.3 > rect.1 {
+                Some(rect)
+            } else {
+                // listed but no geometry yet: as below, assume fullscreen
+                let (w, h) = rocket_league_monitor_size();
+                Some((0, 0, w, h))
+            }
         }
         Compositor::Other => {
             // no geometry available: assume RL fills the monitor (it's
@@ -1347,6 +1396,10 @@ pub fn focus_own_window_over_game(own_pid: u32) -> bool {
         // on its workspace, so run RL borderless windowed rather than
         // fullscreen if the pop-over doesn't appear over it.
         c @ (Compositor::Sway | Compositor::I3) => i3_float_own(c, own_pid, true),
+        Compositor::Cosmic => cosmic::activate(
+            |_, title| title == OWN_TITLE,
+            Some(&|app_id: &str, title: &str| is_rl(app_id, title)),
+        ),
         Compositor::X11 => {
             let Some(own) = x11::own_window(own_pid, OWN_TITLE) else {
                 return false;
@@ -1389,6 +1442,7 @@ pub fn focus_rocket_league() -> bool {
         }
         Compositor::Niri => niri_rl_window()
             .is_some_and(|rl| niri_action(serde_json::json!({ "FocusWindow": { "id": rl.id } }))),
+        Compositor::Cosmic => cosmic::activate(is_rl, None),
         _ => false,
     }
 }
@@ -1409,6 +1463,7 @@ pub fn unminimize_own_window() -> bool {
             Some(own) if x11::is_hidden(own) => x11::activate(own),
             _ => false,
         },
+        Compositor::Cosmic => cosmic::activate(|_, title| title == OWN_TITLE, None),
         // no minimize on Hyprland, niri or Sway (i3 and Sway park windows on
         // the scratchpad instead, which Hebnix doesn't use)
         Compositor::Hyprland | Compositor::Niri | Compositor::Sway | Compositor::Other => false,
@@ -1435,6 +1490,11 @@ pub fn rocket_league_monitor_size() -> (i32, i32) {
 
 fn rocket_league_monitor_size_now() -> (i32, i32) {
     match compositor() {
+        Compositor::Cosmic => {
+            if let Some((l, t, r, b)) = rocket_league_monitor_rect_for(Compositor::Cosmic) {
+                return (r - l, b - t);
+            }
+        }
         Compositor::Hyprland => {
             if let Some(json) = hyprctl_json("monitors") {
                 if let Some(arr) = json.as_array() {
@@ -1565,6 +1625,8 @@ pub fn raise_other_instance(own_pid: u32) -> bool {
             i3ipc::run_command(&format!("[title=\"^{OWN_TITLE}$\"] focus"))
                 || i3ipc::run_command(&format!("{} focus", own_criteria(c, own_pid)))
         }
+        // our own window isn't up yet, so any Hebnix window is the other one
+        Compositor::Cosmic => cosmic::activate(|_, title| title == OWN_TITLE, None),
         Compositor::X11 => x11::windows()
             .and_then(|windows| {
                 windows
@@ -1619,8 +1681,8 @@ pub fn cursor_position() -> Option<(i32, i32)> {
             (get("X=")?, get("Y=")?)
         }
         Compositor::I3 | Compositor::X11 => x11::pointer()?,
-        // no cursor position over niri's or Sway's IPC
-        Compositor::Niri | Compositor::Sway | Compositor::Other => return None,
+        // no cursor position over niri's or Sway's IPC, or COSMIC's protocols
+        Compositor::Niri | Compositor::Sway | Compositor::Cosmic | Compositor::Other => return None,
     };
     Some((x, y))
 }
