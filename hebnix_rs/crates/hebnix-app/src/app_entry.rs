@@ -242,6 +242,11 @@ fn main() -> eframe::Result {
     #[cfg(target_env = "gnu")]
     unsafe {
         libc::mallopt(libc::M_ARENA_MAX, 2);
+        // Left to itself glibc raises these once large buffers are freed, so the package
+        // checks' buffers then land in the heaps and leave holes in them. Fixed, they are
+        // mapped on their own and handed back when freed.
+        libc::mallopt(libc::M_MMAP_THRESHOLD, 128 * 1024);
+        libc::mallopt(libc::M_TRIM_THRESHOLD, 128 * 1024);
     }
     // `hebnix <command>` talks to the running app and never opens a window
     if let Some(invocation) = cli::parse(&std::env::args().skip(1).collect::<Vec<_>>()) {
