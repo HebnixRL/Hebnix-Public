@@ -9788,6 +9788,8 @@ impl eframe::App for HebnixApp {
     fn logic(&mut self, ctx: &egui::Context, _: &mut eframe::Frame) {
         #[cfg(windows)]
         self.trim_working_set_when_idle(ctx);
+        #[cfg(all(target_os = "linux", target_env = "gnu"))]
+        self.trim_heap_when_idle();
         // Controls must precede network, patch recovery and plugin polling:
         // a slow background task must not prevent the selected hotkey or tray
         // from delivering an already-queued visibility request.
@@ -9819,7 +9821,6 @@ impl eframe::App for HebnixApp {
         crate::item_cleanup::delivery::set_enabled(self.config.settings.live_cosmetics_enabled);
         // The celebration still counts: item work waits until the player has left the match.
         crate::item_cleanup::delivery::set_in_match((self.in_match || self.match_ended) && self.last_api_open);
-        let _ = self.spoofer_mgr.native_inventory_status();
         self.loadouts.resume_queued_import(&self.spoofer_mgr, ctx);
         if self.config.settings.live_cosmetics_enabled && self.last_rl_open {
             crate::patcher::live_cosmetics::sync_preset_colours(&PathBuf::from(&self.config.settings.rl_path).join("TAGame").join("CookedPCConsole"));
@@ -10319,6 +10320,32 @@ impl HebnixApp {
             HeapSetInformation(std::ptr::null_mut(), OPTIMIZE_RESOURCES, info.as_ptr(), size_of_val(&info));
             K32EmptyWorkingSet(GetCurrentProcess())
         };
+    }
+
+    /// glibc holds on to freed memory. Give it back once startup is over and then while
+    /// hidden, at the pace of the Windows trim.
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    fn trim_heap_when_idle(&self) {
+        use std::sync::Mutex;
+        use std::time::Instant;
+        static LAST: Mutex<Option<Instant>> = Mutex::new(None);
+        static START: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
+        static STARTUP_TRIMMED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+        let started = START.get_or_init(Instant::now).elapsed() >= Duration::from_secs(20)
+            && (crate::edition::is_lite() || !self.live_setup_pending)
+            && !crate::patcher::live_cosmetics::busy();
+        let after_startup = started && !STARTUP_TRIMMED.swap(true, std::sync::atomic::Ordering::Relaxed);
+        if !(self.hidden || after_startup) {
+            return;
+        }
+        let every = Duration::from_secs(if self.last_rl_open { 60 } else { 20 });
+        let Ok(mut last) = LAST.lock() else { return };
+        if !after_startup && last.is_some_and(|at| at.elapsed() < every) {
+            return;
+        }
+        *last = Some(Instant::now());
+        // SAFETY: only asks the allocator to release its free pages
+        unsafe { libc::malloc_trim(0) };
     }
 
     fn logic_lite(&mut self, ctx: &egui::Context) {

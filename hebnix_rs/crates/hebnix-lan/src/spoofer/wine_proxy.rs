@@ -9,6 +9,8 @@
 //! Rocket League starts and restored after it has closed.
 
 use std::path::{Path, PathBuf};
+use std::sync::Mutex;
+use std::time::SystemTime;
 
 const INTERNET_SETTINGS: &str = r"Software\\Microsoft\\Windows\\CurrentVersion\\Internet Settings";
 const CONNECTIONS: &str =
@@ -97,9 +99,26 @@ pub fn restore(backup: &Backup) -> Result<(), String> {
 /// the port of a Hebnix proxy setting (`proxy_server(host, port)`) in the
 /// prefix, None when the prefix has no proxy or someone else's
 pub fn applied_port(prefix: &Path, host: &str) -> Option<u16> {
+    // the proxy monitor asks four times a second and user.reg is large, so it is only
+    // read again when its time or size changed
+    type Seen = (PathBuf, String, SystemTime, u64, Option<u16>);
+    static SEEN: Mutex<Vec<Seen>> = Mutex::new(Vec::new());
+    let meta = std::fs::metadata(user_reg(prefix)).ok()?;
+    let (changed, size) = (meta.modified().ok()?, meta.len());
+    let mut seen = SEEN.lock().unwrap_or_else(|e| e.into_inner());
+    let index = seen.iter().position(|(known, at, ..)| known == prefix && at == host);
+    if let Some((.., when, length, port)) = index.map(|i| &seen[i]) {
+        if *when == changed && *length == size {
+            return *port;
+        }
+    }
     let text = read(prefix).ok()?;
-    let value = get_value(&text, INTERNET_SETTINGS, "ProxyServer")?;
-    hebnix_port(&value, host)
+    let port = get_value(&text, INTERNET_SETTINGS, "ProxyServer").and_then(|value| hebnix_port(&value, host));
+    if let Some(i) = index {
+        seen.swap_remove(i);
+    }
+    seen.push((prefix.to_path_buf(), host.to_string(), changed, size, port));
+    port
 }
 
 fn read(prefix: &Path) -> Result<String, String> {
@@ -240,4 +259,31 @@ fn set_value(text: &str, key: &str, name: &str, value: Option<&str>) -> String {
     let mut output = lines.join("\n");
     output.push('\n');
     output
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn applied_port_reads_user_reg_again_only_after_it_changes() {
+        let prefix = std::env::temp_dir().join(format!("hebnix-wineproxy-{}", std::process::id()));
+        std::fs::create_dir_all(&prefix).unwrap();
+        let reg = user_reg(&prefix);
+        std::fs::write(&reg, "WINE REGISTRY Version 2\n").unwrap();
+        apply(&prefix, &proxy_server("127.0.0.1", 1111)).unwrap();
+        assert_eq!(applied_port(&prefix, "127.0.0.1"), Some(1111));
+
+        // same size and time: taken as unchanged, so the file is not read
+        let written = std::fs::metadata(&reg).unwrap().modified().unwrap();
+        let other = std::fs::read_to_string(&reg).unwrap().replace("http=127.0.0.1:1111", "http=127.0.0.1:2222").replace("https=127.0.0.1:1111", "https=127.0.0.1:2222");
+        std::fs::write(&reg, &other).unwrap();
+        let file = std::fs::File::options().write(true).open(&reg).unwrap();
+        file.set_modified(written).unwrap();
+        assert_eq!(applied_port(&prefix, "127.0.0.1"), Some(1111));
+
+        file.set_modified(written + std::time::Duration::from_secs(1)).unwrap();
+        assert_eq!(applied_port(&prefix, "127.0.0.1"), Some(2222));
+        std::fs::remove_dir_all(&prefix).unwrap();
+    }
 }

@@ -143,19 +143,13 @@ pub(crate) fn proc_start(pid: u32) -> Option<u64> {
     stat.rsplit_once(')')?.1.split_whitespace().nth(19)?.parse().ok()
 }
 
-fn scan_rocket_league_pid() -> Option<u32> {
-    for entry in std::fs::read_dir("/proc").ok()?.flatten() {
-        let Ok(pid) = entry.file_name().to_string_lossy().parse::<u32>() else {
-            continue;
-        };
-        let Ok(comm) = std::fs::read_to_string(entry.path().join("comm")) else {
-            continue;
-        };
-        if comm.to_lowercase().contains("rocketleague") {
-            return Some(pid);
-        }
-    }
-    None
+/// processes named like the game. /proc lists no threads at its top level.
+fn game_pids() -> impl Iterator<Item = u32> {
+    std::fs::read_dir("/proc").into_iter().flatten().flatten().filter_map(|entry| {
+        let pid = entry.file_name().to_string_lossy().parse::<u32>().ok()?;
+        let comm = std::fs::read_to_string(entry.path().join("comm")).ok()?;
+        comm.to_lowercase().contains("rocketleague").then_some(pid)
+    })
 }
 
 /// pid of the running RocketLeague process. A found pid is kept and only
@@ -180,7 +174,7 @@ pub fn rocket_league_pid() -> Option<u32> {
         return None;
     }
     cache.scanned = Some(Instant::now());
-    cache.found = scan_rocket_league_pid().and_then(|pid| Some((pid, proc_start(pid)?)));
+    cache.found = game_pids().next().and_then(|pid| Some((pid, proc_start(pid)?)));
     cache.found.map(|(pid, _)| pid)
 }
 
@@ -267,55 +261,55 @@ fn wine_prefix_of(proc_dir: &Path) -> Option<PathBuf> {
     get("WINEPREFIX").or_else(|| get("STEAM_COMPAT_DATA_PATH").map(|data| data.join("pfx")))
 }
 
+/// exe, install root and platform of the game running as `pid`
+fn install_of(pid: u32) -> Option<(PathBuf, PathBuf, RlPlatform)> {
+    let loader = std::fs::read_link(format!("/proc/{pid}/exe")).ok();
+    let exe = game_exe_path(pid, loader.as_deref())?;
+    let root = find_root_dir(&exe)?;
+    let platform = detect_platform(&root);
+    Some((exe, root, platform))
+}
+
+/// The running game's pid, exe, root and platform. Worked out once per process: the app
+/// asks several times a second, and this used to read every process and thread each time.
+fn running_install() -> Option<(u32, PathBuf, PathBuf, RlPlatform)> {
+    use std::sync::Mutex;
+    use std::time::{Duration, Instant};
+    type Found = Option<(u32, PathBuf, PathBuf, RlPlatform)>;
+    static SEEN: Mutex<Option<(u32, u64, Instant, Found)>> = Mutex::new(None);
+    let pid = rocket_league_pid()?;
+    let start = proc_start(pid)?;
+    let mut seen = SEEN.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some((known, since, at, found)) = seen.as_ref() {
+        // a failure is retried: the exe can be unreadable while the game starts
+        if *known == pid && *since == start && (found.is_some() || at.elapsed() < Duration::from_secs(1)) {
+            return found.clone();
+        }
+    }
+    let of = |pid| install_of(pid).map(|(exe, root, platform)| (pid, exe, root, platform));
+    let found = of(pid).or_else(|| game_pids().find_map(of));
+    *seen = Some((pid, start, Instant::now(), found.clone()));
+    found
+}
+
 /// find the running RL process + its info. None if not running or the exe
 /// path isn't readable (eac), use is_rocket_league_running for plain liveness.
 pub fn find_rocket_league() -> Option<RlProcessInfo> {
-    let mut sys = System::new();
-    sys.refresh_processes_specifics(
-        ProcessesToUpdate::All,
-        true,
-        ProcessRefreshKind::nothing().with_exe(sysinfo::UpdateKind::Always),
-    );
+    let (pid, exe, root, platform) = running_install()?;
+    // the game is often installed outside its prefix (Heroic, a games
+    // drive), so the exe path alone can't say which prefix it runs in
+    let save_path = super::wine_prefix::documents_dir_for_exe(&exe)
+        .or_else(super::wine_prefix::rocket_league_documents_dir)
+        .map(|docs| save_data_dir_in(&docs, platform))
+        .unwrap_or_else(|| get_save_data_path(platform));
 
-    for (pid, proc_) in sys.processes() {
-        // sysinfo lists threads too, and Wine threads share the game's name.
-        // A thread id here changes from call to call, which made callers that
-        // key on the pid (the item spawner) restart their session every poll.
-        if proc_.thread_kind().is_some() {
-            continue;
-        }
-        let name = proc_.name().to_string_lossy().to_lowercase();
-        if !name.contains("rocketleague") {
-            continue;
-        }
-        let Some(exe) = game_exe_path(pid.as_u32(), proc_.exe()) else {
-            continue;
-        };
-        let exe = exe.as_path();
-        let Some(root) = find_root_dir(exe) else {
-            continue;
-        };
-        let platform = detect_platform(&root);
-        // if the running exe lives inside a Wine/Proton prefix (it always
-        // does - RL has no native Linux client anymore), use that exact
-        // prefix's Documents dir rather than guessing between however many
-        // prefixes happen to be installed.
-        // the game is often installed outside its prefix (Heroic, a games
-        // drive), so the exe path alone can't say which prefix it runs in
-        let save_path = super::wine_prefix::documents_dir_for_exe(exe)
-            .or_else(super::wine_prefix::rocket_league_documents_dir)
-            .map(|docs| save_data_dir_in(&docs, platform))
-            .unwrap_or_else(|| get_save_data_path(platform));
-
-        return Some(RlProcessInfo {
-            pid: pid.as_u32(),
-            exe_path: exe.to_path_buf(),
-            root_dir: root,
-            platform,
-            save_data_path: save_path,
-        });
-    }
-    None
+    Some(RlProcessInfo {
+        pid,
+        exe_path: exe,
+        root_dir: root,
+        platform,
+        save_data_path: save_path,
+    })
 }
 
 /// pid of the first process whose exe name contains `name` (case-insensitive).
@@ -327,7 +321,7 @@ pub fn find_process(name: &str) -> Option<u32> {
     sys.refresh_processes_specifics(
         ProcessesToUpdate::All,
         true,
-        ProcessRefreshKind::nothing().with_exe(sysinfo::UpdateKind::OnlyIfNotSet),
+        ProcessRefreshKind::nothing().with_exe(sysinfo::UpdateKind::OnlyIfNotSet).without_tasks(),
     );
     sys.processes()
         .iter()
@@ -366,5 +360,35 @@ mod wine_path_tests {
     fn unix_and_relative_paths() {
         assert_eq!(wine_to_unix_path("/a/RocketLeague.exe", || None), Some(PathBuf::from("/a/RocketLeague.exe")));
         assert_eq!(wine_to_unix_path("RocketLeague.exe", || None), None);
+    }
+}
+
+#[cfg(test)]
+mod install_tests {
+    use super::*;
+    use std::os::unix::process::CommandExt;
+
+    #[test]
+    fn reads_a_running_game_from_its_pid() {
+        let root = std::env::temp_dir().join(format!("hebnix-install-{}", std::process::id()));
+        let exe = root.join("Binaries/Win64/RocketLeague.exe");
+        std::fs::create_dir_all(exe.parent().unwrap()).unwrap();
+        std::fs::create_dir_all(root.join("TAGame")).unwrap();
+        std::fs::write(&exe, b"").unwrap();
+        // only argv[0] names the game, as under Wine. The process name stays "sleep", so a
+        // Hebnix running on this machine does not think the game has started.
+        let mut child = std::process::Command::new("sleep").arg0(&exe).arg("30").spawn().unwrap();
+
+        // spawn returns a moment before the kernel has the new command line in place
+        let found = (0..100).find_map(|_| {
+            std::thread::sleep(std::time::Duration::from_millis(10));
+            install_of(child.id())
+        });
+
+        child.kill().unwrap();
+        child.wait().unwrap();
+        std::fs::remove_dir_all(&root).unwrap();
+        assert_eq!(found, Some((exe, root, RlPlatform::Unknown)));
+        assert_eq!(install_of(std::process::id()), None);
     }
 }

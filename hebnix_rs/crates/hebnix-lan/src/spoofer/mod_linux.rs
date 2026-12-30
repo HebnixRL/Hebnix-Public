@@ -196,6 +196,8 @@ pub fn run_privileged(action: PrivilegedAction, base_dir: &Path) -> Result<(), S
     let status = command
         .status()
         .map_err(|error| format!("could not run pkexec: {error}"))?;
+    // the change was made in that other process
+    ca::forget_trust_check();
     if status.success() {
         Ok(())
     } else {
@@ -820,6 +822,7 @@ pub fn http_needs_elevated_relaunch() -> bool {
 /// the normal user first so they stay owned by them; only the p11-kit trust
 /// step runs through pkexec.
 pub fn install_certificate(base_dir: &Path) -> Result<(), String> {
+    ca::forget_trust_check();
     if ca::is_current_installed(base_dir) {
         return Ok(());
     }

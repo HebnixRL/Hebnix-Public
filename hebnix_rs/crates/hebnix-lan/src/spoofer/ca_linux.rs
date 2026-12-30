@@ -4,6 +4,8 @@
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::Mutex;
+use std::time::{Duration, Instant};
 
 use rcgen::{
     BasicConstraints, CertificateParams, CertificateRevocationListParams, CrlDistributionPoint,
@@ -213,7 +215,9 @@ pub fn install(base_dir: &Path) -> Result<(), String> {
         return Err(format!("{} is missing", der.display()));
     }
     let _ = uninstall(base_dir); // kick out any older CA of ours first
-    trust(&["anchor", "--store", &der.to_string_lossy()]).map(|_| ())
+    let stored = trust(&["anchor", "--store", &der.to_string_lossy()]).map(|_| ());
+    forget_trust_check();
+    stored
 }
 
 /// one trusted anchor carrying our label, as printed by `trust dump`
@@ -269,6 +273,29 @@ fn installed_anchors() -> Result<Vec<Anchor>, String> {
     trust(&["dump", "--filter=ca-anchors"]).map(|out| parse_anchors(&out))
 }
 
+const TRUST_TTL: Duration = Duration::from_secs(30);
+/// when the system was asked, about which certificate, and the answer
+static TRUST: Mutex<Option<(Instant, String, bool)>> = Mutex::new(None);
+
+/// `probe`'s answer for `cert`, asked at most every TRUST_TTL: it runs `trust dump` over
+/// every system certificate, and the proxy monitor asks four times a second.
+fn cached_trust(cert: &str, probe: impl FnOnce() -> bool) -> bool {
+    let mut cache = TRUST.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some((at, known, trusted)) = cache.as_ref() {
+        if at.elapsed() < TRUST_TTL && known == cert {
+            return *trusted;
+        }
+    }
+    let trusted = probe();
+    *cache = Some((Instant::now(), cert.to_string(), trusted));
+    trusted
+}
+
+/// Makes the next trust check ask the system again.
+pub fn forget_trust_check() {
+    *TRUST.lock().unwrap_or_else(|e| e.into_inner()) = None;
+}
+
 /// is our current CA trusted. compares the trusted cert itself, not just the
 /// label, so a stale anchor from an older CA does not count.
 pub fn is_current_installed(base_dir: &Path) -> bool {
@@ -276,7 +303,7 @@ pub fn is_current_installed(base_dir: &Path) -> bool {
         return false;
     };
     let ours = pem_body(&cert_pem);
-    installed_anchors().is_ok_and(|anchors| anchors.iter().any(|a| a.pem_body == ours))
+    cached_trust(&ours, || installed_anchors().is_ok_and(|anchors| anchors.iter().any(|a| a.pem_body == ours)))
 }
 
 /// remove every anchor carrying our label, including ones from an older CA
@@ -285,6 +312,7 @@ pub fn uninstall(_base_dir: &Path) -> Result<(), String> {
     for anchor in installed_anchors()? {
         trust(&["anchor", "--remove", &anchor.uri])?;
     }
+    forget_trust_check();
     Ok(())
 }
 
@@ -305,4 +333,27 @@ fn trust(args: &[&str]) -> Result<String, String> {
         stderr.trim().to_string()
     };
     Err(format!("trust: {msg}"))
+}
+
+#[cfg(test)]
+mod trust_cache_tests {
+    use super::*;
+
+    #[test]
+    fn asks_once_until_the_certificate_changes_or_it_is_forgotten() {
+        let mut asked = 0;
+        let mut ask = |cert: &str, answer: bool| {
+            cached_trust(cert, || {
+                asked += 1;
+                answer
+            })
+        };
+        forget_trust_check();
+        assert!(ask("one", true));
+        assert!(ask("one", false), "the cached answer is used");
+        assert!(!ask("two", false), "another certificate is asked about");
+        forget_trust_check();
+        assert!(ask("two", true), "forgetting asks again");
+        assert_eq!(asked, 3);
+    }
 }

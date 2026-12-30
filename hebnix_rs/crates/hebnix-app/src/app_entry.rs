@@ -233,6 +233,12 @@ fn dcomp_wgpu_options() -> eframe::egui_wgpu::WgpuConfiguration {
 
 #[cfg(target_os = "linux")]
 fn main() -> eframe::Result {
+    // glibc otherwise gives the threads up to eight 64 MB heaps per core, and what one
+    // frees stays with it. Before any thread is started.
+    #[cfg(target_env = "gnu")]
+    unsafe {
+        libc::mallopt(libc::M_ARENA_MAX, 2);
+    }
     register_hooks();
     unsafe {
         crate::webview::render_mode::init();
