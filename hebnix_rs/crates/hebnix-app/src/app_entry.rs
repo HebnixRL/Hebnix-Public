@@ -177,6 +177,29 @@ fn setup_logging(base_dir: &std::path::Path) {
     }
 }
 
+/// The cleanup watchdog runs while Hebnix is closed and while the next one starts,
+/// so it appends to its own log instead of rotating hebnix.log.
+fn setup_watchdog_logging(base_dir: &std::path::Path) {
+    const MAX_BYTES: u64 = 256 * 1024;
+
+    let path = base_dir.join("watchdog.log");
+    if std::fs::metadata(&path).is_ok_and(|log| log.len() > MAX_BYTES) {
+        let _ = std::fs::remove_file(&path);
+    }
+    let filter = tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| "info".into());
+    let _ = tracing_subscriber::fmt()
+        .with_env_filter(filter)
+        .with_ansi(false)
+        // opened per line: an uninstall must be able to delete the folder meanwhile
+        .with_writer(move || -> Box<dyn std::io::Write> {
+            match std::fs::OpenOptions::new().create(true).append(true).open(&path) {
+                Ok(file) => Box::new(file),
+                Err(_) => Box::new(std::io::sink()),
+            }
+        })
+        .try_init();
+}
+
 fn setup_panic_hook(base_dir: &std::path::Path) {
     let crash_path = base_dir.join("crash.txt");
     let default_hook = std::panic::take_hook();
@@ -266,6 +289,7 @@ fn main() -> eframe::Result {
 
     let base_dir = config::base_dir();
     if let Some(parent_pid) = watchdog::parent_pid() {
+        setup_watchdog_logging(&config::base_dir());
         watchdog::run(parent_pid);
         return Ok(());
     }
@@ -393,6 +417,7 @@ fn main() -> eframe::Result {
     }
     if patcher::workshop_menu::handle_uninstall_worker() { return Ok(()); }
     if let Some(parent_pid) = watchdog::parent_pid() {
+        setup_watchdog_logging(&config::base_dir());
         watchdog::run(parent_pid);
         return Ok(());
     }

@@ -18,7 +18,7 @@ use std::io::{BufRead, BufReader, Read};
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, Command, Stdio};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use crossbeam_channel::Sender;
 use serde::Deserialize;
@@ -73,6 +73,7 @@ pub struct TailcatSidecarHandle {
     // held open: the sidecar exits when this closes
     stdin: Mutex<Option<ChildStdin>>,
     peers: Arc<Mutex<HashMap<String, PeerInfo>>>,
+    started: Instant,
 }
 
 impl std::fmt::Debug for TailcatSidecarHandle {
@@ -132,6 +133,9 @@ impl TailcatSidecarHandle {
             .stderr(Stdio::piped())
             .spawn()
             .map_err(|error| format!("could not start {}: {error}", binary.display()))?;
+        let started = Instant::now();
+        let pid = child.id();
+        tracing::info!(pid, relay_only, "hebnix-tc started");
         let stdin = child.stdin.take();
         let stdout = child.stdout.take().ok_or("sidecar has no stdout")?;
         let stderr = child.stderr.take().ok_or("sidecar has no stderr")?;
@@ -145,9 +149,13 @@ impl TailcatSidecarHandle {
             child: Mutex::new(Some(child)),
             stdin: Mutex::new(stdin),
             peers,
+            started,
         };
         match ready_rx.recv_timeout(READY_TIMEOUT) {
-            Ok(Ok(())) => Ok(handle),
+            Ok(Ok(())) => {
+                tracing::info!(pid, "hebnix-tc ready after {} ms", started.elapsed().as_millis());
+                Ok(handle)
+            }
             Ok(Err(error)) => Err(error),
             Err(_) => Err("the multiplayer helper did not start in time".to_string()),
         }
@@ -173,14 +181,25 @@ impl TailcatSidecarHandle {
         let Some(mut process) = child.take() else {
             return;
         };
+        let pid = process.id();
+        let ran = self.started.elapsed().as_secs();
+        let stopping = Instant::now();
         for _ in 0..20 {
-            if process.try_wait().ok().flatten().is_some() {
+            if let Some(status) = process.try_wait().ok().flatten() {
+                let took = stopping.elapsed().as_millis();
+                tracing::info!(pid, "hebnix-tc stopped in {took} ms after running {ran} s ({status})");
                 return;
             }
             std::thread::sleep(Duration::from_millis(100));
         }
-        let _ = process.kill();
-        let _ = process.wait();
+        tracing::warn!(pid, "hebnix-tc ignored the stop signal for 2 s after running {ran} s, killing it");
+        if let Err(error) = process.kill() {
+            tracing::error!(pid, "hebnix-tc could not be killed: {error}");
+        }
+        match process.wait() {
+            Ok(status) => tracing::info!(pid, "hebnix-tc killed ({status})"),
+            Err(error) => tracing::error!(pid, "hebnix-tc may still be running: {error}"),
+        }
     }
 }
 
@@ -277,6 +296,7 @@ fn spawn_event_reader(
             if !reported_ready {
                 let _ = ready.try_send(Err("the multiplayer helper exited".to_string()));
             }
+            tracing::info!("hebnix-tc closed its event stream");
             let _ = tx.send(AppMsg::TailcatExited);
         })
         .ok();

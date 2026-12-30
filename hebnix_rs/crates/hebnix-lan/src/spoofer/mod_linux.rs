@@ -314,6 +314,15 @@ fn restore_prefix_proxy(base_dir: &Path) -> Restore {
     }
 }
 
+/// one log line on what Hebnix has left in the prefixes' network settings
+pub fn network_state(base_dir: &Path) -> String {
+    format!(
+        "prefix proxy backup: {}, prefix proxy in use: {}",
+        marker_path(base_dir).is_file(),
+        prefix_proxy_in_use(base_dir)
+    )
+}
+
 pub fn restore_if_crashed(base_dir: &Path) {
     if marker_path(base_dir).is_file() {
         tracing::warn!("stale HTTP proxy marker, restoring the Wine prefix proxy");
@@ -692,13 +701,18 @@ impl SpooferManager {
     /// still has the prefix proxy (it would lose its connection otherwise);
     /// it stops once the setting could be restored.
     fn stop_http(&self) {
-        self.http_active.store(false, Ordering::Release);
+        let was_active = self.http_active.swap(false, Ordering::AcqRel);
         if restore_prefix_proxy(&self.base_dir) == Restore::PrefixInUse {
+            // the lifecycle monitor keeps calling this; log the change only
+            if was_active {
+                tracing::info!("HTTP spoofing off; proxy stays up until Rocket League exits");
+            }
             return;
         }
         if let Ok(mut proxy) = self.http_proxy.lock() {
             if let Some(proxy) = proxy.take() {
                 proxy.stop();
+                tracing::info!("HTTP proxy stopped");
             }
         }
         if let Ok(mut crl) = self.crl.lock() {

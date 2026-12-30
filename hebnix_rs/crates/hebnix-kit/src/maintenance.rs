@@ -279,6 +279,7 @@ pub fn removal_paths(base: &Path, options: &UninstallUi) -> Vec<PathBuf> {
         names.extend([
             "hebnix.log",
             "hebnix.log.old",
+            "watchdog.log",
             "hebnix-lite.log",
             "crash.txt",
             "theme_errors.txt",

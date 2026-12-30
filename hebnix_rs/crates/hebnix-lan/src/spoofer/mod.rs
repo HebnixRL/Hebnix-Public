@@ -76,13 +76,19 @@ pub fn hold_proxy_until_game_exits(base_dir: &Path) {
     else {
         return;
     };
-    let Ok(proxy) = http::HttpProxy::start_passthrough(port) else {
-        return;
+    let proxy = match http::HttpProxy::start_passthrough(port) {
+        Ok(proxy) => proxy,
+        Err(error) => {
+            tracing::warn!("HTTP proxy port {port} could not be held for the running game: {error}");
+            return;
+        }
     };
+    tracing::info!("HTTP proxy port {port} held until Rocket League exits");
     while hebnix_sdk::process::is_rocket_league_running() {
         std::thread::sleep(std::time::Duration::from_secs(1));
     }
     proxy.stop();
+    tracing::info!("Rocket League exited; HTTP proxy port {port} released");
 }
 
 fn is_hebnix_proxy_server(server: &str) -> bool {
@@ -270,6 +276,7 @@ fn restore_legacy_hebnix_proxy(base_dir: &Path) {
                 tracing::error!("Could not restore HTTP proxy settings: {error}");
                 return;
             }
+            tracing::info!("Windows proxy settings restored");
         } else {
             tracing::error!("Cannot read the HTTP proxy backup; keeping it for recovery");
             return;
@@ -289,6 +296,22 @@ pub fn restore_if_crashed(base_dir: &Path) {
             tracing::warn!("Could not clean up the account HTTP redirect: {error}");
         }
     }
+}
+
+/// One log line on what Hebnix has left in the system's network settings. A proxy
+/// Hebnix did not set is only reported as "other": its address is private.
+pub fn network_state(base_dir: &Path) -> String {
+    let current = read_current_proxy();
+    let proxy = match current.proxy_server.as_deref() {
+        _ if current.proxy_enable.unwrap_or(0) == 0 => "off",
+        Some(server) if is_hebnix_proxy_server(server) => "hebnix",
+        _ => "other",
+    };
+    format!(
+        "system proxy: {proxy}, proxy backup: {}, hosts redirects: {}",
+        marker_path(base_dir).is_file(),
+        crate::hosts_file::has_redirects()
+    )
 }
 
 fn refresh_wininet() {
@@ -535,6 +558,7 @@ impl SpooferManager {
             proxy_server: Some(proxy_server(port)),
             proxy_override: Some("127.0.0.1;localhost;<local>".into()),
         })?;
+        tracing::info!("Windows proxy settings point at Hebnix on port {port}");
         let _ = self.tx.send(AppMsg::Log(format!(
             "[Spoofer] Account HTTPS proxy ready on {PROXY_HOST}:{port} for {ACCOUNT_HOST}. Restart Rocket League to refresh its cached display name."
         )));
@@ -542,10 +566,14 @@ impl SpooferManager {
     }
 
     fn stop_http(&self) -> Result<(), String> {
-        self.http_active.store(false, Ordering::Release);
+        let was_active = self.http_active.swap(false, Ordering::AcqRel);
         // The running game cached this proxy: keep it up (rules are off) until the
         // game exits. If Hebnix itself exits first, the watchdog takes the port over.
         if self.redirect_active.load(Ordering::Acquire) && self.game_running() {
+            // the lifecycle monitor calls this 4 times a second; log the change only
+            if was_active {
+                tracing::info!("HTTP spoofing off; proxy stays up until Rocket League exits");
+            }
             return Ok(());
         }
         if self.redirect_active.load(Ordering::Acquire) {
@@ -559,6 +587,7 @@ impl SpooferManager {
         if let Ok(mut proxy) = self.http_proxy.lock() {
             if let Some(proxy) = proxy.take() {
                 proxy.stop();
+                tracing::info!("HTTP proxy stopped");
             }
         }
         if let Ok(mut crl) = self.crl.lock() {

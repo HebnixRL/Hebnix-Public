@@ -3612,6 +3612,10 @@ impl HebnixApp {
     }
 
     fn force_quit(&mut self, ctx: &egui::Context) {
+        tracing::info!(
+            "exit: closing, Rocket League running: {}",
+            hebnix_sdk::process::is_rocket_league_running()
+        );
         self.quitting = true;
         self.config.window.width = self.last_size.0;
         self.config.window.height = self.last_size.1;
@@ -3630,18 +3634,19 @@ impl HebnixApp {
             return;
         }
 
-        self.spoofer_mgr.shutdown();
-        self.plugin_mgr.unload_all();
-        self.stats.stop();
-        self.ws_stats.stop();
-        self.monitor.stop();
-        self.discord_presence.stop();
+        exit_step("spoofer", || self.spoofer_mgr.shutdown());
+        exit_step("plugins", || self.plugin_mgr.unload_all());
+        exit_step("stats", || self.stats.stop());
+        exit_step("websocket stats", || self.ws_stats.stop());
+        exit_step("game monitor", || self.monitor.stop());
+        exit_step("Discord presence", || self.discord_presence.stop());
         self.tray = None;
         // std::process::exit() terminates immediately without running Rust
         // destructors, so `impl Drop for HebnixApp` (which would otherwise
         // stop the multiplayer sidecar) never runs on this path. Do that
         // explicitly here rather than relying on process teardown to do it.
-        self.workshop.suspend_multiplayer();
+        exit_step("multiplayer", || self.workshop.suspend_multiplayer());
+        tracing::info!("exit: done, {}", crate::spoofer::network_state(&self.base_dir));
         std::process::exit(0);
     }
 
@@ -9796,6 +9801,13 @@ fn install_zip(zip_path: &std::path::Path, plugin_dir: &std::path::Path) -> Resu
     let mut archive = zip::ZipArchive::new(file).map_err(|e| e.to_string())?;
     archive.extract(plugin_dir).map_err(|e| e.to_string())?;
     Ok(())
+}
+
+/// Runs one part of closing Hebnix and logs how long it took.
+fn exit_step<T>(name: &str, step: impl FnOnce() -> T) {
+    let began = std::time::Instant::now();
+    step();
+    tracing::info!("exit: {name} stopped in {} ms", began.elapsed().as_millis());
 }
 
 impl Drop for HebnixApp {

@@ -1,5 +1,5 @@
 //! "Copy logs for support": redacted copies of Rocket League's Launch.log and
-//! hebnix.log, put on the clipboard as two files.
+//! hebnix.log, and watchdog.log when there is one, put on the clipboard as files.
 
 use std::path::{Path, PathBuf};
 use std::sync::{LazyLock, Mutex};
@@ -58,11 +58,13 @@ pub fn write_copies(base_dir: &Path, sources: &[PathBuf]) -> Result<(Vec<PathBuf
     Ok((copies, missing))
 }
 
-/// Redacted copies of Launch.log and hebnix.log, and the names of those not found.
+/// Redacted copies of Launch.log, hebnix.log and watchdog.log, and the names of those not
+/// found. watchdog.log only exists once Hebnix has been closed, so it is never missed.
 pub fn collect(base_dir: &Path) -> Result<(Vec<PathBuf>, Vec<String>), String> {
     let launch_log = hebnix_sdk::utils::paths::documents_dir()
         .map(|documents| documents.join("My Games/Rocket League/TAGame/Logs/Launch.log"));
-    let sources: Vec<PathBuf> = launch_log.into_iter().chain([base_dir.join("hebnix.log")]).collect();
+    let sources: Vec<PathBuf> = launch_log.into_iter().chain([base_dir.join("hebnix.log")])
+        .chain(Some(base_dir.join("watchdog.log")).filter(|log| log.is_file())).collect();
     let (copies, missing) = write_copies(base_dir, &sources)?;
     if copies.is_empty() {
         return Err("no log files were found".into());
@@ -70,7 +72,7 @@ pub fn collect(base_dir: &Path) -> Result<(Vec<PathBuf>, Vec<String>), String> {
     Ok((copies, missing))
 }
 
-/// Puts redacted copies of both logs on the clipboard as files. Returns what to tell the
+/// Puts redacted copies of the logs on the clipboard as files. Returns what to tell the
 /// user.
 pub fn copy_to_clipboard(base_dir: &Path) -> Result<String, String> {
     // kept for the life of the app: the clipboard is served by whoever set it
