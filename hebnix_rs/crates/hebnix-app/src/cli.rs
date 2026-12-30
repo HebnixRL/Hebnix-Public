@@ -62,7 +62,7 @@ Sends a command to the running Hebnix, starting it in the tray first if needed.
   cvar <name> [value]
   quit | restart                        Rocket League
   repatch [all]
-  find [category] <name|product id>
+  find [category] <name|product id>     categories: bodies, wheels, skins, ...
   spawn <product id> [paint] [rarity]
   swap <category> <item> --replaces <item>
   swaps | unswap <number|all>
@@ -336,8 +336,8 @@ pub fn settings_set(config: &mut Value, path: &str, raw: &str) -> Result<(), Str
 
 /// Whether a console line says the command did not work.
 pub fn is_failure(line: &str) -> bool {
-    const SIGNS: [&str; 12] = [
-        "Not available", "must be",
+    const SIGNS: [&str; 14] = [
+        "Not available", "must be", "has not been registered", "Invalid cvar",
         "Usage:", "Error:", "failed:", "Failed:", "unrecognized", "Cannot ", "Close Rocket League",
         "still loading", "No account save", "No swap with that number",
     ];
@@ -624,6 +624,8 @@ mod tests {
             "[Console] Command 'x' unrecognized. Options: help",
             "[Console] Swap failed: no",
             "[Console] Close Rocket League before swapping.",
+            "[Console] Cvar 'x' has not been registered by a plugin.",
+            "[Console] Invalid cvar command: no value.",
             "[Swapper] Error: could not write",
         ] {
             assert!(is_failure(line), "{line}");

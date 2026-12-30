@@ -5,8 +5,8 @@ not running, it is started in the tray first.
 
 ```
 hebnix status
-hebnix find body octane
-hebnix swap body Octane --replaces Fennec
+hebnix find bodies octane
+hebnix swap bodies Octane --replaces Fennec
 hebnix plugin unload "Stadium TV"
 hebnix settings set settings.start_in_tray true
 ```
@@ -44,6 +44,10 @@ moment also gives 1.
 | `quit`, `restart` | Rocket League |
 | `find`, `spawn`, `swap`, `swaps`, `unswap`, `repatch`, `account`, `open` | as on the Console page |
 | `action <type> [json]` | anything a Hebnix page can do |
+
+Item categories are `antennas`, `anthems`, `banners`, `bodies`, `boosts`,
+`borders`, `engines`, `finishes`, `goals`, `skins`, `toppers`, `trails` and
+`wheels`. In `find` any other word is taken as part of the name.
 
 The Console page writes `swap <category> <item> > <replaced item>`. A shell reads
 `>` as a redirect, so type `--replaces` (or quote it, `">"`).
