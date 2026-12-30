@@ -1264,6 +1264,7 @@ impl HebnixApp {
                 let _ = config.save(&base_dir);
             }
             winutil::set_minimize_to_tray(config.settings.minimize_to_tray);
+            winutil::set_hotkey_restricted(config.settings.restrict_hotkey_to_hebnix_or_rocket_league);
         }
         crate::ui::save_file_items::set_unlocked(config.settings.save_file_items_unlocked);
         let hidden = (config.settings.start_in_tray || crate::cli::tray_requested())
@@ -1285,6 +1286,13 @@ impl HebnixApp {
         let toggle_tx = control_tx.clone();
         let toggle_ctx = cc.egui_ctx.clone();
         let on_toggle = move || {
+            // open on a workspace nobody is looking at: bring it here instead of hiding it.
+            // Done on this thread, as a window out of view may get no redraws
+            #[cfg(target_os = "linux")]
+            if winutil::bring_main_window_here() {
+                tracing::info!("show/hide key brought the window to this workspace");
+                return;
+            }
             // a window minimized on Wayland gets no redraws, so the toggle
             // below would never be handled until it is back
             #[cfg(target_os = "linux")]
@@ -1810,6 +1818,8 @@ impl HebnixApp {
     }
 
     fn save_config(&mut self) {
+        #[cfg(target_os = "linux")]
+        winutil::set_hotkey_restricted(self.config.settings.restrict_hotkey_to_hebnix_or_rocket_league);
         if let Err(e) = self.config.save(&self.base_dir) {
             self.console
                 .write(format!("[Console] Failed to save config: {e}"));
@@ -3213,7 +3223,12 @@ impl HebnixApp {
             // game's workspace, so only do that when popping over the game;
             // otherwise F2 from another workspace would drag the user back.
             // XWayland always takes focus on show, so the window is typeable at once.
-            if self.topmost || self.config.settings.hide_method == crate::config::HideMethod::XWayland {
+            // Hyprland puts a parked window back where it was hidden from, which may
+            // not be the workspace in use now, so it is brought over.
+            if self.topmost
+                || (!hebnix_sdk::process::bring_own_window_here(std::process::id(), || {})
+                    && self.config.settings.hide_method == crate::config::HideMethod::XWayland)
+            {
                 winutil::focus_main_window();
             }
             self.restore_window_geometry(self.topmost);

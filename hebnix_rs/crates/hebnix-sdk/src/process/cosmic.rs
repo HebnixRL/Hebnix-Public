@@ -22,13 +22,13 @@ use wayland_client::globals::{GlobalListContents, registry_queue_init};
 use wayland_client::protocol::{
     wl_output::WlOutput, wl_registry::WlRegistry, wl_seat::WlSeat,
 };
-use wayland_client::{Connection, Dispatch, EventQueue, Proxy, QueueHandle, event_created_child};
+use wayland_client::{Connection, Dispatch, EventQueue, Proxy, QueueHandle, WEnum, event_created_child};
 use wayland_protocols::ext::foreign_toplevel_list::v1::client::{
     ext_foreign_toplevel_handle_v1::{self, ExtForeignToplevelHandleV1},
     ext_foreign_toplevel_list_v1::{self, ExtForeignToplevelListV1},
 };
 use wayland_protocols::ext::workspace::v1::client::{
-    ext_workspace_group_handle_v1::ExtWorkspaceGroupHandleV1,
+    ext_workspace_group_handle_v1::{self, ExtWorkspaceGroupHandleV1},
     ext_workspace_handle_v1::{self, ExtWorkspaceHandleV1},
     ext_workspace_manager_v1::{self, ExtWorkspaceManagerV1},
 };
@@ -71,11 +71,21 @@ impl Output {
     }
 }
 
+/// a workspace group: the screen it is on and the workspaces in it
+struct Group {
+    handle: ExtWorkspaceGroupHandleV1,
+    output: Option<ObjectId>,
+    workspaces: Vec<ExtWorkspaceHandleV1>,
+}
+
 #[derive(Default)]
 struct State {
     info: Option<ZcosmicToplevelInfoV1>,
     toplevels: Vec<Toplevel>,
     outputs: Vec<Output>,
+    groups: Vec<Group>,
+    /// the workspaces being shown, one per screen
+    active: Vec<ExtWorkspaceHandleV1>,
 }
 
 impl State {
@@ -189,6 +199,53 @@ pub(super) fn windows() -> Option<Vec<Window>> {
 pub(super) fn outputs() -> Vec<Rect> {
     with_session(|s| s.state.outputs.iter().filter_map(Output::rect).collect())
         .unwrap_or_default()
+}
+
+/// When the first window `wanted` accepts is on a workspace no screen is showing,
+/// move it to the one in use and focus it. False when it is already in view or
+/// can't be moved.
+pub(super) fn bring_here(wanted: impl Fn(&str, &str) -> bool, before: impl FnOnce()) -> bool {
+    with_session(|s| {
+        if s.manager.version() < zcosmic_toplevel_manager_v1::REQ_MOVE_TO_EXT_WORKSPACE_SINCE {
+            return false;
+        }
+        let state = &s.state;
+        let Some(own) = state.toplevels.iter().find(|t| wanted(&t.app_id, &t.title)) else {
+            return false;
+        };
+        let Some(handle) = own.cosmic.as_ref() else {
+            return false;
+        };
+        if own.workspaces.is_empty() || own.workspaces.iter().any(|w| state.active.contains(w)) {
+            return false;
+        }
+        // the screen in use is the focused window's; on an empty workspace there is none
+        let Some(here) = state
+            .toplevels
+            .iter()
+            .filter(|t| t.focused)
+            .find_map(|t| t.workspaces.iter().find(|w| state.active.contains(w)))
+            .or_else(|| state.active.first())
+        else {
+            return false;
+        };
+        let Some(output) = state
+            .groups
+            .iter()
+            .find(|g| g.workspaces.contains(here))
+            .and_then(|g| g.output.as_ref())
+            .and_then(|id| state.outputs.iter().find(|o| o.proxy.id() == *id))
+            .or_else(|| state.outputs.first())
+        else {
+            return false;
+        };
+        before();
+        s.manager.unset_minimized(handle);
+        s.manager.move_to_ext_workspace(handle, here, &output.proxy);
+        s.manager.activate(handle, &s.seat);
+        s.conn.flush().is_ok()
+    })
+    .unwrap_or(false)
 }
 
 /// unminimize and focus the first window `wanted(app_id, title)` accepts.
@@ -413,7 +470,34 @@ wayland_client::delegate_noop!(State: ignore ZcosmicToplevelManagerV1);
 wayland_client::delegate_noop!(State: ignore WlSeat);
 wayland_client::delegate_noop!(State: ignore WlOutput);
 wayland_client::delegate_noop!(State: ignore ZxdgOutputManagerV1);
-wayland_client::delegate_noop!(State: ignore ExtWorkspaceGroupHandleV1);
+impl Dispatch<ExtWorkspaceGroupHandleV1, ()> for State {
+    fn event(
+        state: &mut Self,
+        handle: &ExtWorkspaceGroupHandleV1,
+        event: ext_workspace_group_handle_v1::Event,
+        _: &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        use ext_workspace_group_handle_v1::Event;
+        let at = state.groups.iter().position(|g| &g.handle == handle).unwrap_or_else(|| {
+            state.groups.push(Group { handle: handle.clone(), output: None, workspaces: Vec::new() });
+            state.groups.len() - 1
+        });
+        let group = &mut state.groups[at];
+        match event {
+            Event::OutputEnter { output } => group.output = Some(output.id()),
+            Event::OutputLeave { .. } => group.output = None,
+            Event::WorkspaceEnter { workspace } => group.workspaces.push(workspace),
+            Event::WorkspaceLeave { workspace } => group.workspaces.retain(|w| w != &workspace),
+            Event::Removed => {
+                state.groups.remove(at);
+                handle.destroy();
+            }
+            _ => {}
+        }
+    }
+}
 
 impl Dispatch<ExtWorkspaceHandleV1, ()> for State {
     fn event(
@@ -424,12 +508,25 @@ impl Dispatch<ExtWorkspaceHandleV1, ()> for State {
         _: &Connection,
         _: &QueueHandle<Self>,
     ) {
-        // a removed workspace sends no leave for the windows that were on it
-        if let ext_workspace_handle_v1::Event::Removed = event {
-            for toplevel in &mut state.toplevels {
-                toplevel.workspaces.retain(|w| w != workspace);
+        match event {
+            ext_workspace_handle_v1::Event::State { state: WEnum::Value(flags) } => {
+                state.active.retain(|w| w != workspace);
+                if flags.contains(ext_workspace_handle_v1::State::Active) {
+                    state.active.push(workspace.clone());
+                }
             }
-            workspace.destroy();
+            // a removed workspace sends no leave for the windows that were on it
+            ext_workspace_handle_v1::Event::Removed => {
+                for toplevel in &mut state.toplevels {
+                    toplevel.workspaces.retain(|w| w != workspace);
+                }
+                state.active.retain(|w| w != workspace);
+                for group in &mut state.groups {
+                    group.workspaces.retain(|w| w != workspace);
+                }
+                workspace.destroy();
+            }
+            _ => {}
         }
     }
 }

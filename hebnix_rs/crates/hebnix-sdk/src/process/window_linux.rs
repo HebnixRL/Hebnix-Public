@@ -303,6 +303,7 @@ fn own_hyprland_client() -> Option<Value> {
 
 fn hyprland_move_silently(address: &str, workspace: &str) {
     if hyprland_lua() {
+        let workspace = workspace.replace('\\', "\\\\").replace('\'', "\\'");
         hyprland_lua_dispatch(&format!(
             "hl.dsp.window.move({{ workspace = '{workspace}', window = 'address:{address}', follow = false }})"
         ));
@@ -336,11 +337,56 @@ fn hyprland_focus_under_cursor() {
             )
         });
     let Some(address) = under.and_then(|c| c.get("address")?.as_str()) else { return };
+    hyprland_focus(address);
+}
+
+fn hyprland_focus(address: &str) {
     if hyprland_lua() {
         hyprland_lua_dispatch(&format!("hl.dsp.focus({{ window = 'address:{address}' }})"));
     } else {
         hyprctl_raw(&format!("dispatch focuswindow address:{address}"));
     }
+}
+
+fn hyprland_bring_here(before: impl FnOnce()) -> bool {
+    let Some(client) = own_hyprland_client() else { return false };
+    if client.get("pinned").and_then(Value::as_bool) == Some(true) {
+        return false;
+    }
+    let Some(monitors) = hyprctl_json("monitors") else { return false };
+    let Some(monitors) = monitors.as_array() else { return false };
+    // by name: 0.57 gives named and special workspaces no id
+    let name = |holder: &Value, key: &str| {
+        holder.get(key).and_then(|w| w.get("name")).and_then(Value::as_str).unwrap_or_default().to_string()
+    };
+    let workspace = name(&client, "workspace");
+    let Some(address) = client.get("address").and_then(Value::as_str) else { return false };
+    // on any screen counts as in view: a second monitor keeps its window
+    if workspace.is_empty()
+        || monitors
+            .iter()
+            .any(|m| name(m, "activeWorkspace") == workspace || name(m, "specialWorkspace") == workspace)
+    {
+        return false;
+    }
+    let Some(focused) = monitors.iter().find(|m| m.get("focused").and_then(Value::as_bool) == Some(true)) else {
+        return false;
+    };
+    let number = focused.get("activeWorkspace").and_then(|w| w.get("id")).and_then(Value::as_i64);
+    let target = match (name(focused, "specialWorkspace"), number) {
+        (special, _) if !special.is_empty() => special,
+        (_, Some(number)) if number > 0 => number.to_string(),
+        _ => format!("name:{}", name(focused, "activeWorkspace")),
+    };
+    before();
+    hyprland_move_silently(address, &target);
+    hyprland_focus(address);
+    if hyprland_lua() {
+        hyprland_lua_dispatch("hl.dsp.window.bring_to_top()");
+    } else {
+        hyprctl_raw("dispatch bringactivetotop");
+    }
+    true
 }
 
 /// Hyprland can't minimize, and a native Wayland window can't unmap itself, so
@@ -622,6 +668,11 @@ struct NiriWorkspace {
     id: u64,
     #[serde(default)]
     output: Option<String>,
+    /// the one its output is showing
+    #[serde(default)]
+    is_active: bool,
+    #[serde(default)]
+    is_focused: bool,
 }
 
 /// (x, y, width, height) of an output: logical position, physical size
@@ -796,6 +847,27 @@ fn niri_rl_window_rect() -> Option<(i32, i32, i32, i32)> {
     from_layout.or_else(|| output.map(|(x, y, w, h)| (x, y, x + w, y + h)))
 }
 
+fn niri_bring_here(own_pid: u32, before: impl FnOnce()) -> bool {
+    let Some(own) = niri_own_window(own_pid) else { return false };
+    let Some(spaces) = niri_query("Workspaces")
+        .and_then(|spaces| serde_json::from_value::<Vec<NiriWorkspace>>(spaces).ok())
+    else {
+        return false;
+    };
+    let Some(on) = own.workspace_id else { return false };
+    if spaces.iter().any(|ws| ws.id == on && ws.is_active) {
+        return false;
+    }
+    let Some(here) = spaces.iter().find(|ws| ws.is_focused) else { return false };
+    before();
+    niri_action(serde_json::json!({ "MoveWindowToWorkspace": {
+        "window_id": own.id,
+        "reference": { "Id": here.id },
+        "focus": false,
+    }}));
+    niri_action(serde_json::json!({ "FocusWindow": { "id": own.id } }))
+}
+
 // ===================== Sway / i3 / X11 backends =====================
 
 /// a window as seen by the Sway, i3 or X11 backends
@@ -960,6 +1032,78 @@ fn i3_float_own(compositor: Compositor, own_pid: u32, pop_over: bool) -> bool {
         ok &= i3ipc::run_command(&format!("{sel} focus"));
     }
     ok
+}
+
+/// None when the IPC socket can't be asked (i3 then goes the X11 way)
+fn i3_bring_here(compositor: Compositor, own_pid: u32, before: impl FnOnce()) -> Option<bool> {
+    let windows = i3ipc::windows_from_tree(&i3ipc::tree()?);
+    let spaces = i3ipc::workspaces()?;
+    let spaces = spaces.as_array()?;
+    let own = windows.iter().find(|w| match compositor {
+        Compositor::Sway => w.pid == Some(own_pid),
+        _ => w.title == OWN_TITLE,
+    });
+    let Some(on) = own.and_then(|w| w.workspace.as_deref()) else {
+        return Some(false);
+    };
+    let name = |ws: &Value| ws.get("name").and_then(Value::as_str).map(str::to_owned);
+    let is = |ws: &Value, key: &str| ws.get(key).and_then(Value::as_bool) == Some(true);
+    if spaces.iter().any(|ws| is(ws, "visible") && name(ws).as_deref() == Some(on)) {
+        return Some(false);
+    }
+    let Some(here) = spaces.iter().find(|ws| is(ws, "focused")).and_then(name) else {
+        return Some(false);
+    };
+    before();
+    let sel = own_criteria(compositor, own_pid);
+    // without the flag, auto back-and-forth bounces a move to the current workspace away again
+    i3ipc::run_command(&format!(
+        "{sel} move --no-auto-back-and-forth container to workspace {}",
+        quote_workspace(&here)
+    ));
+    Some(i3ipc::run_command(&format!("{sel} focus")))
+}
+
+fn x11_bring_here(own_pid: u32, before: impl FnOnce()) -> bool {
+    let Some(own) = x11::own_window(own_pid, OWN_TITLE) else { return false };
+    let Some(here) = x11::current_desktop_if_elsewhere(own) else { return false };
+    before();
+    x11::move_to_desktop(own, here);
+    x11::activate(own)
+}
+
+fn kwin_bring_here(before: impl FnOnce()) -> bool {
+    let number = |args: &[&str]| kdotool_line(args)?.parse::<u32>().ok();
+    let Some(here) = number(&["get_desktop"]) else { return false };
+    // a window on every desktop has no number, so it is left alone
+    let Some(on) = number(&["search", "--name", "^Hebnix$", "get_desktop_for_window"]) else {
+        return false;
+    };
+    if on == here {
+        return false;
+    }
+    before();
+    let here = here.to_string();
+    kdotool_lines(&["search", "--name", "^Hebnix$", "set_desktop_for_window", &here, "windowactivate", "windowraise"])
+        .is_some()
+}
+
+/// Our window is open on a workspace no screen is showing: move it to the one in
+/// use and focus it. `before` runs first, only when it is about to move. False
+/// when it is already in view, isn't up, or this desktop can't say.
+pub fn bring_own_window_here(own_pid: u32, before: impl FnOnce()) -> bool {
+    match compositor() {
+        Compositor::Hyprland => hyprland_bring_here(before),
+        Compositor::Niri => niri_bring_here(own_pid, before),
+        Compositor::Sway => i3_bring_here(Compositor::Sway, own_pid, before).unwrap_or(false),
+        Compositor::I3 if i3ipc::tree().is_some() => {
+            i3_bring_here(Compositor::I3, own_pid, before).unwrap_or(false)
+        }
+        Compositor::I3 | Compositor::X11 => x11_bring_here(own_pid, before),
+        Compositor::Kwin => kwin_bring_here(before),
+        Compositor::Cosmic => cosmic::bring_here(|_, title| title == OWN_TITLE, before),
+        Compositor::Other => false,
+    }
 }
 
 // ===================== shared cache + dispatch =====================
@@ -1454,6 +1598,10 @@ pub fn focus_rocket_league() -> bool {
 /// outside it brings the window back - this is that something. Hyprland has
 /// no minimize at all, so there's nothing to undo there.
 pub fn unminimize_own_window() -> bool {
+    // activating it where it was would switch the user to that workspace
+    if matches!(compositor(), Compositor::Kwin | Compositor::X11 | Compositor::I3 | Compositor::Cosmic) {
+        bring_own_window_here(std::process::id(), || {});
+    }
     match compositor() {
         Compositor::Kwin => {
             kdotool_lines(&["search", "--name", "^Hebnix$", "windowactivate", "windowraise"])
