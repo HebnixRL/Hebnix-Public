@@ -309,6 +309,8 @@ fn main() -> eframe::Result {
     #[cfg_attr(not(target_os = "linux"), allow(unused_mut))]
     let mut options = eframe::NativeOptions {
         viewport,
+        // drawn on the CPU unless GPU acceleration is on, which needs OpenGL and its driver
+        renderer: if cfg.settings.gpu_acceleration { eframe::Renderer::Glow } else { eframe::Renderer::Wgpu },
         glow_options: eframe::egui_glow::GlowConfiguration {
             vsync: false,
             ..Default::default()

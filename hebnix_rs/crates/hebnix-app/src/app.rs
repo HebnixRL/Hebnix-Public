@@ -7589,12 +7589,13 @@ impl HebnixApp {
                                             .size(11.0)
                                             .color(egui::Color32::GRAY),
                                     );
-                                    #[cfg(windows)]
                                     {
                                         ui.horizontal(|ui| {
                                             crate::i18n::layout::settings_label(ui, label_w, t("system-gpu-acceleration"));
                                             let gpu = &mut self.config.settings.gpu_acceleration;
                                             if ui.checkbox(gpu, "").changed() {
+                                                // Linux picks its renderer at startup
+                                                #[cfg(windows)]
                                                 eframe::egui_wgpu::use_gpu(*gpu);
                                                 self.save_config();
                                             }

@@ -21,6 +21,12 @@ struct SurfaceState {
     needs_recreate: bool,
 }
 
+/// Hebnix: what draws in wgpu's place.
+#[cfg(target_os = "windows")]
+use crate::d3d11::{D3d11Painter as Native, MAX_TEXTURE_SIDE};
+#[cfg(target_os = "linux")]
+use crate::shm::{MAX_TEXTURE_SIDE, ShmPainter as Native};
+
 /// Everything you need to paint egui with [`wgpu`] on [`winit`].
 ///
 /// Alternatively you can use [`crate::Renderer`] directly.
@@ -34,8 +40,8 @@ pub struct Painter {
     screen_capture_state: Option<CaptureState>,
 
     /// Hebnix: draws with Direct3D 11 instead of wgpu when it can, see `d3d11.rs`.
-    #[cfg(target_os = "windows")]
-    d3d11: Option<crate::d3d11::D3d11Painter>,
+    #[cfg(any(target_os = "windows", target_os = "linux"))]
+    d3d11: Option<Native>,
 
     /// None while `d3d11` draws: only making the instance already loads the DX12 driver.
     instance: Option<wgpu::Instance>,
@@ -69,11 +75,11 @@ impl Painter {
         options: RendererOptions,
     ) -> Self {
         let (capture_tx, capture_rx) = capture_channel();
-        #[cfg(target_os = "windows")]
-        let d3d11 = crate::d3d11::D3d11Painter::new(&context, &config, options);
-        #[cfg(target_os = "windows")]
+        #[cfg(any(target_os = "windows", target_os = "linux"))]
+        let d3d11 = Native::new(&context, &config, options);
+        #[cfg(any(target_os = "windows", target_os = "linux"))]
         let use_wgpu = d3d11.is_none();
-        #[cfg(not(target_os = "windows"))]
+        #[cfg(not(any(target_os = "windows", target_os = "linux")))]
         let use_wgpu = true;
         let instance = if use_wgpu {
             Some(config.wgpu_setup.new_instance().await)
@@ -88,7 +94,7 @@ impl Painter {
             support_transparent_backbuffer,
             screen_capture_state: None,
 
-            #[cfg(target_os = "windows")]
+            #[cfg(any(target_os = "windows", target_os = "linux"))]
             d3d11,
 
             instance,
@@ -213,7 +219,7 @@ impl Painter {
     ) -> Result<(), crate::WgpuError> {
         profiling::scope!("Painter::set_window"); // profile_function gives bad names for async functions
 
-        #[cfg(target_os = "windows")]
+        #[cfg(any(target_os = "windows", target_os = "linux"))]
         if let Some(d3d11) = &mut self.d3d11 {
             d3d11.set_window(viewport_id, window);
             return Ok(());
@@ -352,9 +358,9 @@ impl Painter {
     /// at least once, since the underlying device and render state are initialized lazily
     /// once we have a window (that may determine the choice of adapter/device).
     pub fn max_texture_side(&self) -> Option<usize> {
-        #[cfg(target_os = "windows")]
+        #[cfg(any(target_os = "windows", target_os = "linux"))]
         if self.d3d11.is_some() {
-            return Some(crate::d3d11::MAX_TEXTURE_SIDE);
+            return Some(MAX_TEXTURE_SIDE);
         }
         self.render_state
             .as_ref()
@@ -492,7 +498,7 @@ impl Painter {
     ) {
         profiling::function_scope!();
 
-        #[cfg(target_os = "windows")]
+        #[cfg(any(target_os = "windows", target_os = "linux"))]
         if let Some(d3d11) = &mut self.d3d11 {
             d3d11.resized(viewport_id, [width_in_pixels.get(), height_in_pixels.get()]);
             return;
@@ -530,10 +536,10 @@ impl Painter {
     ) -> f32 {
         profiling::function_scope!();
 
-        #[cfg(target_os = "windows")]
+        #[cfg(any(target_os = "windows", target_os = "linux"))]
         if let Some(d3d11) = &mut self.d3d11 {
             if !capture_data.is_empty() {
-                log::warn!("screenshots are not supported with Direct3D 11");
+                log::warn!("screenshots are not supported without wgpu");
             }
             return d3d11.paint(
                 viewport_id,
@@ -848,7 +854,7 @@ impl Painter {
     }
 
     pub fn gc_viewports(&mut self, active_viewports: &ViewportIdSet) {
-        #[cfg(target_os = "windows")]
+        #[cfg(any(target_os = "windows", target_os = "linux"))]
         if let Some(d3d11) = &mut self.d3d11 {
             d3d11.gc_viewports(active_viewports);
         }

@@ -23,6 +23,8 @@ pub use wgpu;
 mod d3d11;
 #[cfg(all(target_os = "windows", feature = "winit"))]
 pub use d3d11::use_gpu;
+#[cfg(all(target_os = "linux", feature = "winit"))]
+mod shm;
 mod renderer;
 
 mod setup;
