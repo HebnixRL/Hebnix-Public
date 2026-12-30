@@ -1718,6 +1718,7 @@ impl WorkshopState {
                             ui, &self.manager.cache_dir, &self.manager.runtime_dir,
                         ) {
                             self.add_local_map(map);
+                            crate::toast::report("workshop-in-game", &t("render-find-it-under-browse-maps-in"), None, true);
                         }
                     });
                 });
@@ -1744,6 +1745,10 @@ impl WorkshopState {
                 .auto_shrink([false, false])
                 .show(ui, |ui| self.menu_map.render(ui, rl_path, &custom, tx));
             return;
+        }
+
+        if self.view == WorkshopView::Browse {
+            ui.small(self.in_game_hint());
         }
 
         // The shared browser controls leave the map card renderers intact.
@@ -3023,7 +3028,7 @@ impl WorkshopState {
             })();
             let failed = outcome.is_err();
             let text = match outcome {
-                Ok(()) => format!("Installed {} in the {WORKSHOP_TARGET}.", map.name),
+                Ok(()) => format!("Installed {} in the {WORKSHOP_TARGET}. {}", map.name, t("workshop-in-game-hint")),
                 Err(error) => format!("Could not install {}: {error}", map.name),
             };
             finished.store(true, Ordering::Relaxed);
@@ -3442,8 +3447,14 @@ impl WorkshopState {
                     // the in-game Workshop menu lists that folder, so update it
                     let listed = match (&result, target == WORKSHOP_TARGET) {
                         (Ok(()), true) => match ingame_menu::refresh(&cooked) {
-                            Ok(Some(count)) => format!(" The in-game Workshop list now has {count} maps."),
-                            Ok(None) => " Enable the in-game Workshop menu to see it in game.".to_string(),
+                            Ok(Some(count)) => {
+                                crate::toast::report("workshop-in-game", &t("workshop-in-game-hint"), None, true);
+                                format!(" The in-game Workshop list now has {count} maps: Play Offline > Workshop.")
+                            }
+                            Ok(None) => {
+                                crate::toast::report("workshop-in-game", &t("workshop-in-game-hint-off"), None, true);
+                                " Turn on Workshop Maps on the Dashboard to play it from Play Offline > Workshop.".to_string()
+                            }
                             Err(e) => format!(" Could not update the in-game list: {e}"),
                         },
                         _ => String::new(),
@@ -3460,6 +3471,15 @@ impl WorkshopState {
                 });
             }
         }
+    }
+
+    /// where installed maps are in the game, or what to turn on first
+    pub(super) fn in_game_hint(&self) -> String {
+        t(if self.ingame_menu.is_enabled() == Some(false) {
+            "workshop-in-game-hint-off"
+        } else {
+            "workshop-in-game-hint"
+        })
     }
 
     /// called when a WorkshopOpDone message arrives

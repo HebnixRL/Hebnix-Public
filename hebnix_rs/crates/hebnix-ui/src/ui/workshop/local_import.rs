@@ -610,7 +610,7 @@ impl ImportWizard {
             "banner": self.banner.as_ref().map(|path| path.display().to_string()),
             "fields": [self.meta.name.as_str(), self.meta.author.as_str(), self.meta.description.as_str()],
             "notice": self.notice, "error": self.error, "labels": labels,
-            "done": self.done.as_ref().map(|name| t_args("render-imported-name", &[("name", name.as_str().into())])),
+            "done": self.done.as_ref().map(|name| format!("{}. {}", t_args("render-imported-name", &[("name", name.as_str().into())]).trim_end_matches('.'), t("render-find-it-under-browse-maps-in"))),
         })
     }
 

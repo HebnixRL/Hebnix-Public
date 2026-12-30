@@ -229,6 +229,7 @@ impl WorkshopState {
             AddMapsAction::Local { key, fields } => {
                 if let Some(map) = self.import_wizard.web_action(&key, fields, cache, runtime) {
                     self.add_local_map(map);
+                    crate::toast::report("workshop-in-game", &t("render-find-it-under-browse-maps-in"), None, true);
                 }
             }
             AddMapsAction::EnableMenu => self.enable_ingame_menu(rl_path, tx, ctx),
@@ -327,7 +328,11 @@ impl WorkshopState {
             "page": self.page, "pages": self.total_pages(), "count": self.valid.len(),
             "steam_total": if self.view_downloaded { 0 } else { self.steam_total },
             "loading": self.steam_loading,
-            "banner": if !self.view_downloaded && self.steam_query.is_empty() && self.search.trim().is_empty() { super::STEAM_SEARCH_BANNER } else { "" },
+            "banner": if !self.view_downloaded && self.steam_query.is_empty() && self.search.trim().is_empty() {
+                format!("{} {}", self.in_game_hint(), super::STEAM_SEARCH_BANNER)
+            } else {
+                self.in_game_hint()
+            },
             "maps": maps,
             "empty": if self.catalog.is_empty() { self.catalog_status.clone() } else { t("handle-messages-no-maps-found") },
             "menu_disabled": self.ingame_menu.is_enabled() == Some(false),
