@@ -40,6 +40,8 @@ mod dpi_fix;
 #[path = "dpi_fix_linux.rs"]
 mod dpi_fix;
 mod epic_connection;
+#[cfg(target_os = "linux")]
+mod glx_preload;
 mod ingame_menu;
 #[cfg(target_os = "windows")]
 mod hotkey;
@@ -234,6 +236,7 @@ fn dcomp_wgpu_options() -> eframe::egui_wgpu::WgpuConfiguration {
 
 #[cfg(target_os = "linux")]
 fn main() -> eframe::Result {
+    glx_preload::hide_from_loader();
     // glibc otherwise gives the threads up to eight 64 MB heaps per core, and what one
     // frees stays with it. Before any thread is started.
     #[cfg(target_env = "gnu")]
