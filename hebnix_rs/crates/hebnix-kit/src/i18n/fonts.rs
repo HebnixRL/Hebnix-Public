@@ -38,11 +38,11 @@ fn fallback_bytes(code: &str) -> Option<Cow<'static, [u8]>> {
     if !needs_fallback(code) && !matches!(code, "symbols" | "emoji") {
         return None;
     }
-    let bytes = fontconfig_match(code).and_then(|path| std::fs::read(path).ok());
+    let bytes = fontconfig_match(code).and_then(|path| map_font(&path));
     if bytes.is_none() {
         tracing::warn!("i18n: no system font found for `{code}`, glyphs may be missing");
     }
-    bytes.map(Cow::Owned)
+    bytes.map(Cow::Borrowed)
 }
 
 #[cfg(not(target_os = "linux"))]
@@ -77,7 +77,6 @@ fn fonts_dir() -> PathBuf {
 /// Maps a system font file instead of reading it: the nine fallbacks add up to ~86 MB, which
 /// as heap copies stayed resident for the whole run. A mapping is paged in as glyphs need it
 /// and kept for the run, so rebuilding the font set later reuses it.
-#[cfg(not(target_os = "linux"))]
 fn map_font(path: &std::path::Path) -> Option<&'static [u8]> {
     static MAPPED: std::sync::Mutex<Vec<(PathBuf, &'static [u8])>> = std::sync::Mutex::new(Vec::new());
     let mut mapped = MAPPED.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
@@ -85,7 +84,7 @@ fn map_font(path: &std::path::Path) -> Option<&'static [u8]> {
         return Some(bytes);
     }
     let file = std::fs::File::open(path).ok()?;
-    // SAFETY: the font files in %WINDIR%\Fonts are read-only system files
+    // SAFETY: installed system fonts, which updates replace rather than rewrite
     let map = Box::leak(Box::new(unsafe { memmap2::Mmap::map(&file) }.ok()?));
     let bytes: &'static [u8] = &map[..];
     mapped.push((path.to_path_buf(), bytes));
@@ -132,5 +131,19 @@ pub fn add_fallbacks(fonts: &mut egui::FontDefinitions) {
         for family in [egui::FontFamily::Proportional, egui::FontFamily::Monospace] {
             fonts.families.entry(family).or_default().push(name.clone());
         }
+    }
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod tests {
+    use super::*;
+
+    /// Read into the heap, the fallback fonts stay there for the whole run.
+    #[test]
+    fn fallback_fonts_are_mapped_not_copied() {
+        let Some(first) = fallback_bytes("symbols") else { return };
+        assert!(matches!(first, Cow::Borrowed(_)), "the font was copied into the heap");
+        let second = fallback_bytes("symbols").unwrap();
+        assert_eq!(first.as_ptr(), second.as_ptr(), "one mapping per file");
     }
 }
