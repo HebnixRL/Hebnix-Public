@@ -787,6 +787,10 @@ pub struct HebnixApp {
     cli_sessions: Vec<cli_run::Session>,
     /// a page message from the command line is being handled
     cli_dispatch: bool,
+    /// `hebnix state` is reading a page, which must change nothing
+    cli_reading: bool,
+    /// the page the last command line action was sent to
+    cli_acted_on: Option<cli_run::Page>,
     /// `hebnix exit`
     cli_quit_at: Option<std::time::Instant>,
 
@@ -1552,6 +1556,8 @@ impl HebnixApp {
             control_rx,
             cli_sessions: Vec::new(),
             cli_dispatch: false,
+            cli_reading: false,
+            cli_acted_on: None,
             cli_quit_at: None,
             stats,
             home: home::HomeState::default(),

@@ -38,7 +38,8 @@ moment also gives 1.
 | `show`, `hide`, `exit` | the Hebnix window, or quit Hebnix |
 | `logs` | writes copies of `Launch.log` and `hebnix.log` with login secrets removed and prints their paths |
 | `logs --copy` | puts those two files on the clipboard |
-| `settings get [path]` | prints the settings, or one of them, such as `settings.theme` |
+| `state [page] [category]` | prints what a page shows, as JSON; alone, lists the pages |
+| `settings get [path]` | prints the settings, or one of them, such as `settings.theme`; API keys are hidden unless asked for by name |
 | `settings set <path> <value>` | changes a setting, as editing `config.toml` would |
 | `info`, `server`, `webview`, `clear`, `cvar`, `plugins list`, `plugin ...` | as on the Console page |
 | `quit`, `restart` | Rocket League |
@@ -54,6 +55,23 @@ The Console page writes `swap <category> <item> > <replaced item>`. A shell read
 
 `settings set` only changes the value. Switches that also patch the game, such as
 Live Cosmetics, need `action` (below).
+
+## Reading pages
+
+`state` prints the data a page is drawn from, so a script can find an ID, act on
+it, then read again to see whether it worked. Reading a page does not patch
+anything, unlike opening it in the window, which may update an old patch:
+
+```
+hebnix state
+hebnix state plugins
+hebnix state swapper bodies | jq .status
+hebnix action manage '{"type":"plugin_toggle","id":"<id from plugins>","enabled":false}'
+hebnix state plugins
+```
+
+Only `swapper` takes a category. Pictures are replaced by `(picture)`. Some pages
+load in the background, so read them again if they say they are loading.
 
 ## Actions
 
@@ -83,7 +101,7 @@ back. A few messages are shared between pages and need `--page`:
 | `loadouts` | `preset-creator` |
 
 An action prints `[CLI] Sent.` and whatever it writes to the console. Many pages
-report through their own status text, which the command line does not show.
+report through their own status text instead: check with `state`.
 Plugin settings inputs only work from the page; use `cvar` instead.
 
 Overlays can be turned on and off with `plugin load` and `plugin unload`. They

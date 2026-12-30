@@ -11,6 +11,25 @@ pub use hebnix_kit::{
 };
 
 pub mod item_cleanup;
+/// Reading a page must change nothing, but some pages update an old patch when they
+/// are drawn. They skip that while this says someone is only looking.
+pub mod looking {
+    use std::cell::Cell;
+
+    thread_local!(static ONLY: Cell<bool> = const { Cell::new(false) });
+
+    /// Runs `read` with updates held back, on this thread.
+    pub fn only<T>(read: impl FnOnce() -> T) -> T {
+        let before = ONLY.replace(true);
+        let out = read();
+        ONLY.set(before);
+        out
+    }
+
+    pub fn is_only() -> bool {
+        ONLY.get()
+    }
+}
 pub mod owned_inventory;
 pub mod replay_history_patch;
 pub mod arena_scenery;

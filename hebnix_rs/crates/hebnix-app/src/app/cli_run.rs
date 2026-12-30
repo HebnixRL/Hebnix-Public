@@ -11,7 +11,8 @@ use crossbeam_channel::Sender;
 use hebnix_kit::messages::CliReply;
 
 /// The page a message has to be sent from.
-enum Page {
+#[derive(Clone, Copy)]
+pub(super) enum Page {
     Home,
     Tracker,
     Console,
@@ -93,8 +94,8 @@ fn manage_page(action: &ManageAction, hint: Option<&str>) -> Result<Option<Page>
         A::PluginSettingsSelect { .. } | A::PluginSettingsInput { .. } | A::PluginSettingsExpand { .. }
         | A::PluginSettingsInstalled => Page::Plugins(PluginsSubTab::Settings),
         A::PluginPreviews { .. } | A::PluginInstall { .. } => Page::Plugins(PluginsSubTab::Browse),
-        A::PluginDelete { .. } | A::OverlayMove { .. } | A::OverlayTarget { .. } => Page::Plugins(PluginsSubTab::Installed),
-        A::PluginToggle { .. } | A::PluginSettings { .. } | A::PluginCommand { .. } => return Ok(None),
+        A::PluginDelete { .. } | A::OverlayMove { .. } | A::OverlayTarget { .. } | A::PluginToggle { .. }
+        | A::PluginSettings { .. } | A::PluginCommand { .. } => Page::Plugins(PluginsSubTab::Installed),
         A::ReplayTraining { .. } => Page::Replays(ReplaysSubTab::Training),
         A::ReplayLibrary { .. } | A::DollyCam { .. } => Page::Replays(ReplaysSubTab::ReplayTimeline),
         A::GameMod { id, .. } => match id.split('.').next().unwrap_or_default() {
@@ -121,6 +122,97 @@ fn manage_page(action: &ManageAction, hint: Option<&str>) -> Result<Option<Page>
             Page::Settings(HebnixSettingsTab::ActionButton)
         }
     }))
+}
+
+/// Names `hebnix state` takes.
+const STATE_PAGES: &[(&str, Source)] = {
+    use Source::Manager as M;
+    &[
+        ("plugins", M(Page::Plugins(PluginsSubTab::Installed))),
+        ("plugin-store", M(Page::Plugins(PluginsSubTab::Browse))),
+        ("plugin-settings", M(Page::Plugins(PluginsSubTab::Settings))),
+        ("player-name", M(Page::Spoofer(SpooferSubTab::Username))),
+        ("titles", M(Page::Spoofer(SpooferSubTab::Titles))),
+        ("friends", M(Page::Spoofer(SpooferSubTab::Friends))),
+        ("scoreboard", M(Page::Spoofer(SpooferSubTab::Scoreboard))),
+        ("profile-pictures", M(Page::Spoofer(SpooferSubTab::ProfilePictures))),
+        ("banner-border", M(Page::Spoofer(SpooferSubTab::BannerBorder))),
+        ("rank", M(Page::Spoofer(SpooferSubTab::TitleRank))),
+        ("loadouts", M(Page::Items(ItemsSubTab::Loadouts))),
+        ("preset-creator", M(Page::Items(ItemsSubTab::PresetCreator))),
+        ("presets", M(Page::Items(ItemsSubTab::Presets))),
+        ("colours", M(Page::Items(ItemsSubTab::Colours))),
+        ("swapper", Source::Swapper),
+        ("active-items", Source::ActiveItems),
+        ("active-cosmetics", M(Page::Active(ActiveSettingsPage::Cosmetics))),
+        ("history", M(Page::Active(ActiveSettingsPage::History))),
+        ("spawned", M(Page::Active(ActiveSettingsPage::Spawned))),
+        ("ball", M(Page::Patcher(ItemsMode::Patching, Some(PatcherSubTab::Ball)))),
+        ("boost", M(Page::Patcher(ItemsMode::Patching, Some(PatcherSubTab::BoostMeter)))),
+        ("car", M(Page::Patcher(ItemsMode::Patching, Some(PatcherSubTab::Car)))),
+        ("anthem", M(Page::Patcher(ItemsMode::Patching, Some(PatcherSubTab::Anthem)))),
+        ("thumbnail", M(Page::Patcher(ItemsMode::Patching, Some(PatcherSubTab::Thumbnail)))),
+        ("decal", M(Page::Patcher(ItemsMode::Patching, Some(PatcherSubTab::Decal)))),
+        ("item-names", M(Page::Patcher(ItemsMode::ItemNames, None))),
+        ("speed", M(Page::Patcher(ItemsMode::SpeedPatch, None))),
+        ("goal-explosion", M(Page::Patcher(ItemsMode::GoalExplosion, None))),
+        ("wheels", M(Page::Patcher(ItemsMode::WheelAlignment, None))),
+        ("lighting", M(Page::Patcher(ItemsMode::CarLighting, None))),
+        ("game-colours", M(Page::Patcher(ItemsMode::GameColours, None))),
+        ("ball-appearance", M(Page::Patcher(ItemsMode::BallAppearance, None))),
+        ("menu-textures", M(Page::Patcher(ItemsMode::MenuTextures, None))),
+        ("startup-music", M(Page::Patcher(ItemsMode::StartupMusic, None))),
+        ("freeplay", M(Page::Freeplay(FreeplayPage::Practice))),
+        ("bots", M(Page::Freeplay(FreeplayPage::BotsAndPodium))),
+        ("checkpoint", M(Page::Freeplay(FreeplayPage::Checkpoint))),
+        ("match-setup", M(Page::GameMods(MatchToolsPage::MatchSetup))),
+        ("match-chat", M(Page::GameMods(MatchToolsPage::Chat))),
+        ("lan-hosting", M(Page::GameMods(MatchToolsPage::LanHosting))),
+        ("maps", Source::Maps),
+        ("add-maps", M(Page::Workshop(WorkshopView::Import))),
+        ("workshop-menu", M(Page::Workshop(WorkshopView::InGameMenu))),
+        ("multiplayer", M(Page::Workshop(WorkshopView::Multiplayer))),
+        ("menu-map", M(Page::Workshop(WorkshopView::MenuMap))),
+        ("arenas", Source::Arena(false)),
+        ("map-swapper", Source::Arena(true)),
+        ("replay-timeline", M(Page::Replays(ReplaysSubTab::ReplayTimeline))),
+        ("training", M(Page::Replays(ReplaysSubTab::Training))),
+        ("replay-upload", Source::ReplayUpload),
+        ("bot-detection", Source::BotDetection),
+        ("tracker", Source::Tracker),
+        ("live-match", Source::LiveMatch),
+        ("appearance", M(Page::Settings(HebnixSettingsTab::Interface))),
+        ("theme", M(Page::ThemeEditor)),
+        ("directories", M(Page::Settings(HebnixSettingsTab::Directories))),
+        ("system", M(Page::Settings(HebnixSettingsTab::System))),
+        ("discord", M(Page::Settings(HebnixSettingsTab::Discord))),
+        ("action-button", M(Page::Settings(HebnixSettingsTab::ActionButton))),
+    ]
+};
+
+/// Where a page's JSON comes from.
+#[derive(Clone, Copy)]
+enum Source {
+    Manager(Page),
+    Swapper,
+    ActiveItems,
+    Maps,
+    Arena(bool),
+    Tracker,
+    LiveMatch,
+    ReplayUpload,
+    BotDetection,
+}
+
+/// pages send their pictures inline, which would bury everything else
+fn leave_out_pictures(data: &mut serde_json::Value) {
+    use serde_json::Value;
+    match data {
+        Value::String(text) if text.starts_with("data:") => *text = "(picture)".into(),
+        Value::Array(items) => items.iter_mut().for_each(leave_out_pictures),
+        Value::Object(fields) => fields.values_mut().for_each(leave_out_pictures),
+        _ => {}
+    }
 }
 
 /// Where the window was, so a command leaves it as it found it.
@@ -152,6 +244,10 @@ pub(super) struct Session {
     started: Instant,
     active: Instant,
     ok: bool,
+    /// a patch job was already running, so it is not this command's to wait for
+    was_busy: bool,
+    /// the page an action went to, whose jobs need collecting while it is off screen
+    page: Option<Page>,
 }
 
 /// how long without a new line ends a command
@@ -160,10 +256,19 @@ const QUIET: Duration = Duration::from_millis(1500);
 const READY_LIMIT: Duration = Duration::from_secs(60);
 const SESSION_LIMIT: Duration = Duration::from_secs(30 * 60);
 
-/// console commands that read the item catalogue
+/// commands and pages that read the item catalogue
 fn needs_catalogs(request: &Request) -> bool {
-    matches!(request, Request::Console { line }
-        if matches!(line.split_whitespace().next(), Some("find" | "spawn" | "swap" | "swaps" | "unswap")))
+    match request {
+        Request::Console { line } => {
+            matches!(line.split_whitespace().next(), Some("find" | "spawn" | "swap" | "swaps" | "unswap"))
+        }
+        Request::State { page: Some(page), .. } => matches!(
+            page.as_str(),
+            "swapper" | "active-items" | "loadouts" | "preset-creator" | "presets" | "ball" | "boost" | "car"
+                | "anthem" | "thumbnail" | "decal" | "item-names"
+        ),
+        _ => false,
+    }
 }
 
 impl HebnixApp {
@@ -178,6 +283,8 @@ impl HebnixApp {
                 started: now,
                 active: now,
                 ok: true,
+                was_busy: false,
+                page: None,
             }),
             Err(error) => {
                 let _ = reply.send(CliReply::Line(format!("Error: {error}")));
@@ -196,9 +303,8 @@ impl HebnixApp {
         if self.cli_sessions.is_empty() && self.cli_quit_at.is_none() {
             return;
         }
-        let busy = self.recovery_running() || self.patch_jobs_busy();
         let mut sessions = std::mem::take(&mut self.cli_sessions);
-        sessions.retain_mut(|session| self.tick_session(ctx, session, busy));
+        sessions.retain_mut(|session| self.tick_session(ctx, session));
         // a command may have been added while the others ran
         sessions.append(&mut self.cli_sessions);
         self.cli_sessions = sessions;
@@ -206,7 +312,7 @@ impl HebnixApp {
     }
 
     /// false once the command is finished
-    fn tick_session(&mut self, ctx: &egui::Context, session: &mut Session, busy: bool) -> bool {
+    fn tick_session(&mut self, ctx: &egui::Context, session: &mut Session) -> bool {
         if let Some(request) = session.waiting.take() {
             let catalogs = needs_catalogs(&request);
             if catalogs && !self.catalogs_loaded && !self.catalogs_loading {
@@ -221,6 +327,7 @@ impl HebnixApp {
             }
             session.mark = self.console.mark();
             session.active = Instant::now();
+            session.was_busy = self.recovery_running() || self.patch_jobs_busy();
             if let Some((lines, ok)) = self.run_cli_request(ctx, request) {
                 for line in lines {
                     let _ = session.reply.send(CliReply::Line(line));
@@ -228,6 +335,15 @@ impl HebnixApp {
                 let _ = session.reply.send(CliReply::Done { ok });
                 return false;
             }
+            session.page = self.cli_acted_on.take();
+        }
+        let busy = !session.was_busy && (self.recovery_running() || self.patch_jobs_busy());
+        if busy && let Some(page) = session.page {
+            // a job is only collected when its page is drawn
+            let before = self.shown_page();
+            self.open_page(page);
+            crate::patcher::looking::only(|| self.manager_data(ctx));
+            self.restore_page(before);
         }
         let new = self.console.since(session.mark);
         if !new.is_empty() {
@@ -268,6 +384,11 @@ impl HebnixApp {
                 Err(error) => Some(answer(Err(error))),
             },
             Request::Status => Some(answer(Ok(self.cli_status()))),
+            Request::State { page: None, .. } => {
+                let names: Vec<_> = STATE_PAGES.iter().map(|(name, _)| *name).collect();
+                Some(answer(Ok(names.join("\n"))))
+            }
+            Request::State { page: Some(page), arg } => Some(answer(self.cli_state(ctx, &page, arg.as_deref()))),
             Request::Show => {
                 self.set_hidden(ctx, false);
                 Some(answer(Ok("Window shown".into())))
@@ -313,6 +434,60 @@ impl HebnixApp {
         )
     }
 
+    /// a page's contents, read as if it were open
+    fn cli_state(&mut self, ctx: &egui::Context, name: &str, arg: Option<&str>) -> Result<String, String> {
+        let &(_, source) = STATE_PAGES
+            .iter()
+            .find(|(page, _)| *page == name)
+            .ok_or_else(|| format!("No page '{name}'. `hebnix state` lists them."))?;
+        let category = match arg {
+            Some(arg) => Some(crate::swapper::SwapperState::console_category(arg).ok_or_else(|| format!("No item category '{arg}'"))?),
+            None => None,
+        };
+        let before = self.shown_page();
+        let rl_path = self.config.settings.rl_path.clone();
+        self.cli_reading = true;
+        let data = crate::patcher::looking::only(|| match source {
+            Source::Manager(page) => {
+                self.open_page(page);
+                Some(self.manager_data(ctx))
+            }
+            Source::Swapper => {
+                self.open_page(Page::Items(ItemsSubTab::Swapper));
+                let shown = self.swapper_subtab;
+                let shown_category = match shown {
+                    PatcherSubTab::Swapper(shown) => shown,
+                    _ => crate::swapper::SwapCategory::Bodies,
+                };
+                self.swapper_subtab = PatcherSubTab::Swapper(category.unwrap_or(shown_category));
+                let data = self.swapper_data(ctx);
+                self.swapper_subtab = shown;
+                data
+            }
+            Source::ActiveItems => {
+                self.open_page(Page::Active(ActiveSettingsPage::Garage));
+                self.swapper_data(ctx)
+            }
+            Source::Maps => {
+                self.open_page(Page::Workshop(WorkshopView::Browse));
+                Some(self.workshop.browse_web_snapshot(&rl_path, &self.tx, ctx))
+            }
+            Source::Arena(full) => {
+                self.open_page(Page::Workshop(if full { WorkshopView::MapSwapper } else { WorkshopView::ArenaBackgrounds }));
+                Some(self.workshop.background_changer.web_snapshot(&rl_path, full, ctx))
+            }
+            Source::Tracker => Some(serde_json::to_value(self.home_tracker.web_snapshot()).unwrap_or_default()),
+            Source::LiveMatch => Some(serde_json::to_value(self.live_match_web_data()).unwrap_or_default()),
+            Source::ReplayUpload => Some(self.replay_upload_data()),
+            Source::BotDetection => Some(self.bot_detection_data()),
+        });
+        self.cli_reading = false;
+        self.restore_page(before);
+        let mut data = data.ok_or("That page has nothing to show right now")?;
+        leave_out_pictures(&mut data);
+        serde_json::to_string_pretty(&data).map_err(|error| error.to_string())
+    }
+
     /// sends a page message as if its page were open
     fn run_cli_action(&mut self, ctx: &egui::Context, message: serde_json::Value, hint: Option<&str>) -> Result<(), String> {
         let action = crate::modern_ui::parse_action(message)?;
@@ -322,6 +497,7 @@ impl HebnixApp {
         if let Some(page) = page {
             self.open_page(page);
         }
+        self.cli_acted_on = page;
         self.cli_dispatch = true;
         self.dispatch_action(action, ctx);
         self.cli_dispatch = false;
@@ -463,7 +639,33 @@ mod tests {
             page(manage(json!({"type": "appearance", "key": "zoom", "value": 1})), None),
             Ok(Some(Page::Settings(HebnixSettingsTab::Interface)))
         ));
-        assert!(matches!(page(manage(json!({"type": "plugin_toggle", "id": "x", "enabled": true})), None), Ok(None)));
+        // these are dropped unless the Plugins page is open
+        for action in [
+            json!({"type": "plugin_toggle", "id": "x", "enabled": true}),
+            json!({"type": "plugin_settings", "id": "x"}),
+            json!({"type": "plugin_command", "key": "reload"}),
+        ] {
+            assert!(matches!(page(manage(action), None), Ok(Some(Page::Plugins(PluginsSubTab::Installed)))));
+        }
+    }
+
+    #[test]
+    fn state_pages_have_one_name_each() {
+        let mut names: Vec<_> = STATE_PAGES.iter().map(|(name, _)| *name).collect();
+        for name in ["plugins", "maps", "swapper", "loadouts", "tracker", "replay-upload"] {
+            assert!(names.contains(&name), "{name}");
+        }
+        let count = names.len();
+        names.sort();
+        names.dedup();
+        assert_eq!(names.len(), count);
+    }
+
+    #[test]
+    fn pictures_are_left_out_of_state() {
+        let mut data = json!({"maps": [{"banner": "data:image/png;base64,AAAA", "name": "Dunk House"}]});
+        leave_out_pictures(&mut data);
+        assert_eq!(data, json!({"maps": [{"banner": "(picture)", "name": "Dunk House"}]}));
     }
 
     #[test]

@@ -682,21 +682,29 @@ impl HebnixApp {
     }
 
     pub(super) fn render_modern_swapper(&mut self, ui: &egui::Ui) -> bool {
+        match self.swapper_data(ui.ctx()) {
+            Some(data) => self.show_modern_swapper(ui, &data),
+            None => false,
+        }
+    }
+
+    /// What the Item Swapper, or the active items page, shows.
+    pub(super) fn swapper_data(&mut self, ctx: &egui::Context) -> Option<serde_json::Value> {
         let cooked = self.swapper_cooked_path();
         if self.on_active_garage_page() {
             let data = serde_json::json!({
                 "mode": "active",
-                "catalog": self.swapper.web_active_catalog(ui.ctx(), &cooked, &self.swapper_preview_ids),
+                "catalog": self.swapper.web_active_catalog(ctx, &cooked, &self.swapper_preview_ids),
                 "preview_ids": self.swapper_preview_ids,
                 "game_running": self.last_rl_open,
                 "status": self.modern_swapper_status(),
             });
-            return self.show_modern_swapper(ui, &data);
+            return Some(data);
         }
         let PatcherSubTab::Swapper(category) = self.swapper_subtab else {
-            return false;
+            return None;
         };
-        self.owned_inventory.poll(ui.ctx());
+        self.owned_inventory.poll(ctx);
         self.swapper.speed_enabled = self.config.speed_patch.items_page;
         let mut categories: Vec<_> = SwapCategory::ALL
             .into_iter()
@@ -706,7 +714,7 @@ impl HebnixApp {
         categories.sort_by_key(|(_, label, _)| label.to_lowercase());
         let catalog = if self.catalogs_loaded && !self.catalogs_loading {
             self.swapper.web_catalog(
-                ui.ctx(),
+                ctx,
                 category,
                 &cooked,
                 &self.owned_inventory.ids,
@@ -747,7 +755,7 @@ impl HebnixApp {
             "status": self.modern_swapper_status(),
             "infinium_choice": self.swapper_web_infinium,
         });
-        self.show_modern_swapper(ui, &data)
+        Some(data)
     }
 
     fn modern_swapper_status(&self) -> Option<(bool, &str)> {
@@ -930,6 +938,22 @@ impl HebnixApp {
         if self.egui_ported_page() {
             return false;
         }
+        let data = self.replay_upload_data();
+        let Some(navigation) = self.modern_navigation.as_mut() else {
+            return false;
+        };
+        match navigation.show_content(ui, ContentPage::ReplayUpload, &data) {
+            Ok(shown) => shown,
+            Err(error) => {
+                tracing::warn!(%error, "could not show Replay Auto Save + Upload");
+                navigation.keep_content(None);
+                false
+            }
+        }
+    }
+
+    /// What the replay upload page shows.
+    pub(super) fn replay_upload_data(&self) -> serde_json::Value {
         let settings = &self.config.replay_upload;
         let (enabled, patch_status) = self.replay_history_patch.toggle_state();
         let (status, pending) = self.auto_upload_replays.web_status();
@@ -973,17 +997,7 @@ impl HebnixApp {
             "pending": pending,
             "history": history,
         });
-        let Some(navigation) = self.modern_navigation.as_mut() else {
-            return false;
-        };
-        match navigation.show_content(ui, ContentPage::ReplayUpload, &data) {
-            Ok(shown) => shown,
-            Err(error) => {
-                tracing::warn!(%error, "could not show Replay Auto Save + Upload");
-                navigation.keep_content(None);
-                false
-            }
-        }
+        data
     }
 
     pub(super) fn handle_modern_replay_upload(
@@ -1067,11 +1081,7 @@ impl HebnixApp {
         if self.egui_ported_page() {
             return false;
         }
-        let available = self.replay_options_enabled();
-        let mut data = self.bot_detection.web_state();
-        data["can_enable"] = serde_json::json!(available);
-        data["enabled"] = serde_json::json!(self.config.bot_detection.enabled && available);
-        data["hotkey"] = serde_json::json!(self.config.bot_detection.hotkey.to_uppercase());
+        let data = self.bot_detection_data();
         let Some(navigation) = self.modern_navigation.as_mut() else {
             return false;
         };
@@ -1083,6 +1093,16 @@ impl HebnixApp {
                 false
             }
         }
+    }
+
+    /// What the bot detection page shows.
+    pub(super) fn bot_detection_data(&self) -> serde_json::Value {
+        let available = self.replay_options_enabled();
+        let mut data = self.bot_detection.web_state();
+        data["can_enable"] = serde_json::json!(available);
+        data["enabled"] = serde_json::json!(self.config.bot_detection.enabled && available);
+        data["hotkey"] = serde_json::json!(self.config.bot_detection.hotkey.to_uppercase());
+        data
     }
 
     pub(super) fn handle_modern_bot_detection(

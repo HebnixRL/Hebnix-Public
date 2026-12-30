@@ -269,7 +269,9 @@ impl State {
 
     fn upgrade_if_needed(&mut self, cooked: &Path, backups: &Path) -> bool {
         let on = enabled(backups);
-        if on && !self.upgraded && !self.busy() && !hebnix_sdk::process::is_rocket_league_running() {
+        if on && !self.upgraded && !self.busy() && !crate::looking::is_only()
+            && !hebnix_sdk::process::is_rocket_league_running()
+        {
             self.upgraded = true;
             let (cooked, backups) = (cooked.to_path_buf(), backups.to_path_buf());
             let (tx, rx) = std::sync::mpsc::channel();
@@ -308,5 +310,23 @@ impl State {
         } else if !self.status.is_empty() {
             ui.label(&self.status);
         }
+    }
+}
+
+#[cfg(test)]
+mod looking_tests {
+    use super::*;
+
+    #[test]
+    fn only_looking_starts_no_upgrade() {
+        let cooked = std::env::temp_dir().join(format!("hebnix-looking-{}", std::process::id()));
+        let backups = cooked.join("Backups");
+        std::fs::create_dir_all(saved_path(&backups).parent().unwrap()).unwrap();
+        std::fs::write(saved_path(&backups), b"movie").unwrap();
+        let mut panel = State::default();
+        let on = crate::looking::only(|| panel.upgrade_if_needed(&cooked, &backups));
+        let _ = std::fs::remove_dir_all(&cooked);
+        assert!(on, "chat paste reads as on");
+        assert!(!panel.busy() && !panel.upgraded, "looking started the upgrade");
     }
 }

@@ -26,6 +26,8 @@ pub enum Request {
     /// `page` picks between pages that take the same message.
     Action { message: Value, page: Option<String> },
     Status,
+    /// A page's contents as JSON; without a page, the pages there are.
+    State { page: Option<String>, arg: Option<String> },
     Show,
     Hide,
     Exit,
@@ -52,6 +54,7 @@ Usage: hebnix <command> [--wait <seconds>]
 Sends a command to the running Hebnix, starting it in the tray first if needed.
 
   status                                what is running and connected
+  state [page]                          a page's contents as JSON, or the page names
   show | hide | exit                    the Hebnix window, or quit Hebnix
   logs [--copy]                         redacted Launch.log and hebnix.log: paths, or copy
   settings get [path]                   read a setting, such as settings.theme
@@ -104,6 +107,9 @@ fn request(args: &[String]) -> Result<Request, String> {
     let rest: Vec<&str> = args[1..].iter().map(String::as_str).collect();
     Ok(match (args[0].as_str(), rest.as_slice()) {
         ("status", []) => Request::Status,
+        ("state", []) => Request::State { page: None, arg: None },
+        ("state", [page]) => Request::State { page: Some((*page).into()), arg: None },
+        ("state", [page, arg]) => Request::State { page: Some((*page).into()), arg: Some((*arg).into()) },
         ("show", []) => Request::Show,
         ("hide", []) => Request::Hide,
         ("exit", []) => Request::Exit,
@@ -309,11 +315,30 @@ fn walk<'a>(mut value: &'a mut Value, path: &str) -> Result<&'a mut Value, Strin
 /// The value at a dotted path, such as `settings.theme`.
 pub fn settings_get(config: &Value, path: Option<&str>) -> Result<String, String> {
     let mut config = config.clone();
-    match path {
-        None => serde_json::to_string_pretty(&config),
-        Some(path) => serde_json::to_string_pretty(walk(&mut config, path)?),
+    let value = match path {
+        None => &mut config,
+        Some(path) => walk(&mut config, path)?,
+    };
+    hide_secrets(value);
+    serde_json::to_string_pretty(value).map_err(|error| error.to_string())
+}
+
+/// Keys stay out of dumps, which get pasted and read by tools. One asked for by
+/// name is not a field of what was asked for, so it is still given.
+fn hide_secrets(value: &mut Value) {
+    match value {
+        Value::Object(fields) => {
+            for (name, value) in fields {
+                let secret = ["api_key", "token", "secret", "password"].iter().any(|part| name.contains(part));
+                match value {
+                    Value::String(text) if secret && !text.is_empty() => *text = "(hidden)".into(),
+                    _ => hide_secrets(value),
+                }
+            }
+        }
+        Value::Array(items) => items.iter_mut().for_each(hide_secrets),
+        _ => {}
     }
-    .map_err(|error| error.to_string())
 }
 
 /// Puts `raw` at a dotted path, keeping the type that is there.
@@ -547,6 +572,28 @@ mod tests {
             sent(&["action", "dialog", r#"{"id":"a","key":"b"}"#]),
             Request::Action { message: json!({"type": "dialog", "id": "a", "key": "b"}), page: None }
         );
+    }
+
+    #[test]
+    fn state_names_a_page() {
+        assert_eq!(sent(&["state"]), Request::State { page: None, arg: None });
+        assert_eq!(sent(&["state", "plugins"]), Request::State { page: Some("plugins".into()), arg: None });
+        assert_eq!(
+            sent(&["state", "swapper", "bodies"]),
+            Request::State { page: Some("swapper".into()), arg: Some("bodies".into()) }
+        );
+    }
+
+    #[test]
+    fn whole_settings_dumps_hide_api_keys() {
+        let config = json!({"replay_upload": {"api_key": "s3cret", "fiftyfifty_api_key": "", "hotkey": "f5"}});
+        for path in [None, Some("replay_upload")] {
+            let shown = settings_get(&config, path).unwrap();
+            assert!(!shown.contains("s3cret"), "{shown}");
+            assert!(shown.contains("(hidden)") && shown.contains("f5"), "{shown}");
+        }
+        // asked for by name, it is given
+        assert_eq!(settings_get(&config, Some("replay_upload.api_key")).unwrap(), "\"s3cret\"");
     }
 
     #[test]

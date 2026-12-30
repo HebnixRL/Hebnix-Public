@@ -118,20 +118,12 @@ impl HebnixApp {
         }
     }
 
-    pub(super) fn render_modern_manager(&mut self, ui: &mut egui::Ui) -> bool {
-        if self.egui_ported_page() && !self.egui_manage_supported() {
-            return false;
-        }
-        if !self.has_modern_manager() {
-            return false;
-        }
-        if self.tab == Tab::Patcher && self.items_mode == super::ItemsMode::RocketCreate && !self.egui_shell() {
-            return self.show_rocket_create(ui);
-        }
+    /// What the open management page shows.
+    pub(super) fn manager_data(&mut self, ctx: &egui::Context) -> Value {
         self.config.patcher.decal_only_owned = self.config.settings.owned_items_only;
         let mut data = match self.tab {
             Tab::About => self.web_maintenance(),
-            Tab::Spoofer if self.spoofer_subtab == SpooferSubTab::Titles => self.web_titles_data(ui.ctx()),
+            Tab::Spoofer if self.spoofer_subtab == SpooferSubTab::Titles => self.web_titles_data(ctx),
             Tab::Spoofer => self.web_player_data(),
             Tab::Settings if self.hebnix_settings_tab == HebnixSettingsTab::Discord => {
                 self.web_discord_settings()
@@ -140,7 +132,7 @@ impl HebnixApp {
                 self.web_system_settings()
             }
             Tab::Settings if self.hebnix_settings_tab == HebnixSettingsTab::Interface => {
-                let editor = if self.appearance_subtab == super::AppearanceSubTab::Theme { self.web_theme_editor(ui.ctx()) } else { Value::Null };
+                let editor = if self.appearance_subtab == super::AppearanceSubTab::Theme { self.web_theme_editor(ctx) } else { Value::Null };
                 let mut model = self.web_appearance();
                 model["editor"] = editor;
                 model
@@ -148,25 +140,25 @@ impl HebnixApp {
             Tab::Settings if self.hebnix_settings_tab == HebnixSettingsTab::Directories => {
                 self.web_files()
             }
-            Tab::Settings if self.on_active_spawned_page() => self.web_spawned_items(ui.ctx()),
-            Tab::Settings if self.on_active_cosmetics_page() => self.web_active_patches(ui.ctx()),
+            Tab::Settings if self.on_active_spawned_page() => self.web_spawned_items(ctx),
+            Tab::Settings if self.on_active_cosmetics_page() => self.web_active_patches(ctx),
             Tab::Settings if self.on_active_history_page() => {
                 let cooked = self.swapper_cooked_path();
                 self.upk_history.web_snapshot(&cooked, &self.swapper)
             }
             Tab::Settings => self.web_action_button_data(),
-            Tab::Patcher if self.items_mode == super::ItemsMode::Manage => self.web_active_patches(ui.ctx()),
+            Tab::Patcher if self.items_mode == super::ItemsMode::Manage => self.web_active_patches(ctx),
             Tab::Patcher if self.items_mode == super::ItemsMode::History => {
                 let cooked = self.swapper_cooked_path();
                 self.upk_history.web_snapshot(&cooked, &self.swapper)
             }
-            Tab::Patcher if self.on_studio_asset_page() => self.web_studio_asset(ui.ctx()),
+            Tab::Patcher if self.on_studio_asset_page() => self.web_studio_asset(ctx),
             Tab::Patcher => {
                 let mut model = if self.items_mode == super::ItemsMode::MenuTextures {
-                    self.web_menu_textures(ui.ctx())
+                    self.web_menu_textures(ctx)
                 } else if self.items_mode == super::ItemsMode::StartupMusic {
                     let cooked = self.swapper_cooked_path();
-                    self.startup_music.web_snapshot(ui.ctx(), &cooked)
+                    self.startup_music.web_snapshot(ctx, &cooked)
                 } else if matches!(self.items_mode, super::ItemsMode::GameColours | super::ItemsMode::BallAppearance) {
                     let backups = self.swapper_cooked_path().join("Backups");
                     self.colours.web_snapshot(self.items_mode == super::ItemsMode::BallAppearance, &backups)
@@ -181,11 +173,11 @@ impl HebnixApp {
                     let mut scale = self.web_live_editor(super::LiveEditorPage::GoalExplosion);
                     scale["liveDisabled"] = json!(!self.config.settings.live_cosmetics_enabled);
                     json!({ "page": "goal-explosion", "scale": scale, "panels": [
-                        self.goal_explosion_volume.web_snapshot(ui.ctx(), &backups),
+                        self.goal_explosion_volume.web_snapshot(ctx, &backups),
                     ] })
                 } else {
                     self.speed_patch
-                        .web_snapshot(&self.config.speed_patch, ui.ctx(), &self.tx)
+                        .web_snapshot(&self.config.speed_patch, ctx, &self.tx)
                 };
                 if self.items_mode == super::ItemsMode::GameColours {
                     model["liveManaged"] = json!(crate::patcher::live_cosmetics::managed());
@@ -202,24 +194,24 @@ impl HebnixApp {
             }
             Tab::Workshop if self.workshop.view == crate::ui::workshop::WorkshopView::Import => self.workshop.add_maps_web_snapshot(),
             Tab::Workshop if self.workshop.view == crate::ui::workshop::WorkshopView::Multiplayer => self.workshop.multiplayer_web_snapshot(),
-            Tab::Workshop if self.workshop.view == crate::ui::workshop::WorkshopView::MenuMap => self.workshop.menu_map_web_snapshot(&self.config.settings.rl_path, &self.tx, ui.ctx()),
+            Tab::Workshop if self.workshop.view == crate::ui::workshop::WorkshopView::MenuMap => self.workshop.menu_map_web_snapshot(&self.config.settings.rl_path, &self.tx, ctx),
             Tab::Workshop => {
                 let cooked = self.swapper_cooked_path();
-                self.workshop.menu_web_snapshot(&cooked, ui.ctx())
+                self.workshop.menu_web_snapshot(&cooked, ctx)
             }
             Tab::LiveEditor => self.web_live_editor(self.live_editor_page),
             Tab::Freeplay if self.freeplay_page == super::FreeplayPage::Practice => self
                 .freeplay
-                .web_snapshot(&self.config.settings.rl_path, ui.ctx()),
-            Tab::GameMods | Tab::Freeplay => self.web_game_mods(ui.ctx()),
+                .web_snapshot(&self.config.settings.rl_path, ctx),
+            Tab::GameMods | Tab::Freeplay => self.web_game_mods(ctx),
             Tab::Replays if self.replays_subtab == super::ReplaysSubTab::Training => {
                 let folder = self.configured_replay_folder();
-                self.replay_training.web_snapshot(folder, &self.ws_stats, self.config.settings.replay_training_overlay, ui.ctx())
+                self.replay_training.web_snapshot(folder, &self.ws_stats, self.config.settings.replay_training_overlay, ctx)
             }
             Tab::Replays => {
                 let folder = self.configured_replay_folder();
-                let mut page = self.replay_timeline.web_snapshot(folder, &self.ws_stats, ui.ctx());
-                page["dolly"] = self.dolly_cam.web_snapshot(ui.ctx());
+                let mut page = self.replay_timeline.web_snapshot(folder, &self.ws_stats, ctx);
+                page["dolly"] = self.dolly_cam.web_snapshot(ctx);
                 // the camera's keyframes sit on the same track
                 for key in page["dolly"]["keys"].as_array_mut().into_iter().flatten() {
                     key["at"] = json!(self.replay_timeline.position(key["frame"].as_i64().unwrap_or(1).max(1)));
@@ -229,7 +221,10 @@ impl HebnixApp {
             Tab::Items if self.items_subtab == super::ItemsSubTab::Colours => self.web_live_editor(super::LiveEditorPage::Colours),
             Tab::Items if self.items_subtab == super::ItemsSubTab::Presets => {
                 let cooked = self.swapper_cooked_path();
-                self.process_preset_operations(&cooked, &cooked.join("Backups"), ui.ctx());
+                // `hebnix state` must not carry on a queued apply
+                if !self.cli_reading {
+                    self.process_preset_operations(&cooked, &cooked.join("Backups"), ctx);
+                }
                 self.web_presets()
             }
             Tab::Items => {
@@ -237,21 +232,21 @@ impl HebnixApp {
                 let selected_save = self.owned_inventory.selected_save().map(std::path::Path::to_path_buf);
                 self.loadouts.sync_global_save(selected_save.as_deref(), false);
                 if self.items_subtab == super::ItemsSubTab::PresetCreator {
-                    self.loadouts.creator_page_snapshot(&mut self.swapper, &cooked, ui.ctx())
+                    self.loadouts.creator_page_snapshot(&mut self.swapper, &cooked, ctx)
                 } else {
                 let mut model = self.loadouts.web_snapshot(
                     &mut self.swapper,
                     self.catalogs_loading,
                     &cooked,
-                    ui.ctx(),
+                    ctx,
                 );
                 model["catalogLoading"] = json!(self.catalogs_loading);
                 model["catalogError"] = json!(self.catalogs_error);
                 model
                 }
             }
-            Tab::Plugins if self.plugins_subtab == PluginsSubTab::Settings => self.web_plugin_settings(ui.ctx()),
-            _ => self.modern_plugins_data(ui.ctx()),
+            Tab::Plugins if self.plugins_subtab == PluginsSubTab::Settings => self.web_plugin_settings(ctx),
+            _ => self.modern_plugins_data(ctx),
         };
         data["liveDisabled"] = json!(!self.config.settings.live_cosmetics_enabled
             && (self.tab == Tab::GameMods || self.on_live_colours_page() || self.items_mode == super::ItemsMode::WheelAlignment));
@@ -259,6 +254,21 @@ impl HebnixApp {
         data["preview_ids"] = if data["page"] == "browse" {
             json!(self.plugin_web_preview_ids)
         } else { json!(self.swapper_preview_ids) };
+        data
+    }
+
+    pub(super) fn render_modern_manager(&mut self, ui: &mut egui::Ui) -> bool {
+        if self.egui_ported_page() && !self.egui_manage_supported() {
+            return false;
+        }
+        if !self.has_modern_manager() {
+            return false;
+        }
+        if self.tab == Tab::Patcher && self.items_mode == super::ItemsMode::RocketCreate && !self.egui_shell() {
+            return self.show_rocket_create(ui);
+        }
+        let ctx = ui.ctx().clone();
+        let data = self.manager_data(&ctx);
         if self.egui_shell() {
             return ui.add_enabled_ui(!data["liveDisabled"].as_bool().unwrap_or(false), |ui| self.show_manage_egui(ui, &data)).inner;
         }
@@ -2136,7 +2146,11 @@ impl HebnixApp {
                     self.save_config();
                 }
             }
-            _ if self.tab != Tab::Plugins => {}
+            _ if self.tab != Tab::Plugins => {
+                if self.cli_dispatch {
+                    self.console.write("[CLI] Error: that action does nothing right now. Its page or feature may not be ready.");
+                }
+            }
             ManageAction::PluginPreviews { ids }
                 if self.plugins_subtab == PluginsSubTab::Browse =>
             {
