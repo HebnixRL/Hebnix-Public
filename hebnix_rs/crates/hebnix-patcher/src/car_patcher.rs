@@ -47,7 +47,7 @@ pub struct CarPatcherState {
     pub source: PatchSource,
     search: String,
     page: usize,
-    bodies_catalog: Option<Value>,
+    bodies_catalog: Option<std::sync::Arc<Value>>,
     catalog_error: Option<String>,
     catalog: PatchCatalog,
     fallback_image: Arc<[u8]>,
@@ -327,7 +327,7 @@ impl CarPatcherState {
         state
     }
 
-    pub fn set_catalog(&mut self, bodies: Value) -> Result<(), String> {
+    pub fn set_catalog(&mut self, bodies: std::sync::Arc<Value>) -> Result<(), String> {
         if !bodies.get("bodies").is_some_and(Value::is_array) {
             return Err("The bodies catalog has no 'bodies' array".to_string());
         }

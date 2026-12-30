@@ -1266,8 +1266,8 @@ pub struct DecalPatcherState {
     speed_by_decal: HashMap<String, f32>,
     pub catalog_error: Option<String>,
     catalog: PatchCatalog,
-    bodies_catalog: Option<Value>,
-    skins_catalog: Option<Value>,
+    /// shared with the car patcher
+    bodies_catalog: Option<std::sync::Arc<Value>>,
     local_tx: crossbeam_channel::Sender<DecalOp>,
     local_rx: crossbeam_channel::Receiver<DecalOp>,
     web_preview_urls: HashMap<String, (Arc<[u8]>, String)>,
@@ -2031,7 +2031,6 @@ impl DecalPatcherState {
             catalog_error: None,
             catalog: PatchCatalog::new(base_dir, "decal"),
             bodies_catalog: None,
-            skins_catalog: None,
             skin_dropdown_filter: String::new(),
             local_tx,
             local_rx,
@@ -2088,11 +2087,12 @@ impl DecalPatcherState {
             .unwrap_or_else(|| active_key.to_string())
     }
 
-    pub fn set_catalogs(&mut self, skins: Value, bodies: Value) -> Result<(), String> {
-        self.skins_catalog = Some(skins);
+    /// The skins catalog is only read into `car_skins` here: its parsed JSON is several
+    /// times the size of that list, so it is not kept.
+    pub fn set_catalogs(&mut self, skins: &Value, bodies: std::sync::Arc<Value>) -> Result<(), String> {
         self.bodies_catalog = Some(bodies);
         self.web_targets.clear();
-        self.load_car_skins();
+        self.load_car_skins(skins);
         if let Some(error) = self.catalog_error.clone() {
             return Err(error);
         }
@@ -2100,15 +2100,8 @@ impl DecalPatcherState {
         Ok(())
     }
 
-    fn load_car_skins(&mut self) {
+    fn load_car_skins(&mut self, json: &Value) {
         self.catalog_error = None;
-
-        let Some(json) = self.skins_catalog.as_ref() else {
-            self.car_skins.clear();
-            self.catalog_error =
-                Some(t("load-car-skins-the-skins-catalog-has-not-been").to_string());
-            return;
-        };
 
         let cars = match json.get("cars").and_then(|v| v.as_object()) {
             Some(c) => c,
@@ -2410,7 +2403,7 @@ impl DecalPatcherState {
     }
 
     fn load_bodies_catalog(&self) -> Option<&Value> {
-        self.bodies_catalog.as_ref()
+        self.bodies_catalog.as_deref()
     }
 
     fn validate_key_file(&self) -> Result<(), String> {

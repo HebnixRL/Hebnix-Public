@@ -1876,24 +1876,20 @@ impl HebnixApp {
         )?;
         let skins = catalogs
             .get("skins")
-            .cloned()
             .ok_or_else(|| "The skins catalog was not downloaded".to_string())?;
-        let bodies = catalogs
-            .get("bodies")
-            .cloned()
-            .ok_or_else(|| "The bodies catalog was not downloaded".to_string())?;
+        let bodies = std::sync::Arc::new(
+            catalogs
+                .get("bodies")
+                .cloned()
+                .ok_or_else(|| "The bodies catalog was not downloaded".to_string())?,
+        );
         self.swapper.set_catalogs(&catalogs)?;
         if let Some(anthems) = catalogs.get("anthems") {
             self.patcher_anthem.set_catalog(anthems.clone());
         }
         self.wheel_alignment.set_catalog(&bodies);
-        self.patcher_decal.set_catalogs(skins, bodies)?;
-        self.patcher_car.set_catalog(
-            catalogs
-                .get("bodies")
-                .cloned()
-                .ok_or_else(|| "The bodies catalog was not downloaded".to_string())?,
-        )?;
+        self.patcher_decal.set_catalogs(skins, bodies.clone())?;
+        self.patcher_car.set_catalog(bodies)?;
         self.title_catalog = titles;
         self.title_editor.invalidate_catalog();
         Ok(())
