@@ -409,8 +409,24 @@ pub fn rocket_league_prefixes() -> Vec<PathBuf> {
 }
 
 /// the prefixes running Rocket League processes use, from their
-/// environment
+/// environment. Kept for 3s: finding them reads every process, and the proxy
+/// monitor asks four times a second.
 pub fn running_game_prefixes() -> Vec<PathBuf> {
+    const TTL: std::time::Duration = std::time::Duration::from_secs(3);
+    static CACHE: std::sync::Mutex<Option<(std::time::Instant, Vec<PathBuf>)>> =
+        std::sync::Mutex::new(None);
+    let mut cache = CACHE.lock().unwrap_or_else(|e| e.into_inner());
+    match cache.as_ref() {
+        Some((at, value)) if at.elapsed() < TTL => value.clone(),
+        _ => {
+            let value = scan_game_prefixes();
+            *cache = Some((std::time::Instant::now(), value.clone()));
+            value
+        }
+    }
+}
+
+fn scan_game_prefixes() -> Vec<PathBuf> {
     let Ok(entries) = std::fs::read_dir("/proc") else {
         return Vec::new();
     };
@@ -490,4 +506,26 @@ fn prefix_documents(prefix: &Path) -> Option<PathBuf> {
         .flatten()
         .map(|entry| entry.path().join("Documents"))
         .find(|documents| documents.join(RL_DIR).is_dir())
+}
+
+#[cfg(test)]
+mod scan_tests {
+    use super::*;
+
+    fn reads() -> u64 {
+        let io = std::fs::read_to_string("/proc/thread-self/io").unwrap();
+        io.lines().find_map(|line| line.strip_prefix("syscr: ")).unwrap().parse().unwrap()
+    }
+
+    /// The proxy monitor asks four times a second.
+    #[test]
+    fn asking_for_the_game_prefixes_again_does_not_walk_proc() {
+        running_game_prefixes();
+        let before = reads();
+        for _ in 0..10 {
+            running_game_prefixes();
+        }
+        let used = reads() - before;
+        assert!(used < 100, "ten calls made {used} reads");
+    }
 }
