@@ -1,6 +1,27 @@
 <div align="center">
 
-<img src="https://hebnix.com/media/hero-desktop.png" />
+<table>
+<tr>
+<td width="50%" valign="middle">
+
+# Your favourite Rocket League mods
+
+Freeplay checkpoints, custom cars, decals, balls, boosts and plugins in one open-source launcher.
+
+[![Download for Windows](https://img.shields.io/badge/Download-Windows-c9b8ff?style=for-the-badge&labelColor=3a3650)](https://hebnix.com/download)
+[![Download for Linux](https://img.shields.io/badge/Download-Linux-3a3650?style=for-the-badge)](https://hebnix.com/download)
+[![View source](https://img.shields.io/badge/View-source-1c1b22?style=for-the-badge&logo=github)](https://github.com/HebnixRL/Hebnix-Public)
+
+Free & open source · No admin needed · [Installation help](https://hebnix.com/help.html)
+
+</td>
+<td width="50%">
+
+<img src="docs/hero-flame.webp" width="480" alt="A white Octane aerialling through a forest arena, trailing a gold Alpha Boost flame" />
+
+</td>
+</tr>
+</table>
 
 Hebnix serves as an intelligent gateway to Rocket League's Stats API, Configuration Files, game files and plugins.\
 The purpose is to consolidate several Rocket League Quality of Life tools into 1 platform that is simple to work with, user friendly and feature rich.
