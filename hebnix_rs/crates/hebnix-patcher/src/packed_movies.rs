@@ -29,4 +29,5 @@ packed! {
     WINNER_MENU = "winner_menu_ui";
     WORKSHOP_MENU = "workshop_menu_ui";
     LAN_BROWSER = "lan_browser_ui";
+    GARAGE_MENU = "garage_menu_ui";
 }

@@ -50,7 +50,8 @@ pub(super) fn repeat(p: &UpkPackage, base: usize, key: &str, length: Script,
     Ok(s)
 }
 
-pub(super) fn refresh(p: &UpkPackage, base: usize, mesh: Script, menu: bool) -> R<Script> {
+/// `component` is the boost of a car in a match, None for the menu's preview.
+pub(super) fn refresh(p: &UpkPackage, base: usize, mesh: Script, component: Option<Script>) -> R<Script> {
     let previous_key = join(text("HbxBoostMode."), cast(0x56, mesh.clone()));
     let active = super::items::choose(flag(p, "boost.enabled")?, raw(&[0x27]),
         native(0xcc, &[get_dynamic(p, previous_key)?, text("1")]))?;
@@ -61,24 +62,23 @@ pub(super) fn refresh(p: &UpkPackage, base: usize, mesh: Script, menu: bool) -> 
     let valid = super::items::choose(native(0xce, &[mesh.clone(), raw(&[0x2a])]), needed, raw(&[0x28]))?;
     // Native events invalidate this stamp below. Solid boost colours do not
     // need a continuous scan of actor/dispenser/particle parameter arrays.
-    let mut body = refresh_inner(p, base + 3 + valid.mem_size(), mesh, menu)?;
+    let mut body = refresh_inner(p, base + 3 + valid.mem_size(), mesh, component)?;
     body.append(&set_dynamic(p, key, stamp)?);
     guard(base, valid, body)
 }
-fn refresh_inner(p: &UpkPackage, base: usize, mesh: Script, menu: bool) -> R<Script> {
-    let mut s = transition(p, base, mesh.clone(), menu)?;
+fn refresh_inner(p: &UpkPackage, base: usize, mesh: Script, component: Option<Script>) -> R<Script> {
+    let mut s = transition(p, base, mesh.clone(), component.clone())?;
     s.append(&set(p, "HbxBoostLocalPass", text("1"))?);
     // Shift's live update path uses the preview actor's effect in the garage,
     // and the boost component's effect in a match. The preview mesh's effect is
     // a separate auxiliary target and is only a fallback.
-    let actor = if menu {
+    let actor = if let Some(component) = component {
+        field(p, component, "CarComponent_TA.FXActor")?
+    } else {
         let preview = preview_actor(p)?;
         let effect = field(p, preview, "CarPreviewActor_TA.BoostFX")?;
         let fallback = field(p, dynamic(p, "CarPreviewMeshComponent_TA", mesh.clone())?, "CarPreviewMeshComponent_TA.BoostFX")?;
         super::items::choose(native(0xce, &[effect.clone(), raw(&[0x2a])]), effect, fallback)?
-    } else {
-        let boost = field(p, var(p, 0x01, "PlayerController_TA.Car")?, "Vehicle_TA.BoostComponent")?;
-        field(p, boost, "CarComponent_TA.FXActor")?
     };
     s.append(&context(p, dynamic(p, "FXActor_Boost_TA", actor)?,
         call(p, "FXActor_Boost_TA.HandleUpdatedPaintSettings", &[mesh.clone()])?, None)?);
@@ -91,14 +91,16 @@ fn refresh_inner(p: &UpkPackage, base: usize, mesh: Script, menu: bool) -> R<Scr
     s.append(&set(p, "HbxBoostLocalPass", text("0"))?);
     Ok(s)
 }
-fn transition(p: &UpkPackage, base: usize, mesh: Script, menu: bool) -> R<Script> {
+fn transition(p: &UpkPackage, base: usize, mesh: Script, component: Option<Script>) -> R<Script> {
     let key = join(text("HbxBoostMode."), cast(0x56, mesh));
     let was_enabled = native(0xcc, &[get_dynamic(p, key.clone())?, text("1")]);
     let enabled = flag(p, "boost.enabled")?;
     let changed = super::items::choose(enabled.clone(), native(0x81, &[was_enabled.clone()]), was_enabled)?;
     let start = base + 3 + changed.mem_size();
     let mut reset = Script::new();
-    if menu {
+    if let Some(component) = component {
+        reset.append(&context(p, component, call(p, "CarComponent_TA.ReInitFX", &[])?, None)?);
+    } else {
         let preview = preview_actor(p)?;
         let effect = field(p, preview.clone(), "CarPreviewActor_TA.BoostFX")?;
         let present = native(0xce, &[effect, raw(&[0x2a])]);
@@ -106,9 +108,6 @@ fn transition(p: &UpkPackage, base: usize, mesh: Script, menu: bool) -> R<Script
         let mut rebuild = context(p, preview.clone(), call(p, "CarPreviewActor_TA.ClearBoostFX", &[])?, None)?;
         rebuild.append(&context(p, preview, call(p, "CarPreviewActor_TA.InitBoostFX", &[])?, None)?);
         reset.append(&guard(start, disabled.clone(), guard(start + 3 + disabled.mem_size(), present, rebuild)?)?);
-    } else {
-        let component = field(p, var(p, 0x01, "PlayerController_TA.Car")?, "Vehicle_TA.BoostComponent")?;
-        reset.append(&context(p, component, call(p, "CarComponent_TA.ReInitFX", &[])?, None)?);
     }
     reset.append(&set_dynamic(p, key, super::items::choose(enabled, text("1"), text("0"))?)?);
     guard(base, changed, reset)

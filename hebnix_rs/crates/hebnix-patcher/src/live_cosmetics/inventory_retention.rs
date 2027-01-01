@@ -1,14 +1,14 @@
 //! Preserve registered owning-client objects across native inventory refreshes.
 use super::*;
 
-fn count(array: Script) -> Script { let mut s = raw(&[0x57, 1]); s.append(&array); s }
-fn at(index: Script, array: Script) -> Script { let mut s = raw(&[0x57, 0, 0]); s.append(&index).append(&array); s }
+pub(super) fn count(array: Script) -> Script { let mut s = raw(&[0x57, 1]); s.append(&array); s }
+pub(super) fn at(index: Script, array: Script) -> Script { let mut s = raw(&[0x57, 0, 0]); s.append(&index).append(&array); s }
 fn cache(p: &UpkPackage) -> R<Script> { field(p, dynamic(p, "Engine.ObjectReferencer", slot(p, 5)?)?, "Engine.ObjectReferencer.ReferencedObjects") }
 fn frame(p: &UpkPackage) -> R<Script> { field(p, dynamic(p, "ProductPaint_TA", slot(p, 6)?)?, "ProductPaint_TA.Label") }
 fn products(p: &UpkPackage) -> R<Script> { field(p, save_data(p)?, "SaveData_TA.OnlineProducts") }
 fn instance(p: &UpkPackage, product: Script) -> R<Script> { field(p, product, "OnlineProduct_TA.InstanceID") }
 fn listed(p: &UpkPackage, product: Script) -> R<Script> { listed_id(p, instance(p, product)?) }
-fn listed_id(p: &UpkPackage, id: Script) -> R<Script> {
+pub(super) fn listed_id(p: &UpkPackage, id: Script) -> R<Script> {
     let id = static_call(p, "InstanceIDUtils_TA", call(p, "InstanceIDUtils_TA.ToHexString", &[id])?, Some("InstanceIDUtils_TA.ToHexString.ReturnValue"))?;
     let id = virtual_call(p, "Caps", &[id])?;
     let line = native(0xf8, &[native(0xf8, &[text("\n"), id]), text("\n")]);
@@ -19,17 +19,17 @@ fn push(array: Script, value: Script) -> Script {
     let mut s = assign(size.clone(), native(0x92, &[size.clone(), int(1)]));
     s.append(&assign(at(native(0x93, &[size, int(1)]), array), value)); s
 }
-fn read(p: &UpkPackage, path: &std::path::Path) -> R<Script> {
+pub(super) fn read(p: &UpkPackage, path: &std::path::Path) -> R<Script> {
     let mut s = assign(frame(p)?, text(""));
     s.append(&static_call(p, "Core.FileSystem", virtual_call(p, "LoadFileToString", &[path_text(path), frame(p)?])?, None)?);
     Ok(s)
 }
-fn valid(p: &UpkPackage, prefix: Script) -> R<Script> {
+pub(super) fn valid(p: &UpkPackage, prefix: Script) -> R<Script> {
     let matches = native(0xcc, &[virtual_call(p, "Left", &[frame(p)?, native(0xef, &[prefix.clone()])])?, prefix]);
     items::choose(native(0x96, &[native(0xef, &[frame(p)?]), int(1_048_576)]), matches, raw(&[0x28]))
 }
 
-fn header(p: &UpkPackage) -> R<Script> {
+pub(super) fn header(p: &UpkPackage) -> R<Script> {
     let online = field(p, primary(p)?, "ProjectX.LocalPlayer_X.OnlinePlayer")?;
     let scope = static_call(p, "ProjectX.Online_X", virtual_call(p, "UniqueNetIdToString", &[field(p, online, "ProjectX.OnlinePlayer_X.PlayerID")?])?, Some("PlayerVanity_TA.PlayerName"))?;
     Ok(native(0xf8, &[native(0xf8, &[native(0xf8, &[text("HBXR1\n"), items::control_session(p)?]), text("\n")]), native(0xf8, &[scope, text("\n")])]))

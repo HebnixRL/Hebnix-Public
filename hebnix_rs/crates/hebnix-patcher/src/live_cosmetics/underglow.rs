@@ -98,6 +98,10 @@ pub(super) fn dispatch(p: &UpkPackage, base: usize) -> R<Script> {
         store.append(&set_self(p, "HbxGlow.height", text(&HEIGHTS[usize::from(!menu)].to_string()))?);
         update.append(&guard(at, ready.clone(), guard(at + 3 + ready.mem_size(), found, store)?)?);
     }
+    // A goal replay shows a copy of the car.
+    let mut copy = set_self(p, "HbxGlow.car", call(p, "Core.Object.PathName", &[replay::car(p)?])?)?;
+    copy.append(&set_self(p, "HbxGlow.height", text(&HEIGHTS[1].to_string()))?);
+    update.append(&guard(inner + update.mem_size(), replay::showing(p)?, copy)?);
     let at = inner + update.mem_size();
     let found = present(car(p)?);
     let shown = follow(p, at + 3 + found.mem_size())?;

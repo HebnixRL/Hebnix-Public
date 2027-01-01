@@ -2,7 +2,7 @@
 
 use std::path::Path;
 
-const MOVIES: [&str; 7] = [
+const MOVIES: [&str; 8] = [
     "ext-patches/hebnix-menu",
     "ext-patches/hebnix-mainmenu",
     "ext-patches/hebnix-pausemenu",
@@ -10,6 +10,7 @@ const MOVIES: [&str; 7] = [
     "assets/instant-suite/winner_menu_ui",
     "assets/workshop-menu/workshop_menu_ui",
     "assets/lan-browser/lan_browser_ui",
+    "assets/garage-menu/garage_menu_ui",
 ];
 
 fn main() {

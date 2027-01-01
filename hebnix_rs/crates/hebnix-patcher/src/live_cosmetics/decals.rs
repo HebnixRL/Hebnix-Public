@@ -47,18 +47,20 @@ pub(super) fn garage(p: &UpkPackage, base: usize) -> R<Script> {
 
 /// Replay cars are unpossessed copies, so PlayerController.Car does not reach
 /// them. Refresh only replay actors, matching the configured skin/product in
-/// the same callback used by the garage and live car.
+/// the same callback used by the garage and live car. Your own copy also gets
+/// the live colours, see replay.rs.
 pub(super) fn replay_poll(p: &UpkPackage, base: usize) -> R<Script> {
-    let enabled = flag(p, "decal-assets.enabled")?;
-    let body = balls::each_actor(p, base + 3 + enabled.mem_size(), "Car_TA", |base, car| {
-        let mut replay_flag = raw(&[0x2d]);
-        replay_flag.append(&var(p, 0x01, "RBActor_TA.bReplayActor")?);
-        let replay = context(p, car.clone(), replay_flag, Some("RBActor_TA.bReplayActor"))?;
-        let mesh = field(p, car, "Vehicle_TA.CarMesh")?;
+    let mut out = replay::forget(p)?;
+    out.append(&balls::each_actor(p, base + out.mem_size(), "Car_TA", |base, car| {
+        let replay = replay::is_copy(p, car.clone())?;
+        let mesh = field(p, car.clone(), "Vehicle_TA.CarMesh")?;
         let valid = items::choose(replay, not_null(mesh.clone()), raw(&[0x28]))?;
-        guard(base, valid, dispatch(p, mesh)?)
-    })?;
-    guard(base, enabled, body)
+        let start = base + 3 + valid.mem_size();
+        let mut body = replay::remember(p, start, car)?;
+        body.append(&guard(start + body.mem_size(), flag(p, "decal-assets.enabled")?, dispatch(p, mesh)?)?);
+        guard(base, valid, body)
+    })?);
+    Ok(out)
 }
 
 fn requested(p: &UpkPackage, skin: Script, origin: Script) -> R<Script> {
@@ -76,10 +78,11 @@ fn requested(p: &UpkPackage, skin: Script, origin: Script) -> R<Script> {
 pub(super) fn loadout_ready(p: &UpkPackage, base: usize) -> R<Script> {
     let ready = settings_ready(p)?;
     let owner = var(p, 0x01, "Engine.ActorComponent.Owner")?;
-    let world = field(p, owner, "Engine.Actor.WorldInfo")?;
+    let world = field(p, owner.clone(), "Engine.Actor.WorldInfo")?;
     let time = field(p, world, "Engine.WorldInfo.RealTimeSeconds")?;
     let mut body = set(p, "HbxDecalTime", cast(FLOAT_TO_STRING, time))?;
     body.append(&refresh(p, base + 3 + ready.mem_size() + body.mem_size(), raw(&[0x17]))?);
+    body.append(&replay::loaded(p, base + 3 + ready.mem_size() + body.mem_size(), dynamic(p, "Car_TA", owner)?)?);
     guard(base, ready, body)
 }
 
@@ -87,6 +90,8 @@ pub(super) fn loadout_ready(p: &UpkPackage, base: usize) -> R<Script> {
 /// GetPlayerCarPreviewActor. Refresh the actual locally controlled actor in
 /// place, preserving its loadout and its stock tick/turntable animations.
 pub(super) fn preview_tick(p: &UpkPackage, base: usize) -> R<Script> {
+    let mut script = party_owner(p, base)?;
+    let base = base + script.mem_size();
     let mesh = dynamic(p, "CarMeshComponentBase_TA", var(p, 0x01, "CarPreviewActor_TA.CarMesh")?)?;
     let controlled = native(0x81, &[native(0x96, &[var(p, 0x01, "CarPreviewActor_TA.ControllerId")?, int(0)])]);
     let linked = native(0x81, &[native(0x96, &[var(p, 0x01, "CarPreviewActor_TA.LinkedControllerId")?, int(0)])]);
@@ -109,7 +114,43 @@ pub(super) fn preview_tick(p: &UpkPackage, base: usize) -> R<Script> {
     body.append(&saved_keys::track(p, raw(&[0x17]))?);
     body.append(&dispatch(p, mesh)?);
     prefix.append(&guard(body_base, ready, guard(start, due, body)?)?);
-    guard(base, available, prefix)
+    script.append(&guard(base, available, prefix)?);
+    Ok(script)
+}
+
+/// The game counts every menu car as the local player's, so party members would
+/// wear your live colours. Theirs are the preview set's cars with no local owner.
+fn party_owner(p: &UpkPackage, base: usize) -> R<Script> {
+    let present = |value: Script| native(0xce, &[value, raw(&[0x2a])]);
+    let world = field(p, var(p, 0x01, "Engine.Actor.WorldInfo")?, "Engine.WorldInfo.Game")?;
+    let game = dynamic(p, "GameInfo_GFxMenu_TA", world)?;
+    let set = field(p, game.clone(), "GameInfo_GFxMenu_TA.CarPreviewSet")?;
+    let cars = field(p, set.clone(), "CarPreviewSet_TA.CarPreviewActors")?;
+    let mesh = var(p, 0x01, "CarPreviewActor_TA.CarMesh")?;
+    let conditions = [present(game), present(set), present(mesh.clone())];
+    // Where each guard starts; the body sits after all of them.
+    let mut starts = Vec::new();
+    let mut at = base;
+    for condition in &conditions {
+        starts.push(at);
+        at += 3 + condition.mem_size();
+    }
+    let mut body = Script::new();
+    for index in 0..8 {
+        let mut count = raw(&[0x57, 1]); count.append(&cars);
+        let within = native(0x97, &[count, int(index)]);
+        let mine = present(var(p, 0x01, "Engine.Actor.Owner")?);
+        let mark = context(p, mesh.clone(), call(p, "CarMeshComponentBase_TA.SetIsLocalPlayer", &[mine])?, None)?;
+        let listed = object_eq(&[element(index, cars.clone()), raw(&[0x17])]);
+        let inner = at + 3 + within.mem_size();
+        let section = guard(at, within, guard(inner, listed, mark)?)?;
+        at += section.mem_size();
+        body.append(&section);
+    }
+    for (condition, start) in conditions.into_iter().zip(starts).rev() {
+        body = guard(start, condition, body)?;
+    }
+    Ok(body)
 }
 
 pub(super) fn refresh(p: &UpkPackage, base: usize, mesh: Script) -> R<Script> {

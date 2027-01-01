@@ -35,6 +35,8 @@ fn references(p: &UpkPackage) -> R<Script> { field(p, root(p)?, "Engine.ObjectRe
 fn slot(p: &UpkPackage, index: i32) -> R<Script> { Ok(element(index, references(p)?)) }
 #[path = "inventory_retention.rs"]
 mod retained;
+#[path = "inventory_picks.rs"]
+pub(super) mod picks;
 #[path = "inventory_removal.rs"]
 mod removal;
 pub(super) use retained::{loadout_prefix, replicated_prefix, validate_prefix};

@@ -88,6 +88,7 @@ pub mod replay_training_patch;
 pub mod dolly_cam_patch;
 pub mod patch_queue;
 pub mod hebnix_settings;
+pub mod garage_menu;
 pub mod menu_access;
 pub mod startup_music;
 pub mod custom_radio;

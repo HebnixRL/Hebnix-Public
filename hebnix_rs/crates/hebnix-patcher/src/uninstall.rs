@@ -95,6 +95,7 @@ pub fn restore_group(
         super::replay_training_patch::restore(&cooked)?;
         super::dolly_cam_patch::restore(&cooked)?;
             super::hebnix_settings::restore(&cooked)?;
+            super::garage_menu::restore(&cooked, &backups)?;
             super::menu_access::restore(&cooked, &backups)?;
             super::font_glyphs::restore(&cooked, &backups)?;
             let _ = super::celebration::unbind();
@@ -214,6 +215,7 @@ pub fn remove_for_lite(
     step("Replay Training", super::replay_training_patch::restore(&cooked).map(drop));
     step("Dolly Cam", super::dolly_cam_patch::restore(&cooked).map(drop));
         step("Hebnix settings menu", super::hebnix_settings::restore(&cooked).map(drop));
+        step("Garage menu", super::garage_menu::restore(&cooked, &backups).map(drop));
         step("Menu access", super::menu_access::restore(&cooked, &backups).map(drop));
         step("Font glyphs", super::font_glyphs::restore(&cooked, &backups).map(drop));
         let _ = super::celebration::unbind();

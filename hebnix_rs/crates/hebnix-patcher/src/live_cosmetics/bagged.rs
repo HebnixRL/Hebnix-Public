@@ -114,8 +114,10 @@ fn update(p: &UpkPackage, start: usize) -> R<Script> {
 
     // `was` keeps the last frame of the way back, which restores the car exactly.
     let active = items::choose(native(0xb1, &[number(p, "was")?, float(0.)]), raw(&[0x27]), native(0xb1, &[number(p, "p")?, float(0.)]))?;
+    // A goal replay shows a copy of the car.
+    let shown = items::choose(replay::showing(p)?, replay::mesh(p)?, shown_mesh(p, actor)?)?;
     // Its path is kept so the many reads below stay short.
-    let find = store(p, "path", call(p, "Core.Object.PathName", &[shown_mesh(p, actor)?])?)?;
+    let find = store(p, "path", call(p, "Core.Object.PathName", &[shown])?)?;
     body.append(&find);
     let mesh = dynamic(p, "CarMeshComponent_TA", call(p, "Core.Object.FindObject", &[
         own(p, "path")?, var(p, 0x20, "CarMeshComponent_TA")?])?)?;

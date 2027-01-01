@@ -351,7 +351,7 @@ fn request(p: &UpkPackage, header: Script) -> R<Script> {
     virtual_call(p, "Left", &[buffer(p)?, native(0x92, &[native(0xef, &[header]), int(33)])])
 }
 
-fn persist(p: &UpkPackage) -> R<Script> {
+pub(super) fn persist(p: &UpkPackage) -> R<Script> {
     let manager = field(p, save_data(p)?, "SaveData_TA.SaveManager")?;
     let mut code = set_bool(p, manager, "SaveGameManager_TA.bDirty", true)?;
     code.append(&context(p, save_data(p)?, call(p, "SaveData_TA.Save", &[])?, None)?);

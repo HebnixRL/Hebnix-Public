@@ -388,6 +388,7 @@ pub fn uninstall_async() {
     progress_heartbeat();
     std::thread::spawn(move || {
         super::super::job_progress::mute_this_thread();
+        optional("Garage menu", super::super::garage_menu::restore(&cooked, &cooked.join("Backups")));
         match reconcile(&cooked, false, std::process::id()) {
             Ok(()) => status("Not installed"),
             Err(error) => status(format!("Error: {error}")),
@@ -496,6 +497,7 @@ pub fn reconcile_async() {
                     optional("Startup music", super::super::startup_music::reapply(&cooked));
                     optional("Custom radio", super::super::custom_radio::reapply(&cooked));
                     optional("Hebnix Settings in game", super::super::hebnix_settings::reapply(&cooked));
+                    optional("Garage menu", super::super::garage_menu::apply(&cooked));
                     if installing { progress(0.98, "chat features"); }
                     // Always in, switched by the chat-test live flag.
                     optional("Chat Test", super::super::chat_test::ensure(&cooked));
@@ -554,9 +556,13 @@ pub fn cleanup_after_exit(owner: u32) {
     crate::item_cleanup::delivery::check_closed_presets(&crate::config::base_dir());
     for attempt in 0..20 {
         if crate::hooks::replacement_is_running(owner) { return; }
-        let result = (|| {
+        let result = (|| -> Result<(), String> {
             let Some(r) = receipt()? else { return Ok(()); };
-            reconcile(&game_cooked().unwrap_or(r.cooked), false, owner)
+            let cooked = game_cooked().unwrap_or(r.cooked);
+            reconcile(&cooked, false, owner)?;
+            // Its button does nothing without the hooks.
+            optional("Garage menu", super::super::garage_menu::restore(&cooked, &cooked.join("Backups")));
+            Ok(())
         })();
         match result {
             Ok(()) => {
@@ -965,6 +971,16 @@ mod build_tests {
         for path in ["PlayerController_TA.PlayerTick", "PlayerController_Menu_TA.PlayerTick", "UISavedValues_TA.Contains"] {
             assert!(hooks.iter().any(|(name, bytes)| name == path && bytes.windows(10).any(|w| w == b"HbxBag.run")), "no bagged suspension in {path}");
         }
+        // The same for the parts a PlayerTick can leave out, and your car's copy in a goal replay.
+        let has = |path: &str, part: &str| hooks.iter().any(|(name, bytes)| name == path && bytes.windows(part.len()).any(|w| w == part.as_bytes()));
+        for part in ["HbxAnimationNext.", "HbxParticleColoursApplied.", "HbxReplay.car"] { assert!(has("PlayerController_TA.PlayerTick", part), "no {part} in a match"); }
+        assert!(has("UISavedValues_TA.Clear", "HbxReplay.pass") && has("CarMeshComponentBase_TA.GetPhysicsAsset", "HbxReplay.frame"), "no replay pass");
+        // Server picks: set from the garage, read by its movie, used when the loadout is sent.
+        for path in ["GFxData_Garage_TA.EquipProduct", "GFxShell_TA.GetKeyForAction"] { assert!(has(path, "HebnixPick."), "no server pick in {path}"); }
+        assert!(has("GFxData_Garage_TA.EquipProduct", "HebnixPickExplained"), "nothing explains server picks");
+        assert!(has("PRI_TA.ReplicateLoadoutToServer", "HebnixPickItem."), "the server pick is never sent");
+        let equip = &hooks.iter().find(|(name, _)| name == "GFxData_Garage_TA.EquipProduct").unwrap().1;
+        assert_eq!(equip[48..50], [0x0b, 0x07], "the optional EquipAction's value must come first");
         // Spawned items show in matches through this one.
         assert!(hooks.iter().any(|(name, bytes)| name == "PRI_TA.ValidateReplicatedLoadout" && bytes.windows(12).any(|w| w == b"retained.ini")), "no replicated loadout hook");
         // Folder paths are written into the hooks, so a long one must still fit.
