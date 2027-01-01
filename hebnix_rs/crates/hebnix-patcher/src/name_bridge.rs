@@ -425,7 +425,7 @@ pub fn set_enabled(game: &Path, enabled: bool) -> Result<(), String> {
     closed()?;
     let directory = cooked(game);
     let source = super::super::game_path::resolve(&directory, "TAGame.upk");
-    let digest = file_digest(&source)?;
+    let before = fs::read(&source).map_err(|e| e.to_string())?;
     let build = super::super::backup_guard::build_id(&directory)?;
     let mut p = UpkPackage::load(&source)?;
     let mut ledger = super::super::slot_ledger::open(&directory, &p)?;
@@ -496,7 +496,7 @@ pub fn set_enabled(game: &Path, enabled: bool) -> Result<(), String> {
             return Err("Name bridge staging verification failed".into());
         }
         closed()?;
-        if file_digest(&source)? != digest {
+        if !still_holds(&source, &before)? {
             return Err("TAGame.upk changed during staging; try again.".into());
         }
         let backup = receipt(game);

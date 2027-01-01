@@ -461,6 +461,50 @@ pub fn bake_thumbnail(
     make_texture_resident(package, export, bytes, true)
 }
 
+/// Bake an image at exactly its own size as one uncompressed mip, keeping alpha.
+/// For UI art that is not square, such as player banners.
+pub fn bake_exact(
+    package: &UpkPackage,
+    export: &ExportEntry,
+    pixels: &RgbaImage,
+) -> Result<Vec<u8>, String> {
+    let (props, native) = package.serialized_props(export)?;
+    let serial = &package.image[export.serial_offset..export.serial_offset + export.serial_size];
+    let mut at = native;
+    bulk(serial, &mut at, package.bulk_offset_width())?;
+    for _ in 0..word(serial, &mut at)? {
+        bulk(serial, &mut at, package.bulk_offset_width())?;
+        word(serial, &mut at)?;
+        word(serial, &mut at)?;
+    }
+    let format = package.names.iter().position(|n| n == "PF_A8R8G8B8")
+        .ok_or("The donor texture cannot hold an uncompressed image")?;
+    let (width, height) = pixels.dimensions();
+    let mut output = serial[..native].to_vec();
+    for prop in &props {
+        let value = match prop.name.as_str() {
+            "SizeX" | "OriginalSizeX" => width,
+            "SizeY" | "OriginalSizeY" => height,
+            "MipTailBaseIdx" | "FirstResourceMemMip" => 0,
+            "Format" => format as u32,
+            _ => continue,
+        };
+        output[prop.value_offset..prop.value_offset + 4].copy_from_slice(&value.to_le_bytes());
+    }
+    let mut bytes = pixels.as_raw().clone();
+    for pixel in bytes.chunks_exact_mut(4) {
+        pixel.swap(0, 2);
+    }
+    for n in [0x10000, 0, 0, 1, 0x10000, bytes.len() as u32, bytes.len() as u32] {
+        output.extend_from_slice(&n.to_le_bytes());
+    }
+    output.extend_from_slice(&bytes);
+    output.extend_from_slice(&width.to_le_bytes());
+    output.extend_from_slice(&height.to_le_bytes());
+    output.extend_from_slice(&serial[at..]);
+    make_texture_resident(package, export, output, true)
+}
+
 /// Marks rebuilt inline mip data as resident. Retaining the old TFC name lets
 /// the game stream unrelated cached pixels over the freshly embedded texture.
 fn make_texture_resident(

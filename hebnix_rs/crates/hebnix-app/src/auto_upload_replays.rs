@@ -5,7 +5,7 @@ use eframe::egui;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
-use std::collections::{HashSet, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::{
     Arc,
@@ -19,8 +19,64 @@ const RETRY_INTERVAL: Duration = Duration::from_secs(15);
 /// How long to keep checking for a match's replay once the match is over.
 const MATCH_TIMEOUT: Duration = Duration::from_secs(180);
 const HISTORY_JOB: &str = "__replay_history_check__";
+const FIFTYFIFTY_URL: &str = "https://fiftyfifty.comet1310.co.uk";
+/// Wait before the first retry of a failed upload; doubled for each further one.
+const UPLOAD_RETRY: Duration = Duration::from_secs(60);
+const MAX_UPLOAD_ATTEMPTS: u32 = 5;
 
-pub use crate::msg_types::{UploadHistoryEntry, UploadResult};
+pub use crate::msg_types::{
+    UploadFailure, UploadHistoryEntry, UploadResult, UploadRetry, UploadSite,
+};
+
+const SITES: [UploadSite; 2] = [UploadSite::Ballchasing, UploadSite::Fiftyfifty];
+
+fn site_name(site: UploadSite) -> &'static str {
+    match site {
+        UploadSite::Ballchasing => "ballchasing",
+        UploadSite::Fiftyfifty => "fiftyfifty",
+    }
+}
+
+fn site_enabled(site: UploadSite, config: &ReplayUploadCfg) -> bool {
+    match site {
+        UploadSite::Ballchasing => config.upload_enabled,
+        UploadSite::Fiftyfifty => config.fiftyfifty_enabled,
+    }
+}
+
+fn disable_site(site: UploadSite, config: &mut ReplayUploadCfg) {
+    match site {
+        UploadSite::Ballchasing => config.upload_enabled = false,
+        UploadSite::Fiftyfifty => config.fiftyfifty_enabled = false,
+    }
+}
+
+/// The API key and group a site is used with.
+fn site_account(site: UploadSite, config: &ReplayUploadCfg) -> (&str, &str) {
+    match site {
+        UploadSite::Ballchasing => (config.api_key.trim(), config.group_id.trim()),
+        UploadSite::Fiftyfifty => (
+            config.fiftyfifty_api_key.trim(),
+            config.fiftyfifty_group_id.trim(),
+        ),
+    }
+}
+
+fn uploaded_to(site: UploadSite, entry: &UploadHistoryEntry) -> bool {
+    match site {
+        UploadSite::Ballchasing => !entry.replay_id.is_empty(),
+        UploadSite::Fiftyfifty => !entry.fiftyfifty_id.is_empty(),
+    }
+}
+
+/// A site that refuses every upload with this key and group.
+struct Hold {
+    key: String,
+    group: String,
+    message: String,
+    /// None until the user changes the key or group, or checks by hand.
+    until: Option<Instant>,
+}
 
 #[derive(Debug, Clone)]
 struct TrackedMatch {
@@ -35,11 +91,23 @@ struct QueuedMatch {
     /// 50-100+ ms, so a live match is never checked. The timeout starts
     /// when the match ends (see `match_over`).
     deadline: Option<Instant>,
+    /// Set while waiting to retry a failed upload.
+    not_before: Option<Instant>,
+    upload_attempts: u32,
 }
 
 impl QueuedMatch {
+    fn new(guid: String) -> Self {
+        Self {
+            guid,
+            deadline: None,
+            not_before: None,
+            upload_attempts: 0,
+        }
+    }
+
     fn ready(&self) -> bool {
-        self.deadline.is_some()
+        self.deadline.is_some() && self.not_before.is_none_or(|at| Instant::now() >= at)
     }
 
     fn expired(&self) -> bool {
@@ -55,11 +123,13 @@ pub struct AutoUploadReplays {
     status: String,
     generation: Arc<AtomicU64>,
     retry_at: Option<Instant>,
-    checking_match: bool,
+    /// GUID of the queued match the running check is for.
+    checking_match: Option<String>,
     seen_matches: HashSet<String>,
     queued: VecDeque<QueuedMatch>,
     watch_start: SystemTime,
     active_config: Option<ReplayUploadCfg>,
+    holds: HashMap<UploadSite, Hold>,
     refresh_client: Option<Arc<hebnix_sdk::stats::WsStatsClient>>,
     /// Matches tagged for bot detection: their replay is always saved to this
     /// computer, through the same queue as every other match.
@@ -90,11 +160,12 @@ impl AutoUploadReplays {
             status: "Disabled".into(),
             generation: Arc::new(AtomicU64::new(0)),
             retry_at: None,
-            checking_match: false,
+            checking_match: None,
             seen_matches: HashSet::new(),
             queued: VecDeque::new(),
             watch_start: SystemTime::now(),
             active_config: None,
+            holds: HashMap::new(),
             refresh_client: None,
             tagged: HashSet::new(),
             current_guid: None,
@@ -124,7 +195,7 @@ impl AutoUploadReplays {
         self.running = false;
         self.pending.clear();
         self.tagged.clear();
-        self.checking_match = false;
+        self.checking_match = None;
         self.retry_at = None;
         self.generation.fetch_add(1, Ordering::AcqRel);
         self.status = "Disabled".into();
@@ -147,10 +218,7 @@ impl AutoUploadReplays {
         self.tagged.insert(guid.clone());
         if !self.queued.iter().any(|queued| queued.guid == guid) {
             self.seen_matches.insert(guid.clone());
-            self.queued.push_back(QueuedMatch {
-                guid,
-                deadline: None,
-            });
+            self.queued.push_back(QueuedMatch::new(guid));
         }
         self.retry_at = None;
         Some(Tagged::Queued)
@@ -167,10 +235,7 @@ impl AutoUploadReplays {
             if self.queued.is_empty() {
                 self.retry_at = None;
             }
-            self.queued.push_back(QueuedMatch {
-                guid,
-                deadline: None,
-            });
+            self.queued.push_back(QueuedMatch::new(guid));
         }
     }
 
@@ -179,13 +244,39 @@ impl AutoUploadReplays {
     pub fn match_over(&mut self) {
         self.current_guid = None;
         let mut started = false;
-        for queued in self.queued.iter_mut().filter(|queued| !queued.ready()) {
+        for queued in self.queued.iter_mut().filter(|queued| queued.deadline.is_none()) {
             queued.deadline = Some(Instant::now() + MATCH_TIMEOUT);
             started = true;
         }
         if started {
             self.retry_at = None;
         }
+    }
+
+    /// The settings without the sites that can't take uploads now, and why not.
+    fn usable_sites(&self, config: &ReplayUploadCfg) -> (ReplayUploadCfg, Vec<(UploadSite, String)>) {
+        let mut usable = config.clone();
+        let mut skipped = Vec::new();
+        for site in SITES.into_iter().filter(|site| site_enabled(*site, config)) {
+            let (key, group) = site_account(site, config);
+            let reason = if key.is_empty() {
+                Some("enter an API key".to_string())
+            } else {
+                self.holds
+                    .get(&site)
+                    .filter(|hold| {
+                        hold.key == key
+                            && hold.group == group
+                            && hold.until.is_none_or(|until| until > Instant::now())
+                    })
+                    .map(|hold| hold.message.clone())
+            };
+            if let Some(reason) = reason {
+                disable_site(site, &mut usable);
+                skipped.push((site, not_uploaded(site, &reason)));
+            }
+        }
+        (usable, skipped)
     }
 
     pub fn check(
@@ -206,13 +297,29 @@ impl AutoUploadReplays {
             .retain(|queued| queued.deadline.is_none_or(|deadline| deadline > now));
         if self.queued.is_empty() && !force {
             if before != 0 {
-                self.status = "Replay check timed out".into();
+                let skipped = self.usable_sites(config).1;
+                self.status = if skipped.is_empty() {
+                    "Replay check timed out".into()
+                } else {
+                    join_messages(&skipped)
+                };
             }
             return;
         }
         // Matches still being played wait for match_over(); asking the game
         // for its match history mid-match stalls it and can't find the replay.
         if !force && !self.queued.iter().any(QueuedMatch::ready) {
+            if let Some(at) = self
+                .queued
+                .iter()
+                .filter(|queued| queued.deadline.is_some())
+                .filter_map(|queued| queued.not_before)
+                .min()
+            {
+                // Keep the status that says why the upload is being retried.
+                ctx.request_repaint_after(at.saturating_duration_since(now));
+                return;
+            }
             self.status = "Waiting for the match to end".into();
             return;
         }
@@ -234,6 +341,12 @@ impl AutoUploadReplays {
             self.status = "Waiting for Rocket League to resume replay checks".into();
             return;
         }
+        if force {
+            // Checking by hand is also how a refused key or group is tried again.
+            self.holds.retain(|_, hold| hold.until.is_some());
+        }
+        let (usable, skipped) = self.usable_sites(config);
+        let config = &usable;
         // A tagged match is saved to this computer whatever the save setting is.
         let tagged_waiting = self
             .queued
@@ -250,8 +363,8 @@ impl AutoUploadReplays {
         } else {
             None
         };
-        if config.upload_enabled && config.api_key.trim().is_empty() && local_dir.is_none() {
-            self.status = "Enter a ballchasing.com API key".into();
+        if local_dir.is_none() && !SITES.iter().any(|site| site_enabled(*site, config)) {
+            self.status = join_messages(&skipped);
             return;
         }
         let original_count = self.queued.len();
@@ -273,7 +386,7 @@ impl AutoUploadReplays {
         let target = self.queued.iter().find(|queued| queued.ready()).cloned();
         let job_id = format!("{HISTORY_JOB}{}", self.generation.load(Ordering::Acquire));
         self.pending.insert(job_id.clone());
-        self.checking_match = target.is_some();
+        self.checking_match = target.as_ref().map(|queued| queued.guid.clone());
         self.status = target.as_ref().map_or_else(
             || "Checking replay history".into(),
             |queued| format!("Checking match {} · {} queued", queued.guid, self.queued.len()),
@@ -322,6 +435,7 @@ impl AutoUploadReplays {
                         watch_start,
                         None,
                         &history,
+                        &skipped,
                         Arc::clone(&generation),
                         expected_generation,
                     )
@@ -331,6 +445,7 @@ impl AutoUploadReplays {
                     &game_path,
                     local_dir.clone(),
                     &history,
+                    &skipped,
                     target.as_ref(),
                     watch_start
                         .duration_since(UNIX_EPOCH)
@@ -340,7 +455,7 @@ impl AutoUploadReplays {
                     expected_generation,
                 );
                 let result = match result {
-                    Ok(Some(entry)) => Ok(Some(entry)),
+                    Ok(Some(delivery)) => Ok(Some(delivery)),
                     other if target.is_some() => other,
                     Ok(None) => Ok(None),
                     other => match local() {
@@ -348,15 +463,21 @@ impl AutoUploadReplays {
                         result => result,
                     },
                 };
+                let (result, failures) = match result {
+                    Ok(Some(delivery)) => (Ok(Some(delivery.entry)), delivery.failures),
+                    Ok(None) => (Ok(None), Vec::new()),
+                    Err(error) => (Err(error), Vec::new()),
+                };
                 let _ = tx.send(AppMsg::ReplayUploadFinished(UploadResult {
                     match_guid: worker_id,
                     result,
+                    failures,
                 }));
                 ctx.request_repaint();
             });
         if let Err(error) = spawn {
             self.pending.remove(&job_id);
-            self.checking_match = false;
+            self.checking_match = None;
             self.status = format!("Could not start replay worker: {error}");
         }
     }
@@ -368,10 +489,8 @@ impl AutoUploadReplays {
         let mut tagged_ready = None;
         // Rotate after the worker finishes so matches that arrived during the
         // check also get a turn before this GUID is retried.
-        // The checked match is the first one whose match is over (live ones are
-        // skipped), so that is the one moved to the back.
-        if std::mem::take(&mut self.checking_match)
-            && let Some(at) = self.queued.iter().position(QueuedMatch::ready)
+        if let Some(guid) = self.checking_match.take()
+            && let Some(at) = self.queued.iter().position(|queued| queued.guid == guid)
             && let Some(checked) = self.queued.remove(at)
         {
             self.queued.push_back(checked);
@@ -379,12 +498,34 @@ impl AutoUploadReplays {
         self.retry_at = Some(Instant::now() + RETRY_INTERVAL);
         match result.result {
             Ok(Some(entry)) => {
-                self.status = format!("{} replay {}", replay_outcome(&entry), entry.match_guid);
+                self.status = format!("{} · replay {}", replay_outcome(&entry), entry.match_guid);
+                if !entry.warning.is_empty() {
+                    self.status
+                        .push_str(&format!(" · {}", entry.warning.replace('\n', " · ")));
+                }
                 self.history
                     .retain(|item| item.match_guid != entry.match_guid);
-                let delivered = self.active_config.as_ref().is_some_and(|config| {
-                    completed(&entry, config, Path::new(&entry.local_path).parent())
-                });
+                let mut config = self.active_config.clone().unwrap_or_default();
+                let mut retry = false;
+                for failure in result.failures {
+                    if let UploadRetry::Blocked(wait) = failure.retry {
+                        let (key, group) = site_account(failure.site, &config);
+                        let hold = Hold {
+                            key: key.into(),
+                            group: group.into(),
+                            message: failure.message,
+                            until: wait.map(|wait| Instant::now() + wait),
+                        };
+                        self.holds.insert(failure.site, hold);
+                    }
+                    if failure.retry == UploadRetry::Later {
+                        retry = true;
+                    } else {
+                        // This site is done with the replay, one way or the other.
+                        disable_site(failure.site, &mut config);
+                    }
+                }
+                let delivered = completed(&entry, &config, Path::new(&entry.local_path).parent());
                 let guid = entry.match_guid.clone();
                 if !entry.local_path.is_empty() && self.tagged.remove(&guid) {
                     tagged_ready = Some(entry.clone());
@@ -398,6 +539,22 @@ impl AutoUploadReplays {
                 if delivered {
                     self.queued.retain(|queued| queued.guid != guid);
                     self.retry_at = None;
+                } else if retry
+                    && let Some(at) = self.queued.iter().position(|queued| queued.guid == guid)
+                {
+                    let queued = &mut self.queued[at];
+                    queued.upload_attempts += 1;
+                    if queued.upload_attempts < MAX_UPLOAD_ATTEMPTS {
+                        let wait = UPLOAD_RETRY * (1 << (queued.upload_attempts - 1));
+                        let next = Instant::now() + wait;
+                        queued.not_before = Some(next);
+                        queued.deadline = Some(next + MATCH_TIMEOUT);
+                        self.status
+                            .push_str(&format!(" · Trying again in {} min", wait.as_secs() / 60));
+                    } else {
+                        self.queued.remove(at);
+                        self.status.push_str(" · Gave up after several attempts");
+                    }
                 }
             }
             Ok(None) => {
@@ -467,6 +624,9 @@ impl AutoUploadReplays {
                         if !entry.location.is_empty() {
                             ui.hyperlink_to("Open on ballchasing.com", &entry.location);
                         }
+                        if !entry.fiftyfifty_location.is_empty() {
+                            ui.hyperlink_to("Open on fiftyfifty", &entry.fiftyfifty_location);
+                        }
                     });
                     if !entry.title.is_empty() {
                         ui.label(&entry.title);
@@ -517,7 +677,9 @@ fn completed(
     config: &ReplayUploadCfg,
     local_dir: Option<&Path>,
 ) -> bool {
-    (!config.upload_enabled || !entry.replay_id.is_empty())
+    SITES
+        .iter()
+        .all(|site| !site_enabled(*site, config) || uploaded_to(*site, entry))
         && (!config.save_locally
             || (!entry.local_path.is_empty()
                 && Path::new(&entry.local_path).is_file()
@@ -576,11 +738,12 @@ fn recover_next(
     game_path: &Path,
     local_dir: Option<PathBuf>,
     history: &[UploadHistoryEntry],
+    skipped: &[(UploadSite, String)],
     target: Option<&QueuedMatch>,
     capture_since: i64,
     generation: Arc<AtomicU64>,
     expected_generation: u64,
-) -> Result<Option<UploadHistoryEntry>, String> {
+) -> Result<Option<Delivery>, String> {
     if generation.load(Ordering::Acquire) != expected_generation {
         return Err("Stopped".into());
     }
@@ -606,17 +769,18 @@ fn recover_next(
         .and_then(match_guid)
         .ok_or("Replay has no match GUID")?;
     let job = UploadJob {
+        previous: history
+            .iter()
+            .find(|done| normalize_guid(&done.match_guid) == guid)
+            .cloned(),
         tracked: TrackedMatch { match_guid: guid },
-        upload_enabled: config.upload_enabled,
+        config: config.clone(),
+        skipped: skipped.to_vec(),
         local_dir,
-        api_key: config.api_key.trim().into(),
-        naming_template: config.naming_template.trim().into(),
-        visibility: config.visibility.clone(),
-        group_id: config.group_id.trim().into(),
         generation,
         expected_generation,
     };
-    let title = render_replay_title(&job.naming_template, entry);
+    let title = render_replay_title(config.naming_template.trim(), entry);
     let mut result = download_and_upload(
         &job,
         entry["ReplayUrl"]
@@ -624,8 +788,8 @@ fn recover_next(
             .ok_or("Replay has no download URL")?,
         &title,
     )?;
-    result.recorded_at = entry["Match"]["RecordStartTimestamp"].as_i64().unwrap_or(0);
-    result.player_id = response["LocalPlayerID"].as_str().unwrap_or("").to_owned();
+    result.entry.recorded_at = entry["Match"]["RecordStartTimestamp"].as_i64().unwrap_or(0);
+    result.entry.player_id = response["LocalPlayerID"].as_str().unwrap_or("").to_owned();
     Ok(Some(result))
 }
 
@@ -637,9 +801,10 @@ fn recover_local(
     since: SystemTime,
     target: Option<&str>,
     history: &[UploadHistoryEntry],
+    skipped: &[(UploadSite, String)],
     generation: Arc<AtomicU64>,
     expected_generation: u64,
-) -> Result<Option<UploadHistoryEntry>, String> {
+) -> Result<Option<Delivery>, String> {
     use std::io::Read;
     let mut directories = Vec::new();
     if source_directory.is_none()
@@ -722,14 +887,19 @@ fn recover_local(
             continue;
         }
         let hash = format!("{:x}", Sha256::digest(&bytes));
-        if history.iter().any(|done| {
-            (done.source_hash == hash
+        let same_replay = |done: &&UploadHistoryEntry| {
+            done.source_hash == hash
                 || Path::new(&done.local_path) == path
-                || target.is_some_and(|guid| normalize_guid(&done.match_guid) == guid))
-                && completed(done, config, local_dir.as_deref())
-        }) {
+                || target.is_some_and(|guid| normalize_guid(&done.match_guid) == guid)
+        };
+        if history
+            .iter()
+            .filter(same_replay)
+            .any(|done| completed(done, config, local_dir.as_deref()))
+        {
             continue;
         }
+        let previous = history.iter().find(same_replay).cloned();
         let stem = path
             .file_stem()
             .and_then(|s| s.to_str())
@@ -748,12 +918,10 @@ fn recover_local(
         };
         let job = UploadJob {
             tracked: TrackedMatch { match_guid: guid },
-            upload_enabled: config.upload_enabled,
+            config: config.clone(),
+            previous,
+            skipped: skipped.to_vec(),
             local_dir,
-            api_key: config.api_key.trim().into(),
-            naming_template: config.naming_template.clone(),
-            visibility: config.visibility.clone(),
-            group_id: config.group_id.trim().into(),
             generation,
             expected_generation,
         };
@@ -763,8 +931,8 @@ fn recover_local(
             .build()
             .map_err(|e| e.to_string())?;
         let title: String = stem.chars().take(200).collect();
-        return deliver_replay(&job, &bytes, &title, || {
-            upload_replay(&client, &job, &bytes, &title)
+        return deliver_replay(&job, &bytes, &title, |site| {
+            upload_replay(&client, &job, site, &bytes, &title)
         })
         .map(Some);
     }
@@ -773,12 +941,13 @@ fn recover_local(
 
 struct UploadJob {
     tracked: TrackedMatch,
-    upload_enabled: bool,
+    /// Only the sites that can take uploads now are enabled in here.
+    config: ReplayUploadCfg,
+    /// What an earlier attempt already delivered.
+    previous: Option<UploadHistoryEntry>,
+    /// Enabled sites that can't take uploads now, and why.
+    skipped: Vec<(UploadSite, String)>,
     local_dir: Option<PathBuf>,
-    api_key: String,
-    naming_template: String,
-    visibility: String,
-    group_id: String,
     generation: Arc<AtomicU64>,
     expected_generation: u64,
 }
@@ -789,11 +958,37 @@ impl UploadJob {
     }
 }
 
+#[derive(Debug)]
+struct Delivery {
+    entry: UploadHistoryEntry,
+    failures: Vec<UploadFailure>,
+}
+
+#[derive(Debug)]
+struct Uploaded {
+    id: String,
+    location: String,
+    duplicate: bool,
+    warning: String,
+}
+
+fn not_uploaded(site: UploadSite, reason: &str) -> String {
+    format!("Not uploaded to {}: {reason}", site_name(site))
+}
+
+fn join_messages(skipped: &[(UploadSite, String)]) -> String {
+    skipped
+        .iter()
+        .map(|(_, message)| message.as_str())
+        .collect::<Vec<_>>()
+        .join(" · ")
+}
+
 fn download_and_upload(
     job: &UploadJob,
     replay_url: &str,
     title: &str,
-) -> Result<UploadHistoryEntry, String> {
+) -> Result<Delivery, String> {
     if job.cancelled() {
         return Err("Stopped".into());
     }
@@ -829,8 +1024,8 @@ fn download_and_upload(
         return Err("stopped".to_string());
     }
 
-    deliver_replay(job, &replay, title, || {
-        upload_replay(&client, job, &replay, title)
+    deliver_replay(job, &replay, title, |site| {
+        upload_replay(&client, job, site, &replay, title)
     })
 }
 
@@ -840,8 +1035,8 @@ fn deliver_replay(
     job: &UploadJob,
     replay: &[u8],
     title: &str,
-    upload: impl FnOnce() -> Result<UploadHistoryEntry, String>,
-) -> Result<UploadHistoryEntry, String> {
+    mut upload: impl FnMut(UploadSite) -> Result<Uploaded, UploadFailure>,
+) -> Result<Delivery, String> {
     if job.cancelled() {
         return Err("stopped".to_string());
     }
@@ -849,113 +1044,285 @@ fn deliver_replay(
         .local_dir
         .as_ref()
         .map(|directory| save_local_replay(directory, &job.tracked.match_guid, replay));
-    let mut entry = UploadHistoryEntry {
-        match_guid: job.tracked.match_guid.clone(),
-        replay_id: String::new(),
-        location: String::new(),
-        title: title.to_string(),
-        warning: String::new(),
-        duplicate: false,
-        local_path: String::new(),
-        recorded_at: 0,
-        player_id: String::new(),
-        source_hash: String::new(),
-    };
-    if job.upload_enabled {
+    let mut entry = job.previous.clone().unwrap_or_default();
+    entry.match_guid = job.tracked.match_guid.clone();
+    entry.title = title.to_string();
+    entry.source_hash = format!("{:x}", Sha256::digest(replay));
+    if !Path::new(&entry.local_path).is_file() {
+        entry.local_path.clear();
+    }
+    let mut warnings: Vec<String> = job
+        .skipped
+        .iter()
+        .filter(|(site, _)| !uploaded_to(*site, &entry))
+        .map(|(_, message)| message.clone())
+        .collect();
+    let mut failures = Vec::new();
+    // One site failing never stops the other one.
+    for site in SITES {
+        if !site_enabled(site, &job.config) || uploaded_to(site, &entry) {
+            continue;
+        }
         if job.cancelled() {
             return Err("stopped".to_string());
         }
-        match upload() {
-            Ok(uploaded) => entry = uploaded,
-            Err(error) if matches!(&local_result, Some(Ok(_))) => {
-                entry.warning = format!("Replay saved locally, but upload failed: {error}");
+        match upload(site) {
+            Ok(uploaded) => {
+                if !uploaded.warning.is_empty() {
+                    warnings.push(uploaded.warning);
+                }
+                match site {
+                    UploadSite::Ballchasing => {
+                        entry.replay_id = uploaded.id;
+                        entry.location = uploaded.location;
+                        entry.duplicate = uploaded.duplicate;
+                    }
+                    UploadSite::Fiftyfifty => {
+                        entry.fiftyfifty_id = uploaded.id;
+                        entry.fiftyfifty_location = uploaded.location;
+                        entry.fiftyfifty_duplicate = uploaded.duplicate;
+                    }
+                }
             }
-            Err(error) => return Err(error),
+            Err(failure) => {
+                warnings.push(not_uploaded(site, &failure.message));
+                failures.push(failure);
+            }
         }
     }
     match local_result {
         Some(Ok(path)) => entry.local_path = path.to_string_lossy().into_owned(),
-        Some(Err(error)) if !entry.replay_id.is_empty() => {
-            if !entry.warning.is_empty() {
-                entry.warning.push('\n');
+        Some(Err(error)) => {
+            entry.local_path.clear();
+            if failures.is_empty() && !SITES.iter().any(|site| uploaded_to(*site, &entry)) {
+                return Err(error);
             }
-            entry
-                .warning
-                .push_str(&format!("Replay uploaded, but local save failed: {error}"));
+            warnings.push(format!("Not saved on this computer: {error}"));
         }
-        Some(Err(error)) => return Err(error),
         None => {}
     }
-    entry.source_hash = format!("{:x}", Sha256::digest(replay));
-    Ok(entry)
+    entry.warning = warnings.join("\n");
+    Ok(Delivery { entry, failures })
 }
 
 fn upload_replay(
     client: &reqwest::blocking::Client,
     job: &UploadJob,
+    site: UploadSite,
     replay: &[u8],
     title: &str,
-) -> Result<UploadHistoryEntry, String> {
-    let mut url = reqwest::Url::parse("https://ballchasing.com/api/v2/upload")
-        .map_err(|error| error.to_string())?;
-    url.query_pairs_mut()
-        .append_pair("visibility", visibility(&job.visibility));
-    if !job.group_id.is_empty() {
-        url.query_pairs_mut().append_pair("group", &job.group_id);
-    }
-    let part = reqwest::blocking::multipart::Part::bytes(replay.to_vec())
-        .file_name(format!("{}.replay", job.tracked.match_guid))
-        .mime_str("application/octet-stream")
-        .map_err(|error| error.to_string())?;
-    let response = client
-        .post(url)
-        .header(reqwest::header::AUTHORIZATION, &job.api_key)
-        .multipart(reqwest::blocking::multipart::Form::new().part("file", part))
-        .send()
-        .map_err(|error| format!("ballchasing upload failed: {error}"))?;
-    let status = response.status();
-    let response_text = response
-        .text()
-        .map_err(|error| format!("could not read ballchasing response ({status}): {error}"))?;
-    let body: Value = serde_json::from_str(&response_text)
-        .map_err(|error| format!("ballchasing returned invalid JSON ({status}): {error}"))?;
-    if status.as_u16() != 201 && status.as_u16() != 409 {
-        let detail = body
-            .get("error")
-            .and_then(Value::as_str)
-            .unwrap_or("request rejected");
-        return Err(format!("ballchasing returned {status}: {detail}"));
-    }
-    let replay_id = body
-        .get("id")
-        .and_then(Value::as_str)
-        .ok_or("ballchasing response did not include a replay id")?
-        .to_string();
-    let location = body
-        .get("location")
-        .and_then(Value::as_str)
-        .map(str::to_string)
-        .unwrap_or_else(|| format!("https://ballchasing.com/replay/{replay_id}"));
-    let warning = if title.is_empty() || status.as_u16() == 409 {
-        String::new()
-    } else {
-        patch_replay_title(&client, &job.api_key, &replay_id, title)
-            .err()
-            .map(|error| format!("Replay uploaded, but its name could not be set: {error}"))
-            .unwrap_or_default()
+) -> Result<Uploaded, UploadFailure> {
+    let guid = &job.tracked.match_guid;
+    let blocked = |message: String| UploadFailure {
+        site,
+        message,
+        retry: UploadRetry::Blocked(None),
     };
-    Ok(UploadHistoryEntry {
-        match_guid: job.tracked.match_guid.clone(),
-        replay_id,
-        location,
-        title: title.to_string(),
-        warning,
-        duplicate: status.as_u16() == 409,
-        local_path: String::new(),
-        recorded_at: 0,
-        player_id: String::new(),
-        source_hash: String::new(),
+    let (key, group) = site_account(site, &job.config);
+    match site {
+        UploadSite::Ballchasing => {
+            let mut url = reqwest::Url::parse("https://ballchasing.com/api/v2/upload")
+                .map_err(|error| blocked(error.to_string()))?;
+            url.query_pairs_mut()
+                .append_pair("visibility", visibility(&job.config.visibility));
+            if !group.is_empty() {
+                url.query_pairs_mut().append_pair("group", group);
+            }
+            let mut uploaded = post_replay(client, site, url, key, None, guid, replay)?;
+            if uploaded.location.is_empty() {
+                uploaded.location = format!("https://ballchasing.com/replay/{}", uploaded.id);
+            }
+            if !title.is_empty()
+                && !uploaded.duplicate
+                && let Err(error) = patch_replay_title(client, key, &uploaded.id, title)
+            {
+                uploaded.warning =
+                    format!("Uploaded to ballchasing, but its name could not be set: {error}");
+            }
+            Ok(uploaded)
+        }
+        UploadSite::Fiftyfifty => {
+            let base = fiftyfifty_base(&job.config.fiftyfifty_url).map_err(blocked)?;
+            let group = fiftyfifty_group(group).map_err(blocked)?;
+            let url = reqwest::Url::parse(&format!("{base}/api/v2/upload"))
+                .map_err(|error| blocked(error.to_string()))?;
+            let mut uploaded = post_replay(client, site, url, key, group.as_deref(), guid, replay)?;
+            if fiftyfifty_link(&uploaded.location, &job.config.fiftyfifty_url).is_none() {
+                uploaded.location.clear();
+            }
+            Ok(uploaded)
+        }
+    }
+}
+
+/// Sends one replay. Both sites share the path, key header, form and answers.
+fn post_replay(
+    client: &reqwest::blocking::Client,
+    site: UploadSite,
+    url: reqwest::Url,
+    key: &str,
+    group: Option<&str>,
+    guid: &str,
+    replay: &[u8],
+) -> Result<Uploaded, UploadFailure> {
+    use reqwest::header::{AUTHORIZATION, HeaderValue, RETRY_AFTER};
+    let failure = |message: String, retry| UploadFailure { site, message, retry };
+    let mut key = HeaderValue::from_str(key).map_err(|_| {
+        failure(
+            "the API key contains invalid characters. Enter it again".into(),
+            UploadRetry::Blocked(None),
+        )
+    })?;
+    key.set_sensitive(true);
+    let part = reqwest::blocking::multipart::Part::bytes(replay.to_vec())
+        .file_name(format!("{guid}.replay"))
+        .mime_str("application/octet-stream")
+        .map_err(|error| failure(error.to_string(), UploadRetry::Never))?;
+    let mut request = client
+        .post(url)
+        .header(AUTHORIZATION, key)
+        .multipart(reqwest::blocking::multipart::Form::new().part("file", part));
+    if let Some(group) = group {
+        request = request.header("Group-ID", group);
+    }
+    let response = request.send().map_err(|error| {
+        let message = if error.is_timeout() {
+            "the site took too long to answer".to_string()
+        } else if error.is_connect() {
+            "could not connect to the site".to_string()
+        } else {
+            error.without_url().to_string()
+        };
+        failure(message, UploadRetry::Later)
+    })?;
+    let status = response.status().as_u16();
+    let retry_after = response
+        .headers()
+        .get(RETRY_AFTER)
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.trim().parse::<u64>().ok());
+    // An error page may not be JSON; its status still says what went wrong.
+    let body: Value = response
+        .text()
+        .ok()
+        .and_then(|text| serde_json::from_str(&text).ok())
+        .unwrap_or(Value::Null);
+    if !matches!(status, 201 | 409) {
+        let (message, retry) = refused(status, body["error"].as_str(), retry_after);
+        return Err(failure(message, retry));
+    }
+    let id = match &body["id"] {
+        Value::String(id) => id.clone(),
+        Value::Number(id) => id.to_string(),
+        _ => String::new(),
+    };
+    if id.is_empty() {
+        return Err(failure(
+            format!("the site answered {status} without a replay ID"),
+            UploadRetry::Later,
+        ));
+    }
+    Ok(Uploaded {
+        id,
+        location: body["location"].as_str().unwrap_or_default().to_string(),
+        duplicate: status == 409,
+        warning: String::new(),
     })
+}
+
+/// What to tell the user about a refused upload, and when to try again.
+fn refused(status: u16, detail: Option<&str>, retry_after: Option<u64>) -> (String, UploadRetry) {
+    let detail: Option<String> = detail
+        .map(|detail| detail.trim().trim_end_matches('.'))
+        .filter(|detail| !detail.is_empty())
+        .map(|detail| detail.chars().take(300).collect());
+    let explain = |fallback: &str| detail.clone().unwrap_or_else(|| fallback.to_string());
+    match status {
+        401 => (
+            format!("{} (401). Enter a new API key", explain("the API key was not accepted")),
+            UploadRetry::Blocked(None),
+        ),
+        403 => (
+            format!(
+                "{} (403). Check the group ID and API key",
+                explain("your account may not upload there")
+            ),
+            UploadRetry::Blocked(None),
+        ),
+        429 => {
+            let wait = retry_after.unwrap_or(300).clamp(1, 48 * 60 * 60);
+            let minutes = wait.div_ceil(60);
+            let wait_text = if minutes < 120 {
+                format!("{minutes} min")
+            } else {
+                format!("{} hours", minutes.div_ceil(60))
+            };
+            (
+                format!(
+                    "{} (429). Uploads are paused for {wait_text}",
+                    explain("the upload limit is used up")
+                ),
+                UploadRetry::Blocked(Some(Duration::from_secs(wait))),
+            )
+        }
+        400 | 413 | 415 | 422 => (
+            format!("{} ({status})", explain("the site did not accept this replay")),
+            UploadRetry::Never,
+        ),
+        _ => (
+            format!("{} ({status})", explain("the site had a problem")),
+            UploadRetry::Later,
+        ),
+    }
+}
+
+/// The site address without a trailing slash. The key is sent there, so it must be HTTPS.
+fn fiftyfifty_base(configured: &str) -> Result<String, String> {
+    let address = match configured.trim() {
+        "" => FIFTYFIFTY_URL,
+        address => address,
+    };
+    let valid = reqwest::Url::parse(address).is_ok_and(|url| {
+        url.scheme() == "https"
+            && url.host_str().is_some()
+            && url.username().is_empty()
+            && url.password().is_none()
+            && url.query().is_none()
+            && url.fragment().is_none()
+    });
+    if valid {
+        Ok(address.trim_end_matches('/').to_string())
+    } else {
+        Err("the fiftyfifty address in the config file must be an https:// address".into())
+    }
+}
+
+/// Reads a group ID, or the address of a group's page (`…/g/<group>`).
+pub(crate) fn fiftyfifty_group(value: &str) -> Result<Option<String>, String> {
+    let value = value.trim();
+    if value.is_empty() {
+        return Ok(None);
+    }
+    let id = match value.split_once("/g/") {
+        Some((_, rest)) => rest.split(['/', '?', '#']).next().unwrap_or_default(),
+        None => value,
+    };
+    if id.is_empty()
+        || id.len() > 128
+        || !id
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_'))
+    {
+        return Err("the group ID is not valid. Copy it from the group's page".into());
+    }
+    Ok(Some(id.to_string()))
+}
+
+/// A replay link that really points at the fiftyfifty site.
+pub(crate) fn fiftyfifty_link(location: &str, configured: &str) -> Option<reqwest::Url> {
+    let base = reqwest::Url::parse(&fiftyfifty_base(configured).ok()?).ok()?;
+    let url = reqwest::Url::parse(location).ok()?;
+    (url.scheme() == "https" && url.host_str() == base.host_str()).then_some(url)
 }
 
 pub fn replay_directory(game_path: &Path, launch: &RlLaunchCfg) -> Result<PathBuf, String> {
@@ -1068,18 +1435,31 @@ fn save_local_replay(directory: &Path, match_guid: &str, replay: &[u8]) -> Resul
     Ok(path)
 }
 
-pub(crate) fn replay_outcome(entry: &UploadHistoryEntry) -> &'static str {
-    match (
-        !entry.local_path.is_empty(),
-        !entry.replay_id.is_empty(),
-        entry.duplicate,
-    ) {
-        (true, true, true) => "Saved locally · already uploaded",
-        (true, true, false) => "Saved locally · uploaded",
-        (true, false, _) => "Saved locally",
-        (false, _, true) => "Already uploaded",
-        _ => "Uploaded",
+pub(crate) fn replay_outcome(entry: &UploadHistoryEntry) -> String {
+    let mut parts = Vec::new();
+    if !entry.local_path.is_empty() {
+        parts.push("Saved locally".to_string());
     }
+    for (duplicate, text) in [(false, "Uploaded to"), (true, "Already on")] {
+        let names: Vec<_> = SITES
+            .into_iter()
+            .filter(|site| {
+                let was_duplicate = match site {
+                    UploadSite::Ballchasing => entry.duplicate,
+                    UploadSite::Fiftyfifty => entry.fiftyfifty_duplicate,
+                };
+                uploaded_to(*site, entry) && was_duplicate == duplicate
+            })
+            .map(site_name)
+            .collect();
+        if !names.is_empty() {
+            parts.push(format!("{text} {}", names.join(" and ")));
+        }
+    }
+    if parts.is_empty() {
+        return "Upload failed".into();
+    }
+    parts.join(" · ")
 }
 
 fn patch_replay_title(
@@ -1094,7 +1474,7 @@ fn patch_replay_title(
         .header(reqwest::header::CONTENT_TYPE, "application/json")
         .body(serde_json::json!({ "title": title }).to_string())
         .send()
-        .map_err(|error| error.to_string())?;
+        .map_err(|error| error.without_url().to_string())?;
     if response.status().as_u16() == 204 {
         Ok(())
     } else {

@@ -646,6 +646,10 @@ pub fn plain_names(path: &Path) -> Option<Vec<String>> {
 
 impl UpkPackage {
     pub fn load(path: &Path) -> Result<Self, String> {
+        // TAGame.upk takes ~430 MB while it loads (file, chunks, image). The startup status
+        // checks each load it on their own thread, which peaked at 3 GB, so one loads at a time.
+        static LOAD_GATE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        let _gate = LOAD_GATE.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
         let raw =
             std::fs::read(path).map_err(|e| format!("Could not read {}: {e}", path.display()))?;
         Self::from_bytes(raw)
@@ -1114,6 +1118,11 @@ impl UpkPackage {
             .collect()
     }
 
+    /// The name slots the import table uses, with repeats.
+    pub fn import_name_indices(&self) -> impl Iterator<Item = usize> + '_ {
+        self.imports.iter().flat_map(|i| [i.class_package, i.class_name, i.object_name]).map(|f| f.name_index)
+    }
+
     /// How many import and export table entries use name `index`.
     pub fn name_users(&self, index: usize) -> usize {
         let imports = self.imports.iter().flat_map(|i| [i.class_package, i.class_name, i.object_name]);
@@ -1133,6 +1142,87 @@ impl UpkPackage {
                 .then_some(index)
             })
             .collect()
+    }
+
+    /// Add `count` blank import slots at the end of the table, so no existing index
+    /// changes. The import table follows the name table: shortening the names in
+    /// `shorten` frees exactly the bytes the new entries need, and nothing after the
+    /// import table moves. Callers must establish that the text of those names is unused.
+    pub fn add_blank_imports(&mut self, count: usize, shorten: &[usize]) -> Result<(), String> {
+        const ENTRY: usize = 28;
+        let base = self.header.name_offset;
+        let end = self.header.import_offset + self.imports.len() * ENTRY;
+        if end != self.header.export_offset || self.name_entry(self.names.len())? + base != self.header.import_offset {
+            return Err("The import table cannot grow in this package layout".into());
+        }
+        let needed = count * ENTRY;
+        let mut left = needed;
+        let mut short: HashMap<usize, String> = HashMap::new();
+        for &index in shorten {
+            if left == 0 { break; }
+            let name = self.names.get(index).ok_or("Invalid name index")?;
+            let new = format!("Hbx{index}");
+            let saved = name.len().saturating_sub(new.len()).min(left);
+            if saved == 0 || !name.is_ascii() || short.contains_key(&index) { continue; }
+            short.insert(index, format!("{new:X<width$}", width = name.len() - saved));
+            left -= saved;
+        }
+        if left != 0 { return Err(format!("No room for {count} more import slots ({left} bytes short)")); }
+
+        let mut table = Vec::with_capacity(end - base);
+        let mut reader = Cursor::new(&self.decrypted_header);
+        for index in 0..self.names.len() {
+            let start = reader.pos;
+            reader.skip_fstring()?;
+            let flags = reader.take(8)?;
+            if let Some(name) = short.get(&index) {
+                table.extend((name.len() as i32 + 1).to_le_bytes());
+                table.extend(name.as_bytes());
+                table.push(0);
+                table.extend(flags);
+            } else {
+                table.extend(&self.decrypted_header[start..reader.pos]);
+            }
+        }
+        let offset = base + table.len();
+        table.extend(&self.decrypted_header[self.header.import_offset - base..end - base]);
+        let mut blank = [0u8; ENTRY];
+        let none = self.exact_name_index("None")?;
+        for at in [0, 8, 20] { write_fname_bytes(&mut blank, at, none)?; }
+        for _ in 0..count { table.extend(blank); }
+        if table.len() != end - base { return Err("The grown import table does not fit".into()); }
+
+        // Read back before anything is written, so an error leaves the package as it was.
+        let mut entries = Cursor::at(&table, offset - base)?;
+        let mut imports = Vec::with_capacity(self.imports.len() + count);
+        for _ in 0..self.imports.len() + count {
+            imports.push(ImportEntry {
+                entry_offset: base + entries.pos,
+                class_package: read_fname(&mut entries, self.header.file_version)?,
+                class_name: read_fname(&mut entries, self.header.file_version)?,
+                outer_index: entries.i32()?,
+                object_name: read_fname(&mut entries, self.header.file_version)?,
+            });
+        }
+        // The import count and offset are in the plain summary, after the folder name.
+        let mut summary = Cursor::at(&self.raw, 12)?;
+        summary.skip_fstring()?;
+        let field = summary.pos + 20;
+        if read_i32(&self.raw, field)? as usize != self.imports.len() || read_i32(&self.raw, field + 4)? as usize != self.header.import_offset {
+            return Err("The package summary does not match its import table".into());
+        }
+        for data in [&mut self.raw, &mut self.image] {
+            write_i32(data, field, imports.len() as i32)?;
+            write_i32(data, field + 4, offset as i32)?;
+        }
+        self.decrypted_header[..table.len()].copy_from_slice(&table);
+        self.image[base..end].copy_from_slice(&table);
+        self.header.import_count = imports.len();
+        self.header.import_offset = offset;
+        self.imports = imports;
+        for (index, name) in short { self.names[index] = name; }
+        self.header_dirty = true;
+        Ok(())
     }
 
     /// Reuse a blank import for a reflected field of an already imported native
@@ -1747,13 +1837,13 @@ impl UpkPackage {
         Ok(())
     }
     pub fn save(&self, path: &Path) -> Result<(), String> {
-        std::fs::write(path, self.repacked()?)
+        crate::upk_history::write_synced(path, &self.repacked()?)
             .map_err(|e| format!("Could not write {}: {e}", path.display()))
     }
     /// Same package framing/encryption with faster zlib compression. Intended
     /// for verified title staging, where latency matters more than file size.
     pub fn save_fast(&self, path: &Path) -> Result<(), String> {
-        std::fs::write(path, self.repacked_fast()?)
+        crate::upk_history::write_synced(path, &self.repacked_fast()?)
             .map_err(|e| format!("Could not write {}: {e}", path.display()))
     }
     /// Duplicate a validated local template into a stripped export slot.

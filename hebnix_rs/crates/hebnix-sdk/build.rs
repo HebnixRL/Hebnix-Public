@@ -14,4 +14,16 @@ fn main() {
     let out = PathBuf::from(env::var("OUT_DIR").expect("OUT_DIR"));
     fs::write(out.join("req_key.rs"), format!("pub const KEY: &str = {key:?};\n"))
         .expect("write embedded request key");
+
+    // the list covers every system, and only this one's pads are of use
+    let list = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("assets/gamecontrollerdb.txt");
+    println!("cargo:rerun-if-changed={}", list.display());
+    let system = match env::var("CARGO_CFG_TARGET_OS").as_deref() {
+        Ok("windows") => "platform:Windows",
+        Ok("linux") => "platform:Linux",
+        _ => "platform:",
+    };
+    let pads: String = fs::read_to_string(&list).expect("read gamecontrollerdb.txt").lines()
+        .filter(|line| line.contains(system)).flat_map(|line| [line, "\n"]).collect();
+    fs::write(out.join("gamecontrollerdb.txt"), pads).expect("write gamecontrollerdb.txt");
 }

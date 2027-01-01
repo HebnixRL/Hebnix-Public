@@ -164,6 +164,8 @@ pub struct Presentation {
     pub components: ThemeComponents,
     pub pages: ThemePages,
     pub background: Option<(String, Arc<[u8]>)>,
+    /// Pixel size of `background`, for cropping it to the page.
+    pub background_size: egui::Vec2,
 }
 #[derive(Clone)]
 struct LegacyStyles {
@@ -332,6 +334,7 @@ pub(super) fn prepare_presentation(
     dir: &Path,
 ) -> Result<(), String> {
     let next = if let Some(file) = file.filter(|f| f.schema_version == Some(2)) {
+        let mut background_size = egui::Vec2::ZERO;
         let background = if let Some(path) = &file.assets.background {
             let root = dir.canonicalize().map_err(|e| e.to_string())?;
             let full = dir
@@ -356,6 +359,7 @@ pub(super) fn prepare_presentation(
             }
             image::load_from_memory(&bytes)
                 .map_err(|e| format!("Invalid background image: {e}"))?;
+            background_size = egui::vec2(w as f32, h as f32);
             // Content-specific URI prevents stale textures after editing the same asset.
             Some((
                 format!("bytes://theme/{path}/{:08x}", crc32fast::hash(&bytes)),
@@ -369,6 +373,7 @@ pub(super) fn prepare_presentation(
             components: file.components.clone(),
             pages: file.pages.clone(),
             background,
+            background_size,
         }))
     } else {
         None
@@ -554,12 +559,21 @@ impl Presentation {
         // Keep the header text-only. Theme icons belong to navigation controls.
         ui.heading("Hebnix");
     }
-    pub fn paint_background(&self, ui: &mut egui::Ui) {
+    /// Fills `rect` with the theme's background, cropped to keep its proportions.
+    /// The web pages do the same in styles.css.
+    pub fn paint_background(&self, ui: &egui::Ui, rect: egui::Rect) {
         if let Some((uri, bytes)) = &self.background {
             egui::Image::from_bytes(uri.clone(), bytes.clone())
+                .uv(cover_uv(self.background_size, rect.size()))
                 .tint(Color32::from_white_alpha(65))
-                .paint_at(ui, ui.max_rect());
+                .paint_at(ui, rect);
         }
+    }
+    /// The background for the web pages: a version that changes with the image, its MIME type and bytes.
+    pub fn web_background(&self) -> Option<(&str, &'static str, Arc<[u8]>)> {
+        let (uri, bytes) = self.background.as_ref()?;
+        let mime = image::guess_format(bytes).ok()?.to_mime_type();
+        Some((uri.rsplit('/').next()?, mime, bytes.clone()))
     }
     pub fn ordered_pages<'a>(
         &self,
@@ -612,6 +626,15 @@ impl Presentation {
         }
         result
     }
+}
+/// The centred part of an image that fills `area` without distortion.
+fn cover_uv(image: egui::Vec2, area: egui::Vec2) -> egui::Rect {
+    let full = egui::Rect::from_min_max(egui::Pos2::ZERO, egui::pos2(1.0, 1.0));
+    if image.min_elem() <= 0.0 || area.min_elem() <= 0.0 {
+        return full;
+    }
+    let scale = (area.x / image.x).max(area.y / image.y);
+    egui::Rect::from_center_size(full.center(), area / (image * scale))
 }
 pub fn color(value: &str) -> Color32 {
     parse_color(value).unwrap_or(Color32::TRANSPARENT)
@@ -778,7 +801,7 @@ pub fn show_shell_content(ui: &mut egui::Ui, p: &Presentation, render: impl FnOn
                 .inner_margin(padding),
         )
         .show(ui, |ui| {
-            p.paint_background(ui);
+            p.paint_background(ui, ui.max_rect());
             render(ui);
         });
 }

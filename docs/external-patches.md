@@ -108,7 +108,7 @@ Shapes that were checked against the game's own code:
 Rocket League's native operator numbers are not stock UE3. Known ones: `0x81` !,
 `0x82` &&, `0x84` ||, `0x92`/`0x93` int + / -, `0x96`/`0x97`/`0x9a` int < / > / ==,
 `0x94` is `<<` (not `*`), `0xae`/`0xaf` float + / -, `0xb0`/`0xb1`/`0xb5` float < / > / !=,
-`0xcc` string ==, `0xce`/`0xcf` object == / !=. Check anything else against a decompiled
+`0xcc` string ==, `0xce`/`0xcf` object != / ==. Check anything else against a decompiled
 function before relying on it.
 
 Guard against game updates: when a patch rebuilds an existing function from

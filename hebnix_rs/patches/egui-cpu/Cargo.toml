@@ -1,0 +1,14 @@
+[package]
+name = "egui-cpu"
+version = "0.0.3"
+edition = "2024"
+license = "MIT OR Apache-2.0"
+publish = false
+
+[features]
+default = ["std"]
+std = []
+
+[dependencies]
+egui = { version = "0.35", default-features = false }
+constify = "0.0.1"

@@ -97,6 +97,7 @@ impl HebnixApp {
             || self.bots_freeplay.busy()
             || self.freeplay_checkpoint.busy()
             || self.startup_music.busy()
+            || self.custom_radio.busy()
             || self.hebnix_settings.busy()
             || self.menu_access.busy()
             || self.font_glyphs.busy()
@@ -108,6 +109,7 @@ impl HebnixApp {
             || self.swapper.busy()
             || self.scoreboard.busy()
             || self.profile_pictures.busy()
+            || self.banner_border.busy()
             || self.workshop.maintenance_busy()
             || self.replay_history_patch.busy()
     }
@@ -271,7 +273,7 @@ impl HebnixApp {
             self.game_update.waiting_for_catalogs = false;
             if !all && !self.game_update.clear_requested && self.game_update.work.is_some()
                 && self.game_update.recovery.as_ref().is_some_and(|recovery| {
-                    backup_guard::build_id(&cooked).is_ok_and(|build| build == recovery.build)
+                    backup_guard::same_build(&cooked, &recovery.build)
                 })
                 && !backup_guard::update_required(&cooked)?
             {
@@ -510,7 +512,7 @@ impl HebnixApp {
             return Ok(());
         }
         let recovery = self.game_update.recovery.as_ref().unwrap();
-        if backup_guard::build_id(cooked)? != recovery.build {
+        if !backup_guard::same_build(cooked, &recovery.build) {
             return Err("Rocket League changed again during repatching.".into());
         }
         let items = &self.config.patcher;

@@ -25,7 +25,6 @@ use std::time::{Duration, Instant};
 
 /// An answer nobody collected within this long is dropped, so a later click
 /// opens a new picker rather than reusing an old path.
-#[cfg(any(target_os = "linux", target_os = "windows"))]
 const STALE: Duration = Duration::from_secs(10);
 
 enum Slot {
@@ -44,6 +43,7 @@ thread_local! {
 #[derive(Clone, Copy)]
 enum Kind {
     File,
+    Files,
     Folder,
 }
 
@@ -70,11 +70,16 @@ pub fn take_replays() -> Vec<serde_json::Value> {
 /// beside their click so the code under them runs again to collect it.
 pub fn ready(key: &str) -> bool {
     let slots = SLOTS.lock().unwrap_or_else(|e| e.into_inner());
-    matches!(slots.as_ref().and_then(|slots| slots.get(key)), Some(Slot::Done(..)))
+    matches!(slots.as_ref().and_then(|slots| slots.get(key)), Some(Slot::Done(_, at)) if at.elapsed() < STALE)
 }
 
 pub fn file(key: &str, dialog: rfd::FileDialog) -> Option<PathBuf> {
     pick(key, dialog, Kind::File).and_then(|paths| paths.into_iter().next())
+}
+
+/// Several files at once. None until the picker has an answer.
+pub fn files(key: &str, dialog: rfd::FileDialog) -> Option<Vec<PathBuf>> {
+    pick(key, dialog, Kind::Files)
 }
 
 pub fn folder(key: &str, dialog: rfd::FileDialog) -> Option<PathBuf> {
@@ -85,6 +90,7 @@ fn show(dialog: rfd::FileDialog, kind: Kind) -> Option<Vec<PathBuf>> {
     let dialog = crate::winutil::parent_file_dialog(dialog);
     match kind {
         Kind::File => dialog.pick_file().map(|path| vec![path]),
+        Kind::Files => dialog.pick_files(),
         Kind::Folder => dialog.pick_folder().map(|path| vec![path]),
     }
 }

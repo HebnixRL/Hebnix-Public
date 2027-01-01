@@ -75,6 +75,12 @@ pub fn run_command(command: &str) -> bool {
         .unwrap_or(false)
 }
 
+/// every workspace, with its `name` and whether it is `visible` and `focused`
+pub fn workspaces() -> Option<Value> {
+    const GET_WORKSPACES: u32 = 1;
+    request(GET_WORKSPACES, "")
+}
+
 pub fn tree() -> Option<Value> {
     request(GET_TREE, "")
 }

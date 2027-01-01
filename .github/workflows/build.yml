@@ -28,7 +28,9 @@ jobs:
       - name: cache cargo
         uses: Swatinem/rust-cache@v2
         with:
-          workspaces: hebnix_rs -> target
+          workspaces: |
+            hebnix_rs -> target
+            tools/i18n-validator -> tools/i18n-validator/target
 
       - name: check translations
         run: cargo run --locked --manifest-path tools/i18n-validator/Cargo.toml -- .
@@ -64,12 +66,14 @@ jobs:
       - name: system libraries
         run: |
           sudo apt-get update
-          sudo apt-get install -y pkg-config libgtk-3-dev libwebkit2gtk-4.1-dev             libayatana-appindicator3-dev libgtk-layer-shell-dev libxdo-dev             libudev-dev libssl-dev libasound2-dev libwayland-dev libxkbcommon-dev             libx11-dev libxcb1-dev libxcb-randr0-dev libxcb-shape0-dev libxcb-shm0-dev libcap-dev
+          sudo apt-get install -y pkg-config libgtk-3-dev libwebkit2gtk-4.1-dev             libayatana-appindicator3-dev libgtk-layer-shell-dev libxdo-dev             libudev-dev libssl-dev libasound2-dev libwayland-dev libxkbcommon-dev             libx11-dev libxcb1-dev libxcb-randr0-dev libxcb-shape0-dev libxcb-shm0-dev libcap-dev libpipewire-0.3-dev libclang-dev
 
       - name: cache cargo
         uses: Swatinem/rust-cache@v2
         with:
-          workspaces: hebnix_rs -> target
+          workspaces: |
+            hebnix_rs -> target
+            tools/i18n-validator -> tools/i18n-validator/target
 
       - name: check translations
         run: cargo run --locked --manifest-path tools/i18n-validator/Cargo.toml -- .

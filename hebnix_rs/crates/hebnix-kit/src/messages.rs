@@ -12,8 +12,21 @@ pub fn block_item_action_if_game_running(tx: &Sender<AppMsg>) -> bool {
     }
 }
 
+/// What the running app sends back to a `hebnix <command>` process.
+#[derive(Debug, PartialEq)]
+pub enum CliReply {
+    Line(String),
+    Done { ok: bool },
+}
+
 #[derive(Debug)]
 pub enum AppMsg {
+    /// A request from a `hebnix <command>` process, see hebnix-app/src/cli.rs.
+    Cli {
+        request: Value,
+        wait: Option<u64>,
+        reply: crossbeam_channel::Sender<CliReply>,
+    },
     NotificationFetched(crate::notifications::Notification),
     Log(String),
     SpooferCertificateLost,
@@ -63,6 +76,7 @@ pub enum AppMsg {
         bytes: Vec<u8>,
     },
     WorkshopOpDone {
+        id: String,
         message: String,
     },
     BackgroundChangerDone(Result<String, String>),

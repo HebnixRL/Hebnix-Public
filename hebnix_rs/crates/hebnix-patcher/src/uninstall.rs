@@ -84,11 +84,18 @@ pub fn restore_group(
             super::celebration::restore(&cooked, &backups)?;
             super::bots_freeplay::restore(&cooked, &backups)?;
             super::freeplay_checkpoint::restore(&cooked)?;
+            super::queue_both::restore(&cooked)?;
             super::startup_music::restore(&cooked, &backups)?;
+            super::custom_radio::restore(&cooked)?;
             super::goal_block::restore(&cooked)?;
             super::direct_connect::restore(&cooked)?;
+            super::load_training_pack::restore(&cooked)?;
+            super::stadium_tv::restore(&cooked)?;
             super::training_patch::restore(&cooked)?;
+        super::replay_training_patch::restore(&cooked)?;
+        super::dolly_cam_patch::restore(&cooked)?;
             super::hebnix_settings::restore(&cooked)?;
+            super::garage_menu::restore(&cooked, &backups)?;
             super::menu_access::restore(&cooked, &backups)?;
             super::font_glyphs::restore(&cooked, &backups)?;
             let _ = super::celebration::unbind();
@@ -197,11 +204,18 @@ pub fn remove_for_lite(
         step("Celebration", super::celebration::restore(&cooked, &backups).map(drop));
         step("Freeplay bots", super::bots_freeplay::restore(&cooked, &backups).map(drop));
         step("Freeplay checkpoint", super::freeplay_checkpoint::restore(&cooked).map(drop));
+        step("Casual and competitive queue", super::queue_both::restore(&cooked).map(drop));
         step("Startup music", super::startup_music::restore(&cooked, &backups).map(drop));
+        step("Custom radio", super::custom_radio::restore(&cooked));
         step("Goal block", super::goal_block::restore(&cooked).map(drop));
         step("Direct connect", super::direct_connect::restore(&cooked).map(drop));
+        step("Load training pack", super::load_training_pack::restore(&cooked).map(drop));
+        step("Stadium TV", super::stadium_tv::restore(&cooked).map(drop));
         step("Training", super::training_patch::restore(&cooked).map(drop));
+    step("Replay Training", super::replay_training_patch::restore(&cooked).map(drop));
+    step("Dolly Cam", super::dolly_cam_patch::restore(&cooked).map(drop));
         step("Hebnix settings menu", super::hebnix_settings::restore(&cooked).map(drop));
+        step("Garage menu", super::garage_menu::restore(&cooked, &backups).map(drop));
         step("Menu access", super::menu_access::restore(&cooked, &backups).map(drop));
         step("Font glyphs", super::font_glyphs::restore(&cooked, &backups).map(drop));
         let _ = super::celebration::unbind();
@@ -367,7 +381,13 @@ fn restore_packages_matching(
         if live.ends_with(".bnk") || live.ends_with(".tfc") {
             super::backup_guard::require_fitting(cooked, &entry.path(), &target)?;
         }
-        fs::copy(entry.path(), &target).map_err(|e| format!("Could not restore {live}: {e}"))?;
+        if live.ends_with(".tfc") {
+            // these can be larger than the space left on the drive, so no second copy of them
+            fs::copy(entry.path(), &target).map(|_| ()).map_err(|e| e.to_string())
+        } else {
+            super::upk_history::copy_over(&entry.path(), &target)
+        }
+        .map_err(|e| format!("Could not restore {live}: {e}"))?;
     }
     Ok(())
 }

@@ -12,7 +12,7 @@ use gilrs::{Gilrs, GilrsBuilder};
 // positional layout instead of the real one. pulled fresh from
 // https://github.com/mdqinc/SDL_GameControllerDB (zlib licensed) - update
 // this file periodically for newly released pads.
-const GAME_CONTROLLER_DB: &str = include_str!("../../assets/gamecontrollerdb.txt");
+const GAME_CONTROLLER_DB: &str = include_str!(concat!(env!("OUT_DIR"), "/gamecontrollerdb.txt"));
 
 pub(super) fn handle() -> &'static Mutex<Option<Gilrs>> {
     static HANDLE: OnceLock<Mutex<Option<Gilrs>>> = OnceLock::new();

@@ -100,12 +100,11 @@ fn install(cooked: &Path, live: &Path, upk: &UpkPackage, patched: bool) -> Resul
         let _ = std::fs::remove_file(&temp);
         return Err(format!("Staged {PACKAGE} failed validation: {check:?}"));
     }
-    let copied = std::fs::copy(&temp, live);
-    let _ = std::fs::remove_file(&temp);
-    copied.map(|_| ()).map_err(|e| format!("Could not write {PACKAGE}: {e}"))
+    super::upk_history::move_over(&temp, live)
 }
 
 pub fn enable(cooked: &Path, backups: &Path) -> Result<(), String> {
+    let _turn = super::patch_queue::PATCHES.lock_as("Menu access");
     ensure_closed()?;
     backup_guard::claim_if_empty(cooked, backups)?;
     let live = game_path::resolve(cooked, PACKAGE);
@@ -132,6 +131,7 @@ pub fn reapply_if_missing(cooked: &Path) -> Result<(), String> {
 }
 
 pub fn restore(cooked: &Path, backups: &Path) -> Result<(), String> {
+    let _turn = super::patch_queue::PATCHES.lock_as("Menu access");
     if !enabled(backups) {
         return Ok(());
     }

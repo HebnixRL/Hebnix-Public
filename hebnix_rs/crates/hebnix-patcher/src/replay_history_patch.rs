@@ -1,7 +1,7 @@
 //! Reversible MatchHistory export in TAGame.upk.
 use crate::{
     game_path,
-    profile_pictures::{PACKAGE_EDIT, file_digest},
+    profile_pictures::{PACKAGE_EDIT, still_holds},
     upk_package::UpkPackage,
 };
 use eframe::egui;
@@ -140,7 +140,7 @@ pub fn set_enabled(game: &Path, on: bool) -> Result<(), String> {
     };
     closed()?;
     let source = source(game);
-    let digest = file_digest(&source)?;
+    let before = fs::read(&source).map_err(|e| e.to_string())?;
     let mut package = UpkPackage::load(&source)?;
     let saved = load_hooks(game)?;
     let (_, changed, hooks) = inspect_recorded(&mut package, Some(on), &saved)?;
@@ -162,7 +162,7 @@ pub fn set_enabled(game: &Path, on: bool) -> Result<(), String> {
             return Err("Auto Upload staging verification failed.".into());
         }
         closed()?;
-        if file_digest(&source)? != digest {
+        if !still_holds(&source, &before)? {
             return Err("TAGame.upk changed during staging. Try again.".into());
         }
         fs::rename(&staged, &source).map_err(|e| format!("Could not replace TAGame.upk: {e}"))?;

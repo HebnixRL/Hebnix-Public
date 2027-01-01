@@ -358,6 +358,10 @@ impl Abc {
 pub(super) fn body_bytes(abc: &[u8]) -> Result<Vec<Vec<u8>>> {
     Ok(Abc::parse(abc)?.bodies.iter().map(|body| abc[body.span.clone()].to_vec()).collect())
 }
+/// Every string the ABC names: classes, members, types and literals.
+pub(super) fn strings(abc: &[u8]) -> Result<std::collections::HashSet<String>> {
+    Ok(Abc::parse(abc)?.strings.values.into_iter().collect())
+}
 /// Bodies of `after` that differ from the body at the same position in `before`.
 /// None when the two have a different number of bodies.
 pub(super) fn changed_bodies(before: &[u8], after: &[u8]) -> Result<Option<Vec<Vec<u8>>>> {

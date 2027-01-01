@@ -1,9 +1,12 @@
 mod app;
 mod auto_upload_replays;
+mod cli;
 mod bot_detection;
 mod replay_metadata;
 mod replay_scan;
 mod replay_timeline;
+mod replay_training;
+mod dolly_cam;
 mod input_recorder;
 mod replay_source;
 mod replay_history_log;
@@ -20,7 +23,6 @@ mod car_patcher {
 mod colours {
     pub use crate::patcher::colours::*;
 }
-mod training_shots;
 mod cosmetic_thumbnail {
     pub use crate::patcher::cosmetic_thumbnail::*;
 }
@@ -32,16 +34,14 @@ mod decal_patcher {
 }
 mod deep_link;
 mod discord_link;
-mod discord_presence;
 #[cfg(target_os = "windows")]
 mod dpi_fix;
 #[cfg(target_os = "linux")]
 #[path = "dpi_fix_linux.rs"]
 mod dpi_fix;
 mod epic_connection;
-mod preview_server;
-#[cfg(target_os = "windows")]
-mod obs;
+#[cfg(target_os = "linux")]
+mod glx_preload;
 mod ingame_menu;
 #[cfg(target_os = "windows")]
 mod hotkey;
@@ -49,46 +49,18 @@ mod hotkey;
 #[path = "hotkey_linux.rs"]
 mod hotkey;
 #[cfg(target_os = "windows")]
-mod hosts_file;
-#[cfg(target_os = "windows")]
 mod monitor;
-#[path = "../ui/modern.rs"]
-mod modern_ui;
 #[cfg(target_os = "linux")]
 #[path = "monitor_linux.rs"]
 mod monitor;
-mod multiplayer_assets;
-#[cfg(target_os = "windows")]
-#[path = "multiplayer-lan/mod.rs"]
-mod multiplayer_lan;
-#[cfg(target_os = "linux")]
-mod multiplayer_lan;
-#[cfg(target_os = "windows")]
-mod overlay;
-#[cfg(target_os = "linux")]
-#[path = "overlay/mod_linux.rs"]
-mod overlay;
 mod veryimportantfile;
 mod patch_core {
     pub use crate::patcher::patch_core::*;
 }
-mod plugins;
+mod banner_border;
 mod profile_pictures;
 mod scoreboard;
-mod presets;
-#[cfg(target_os = "windows")]
-mod recovery_tasks;
-#[cfg(target_os = "linux")]
-#[path = "recovery_tasks_linux.rs"]
-mod recovery_tasks;
 mod runtime_assets;
-mod screen;
-#[cfg(target_os = "windows")]
-mod spoofer;
-#[cfg(target_os = "linux")]
-#[path = "spoofer/mod_linux.rs"]
-mod spoofer;
-mod statsapi_ini;
 mod speed_patch {
     pub use crate::patcher::speed_patch::*;
 }
@@ -97,7 +69,6 @@ mod swapper {
 }
 mod neko;
 mod tray;
-mod ui;
 mod upk_keys {
     pub use crate::patcher::upk_keys::*;
 }
@@ -107,11 +78,6 @@ mod watchdog;
 #[path = "watchdog_linux.rs"]
 mod watchdog;
 #[cfg(target_os = "windows")]
-mod webview;
-#[cfg(target_os = "linux")]
-#[path = "webview_linux.rs"]
-mod webview;
-#[cfg(target_os = "windows")]
 mod visibility;
 #[cfg(target_os = "linux")]
 #[path = "visibility_linux.rs"]
@@ -120,10 +86,20 @@ mod visibility;
 use hebnix_kit::{
     config, edition, file_pick, fonts, gamepad_icons, hooks, i18n, image_cache, layout,
     maintenance, map_name, messages, msg_types, notifications, panel, theme, toast, ui_work,
-    update, rl_launch, window_state, winutil,
+    rl_launch_setup, update, rl_launch, web_actions, window_state, winutil,
 };
 use hebnix_patcher as patcher;
 use hebnix_patcher::{item_cleanup, owned_inventory, replay_history_patch};
+pub use hebnix_overlay::{overlay, plugins, preview_server, screen, webview};
+#[cfg(target_os = "windows")]
+pub use hebnix_overlay::obs;
+pub use hebnix_lan::{
+    discord_presence, multiplayer_assets, multiplayer_lan, presets, recovery_tasks, spoofer,
+    statsapi_ini, training_shots,
+};
+#[cfg(target_os = "windows")]
+pub use hebnix_lan::hosts_file;
+pub use hebnix_ui::{modern_ui, ui};
 
 use app::HebnixApp;
 
@@ -131,6 +107,8 @@ use app::HebnixApp;
 fn register_hooks() {
     let _ = hooks::PREVIEW_WARM.set(preview_server::warm);
     let _ = hooks::REPLACEMENT_RUNNING.set(watchdog::replacement_is_running);
+    let _ = hooks::WATCHDOG_READY.set(watchdog::is_ready);
+    let _ = hooks::WATCHDOG_SPAWN.set(watchdog::spawn);
     let _ = patcher::workshop_menu::UI_HOOKS.set(patcher::workshop_menu::UiHooks {
         all_maps: ui::workshop::ingame_menu::all_maps,
         refresh_list: ui::workshop::ingame_menu::refresh,
@@ -199,6 +177,29 @@ fn setup_logging(base_dir: &std::path::Path) {
     }
 }
 
+/// The cleanup watchdog runs while Hebnix is closed and while the next one starts,
+/// so it appends to its own log instead of rotating hebnix.log.
+fn setup_watchdog_logging(base_dir: &std::path::Path) {
+    const MAX_BYTES: u64 = 256 * 1024;
+
+    let path = base_dir.join("watchdog.log");
+    if std::fs::metadata(&path).is_ok_and(|log| log.len() > MAX_BYTES) {
+        let _ = std::fs::remove_file(&path);
+    }
+    let filter = tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| "info".into());
+    let _ = tracing_subscriber::fmt()
+        .with_env_filter(filter)
+        .with_ansi(false)
+        // opened per line: an uninstall must be able to delete the folder meanwhile
+        .with_writer(move || -> Box<dyn std::io::Write> {
+            match std::fs::OpenOptions::new().create(true).append(true).open(&path) {
+                Ok(file) => Box::new(file),
+                Err(_) => Box::new(std::io::sink()),
+            }
+        })
+        .try_init();
+}
+
 fn setup_panic_hook(base_dir: &std::path::Path) {
     let crash_path = base_dir.join("crash.txt");
     let default_hook = std::panic::take_hook();
@@ -227,6 +228,8 @@ fn setup_panic_hook(base_dir: &std::path::Path) {
 }
 
 #[cfg(target_os = "windows")]
+/// Only `--safe-rendering`, or a machine without Direct3D 11, draws with these. Otherwise
+/// patches/egui-wgpu sees the DX12 composition setup and draws with Direct3D 11 itself.
 fn dcomp_wgpu_options() -> eframe::egui_wgpu::WgpuConfiguration {
     use eframe::wgpu;
 
@@ -243,9 +246,12 @@ fn dcomp_wgpu_options() -> eframe::egui_wgpu::WgpuConfiguration {
         // the default Performance hint reserves 128MB+ device and 64MB+ host blocks up front
         // for a UI that needs a few MB. MemoryUsage uses 8MB/4MB blocks.
         let base = std::sync::Arc::clone(&setup.device_descriptor);
-        setup.device_descriptor = std::sync::Arc::new(move |adapter| wgpu::DeviceDescriptor {
-            memory_hints: wgpu::MemoryHints::MemoryUsage,
-            ..base(adapter)
+        setup.device_descriptor = std::sync::Arc::new(move |adapter| {
+            let mut descriptor = base(adapter);
+            descriptor.memory_hints = wgpu::MemoryHints::MemoryUsage;
+            // each takes 32 bytes up front, and the default is a million of them
+            descriptor.required_limits.max_non_sampler_bindings = 65_536;
+            descriptor
         });
     }
     options
@@ -253,6 +259,22 @@ fn dcomp_wgpu_options() -> eframe::egui_wgpu::WgpuConfiguration {
 
 #[cfg(target_os = "linux")]
 fn main() -> eframe::Result {
+    glx_preload::hide_from_loader();
+    // glibc otherwise gives the threads up to eight 64 MB heaps per core, and what one
+    // frees stays with it. Before any thread is started.
+    #[cfg(target_env = "gnu")]
+    unsafe {
+        libc::mallopt(libc::M_ARENA_MAX, 2);
+        // Left to itself glibc raises these once large buffers are freed, so the package
+        // checks' buffers then land in the heaps and leave holes in them. Fixed, they are
+        // mapped on their own and handed back when freed.
+        libc::mallopt(libc::M_MMAP_THRESHOLD, 128 * 1024);
+        libc::mallopt(libc::M_TRIM_THRESHOLD, 128 * 1024);
+    }
+    // `hebnix <command>` talks to the running app and never opens a window
+    if let Some(invocation) = cli::parse(&std::env::args().skip(1).collect::<Vec<_>>()) {
+        std::process::exit(cli::run(invocation));
+    }
     register_hooks();
     unsafe {
         crate::webview::render_mode::init();
@@ -267,9 +289,20 @@ fn main() -> eframe::Result {
 
     let base_dir = config::base_dir();
     if let Some(parent_pid) = watchdog::parent_pid() {
+        setup_watchdog_logging(&config::base_dir());
         watchdog::run(parent_pid);
         return Ok(());
     }
+    // before the log is rotated: a second launch must not wipe the running instance's log
+    let Some(_lock) = winutil::acquire_single_instance() else {
+        // a deep link still has to reach the running instance
+        deep_link::register_and_queue_from_args(&base_dir);
+        // the command line only wants it running, not raised
+        if !cli::tray_requested() {
+            winutil::focus_existing_instance();
+        }
+        return Ok(());
+    };
     setup_logging(&base_dir);
     deep_link::register_and_queue_from_args(&base_dir);
     setup_panic_hook(&base_dir);
@@ -278,11 +311,6 @@ fn main() -> eframe::Result {
 
     let cfg = config::Config::load(&base_dir);
     i18n::init(&cfg.settings.language, Some(base_dir.join("locales")));
-
-    let Some(_lock) = winutil::acquire_single_instance() else {
-        winutil::focus_existing_instance();
-        return Ok(());
-    };
 
     spoofer::restore_if_crashed(&base_dir);
     if let Err(error) = spoofer::cleanup_websocket_once(&base_dir) {
@@ -301,7 +329,7 @@ fn main() -> eframe::Result {
         .with_min_inner_size([app::MIN_WIDTH, app::MIN_HEIGHT])
         .with_transparent(true)
         .with_decorations(false)
-        .with_visible(!cfg.settings.start_in_tray);
+        .with_visible(!(cfg.settings.start_in_tray || cli::tray_requested()));
     #[cfg(target_os = "linux")]
     if let (Some(x), Some(y)) = (cfg.window.x, cfg.window.y) {
         viewport = viewport.with_position([x as f32, y as f32]);
@@ -313,6 +341,8 @@ fn main() -> eframe::Result {
     #[cfg_attr(not(target_os = "linux"), allow(unused_mut))]
     let mut options = eframe::NativeOptions {
         viewport,
+        // drawn on the CPU unless GPU acceleration is on, which needs OpenGL and its driver
+        renderer: if cfg.settings.gpu_acceleration { eframe::Renderer::Glow } else { eframe::Renderer::Wgpu },
         glow_options: eframe::egui_glow::GlowConfiguration {
             vsync: false,
             ..Default::default()
@@ -350,33 +380,20 @@ fn main() -> eframe::Result {
 
 #[cfg(target_os = "windows")]
 fn main() -> eframe::Result {
-    register_hooks();
-    // TEMP-HASHED-DUMP: remove after verification
-    if let (Some(flag), Some(dir), Some(out)) = (std::env::args().nth(1), std::env::args().nth(2), std::env::args().nth(3)) {
-        if flag == "--temp-dump-hashed" {
-            let started = std::time::Instant::now();
-            let dir = std::path::PathBuf::from(dir);
-            let names = patcher::hashed_packages::names(&dir);
-            let mut text = format!("{} names in {} ms\n", names.len(), started.elapsed().as_millis());
-            for (name, file) in &names {
-                text.push_str(&format!("{name}\t{}\n", file.file_name().unwrap().to_string_lossy()));
-            }
-            for probe in ["body_TwilightEagleT1_SF.upk", "body_TwilightEagleT1_T_SF.upk", "body_TwilightEagleT2_SF.upk", "wheel_twilighteagle_SF.upk", "engineaudio_twilighteagle_SF.upk", "Skin_TwilightEagleT1_Flames_SF.upk", "body_eagle_SF.upk"] {
-                text.push_str(&format!("PROBE {probe} -> {}\n", patcher::game_path::resolve(&dir, probe).display()));
-            }
-            text.push_str("PER-FILE\n");
-            let mut files: Vec<_> = std::fs::read_dir(&dir).unwrap().flatten().map(|e| e.path()).filter(|p| { let n = p.file_name().unwrap().to_string_lossy().to_string(); n.starts_with('p') && n.len() > 21 && n[1..21].chars().all(|c| c.is_ascii_hexdigit()) && n.to_ascii_lowercase().ends_with("_sf.upk") }).collect();
-            files.sort();
-            for file in files {
-                let names = patcher::hashed_packages::package_names(&file).unwrap_or_else(|e| vec![format!("ERR {e}")]);
-                text.push_str(&format!("{}\t{}\n", file.file_name().unwrap().to_string_lossy(), names.join(",")));
-            }
-            let _ = std::fs::write(out, text);
-            return Ok(());
+    if rl_launch::is_wrapper_launch() {
+        if let Err(error) = rl_launch::run_wrapper() {
+            rl_launch::report_wrapper_error(&error);
         }
+        return Ok(());
     }
+    // `hebnix <command>` talks to the running app and never opens a window
+    if let Some(invocation) = cli::parse(&std::env::args().skip(1).collect::<Vec<_>>()) {
+        std::process::exit(cli::run(invocation));
+    }
+    register_hooks();
     if patcher::workshop_menu::handle_uninstall_worker() { return Ok(()); }
     if let Some(parent_pid) = watchdog::parent_pid() {
+        setup_watchdog_logging(&config::base_dir());
         watchdog::run(parent_pid);
         return Ok(());
     }
@@ -385,6 +402,13 @@ fn main() -> eframe::Result {
         return Ok(());
     }
     let base_dir = config::base_dir();
+    // before the log is rotated: a second launch must not wipe the running instance's log
+    let Some(_mutex) = winutil::acquire_single_instance() else {
+        // a deep link still has to reach the running instance
+        deep_link::register_and_queue_from_args(&base_dir);
+        winutil::focus_existing_instance();
+        return Ok(());
+    };
     setup_logging(&base_dir);
     if let Err(error) = relocation {
         tracing::warn!("Hebnix installation: {error}");
@@ -412,10 +436,6 @@ fn main() -> eframe::Result {
     i18n::init(&cfg.settings.language, Some(base_dir.join("locales")));
     tracing::info!("startup localization initialized");
 
-    let Some(_mutex) = winutil::acquire_single_instance() else {
-        winutil::focus_existing_instance();
-        return Ok(());
-    };
     let cfg = config::Config::load(&base_dir);
     let shortcut_base = base_dir.clone();
     std::thread::spawn(move || maintenance::first_launch_shortcut(&shortcut_base));
@@ -444,7 +464,7 @@ fn main() -> eframe::Result {
         ])
         .with_min_inner_size([app::MIN_WIDTH, app::MIN_HEIGHT])
         .with_transparent(!window_state::safe_rendering())
-        .with_visible(!cfg.settings.start_in_tray || window_state::safe_rendering());
+        .with_visible(!(cfg.settings.start_in_tray || cli::tray_requested()) || window_state::safe_rendering());
     if let Some(icon) = load_window_icon(&base_dir) {
         viewport = viewport.with_icon(icon);
     }
@@ -455,6 +475,7 @@ fn main() -> eframe::Result {
         ..Default::default()
     };
 
+    eframe::egui_wgpu::use_gpu(cfg.settings.gpu_acceleration);
     tracing::info!("starting main window renderer");
     let result = eframe::run_native(
         "Hebnix",

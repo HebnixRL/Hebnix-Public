@@ -307,7 +307,7 @@ pub(super) fn bake(path: &Path, paint: SwapPaint, write: bool) -> Result<usize, 
         let result = (|| {
             crate::cosmetic_upk::append_names(path, &prepared, NAMES)?;
             let count = bake(&prepared, paint, true)?;
-            std::fs::copy(&prepared, path).map_err(|e| e.to_string())?;
+            crate::upk_history::copy_over(&prepared, path).map_err(|e| e.to_string())?;
             Ok(count)
         })();
         let _ = std::fs::remove_file(prepared);

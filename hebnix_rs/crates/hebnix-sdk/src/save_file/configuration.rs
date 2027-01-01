@@ -1,4 +1,3 @@
-use crate::process::is_rocket_league_running;
 use crate::save_file::binary_parser::read_ue3;
 use crate::save_file::crypto::{SaveError, aes_decrypt, aes_encrypt, crc32, is_type_tag};
 use serde::{Deserialize, Serialize};
@@ -104,6 +103,10 @@ fn skip_value(data: &[u8], offset: usize, tag: &str, length: usize) -> Result<us
         "QWordProperty" => Ok(offset + 8),
         "StrProperty" | "NameProperty" => read_ue3(data, offset)
             .map(|(_, off)| off)
+            .map_err(SaveError::Parse),
+        // the length leaves out the name of the struct's type, which comes first
+        "StructProperty" => read_ue3(data, offset)
+            .map(|(_, off)| off + length)
             .map_err(SaveError::Parse),
         "ByteProperty" => {
             let (enum_name, next) = read_ue3(data, offset).map_err(SaveError::Parse)?;
@@ -217,7 +220,7 @@ fn parse_object(
                         );
                     }
                 } else {
-                    let struct_end = value_offset
+                    let struct_end = struct_offset
                         .checked_add(length as usize)
                         .ok_or_else(|| SaveError::Parse("struct length overflow".into()))?;
                     if struct_offset < struct_end && struct_end <= end {
@@ -657,12 +660,24 @@ fn backup_path(path: &Path, suffix: &str) -> PathBuf {
         .as_millis();
     PathBuf::from(format!("{}.{}-{stamp}.bak", path.to_string_lossy(), suffix))
 }
-pub fn update_configuration(path: &Path, id: &str, input: &str) -> Result<PathBuf, SaveError> {
-    if is_rocket_league_running() {
+/// The game writes its save when it closes, over anything changed while it ran.
+fn ensure_closed() -> Result<(), SaveError> {
+    if crate::process::detector::rocket_league_running_checked().map_err(SaveError::Parse)? {
         return Err(SaveError::Parse(
             "close Rocket League before changing a save file".into(),
         ));
     }
+    Ok(())
+}
+fn write_synced(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    let mut file = std::fs::File::create(path)?;
+    std::io::Write::write_all(&mut file, bytes)?;
+    file.sync_all()
+}
+pub fn update_configuration(path: &Path, id: &str, input: &str) -> Result<PathBuf, SaveError> {
+    ensure_closed()?;
+    // a damaged save would come out of this with a matching checksum
+    validate_configuration(path)?;
     let setting = list_configuration(path)?
         .into_iter()
         .find(|entry| entry.id == id)
@@ -709,19 +724,16 @@ pub fn update_configuration(path: &Path, id: &str, input: &str) -> Result<PathBu
     raw[4..8].copy_from_slice(&crc32(&encrypted).to_le_bytes());
     raw[8..8 + encrypted.len()].copy_from_slice(&encrypted);
     let temporary = path.with_extension("save.hebnix.tmp");
-    std::fs::write(&temporary, raw)?;
+    write_synced(&temporary, &raw)?;
     validate_configuration(&temporary)?;
     let backup = backup_path(path, "edit");
     std::fs::copy(path, &backup)?;
+    ensure_closed()?;
     std::fs::rename(&temporary, path)?;
     Ok(backup)
 }
 pub fn restore_configuration(path: &Path, backup: &Path) -> Result<PathBuf, SaveError> {
-    if is_rocket_league_running() {
-        return Err(SaveError::Parse(
-            "close Rocket League before restoring a save file".into(),
-        ));
-    }
+    ensure_closed()?;
     if path == backup {
         return Err(SaveError::Parse(
             "choose a backup file rather than the active save".into(),
@@ -731,7 +743,8 @@ pub fn restore_configuration(path: &Path, backup: &Path) -> Result<PathBuf, Save
     let safety = backup_path(path, "before-restore");
     std::fs::copy(path, &safety)?;
     let temporary = path.with_extension("save.hebnix.restore.tmp");
-    std::fs::copy(backup, &temporary)?;
+    write_synced(&temporary, &std::fs::read(backup)?)?;
+    ensure_closed()?;
     std::fs::rename(&temporary, path)?;
     validate_configuration(path)?;
     Ok(safety)

@@ -1168,6 +1168,8 @@ impl State {
         #[cfg(feature = "accesskit")]
         if let Some(accesskit) = self.accesskit.as_mut()
             && let Some(update) = accesskit_update
+            // Hebnix: only the root means a pass that skipped the UI, the last tree still holds
+            && update.nodes.len() > 1
         {
             profiling::scope!("accesskit");
             accesskit.update_if_active(|| update);
@@ -1365,6 +1367,24 @@ pub fn update_viewport_info(
 
     viewport_info.fullscreen = Some(window.fullscreen().is_some());
     viewport_info.focused = Some(window.has_focus());
+
+    // Hebnix: winit never reports a covered window on Windows, so the app says when its own is
+    #[cfg(target_os = "windows")]
+    {
+        use winit::raw_window_handle::{HasWindowHandle as _, RawWindowHandle};
+        let covered = egui_ctx.data(|data| data.get_temp::<isize>(covered_window_id()));
+        let this = window.window_handle().ok().and_then(|handle| match handle.as_raw() {
+            RawWindowHandle::Win32(handle) => Some(handle.hwnd.get()),
+            _ => None,
+        });
+        viewport_info.occluded = (covered.is_some() && covered == this).then_some(true);
+    }
+}
+
+/// Where the app keeps the handle (`isize`) of a window that is covered and needs no drawing.
+#[cfg(target_os = "windows")]
+fn covered_window_id() -> egui::Id {
+    egui::Id::new("hebnix covered window")
 }
 
 fn open_url_in_browser(_url: &str) {

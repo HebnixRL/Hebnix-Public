@@ -1,6 +1,6 @@
 // build script: bakes the multiplayer bundle and the directory key into the
 // crate. kept out of hebnix-app so editing app code never reruns the ~27MB
-// deflate below.
+// compression below.
 
 use std::path::{Path, PathBuf};
 
@@ -38,8 +38,8 @@ fn embed_multiplayer_assets() {
     collect_files(&root, &mut files);
     files.sort();
 
-    // deflated into OUT_DIR so the exe carries ~10MB instead of ~27MB; the stamp
-    // lets startup skip extraction without inflating anything
+    // packed into OUT_DIR so the exe carries ~8MB instead of ~27MB; the stamp
+    // lets startup skip extraction without unpacking anything
     let out_dir = PathBuf::from(std::env::var("OUT_DIR").expect("OUT_DIR"));
     let packed_dir = out_dir.join("multiplayer_packed");
     std::fs::create_dir_all(&packed_dir).expect("failed to create multiplayer packed dir");
@@ -55,11 +55,9 @@ fn embed_multiplayer_assets() {
         let raw = std::fs::read(file).expect("failed to read multiplayer asset");
         crc.update(relative.as_bytes());
         crc.update(&raw);
-        let mut encoder =
-            flate2::write::DeflateEncoder::new(Vec::new(), flate2::Compression::best());
-        std::io::Write::write_all(&mut encoder, &raw).expect("failed to deflate multiplayer asset");
+        let bytes = zstd::bulk::compress(&raw, 22).expect("failed to pack multiplayer asset");
         let packed = packed_dir.join(format!("{index}.bin"));
-        std::fs::write(&packed, encoder.finish().expect("failed to deflate multiplayer asset"))
+        std::fs::write(&packed, bytes)
             .expect("failed to write packed multiplayer asset");
         out.push_str(&format!(
             "    ({:?}, {}, include_bytes!({:?})),\n",

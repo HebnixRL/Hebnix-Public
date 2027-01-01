@@ -152,11 +152,28 @@ pub fn run(parent_pid: u32) {
     while pid_alive(parent_pid) {
         std::thread::sleep(std::time::Duration::from_millis(250));
     }
+    let base_dir = crate::config::base_dir();
+    let closed = std::time::Instant::now();
+    tracing::info!(
+        parent_pid,
+        "Hebnix exited; Rocket League running: {}, {}",
+        hebnix_sdk::process::is_rocket_league_running(),
+        crate::spoofer::network_state(&base_dir)
+    );
     if replacement_is_running(parent_pid) {
+        tracing::info!(parent_pid, "a new Hebnix is running; leaving cleanup to it");
         return;
     }
-    crate::spoofer::restore_when_prefix_free(&crate::config::base_dir());
-    let _ = crate::multiplayer_lan::cleanup_system_state();
+    crate::spoofer::restore_when_prefix_free(&base_dir);
+    if let Err(error) = crate::multiplayer_lan::cleanup_system_state() {
+        tracing::warn!(parent_pid, "multiplayer firewall cleanup: {error}");
+    }
+    tracing::info!(
+        parent_pid,
+        "watchdog done after {} ms, {}",
+        closed.elapsed().as_millis(),
+        crate::spoofer::network_state(&base_dir)
+    );
     if watchdog_owner().is_some_and(|owner| owner == parent_pid) {
         let _ = std::fs::remove_file(watchdog_owner_path());
     }

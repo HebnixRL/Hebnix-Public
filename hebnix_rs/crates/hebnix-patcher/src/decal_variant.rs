@@ -259,7 +259,7 @@ pub fn link_product(
         if let Some(parent) = target_backup.parent() {
             fs::create_dir_all(parent).map_err(|e| e.to_string())?;
         }
-        fs::copy(target_live, target_backup).map_err(|e| e.to_string())?;
+        crate::upk_history::copy_over(target_live, target_backup).map_err(|e| e.to_string())?;
     }
     let staged = target_live.with_extension("variant.tmp");
     let before = UpkPackage::load(target_live)?;

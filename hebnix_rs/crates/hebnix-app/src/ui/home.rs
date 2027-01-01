@@ -114,7 +114,7 @@ pub(super) fn open_troubleshooting() {
 
 /// Until Rocket League runs once, Hebnix may not know where it is installed.
 fn game_folder_unknown(rl_path: &str) -> bool {
-    !std::path::Path::new(rl_path).join("TAGame/CookedPCConsole").is_dir()
+    !hebnix_kit::recent::is_dir(&std::path::Path::new(rl_path).join("TAGame/CookedPCConsole"))
 }
 
 const OPEN_RL_NOTICE: &str = "Please open Rocket League while Hebnix is running";
@@ -436,6 +436,10 @@ impl HebnixApp {
         json!({
             "dashboard": self.home.tab == HomeTab::Dashboard,
             "without_eac": self.config.rl_launch.without_eac,
+            "no_eac_setup": no_eac_setup(&self.config.rl_launch).map(|setup| json!({
+                "message": setup.message,
+                "fields": setup.fields,
+            })),
             "running": running,
             "connected": connected,
             "lite": crate::edition::is_lite(),
@@ -528,7 +532,6 @@ impl HebnixApp {
                 if ui.checkbox(&mut self.config.rl_launch.without_eac, "Launch without EAC").changed() { self.save_config(); }
                 if let Some(progress) = progress { super::onboarding::install_bar(ui, progress); }
             });
-            #[cfg(target_os = "linux")]
             no_eac_setup_hint(ui, &self.config.rl_launch);
         });
         if start {
@@ -757,7 +760,6 @@ impl HebnixApp {
                     if ui.checkbox(&mut self.config.rl_launch.without_eac, "Launch without EAC").changed() { self.save_config(); }
                     if let Some(progress) = progress { super::onboarding::install_bar(ui, progress); }
                 });
-                #[cfg(target_os = "linux")]
                 no_eac_setup_hint(ui, &self.config.rl_launch);
                 if start {
                     self.execute_action_button_action(if running {
@@ -775,36 +777,52 @@ impl HebnixApp {
     }
 }
 
-/// A non-Steam shortcut only gets -noeac through Hebnix's wrapper, which the
-/// user adds to the shortcut's launch options once. Shown until they have.
-#[cfg(target_os = "linux")]
-fn no_eac_setup_hint(ui: &mut egui::Ui, cfg: &crate::config::RlLaunchCfg) {
+/// Cached one-time setup for a non-Steam shortcut whose "Launch without EAC"
+/// tickbox still needs the wrapper; reading shortcuts.vdf every frame would
+/// be wasteful.
+fn no_eac_setup(cfg: &crate::config::RlLaunchCfg) -> Option<crate::rl_launch_setup::NoEacSetup> {
     if !cfg.without_eac || cfg.mode != crate::config::RlLaunchMode::SteamShortcut {
-        return;
+        return None;
     }
-    // reading Steam's shortcut list every frame would be wasteful
-    let id = egui::Id::new("no-eac-setup-hint");
-    let now = ui.input(|input| input.time);
-    let cached = ui.data(|data| data.get_temp::<(f64, Option<String>)>(id));
-    let options = match cached {
-        Some((checked, options)) if now - checked < 2.0 => options,
-        _ => {
-            let options = crate::rl_launch::missing_wrapper_launch_options(&cfg.steam_id)
-                .unwrap_or_else(|error| {
-                    tracing::warn!(%error, "no-EAC setup check failed");
-                    None
-                });
-            ui.data_mut(|data| data.insert_temp(id, (now, options.clone())));
-            options
+    use std::sync::{Mutex, OnceLock};
+    static CACHE: OnceLock<
+        Mutex<(std::time::Instant, String, Option<crate::rl_launch_setup::NoEacSetup>)>,
+    > = OnceLock::new();
+    let cache = CACHE.get_or_init(|| Mutex::new((std::time::Instant::now(), String::new(), None)));
+    let mut cached = cache.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    if cached.1 == cfg.steam_id && cached.0.elapsed() < std::time::Duration::from_secs(2) {
+        return cached.2.clone();
+    }
+    let setup = match crate::rl_launch::missing_no_eac_setup(cfg) {
+        Ok(setup) => setup,
+        Err(error) => {
+            tracing::warn!(%error, "no-EAC setup check failed");
+            None
         }
     };
-    let Some(options) = options else {
+    *cached = (
+        std::time::Instant::now(),
+        cfg.steam_id.clone(),
+        setup.clone(),
+    );
+    setup
+}
+
+/// A non-Steam shortcut only gets -noeac through a wrapper, set up once in
+/// the shortcut's Steam Properties. Shown until the user has.
+fn no_eac_setup_hint(ui: &mut egui::Ui, cfg: &crate::config::RlLaunchCfg) {
+    let Some(setup) = no_eac_setup(cfg) else {
         return;
     };
     ui.add_space(6.0);
-    ui.label("One-time setup: in Steam, open the shortcut's Properties and replace its Launch Options with this. Your launcher must pass arguments on to the game (Slipstream does).");
-    ui.monospace(&options);
-    if ui.button("Copy").clicked() {
-        ui.ctx().copy_text(options);
+    ui.label(setup.message);
+    for (label, value) in &setup.fields {
+        ui.horizontal_wrapped(|ui| {
+            ui.label(egui::RichText::new(label).strong());
+            ui.monospace(value);
+            if ui.button("Copy").clicked() {
+                ui.ctx().copy_text(value.clone());
+            }
+        });
     }
 }

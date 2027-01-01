@@ -36,7 +36,7 @@ pub fn apply(cooked_pc: &Path, backups_dir: &Path, max_speed: [u8; 3]) -> Result
         .map_err(|error| format!("Could not create the backup directory: {error}"))?;
     let backup = backups_dir.join(BACKUP_NAME);
     if !backup.exists() {
-        fs::copy(&live, &backup)
+        crate::upk_history::copy_over(&live, &backup)
             .map_err(|error| format!("Could not create Heatseeker glow backup: {error}"))?;
     }
     let mut package = UpkPackage::load(&backup)?;

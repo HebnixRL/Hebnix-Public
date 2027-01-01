@@ -2,24 +2,29 @@
 //! opening a Hebnix tab in the game's Settings that src/ingame_menu.rs fills. The movies and
 //! the bridge come from the external patch Hebnix carries, ext-patches/hebnix-menu.lua,
 //! installed through external_patch under its own id so a Dev patches file never replaces it.
-use super::external_patch;
+use super::{external_patch, packed_movies::{self, Packed}};
 use std::path::Path;
 
 const ID: &str = "hebnix-settings";
 const SOURCE: &str = include_str!("../../hebnix-app/ext-patches/hebnix-menu.lua");
 /// The movies hebnix-menu.lua's movie() calls name.
-const MOVIES: [(&str, &[u8]); 3] = [
-    ("hebnix-menu.swf", include_bytes!("../../hebnix-app/ext-patches/hebnix-menu.swf")),
-    ("hebnix-mainmenu.swf", include_bytes!("../../hebnix-app/ext-patches/hebnix-mainmenu.swf")),
-    ("hebnix-pausemenu.swf", include_bytes!("../../hebnix-app/ext-patches/hebnix-pausemenu.swf")),
+const MOVIES: [(&str, &Packed); 3] = [
+    ("hebnix-menu.swf", &packed_movies::HEBNIX_MENU),
+    ("hebnix-mainmenu.swf", &packed_movies::HEBNIX_MAINMENU),
+    ("hebnix-pausemenu.swf", &packed_movies::HEBNIX_PAUSEMENU),
 ];
+
+fn with_movies<T>(run: impl FnOnce(&[(&str, &[u8])]) -> T) -> T {
+    let movies = MOVIES.map(|(name, movie)| (name, movie.bytes()));
+    run(&movies.each_ref().map(|(name, movie)| (*name, movie.as_slice())))
+}
 
 pub fn enabled(cooked: &Path) -> bool {
     external_patch::recorded(cooked, ID)
 }
 
 pub fn enable(cooked: &Path) -> Result<(), String> {
-    external_patch::install_any_build(cooked, ID, SOURCE, &MOVIES).map(|_| ()).map_err(|error| {
+    with_movies(|movies| external_patch::install_any_build(cooked, ID, SOURCE, movies)).map(|_| ()).map_err(|error| {
         match error.split_once("already hooked by external:") {
             Some((_, other)) => format!("The Dev patch '{other}' already changes these functions. Remove it in the Dev patches window first."),
             None => error,
@@ -34,7 +39,8 @@ pub fn restore(cooked: &Path) -> Result<(), String> {
 /// Put the patch back after a verify or another feature rewrote TAGame.upk, and move it
 /// to the patch and movies this build carries.
 pub fn reapply(cooked: &Path) -> Result<(), String> {
-    external_patch::reapply_with(cooked, ID, SOURCE, &MOVIES, true)
+    if !enabled(cooked) { return Ok(()); }
+    with_movies(|movies| external_patch::reapply_with(cooked, ID, SOURCE, movies, true))
 }
 
 /// Page state: the job writing the packages.

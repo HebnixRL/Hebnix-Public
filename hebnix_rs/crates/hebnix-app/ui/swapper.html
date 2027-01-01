@@ -70,6 +70,9 @@
       <p id="spawn-item-name"></p>
       <div id="spawn-palette" class="items-spawn-palette" role="group" aria-label="Item colour"></div>
       <p id="spawn-colour-name" class="small text-body-secondary" aria-live="polite">None</p>
+      <label class="form-label small d-block">Rarity
+        <select id="spawn-rarity" class="form-select form-select-sm mt-1"></select>
+      </label>
       <p id="spawn-availability" class="small text-body-secondary" role="status" hidden></p>
       <div class="d-flex justify-content-end gap-2 mt-3">
         <button class="btn btn-sm btn-outline-secondary" value="cancel">Cancel</button>
@@ -77,6 +80,7 @@
       </div>
     </form>
   </dialog>
+  <script src="/selection.js"></script>
   <script src="/swapper.js"></script>
 </body>
 </html>

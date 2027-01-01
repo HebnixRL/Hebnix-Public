@@ -29,6 +29,10 @@ window.applyHebnixTheme = theme => {
       }).catch(() => {});
     } else if (theme?.font) root.style.setProperty("--bs-body-font-family", JSON.stringify(theme.font) + ", system-ui, sans-serif");
   }
+  const image = theme?.backgroundImage;
+  root.toggleAttribute("data-hebnix-background", Boolean(image));
+  if (image) root.style.setProperty("--theme-background-image", `url("/theme-background?v=${encodeURIComponent(image)}")`);
+  else root.style.removeProperty("--theme-background-image");
   if (!theme) return;
   for (const key of ["background", "surface", "input", "text", "muted", "border", "accent", "link", "warn", "error", "code", "faint"]) {
     root.style.setProperty("--theme-" + key, theme[key]);

@@ -1,13 +1,15 @@
 //! Independently assembled UnrealScript hooks. No new native-backed fields.
 use super::super::{script_patch::{Script, function_payload}, upk_package::UpkPackage};
-use super::super::slot_ledger::{LIVE_COSMETICS, Ledger, is_hebnix_name, referenced_names};
+use super::super::slot_ledger::{LIVE_COSMETICS, Ledger, NameUse, is_hebnix_name, referenced_names, spare_locals};
 // Bump whenever generated hooks or their Game Mods/scoreboard dependencies change.
-pub const REVISION: u32 = 124;
+pub const REVISION: u32 = 156;
 #[path = "inventory.rs"]
 mod inventory;
 #[path = "loadouts.rs"]
 mod loadouts;
 pub use loadouts::MAGIC as LOADOUT_MAGIC;
+pub use loadouts::ENTRY as LOADOUT_ENTRY;
+pub use inventory::RULE_DIGITS;
 #[path = "animation.rs"]
 mod animation;
 #[path = "boost.rs"]
@@ -20,6 +22,18 @@ mod decals;
 mod balls;
 #[path = "boost_textures.rs"]
 mod boost_textures;
+#[path = "bagged.rs"]
+mod bagged;
+#[path = "menu_view.rs"]
+pub(super) mod menu_view;
+#[path = "titles.rs"]
+pub(super) mod titles;
+#[path = "saved_keys.rs"]
+mod saved_keys;
+#[path = "underglow.rs"]
+mod underglow;
+#[path = "replay.rs"]
+mod replay;
 // ECastToken values, distinct from the game's remapped expression tokens.
 const STRING_TO_FLOAT: u8 = 0x4c;
 const FLOAT_TO_STRING: u8 = 0x55;
@@ -61,7 +75,18 @@ pub const TARGETS: &[&str] = &[
     "FXActor_Ball_TA.StartBallFadeIn",
     "GFxHUD_TA.Tick",
     "Loadout_TA.Validate",
+    SAVED_HELPER,
+    "PRI_TA.ValidateReplicatedLoadout",
+    "PRI_TA.ReplicateLoadoutToServer",
+    "GFxData_Garage_TA.EquipProduct",
+    "PlayerController_TA.GetOnlineStatus",
+    "PlayerController_Menu_TA.ClientSetOnlineStatus",
+    "UISavedValues_TA.Clear",
+    "UISavedValues_TA.Set",
 ];
+/// A stock function nothing in the game calls, rewritten to return the settings object.
+/// The lookup takes 157 bytes inline, a call to this takes 33.
+const SAVED_HELPER: &str = "GameData_TA.GetCurrentMapData";
 type R<T> = Result<T, String>;
 /// Import records are just names: assembling a valid reference does not prove
 /// that the game can resolve it. Check the owning packages before installation.
@@ -94,7 +119,12 @@ pub(super) fn verify_dependencies(cooked: &std::path::Path) -> R<()> {
             ("MaterialInstanceConstant.GetVectorParameterValue", "Function"),
             ("MaterialInstanceConstant.GetVectorParameterValue.ReturnValue", "BoolProperty"),
             ("MaterialInstanceConstant.SetVectorParameterValue", "Function"),
+            ("MaterialInstanceConstant.SetFloatParameter", "Function"),
             ("MaterialInstance", "Class"), ("MaterialInstance.Parent", "ObjectProperty"),
+            ("MaterialInstance.VectorParameterValue", "ScriptStruct"), ("MaterialInstance.VectorParameterValue.ParameterName", "NameProperty"),
+            ("MaterialInstance.VectorParameterValue.ParameterValue", "StructProperty"),
+            ("MaterialInstance.ScalarParameterValue", "ScriptStruct"), ("MaterialInstance.ScalarParameterValue.ParameterName", "NameProperty"),
+            ("MaterialInstance.ScalarParameterValue.ParameterValue", "FloatProperty"),
             ("MaterialInstanceConstant.VectorParameterValues", "ArrayProperty"),
             ("MaterialInstanceConstant.ScalarParameterValues", "ArrayProperty"),
             ("MaterialInstanceConstant.TextureParameterValues", "ArrayProperty"),
@@ -124,7 +154,7 @@ pub(super) fn verify_dependencies(cooked: &std::path::Path) -> R<()> {
                 return Err(format!("Live colour dependency {file}:{path} expected {kind}, found {}; installation left the game untouched", super::super::upk_package::strip(&package.class_of(&package.exports[index]))));
             }
         }
-        for &(outer, expected, name) in inventory::IMPORTS {
+        for &(outer, expected, name) in inventory::IMPORTS.iter().chain(menu_view::IMPORTS).chain(titles::IMPORTS).chain(underglow::IMPORTS) {
             let (owner, path) = outer.split_once('.').unwrap_or((outer, ""));
             if file != format!("{owner}.upk") { continue; }
             let path = if path.is_empty() { name.to_string() } else { format!("{path}.{name}") };
@@ -156,6 +186,10 @@ thread_local! {
     static LOOP_SLOTS: std::cell::RefCell<std::collections::HashMap<String, usize>> = std::cell::RefCell::new(std::collections::HashMap::new());
     static OBJECTS: std::cell::RefCell<std::collections::HashMap<String, i32>> = std::cell::RefCell::new(std::collections::HashMap::new());
     static OWNER: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// Whether `saved` may call SAVED_HELPER. Only for hooks installed and removed together
+    /// with it: chat, scoreboard and Lua patches outlive it, and are recognised by building
+    /// their exact bytes again.
+    static USE_SAVED_HELPER: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 pub(super) fn raw(bytes: &[u8]) -> Script { Script::from_parts(bytes.to_vec(), 0) }
 fn obj(p: &UpkPackage, path: &str) -> R<i32> {
@@ -165,7 +199,10 @@ fn obj(p: &UpkPackage, path: &str) -> R<i32> {
     OBJECTS.with(|c| c.borrow_mut().insert(path.to_ascii_lowercase(), index));
     Ok(index)
 }
-pub(super) fn var(p: &UpkPackage, opcode: u8, path: &str) -> R<Script> { let mut s = raw(&[opcode]); s.object(obj(p, path)?); Ok(s) }
+pub(super) fn var(p: &UpkPackage, opcode: u8, path: &str) -> R<Script> {
+    // The game resolves these while its classes are half loaded and crashes at startup.
+    if path.starts_with("Default__") { return Err(format!("{path} must be found by path at run time, not referenced from a hook")); }
+    let mut s = raw(&[opcode]); s.object(obj(p, path)?); Ok(s) }
 pub(super) fn text(value: &str) -> Script { let mut s = raw(&[0x1f]); s.raw(value.as_bytes()).raw(&[0]); s }
 fn path_text(value: &std::path::Path) -> Script {
     // Paths are repeated through hooks with a 64 KiB limit, so an ASCII one takes
@@ -218,6 +255,18 @@ pub(super) fn member(p: &UpkPackage, structure: &str, name: &str, target: Script
 }
 pub(super) fn element(index: i32, array: Script) -> Script { let mut s = raw(&[0x57, 0, 0]); s.append(&int(index)).append(&array); s }
 fn saved(p: &UpkPackage) -> R<Script> {
+    if !USE_SAVED_HELPER.get() { return saved_inline(p); }
+    static_call(p, "GameData_TA", call(p, SAVED_HELPER, &[])?, Some("GameData_TA.GetCurrentMapData.ReturnValue"))
+}
+/// SAVED_HELPER with only `return <the settings object>;` and the stock ending in it.
+fn saved_helper(p: &UpkPackage) -> R<Vec<u8>> {
+    let mut script = ret(saved_inline(p)?);
+    script.append(&ret(var(p, 0x3a, "GameData_TA.GetCurrentMapData.ReturnValue")?)).raw(&[0x4c]);
+    validate(&script, 0)?;
+    let e = &p.exports[obj(p, SAVED_HELPER)? as usize - 1];
+    function_payload(&p.image[e.serial_offset..e.serial_offset + e.serial_size], &script)
+}
+fn saved_inline(p: &UpkPackage) -> R<Script> {
     let engine = static_call(p, "Engine.Engine", call(p, "Engine.Engine.GetEngine", &[])?, Some("Engine.Engine.GetEngine.ReturnValue"))?;
     let player = dynamic(p, "LocalPlayer_TA", element(0, field(p, engine, "Engine.Engine.GamePlayers")?))?;
     let manager = field(p, player, "LocalPlayer_TA.SaveGameManager")?;
@@ -262,13 +311,24 @@ fn append_original(p: &UpkPackage, path: &str, build: impl FnOnce(usize) -> R<Sc
 /// Resolve the owning row from its current profile on every update. The
 /// replicated PRI remains untouched, and remote/anonymized rows keep stock handling.
 pub(super) fn local_title_payload(p: &UpkPackage, original: &[u8]) -> R<Vec<u8>> {
-    let script = prepend_checked(Script::of_function(original)?, local_title_prefix(p)?)?;
-    function_payload(original, &script)
+    title_wrapper(original, title_prefix(p)?)
 }
-/// Undo `local_title_payload`. None unless `installed` is exactly that wrapper,
-/// which is checked by building the wrapper again.
+fn title_wrapper(original: &[u8], prefix: Script) -> R<Vec<u8>> {
+    function_payload(original, &prepend_checked(Script::of_function(original)?, prefix)?)
+}
+/// The local player's own title, then the ones other Hebnix players share.
+fn title_prefix(p: &UpkPackage) -> R<Script> {
+    let mut prefix = local_title_prefix(p)?;
+    prefix.append(&titles::shared(p, prefix.mem_size())?);
+    Ok(prefix)
+}
+/// Undo `local_title_payload`, or the wrapper from before titles were shared.
+/// None unless `installed` is exactly one of them, which is checked by building
+/// the wrapper again.
 pub(super) fn strip_local_title(p: &UpkPackage, installed: &[u8]) -> Option<Vec<u8>> {
-    let prefix = local_title_prefix(p).ok()?;
+    [title_prefix(p), local_title_prefix(p)].into_iter().flatten().find_map(|prefix| strip_title_prefix(installed, prefix))
+}
+fn strip_title_prefix(installed: &[u8], prefix: Script) -> Option<Vec<u8>> {
     let script = Script::of_function(installed).ok()?;
     let rest = script.bytes().strip_prefix(prefix.bytes())?;
     let mut original = Script::from_parts(rest.to_vec(), script.refs().checked_sub(prefix.refs())?);
@@ -276,7 +336,21 @@ pub(super) fn strip_local_title(p: &UpkPackage, installed: &[u8]) -> Option<Vec<
         original.set_word(offset, u16::try_from(target.checked_sub(prefix.mem_size())?).ok()?);
     }
     let candidate = function_payload(installed, &original).ok()?;
-    (local_title_payload(p, &candidate).ok()? == installed).then_some(candidate)
+    (title_wrapper(&candidate, prefix).ok()? == installed).then_some(candidate)
+}
+/// PRI_TA.ShouldAnonymize answering false: always, or while Unanonymize is on
+/// when `live`. Chat, nameplates, avatars and the scoreboard all ask it.
+fn reveal_prefix(p: &UpkPackage, live: bool) -> R<Script> {
+    let shown = ret(raw(&[0x28]));
+    if live { guard(0, flag(p, "scoreboard.names")?, shown) } else { Ok(shown) }
+}
+pub(super) fn reveal_payload(p: &UpkPackage, original: &[u8], live: bool) -> R<Vec<u8>> {
+    title_wrapper(original, reveal_prefix(p, live)?)
+}
+/// Undo `reveal_payload`. None when `installed` holds neither form of it.
+pub(super) fn strip_reveal(p: &UpkPackage, installed: &[u8]) -> Option<Vec<u8>> {
+    [true, false].into_iter().filter_map(|live| reveal_prefix(p, live).ok())
+        .find_map(|prefix| strip_title_prefix(installed, prefix))
 }
 fn local_title_prefix(p: &UpkPackage) -> R<Script> {
     let shell = var(p, 0x01, "ProjectX.GFxDataRow_X.Shell")?;
@@ -319,6 +393,98 @@ fn store_cache(p: &UpkPackage, output: &Script) -> R<Script> {
 /// keeps a marker saved by an earlier game session from matching.
 pub(super) fn live_generation(p: &UpkPackage) -> R<Script> {
     Ok(native(0xf8, &[native(0xf8, &[items::control_session(p)?, text("#")]), get(p, "HbxLiveGeneration")?]))
+}
+
+/// Where a settings read keeps its answer while the return slot is emptied.
+const VALUE: &str = "HbxLiveValue";
+/// Empty a function's own string return slot after using it as scratch. The game
+/// never frees that slot (it is an out parameter), so text left in it when the
+/// function returns is lost for good: with the settings file, megabytes per second.
+pub(super) fn release(slot: &Script) -> Script { assign(slot.clone(), text("")) }
+
+/// The settings part of the Get hook: reload the file, check for a quit request
+/// and answer `HbxLive.` keys.
+fn settings_lookup(p: &UpkPackage, base: usize, settings_path: &std::path::Path, control_path: &std::path::Path) -> R<Script> {
+    let mut s = Script::new();
+    let key = cast(0x57, var(p, 0x2b, "UISavedValues_TA.Get.Key")?);
+    let output = var(p, 0x2b, "UISavedValues_TA.Get.ReturnValue")?;
+    let index = var(p, 0x2b, "UISavedValues_TA.Get.Idx")?;
+    let finish = |value: Script| { let mut s = release(&output); s.append(&ret(value)); s };
+    let mut refresh = assign(output.clone(), text(""));
+    let loader = virtual_call(p, "LoadFileToString", &[path_text(settings_path), output.clone()])?;
+    refresh.append(&static_call(p, "Core.FileSystem", loader, None)?);
+    refresh.append(&assign(output.clone(), native(0xc9, &[output.clone(), text("\r"), text(""), raw(&[0x48])])));
+    let valid_header = native(0xcc, &[virtual_call(p, "Left", &[output.clone(), int(19)])?, text("\nHbxLive.version=1\n")]);
+    // Invalid/missing/truncated files replace the cache with empty defaults.
+    let mut invalid = assign(output.clone(), text(""));
+    invalid.append(&store_cache(p, &output)?).append(&finish(text("")));
+    refresh.append(&guard(base + s.mem_size() + 3 + native(0xcc, &[key.clone(), text("HbxLive.refresh")]).mem_size() + refresh.mem_size(), native(0x81, &[valid_header]), invalid)?);
+    let mut invalidate = assign(output.clone(), text(""));
+    invalidate.append(&store_cache(p, &output)?).append(&finish(text("")));
+    let refresh_base = base + s.mem_size() + 3 + native(0xcc, &[key.clone(), text("HbxLive.refresh")]).mem_size();
+    let footer = virtual_call(p, "InStr", &[output.clone(), text("\nHbxLive.end=1\n")])?;
+    refresh.append(&guard(refresh_base + refresh.mem_size(), native(0x9a, &[footer, int(-1)]), invalidate.clone())?);
+    refresh.append(&guard(refresh_base + refresh.mem_size(), native(0x81, &[native(0x96, &[native(0xef, &[output.clone()]), int(super::MAX_FILE as i32 + 1)])]), invalidate)?);
+    refresh.append(&store_cache(p, &output)?).append(&finish(text("")));
+    s.append(&guard(base + s.mem_size(), native(0xcc, &[key.clone(), text("HbxLive.refresh")]), refresh)?);
+    // A fixed, one-shot quit request lets the game exit itself when Windows
+    // denies TerminateProcess. The file cannot supply an arbitrary command.
+    let request_key = native(0xcc, &[key.clone(), text("HbxControl.quit")]);
+    let at = base + s.mem_size();
+    let start_control = at + 3 + request_key.mem_size();
+    let mut control = assign(output.clone(), text(""));
+    control.append(&static_call(p, "Core.FileSystem", virtual_call(p, "LoadFileToString", &[path_text(control_path), output.clone()])?, None)?);
+    let session = items::control_session(p)?;
+    let request_prefix = native(0xf8, &[native(0xf8, &[text("quit:"), session.clone()]), text(":")]);
+    let prefix_ok = items::choose(native(0xc0, &[session, text("")]),
+        native(0xcc, &[virtual_call(p, "Left", &[output.clone(), native(0xef, &[request_prefix.clone()])])?, request_prefix]), raw(&[0x28]))?;
+    let short = native(0x96, &[native(0xef, &[output.clone()]), int(81)]);
+    let fresh = native(0xc0, &[output.clone(), get_self(p, text("HbxQuitLast"))?]);
+    let valid = items::choose(prefix_ok, items::choose(short, fresh, raw(&[0x28]))?, raw(&[0x28]))?;
+    let mut accept = set_self(p, "HbxQuitLast", output.clone())?;
+    accept.append(&finish(text("1")));
+    control.append(&guard(start_control + control.mem_size(), valid, accept)?).append(&finish(text("0")));
+    s.append(&guard(at, request_key, control)?);
+    let prefix = native(0xcc, &[virtual_call(p, "Left", &[key.clone(), int(8)])?, text("HbxLive.")]);
+    let mut parse = assign(output.clone(), get_self(p, text("HbxLiveCache"))?);
+    let needle = native(0xf8, &[native(0xf8, &[text("\n"), key]), text("=")]);
+    parse.append(&assign(index.clone(), virtual_call(p, "InStr", &[output.clone(), needle.clone()])?));
+    let body_base = base + s.mem_size() + 3 + prefix.mem_size();
+    parse.append(&guard(body_base + parse.mem_size(), native(0x9a, &[index.clone(), int(-1)]), finish(text("0")))?);
+    // Include the newline after a maximum-length player name. Reading only 32
+    // characters lost that delimiter and Left(..., -1) discarded the value.
+    parse.append(&assign(output.clone(), virtual_call(p, "Mid", &[output.clone(), native(0x92, &[index, native(0xef, &[needle])]), int(256)])?));
+    parse.append(&assign(output.clone(), virtual_call(p, "Left", &[output.clone(), virtual_call(p, "InStr", &[output.clone(), text("\n")])?])?));
+    // The value has to outlive the slot, so it is returned from a plain saved value.
+    parse.append(&set_self(p, VALUE, output.clone())?);
+    let value = get_self(p, text(VALUE))?;
+    let key_name = cast(0x57, var(p, 0x2b, "UISavedValues_TA.Get.Key")?);
+    let decal = native(0xcc, &[virtual_call(p, "Left", &[key_name.clone(), int(20)])?, text("HbxLive.decal-asset.")]);
+    parse.append(&guard(body_base + parse.mem_size(), decal, finish(value.clone()))?);
+    // Asset paths are text, not numeric cosmetic parameters. Without this
+    // branch the carrier's first letter is rejected and the hook receives 0.
+    let ball_texture = native(0xcc, &[key_name.clone(), text("HbxLive.ball-texture")]);
+    parse.append(&guard(body_base + parse.mem_size(), ball_texture, finish(value.clone()))?);
+    let boost_texture = native(0xcc, &[virtual_call(p, "Left", &[key_name.clone(), int(20)])?, text("HbxLive.boost-meter.")]);
+    parse.append(&guard(body_base + parse.mem_size(), boost_texture, finish(value.clone()))?);
+    let player_name = native(0xcc, &[key_name.clone(), text("HbxLive.player-name")]);
+    let bounded_name = virtual_call(p, "Left", &[value.clone(), int(crate::config::MAX_NAME_LENGTH as i32)])?;
+    parse.append(&guard(body_base + parse.mem_size(), player_name, finish(bounded_name))?);
+    let binding = native(0xcc, &[virtual_call(p, "Left", &[key_name, int(13)])?, text("HbxLive.bind.")]);
+    parse.append(&guard(body_base + parse.mem_size(), binding, finish(value.clone()))?);
+    // Accept only a bounded decimal representation, so NaN/Inf and arbitrary
+    // strings can never reach rotation, translation or material parameters.
+    let index = var(p, 0x2b, "UISavedValues_TA.Get.Idx")?;
+    parse.append(&assign(index.clone(), int(0)));
+    let loop_start = body_base + parse.mem_size();
+    let ch = virtual_call(p, "Mid", &[output.clone(), index.clone(), int(1)])?;
+    let invalid = native(0x9a, &[virtual_call(p, "InStr", &[text("0123456789.-"), ch])?, int(-1)]);
+    let condition = native(0x96, &[index.clone(), native(0xef, &[output.clone()])]);
+    let mut loop_body = guard(loop_start + 3 + condition.mem_size(), invalid, finish(text("0")))?;
+    loop_body.append(&assign(index.clone(), native(0x92, &[index, int(1)]))).raw(&[0x06]).raw(&u16::try_from(loop_start).map_err(|_| "Parse loop overflow")?.to_le_bytes());
+    parse.append(&guard(loop_start, condition, loop_body)?).append(&finish(value));
+    s.append(&guard(base + s.mem_size(), prefix, parse)?);
+    Ok(s)
 }
 
 fn getter(p: &UpkPackage, settings_path: &std::path::Path, control_path: &std::path::Path) -> R<Vec<u8>> {
@@ -364,82 +530,13 @@ fn getter(p: &UpkPackage, settings_path: &std::path::Path, control_path: &std::p
     // UnrealScript branch targets must fit in 16 bits, even on 64-bit builds.
     let player_name = native(0xcc, &[key.clone(), text("HbxPlayerName.refresh")]);
     let at = s.mem_size();
-    let mut update = apply_player_name(p, at + 3 + player_name.mem_size())?;
+    // The poll asks for the name right after a session starts, ahead of all cosmetic work.
+    let mut update = saved_keys::start_self(p)?;
+    update.append(&apply_player_name(p, at + 3 + player_name.mem_size() + update.mem_size())?);
     update.append(&ret(text("")));
     s.append(&guard(at, player_name, update)?);
-    let output = var(p, 0x2b, "UISavedValues_TA.Get.ReturnValue")?;
-    let index = var(p, 0x2b, "UISavedValues_TA.Get.Idx")?;
-    let mut refresh = assign(output.clone(), text(""));
-    let loader = virtual_call(p, "LoadFileToString", &[path_text(settings_path), output.clone()])?;
-    refresh.append(&static_call(p, "Core.FileSystem", loader, None)?);
-    refresh.append(&assign(output.clone(), native(0xc9, &[output.clone(), text("\r"), text(""), raw(&[0x48])])));
-    let valid_header = native(0xcc, &[virtual_call(p, "Left", &[output.clone(), int(19)])?, text("\nHbxLive.version=1\n")]);
-    // Invalid/missing/truncated files replace the cache with empty defaults.
-    let mut invalid = assign(output.clone(), text(""));
-    invalid.append(&store_cache(p, &output)?).append(&ret(text("")));
-    refresh.append(&guard(s.mem_size() + 3 + native(0xcc, &[key.clone(), text("HbxLive.refresh")]).mem_size() + refresh.mem_size(), native(0x81, &[valid_header]), invalid)?);
-    let mut invalidate = assign(output.clone(), text(""));
-    invalidate.append(&store_cache(p, &output)?).append(&ret(text("")));
-    let refresh_base = s.mem_size() + 3 + native(0xcc, &[key.clone(), text("HbxLive.refresh")]).mem_size();
-    let footer = virtual_call(p, "InStr", &[output.clone(), text("\nHbxLive.end=1\n")])?;
-    refresh.append(&guard(refresh_base + refresh.mem_size(), native(0x9a, &[footer, int(-1)]), invalidate.clone())?);
-    refresh.append(&guard(refresh_base + refresh.mem_size(), native(0x81, &[native(0x96, &[native(0xef, &[output.clone()]), int(8193)])]), invalidate)?);
-    refresh.append(&store_cache(p, &output)?).append(&ret(text("")));
-    s.append(&guard(s.mem_size(), native(0xcc, &[key.clone(), text("HbxLive.refresh")]), refresh)?);
-    // A fixed, one-shot quit request lets the game exit itself when Windows
-    // denies TerminateProcess. The file cannot supply an arbitrary command.
-    let request_key = native(0xcc, &[key.clone(), text("HbxControl.quit")]);
-    let at = s.mem_size();
-    let start_control = at + 3 + request_key.mem_size();
-    let mut control = assign(output.clone(), text(""));
-    control.append(&static_call(p, "Core.FileSystem", virtual_call(p, "LoadFileToString", &[path_text(control_path), output.clone()])?, None)?);
-    let session = items::control_session(p)?;
-    let request_prefix = native(0xf8, &[native(0xf8, &[text("quit:"), session.clone()]), text(":")]);
-    let prefix_ok = items::choose(native(0xc0, &[session, text("")]),
-        native(0xcc, &[virtual_call(p, "Left", &[output.clone(), native(0xef, &[request_prefix.clone()])])?, request_prefix]), raw(&[0x28]))?;
-    let short = native(0x96, &[native(0xef, &[output.clone()]), int(81)]);
-    let fresh = native(0xc0, &[output.clone(), get_self(p, text("HbxQuitLast"))?]);
-    let valid = items::choose(prefix_ok, items::choose(short, fresh, raw(&[0x28]))?, raw(&[0x28]))?;
-    let mut accept = set_self(p, "HbxQuitLast", output.clone())?;
-    accept.append(&ret(text("1")));
-    control.append(&guard(start_control + control.mem_size(), valid, accept)?).append(&ret(text("0")));
-    s.append(&guard(at, request_key, control)?);
-    let prefix = native(0xcc, &[virtual_call(p, "Left", &[key.clone(), int(8)])?, text("HbxLive.")]);
-    let mut parse = assign(output.clone(), get_self(p, text("HbxLiveCache"))?);
-    let needle = native(0xf8, &[native(0xf8, &[text("\n"), key]), text("=")]);
-    parse.append(&assign(index.clone(), virtual_call(p, "InStr", &[output.clone(), needle.clone()])?));
-    let body_base = s.mem_size() + 3 + prefix.mem_size();
-    parse.append(&guard(body_base + parse.mem_size(), native(0x9a, &[index.clone(), int(-1)]), ret(text("0")))?);
-    // Include the newline after a maximum-length player name. Reading only 32
-    // characters lost that delimiter and Left(..., -1) discarded the value.
-    parse.append(&assign(output.clone(), virtual_call(p, "Mid", &[output.clone(), native(0x92, &[index, native(0xef, &[needle])]), int(256)])?));
-    parse.append(&assign(output.clone(), virtual_call(p, "Left", &[output.clone(), virtual_call(p, "InStr", &[output.clone(), text("\n")])?])?));
-    let key_name = cast(0x57, var(p, 0x2b, "UISavedValues_TA.Get.Key")?);
-    let decal = native(0xcc, &[virtual_call(p, "Left", &[key_name.clone(), int(20)])?, text("HbxLive.decal-asset.")]);
-    parse.append(&guard(body_base + parse.mem_size(), decal, ret(output.clone()))?);
-    // Asset paths are text, not numeric cosmetic parameters. Without this
-    // branch the carrier's first letter is rejected and the hook receives 0.
-    let ball_texture = native(0xcc, &[key_name.clone(), text("HbxLive.ball-texture")]);
-    parse.append(&guard(body_base + parse.mem_size(), ball_texture, ret(output.clone()))?);
-    let boost_texture = native(0xcc, &[virtual_call(p, "Left", &[key_name.clone(), int(20)])?, text("HbxLive.boost-meter.")]);
-    parse.append(&guard(body_base + parse.mem_size(), boost_texture, ret(output.clone()))?);
-    let player_name = native(0xcc, &[key_name.clone(), text("HbxLive.player-name")]);
-    let bounded_name = virtual_call(p, "Left", &[output.clone(), int(crate::config::MAX_NAME_LENGTH as i32)])?;
-    parse.append(&guard(body_base + parse.mem_size(), player_name, ret(bounded_name))?);
-    let binding = native(0xcc, &[virtual_call(p, "Left", &[key_name, int(13)])?, text("HbxLive.bind.")]);
-    parse.append(&guard(body_base + parse.mem_size(), binding, ret(output.clone()))?);
-    // Accept only a bounded decimal representation, so NaN/Inf and arbitrary
-    // strings can never reach rotation, translation or material parameters.
-    let index = var(p, 0x2b, "UISavedValues_TA.Get.Idx")?;
-    parse.append(&assign(index.clone(), int(0)));
-    let loop_start = body_base + parse.mem_size();
-    let ch = virtual_call(p, "Mid", &[output.clone(), index.clone(), int(1)])?;
-    let invalid = native(0x9a, &[virtual_call(p, "InStr", &[text("0123456789.-"), ch])?, int(-1)]);
-    let condition = native(0x96, &[index.clone(), native(0xef, &[output.clone()])]);
-    let mut loop_body = guard(loop_start + 3 + condition.mem_size(), invalid, ret(text("0")))?;
-    loop_body.append(&assign(index.clone(), native(0x92, &[index, int(1)]))).raw(&[0x06]).raw(&u16::try_from(loop_start).map_err(|_| "Parse loop overflow")?.to_le_bytes());
-    parse.append(&guard(loop_start, condition, loop_body)?).append(&ret(output.clone()));
-    s.append(&guard(s.mem_size(), prefix, parse)?);
+    let settings = settings_lookup(p, s.mem_size(), settings_path, control_path)?;
+    s.append(&settings);
     s.append(&ret(text(""))).raw(&[0x04, 0x3a]).object(obj(p, "UISavedValues_TA.Get.ReturnValue")?).raw(&[0x4c]);
     validate(&Script::from_parts(s.bytes()[start..].to_vec(), s.refs() - start_refs), start_memory)?;
     function_payload(old, &s)
@@ -447,7 +544,9 @@ fn getter(p: &UpkPackage, settings_path: &std::path::Path, control_path: &std::p
 
 fn validate(script: &Script, base: usize) -> R<()> { checked_jumps(script, base).map(|_| ()) }
 fn checked_jumps(script: &Script, base: usize) -> R<Vec<(usize, usize)>> {
-    struct Check<'a> { b: &'a [u8], at: usize, refs: usize, base: usize, branches: Vec<(usize, usize)>, starts: Vec<usize> }
+    struct Check<'a> { b: &'a [u8], at: usize, refs: usize, base: usize, branches: Vec<(usize, usize)>, starts: Vec<usize>,
+        /// Reading the array of a native foreach, and where that array's own context skips to.
+        looping: bool, loop_end: Option<usize> }
     impl Check<'_> {
         fn take(&mut self, n: usize) -> R<&[u8]> {
             let end = self.at.checked_add(n).ok_or("Bytecode overflow")?;
@@ -476,6 +575,9 @@ fn checked_jumps(script: &Script, base: usize) -> R<Vec<(usize, usize)>> {
                 0x11 => { for _ in 0..5 { self.expr(depth + 1)?; } },
                 0x1a => { self.expr(depth + 1)?; self.expr(depth + 1)?; },
                 0x0f | 0x14 => { self.expr(depth + 1)?; self.expr(depth + 1)?; },
+                // Runs an expression, then yields a variable: the start of a stock
+                // for loop, or a call's omitted out parameter.
+                0x5b => { self.expr(depth + 1)?; self.expr(depth + 1)?; },
                 0x0e => { self.reference()?; self.expr(depth + 1)?; },
                 0x06 => { let offset = self.at; let target = u16::from_le_bytes(self.take(2)?.try_into().unwrap()); self.branches.push((offset, target as usize)); },
                 0x07 => { let offset = self.at; let target = u16::from_le_bytes(self.take(2)?.try_into().unwrap()); self.branches.push((offset, target as usize)); self.expr(depth + 1)?; },
@@ -487,11 +589,16 @@ fn checked_jumps(script: &Script, base: usize) -> R<Vec<(usize, usize)>> {
                 },
                 0x30 | 0x31 => {}, // IteratorPop / IteratorNext
                 0x12 | 0x19 => {
+                    let looping = std::mem::take(&mut self.looping);
                     self.take(1)?; self.expr(depth + 1)?;
                     let skip = u16::from_le_bytes(self.take(2)?.try_into().unwrap()) as usize;
                     self.reference()?; self.take(1)?;
                     let start = self.position(); self.expr(depth + 1)?;
-                    if self.position() - start != skip { return Err(format!("Live context skip mismatch at {at}")); }
+                    if self.position() - start != skip {
+                        // A missing object skips the whole loop, including the pop that ends it.
+                        if !looping { return Err(format!("Live context skip mismatch at {at}")); }
+                        self.loop_end = Some(start + skip);
+                    }
                 },
                 // EX_Skip carries a relative span around one expression (stock
                 // short-circuit arguments). Prepending code leaves that span unchanged.
@@ -514,6 +621,10 @@ fn checked_jumps(script: &Script, base: usize) -> R<Vec<(usize, usize)>> {
                     self.expr(depth + 1)?;
                 },
                 0x38 => { self.take(1)?; self.expr(depth + 1)?; },
+                // Struct initialiser, as in GFxData_Garage_TA.EquipProduct: assignments, then the local they fill.
+                0x42 => { self.take(1)?; self.reference()?; self.take(8)?; self.params(depth + 1)?; }, // delegate call
+                0x44 => { self.expr(depth + 1)?; self.expr(depth + 1)?; }, // delegate assignment
+                0x54 => { self.params(depth + 1)?; self.expr(depth + 1)?; },
                 0x45 => {
                     self.expr(depth + 1)?;
                     for _ in 0..2 {
@@ -524,8 +635,26 @@ fn checked_jumps(script: &Script, base: usize) -> R<Vec<(usize, usize)>> {
                 },
                 0x57 => {
                     match self.take(1)?[0] {
+                        4 => { // native array Find(value), as used on PressedKeys
+                            self.expr(depth + 1)?; self.take(1)?;
+                            let skip = u16::from_le_bytes(self.take(2)?.try_into().unwrap()) as usize;
+                            let start = self.position(); self.expr(depth + 1)?;
+                            if self.take(1)? != [0x16] || self.position() - start != skip {
+                                return Err("Native array find memory size mismatch".into());
+                            }
+                        },
                         0 => { self.take(1)?; self.expr(depth + 1)?; self.expr(depth + 1)?; },
                         1 => self.expr(depth + 1)?,
+                        0x0a => { // native array foreach: array, element, index, where it ends
+                            self.looping = true; self.expr(depth + 1)?; self.looping = false;
+                            let end = self.loop_end.take();
+                            for _ in 0..2 { self.expr(depth + 1)?; }
+                            let offset = self.at;
+                            let target = u16::from_le_bytes(self.take(2)?.try_into().unwrap());
+                            if end.is_some_and(|end| end != target as usize + 1) { return Err(format!("Native foreach skips to {end:?}, not its end {target}")); }
+                            self.branches.push((offset, target as usize));
+                        },
+                        3 => { self.expr(depth + 1)?; self.params(depth + 1)?; }, // native array Remove(index, count)
                         5 => {
                             self.expr(depth + 1)?; self.take(1)?;
                             let skip = u16::from_le_bytes(self.take(2)?.try_into().unwrap()) as usize;
@@ -547,6 +676,8 @@ fn checked_jumps(script: &Script, base: usize) -> R<Vec<(usize, usize)>> {
                 },
                 0x0b | 0x17 | 0x25..=0x28 | 0x2a | 0x48 | 0x4c => {},
                 0xcd => return Err("GotoState is not an object comparison; refusing unsafe cosmetic bytecode".into()),
+                // Extended natives: SetLocation is 71 0b, SetRotation 71 2b.
+                0x71 => { self.take(1)?; self.params(depth + 1)?; },
                 0x80..=0xff => self.params(depth + 1)?,
                 op => return Err(format!("Unsupported live bytecode {op:02x} at {at}")),
             }
@@ -557,7 +688,7 @@ fn checked_jumps(script: &Script, base: usize) -> R<Vec<(usize, usize)>> {
             self.take(1)?; Ok(())
         }
     }
-    let mut check = Check { b: script.bytes(), at: 0, refs: 0, base, branches: vec![], starts: vec![] };
+    let mut check = Check { b: script.bytes(), at: 0, refs: 0, base, branches: vec![], starts: vec![], looping: false, loop_end: None };
     while check.at < check.b.len() { check.starts.push(check.position()); check.expr(0)?; }
     check.starts.push(check.position());
     if check.refs != script.refs() { return Err("Live bytecode reference count mismatch".into()); }
@@ -586,7 +717,10 @@ fn wheel(p: &UpkPackage, base: usize) -> R<Script> {
     let mut body = Script::new();
     for i in 0..4 {
         let array = element(i, var(p, 0x01, "CarMeshComponent_TA.WheelControls")?);
-        let roll = member(p, "CarMeshComponent_TA.WheelSkelControlSet", "RollControl", array.clone(), false)?;
+        // The offset goes on a bone above the spinning one, so the brake caliper
+        // follows the wheel: the steering bone in front, the suspension bone behind.
+        let carrier = if i < 2 { "SteerControl" } else { "TranslationControl" };
+        let carrier = member(p, "CarMeshComponent_TA.WheelSkelControlSet", carrier, array.clone(), false)?;
         let translation = member(p, "CarMeshComponent_TA.WheelSkelControlSet", "TranslationControl", array, false)?;
         let sign = if i % 2 == 0 { 1. } else { -1. };
         let mut rotate = set_bool(p, translation.clone(), "Engine.SkelControlSingleBone.bApplyRotation", true)?;
@@ -594,10 +728,10 @@ fn wheel(p: &UpkPackage, base: usize) -> R<Script> {
         rotate.append(&assign(field(p, translation.clone(), "Engine.SkelControlSingleBone.BoneRotationSpace")?, raw(&[0x24, 2])));
         let rotation = field(p, translation.clone(), "Engine.SkelControlSingleBone.BoneRotation")?;
         rotate.append(&assign(member(p, "Core.Object.Rotator", "Roll", rotation, true)?, cast(0x44, native(0xab, &[value(p, "camber", -30., 30.)?, float(sign * 65536. / 360.)]))));
-        let mut move_wheel = assign(field(p, roll.clone(), "Engine.SkelControlSingleBone.BoneTranslationSpace")?, raw(&[0x24, 2]));
-        move_wheel.append(&set_bool(p, roll.clone(), "Engine.SkelControlSingleBone.bApplyTranslation", true)?);
-        move_wheel.append(&set_bool(p, roll.clone(), "Engine.SkelControlSingleBone.bAddTranslation", true)?);
-        let pos = field(p, roll.clone(), "Engine.SkelControlSingleBone.BoneTranslation")?;
+        let mut move_wheel = assign(field(p, carrier.clone(), "Engine.SkelControlSingleBone.BoneTranslationSpace")?, raw(&[0x24, 2]));
+        move_wheel.append(&set_bool(p, carrier.clone(), "Engine.SkelControlSingleBone.bApplyTranslation", true)?);
+        move_wheel.append(&set_bool(p, carrier.clone(), "Engine.SkelControlSingleBone.bAddTranslation", true)?);
+        let pos = field(p, carrier.clone(), "Engine.SkelControlSingleBone.BoneTranslation")?;
         move_wheel.append(&assign(member(p, "Core.Object.Vector", "Y", pos.clone(), true)?, native(0xab, &[value(p, "lateral", -15., 15.)?, float(sign)])));
         move_wheel.append(&assign(member(p, "Core.Object.Vector", "Z", pos, true)?, value(p, "vertical", -15., 15.)?));
         let mut count = raw(&[0x57, 1]); count.append(&var(p, 0x01, "CarMeshComponent_TA.WheelControls")?);
@@ -605,11 +739,13 @@ fn wheel(p: &UpkPackage, base: usize) -> R<Script> {
         let at = base + 3 + condition.mem_size() + body.mem_size();
         let inner = at + 3 + present.mem_size();
         let mut update = guard(inner, native(0xce, &[translation, raw(&[0x2a])]), rotate)?;
-        update.append(&guard(inner + update.mem_size(), native(0xce, &[roll, raw(&[0x2a])]), move_wheel)?);
+        update.append(&guard(inner + update.mem_size(), native(0xce, &[carrier, raw(&[0x2a])]), move_wheel)?);
         body.append(&guard(at, present, update)?);
     }
     guard(base, condition, body)
 }
+/// Live paints for a body's lamps, and the material parameters that colour them.
+const LIGHTS: [(&str, &str); 2] = [("headlights", "HeadlightColor"), ("taillights", "TailLightColor")];
 fn materials(p: &UpkPackage, base: usize) -> R<Script> {
     let local = items::choose(settings_ready(p)?, raw(&[0x2d]).append(&var(p, 0x01, "CarMeshComponentBase_TA.bLocalPlayer")?).clone(), raw(&[0x28]))?;
     let mut body = Script::new();
@@ -634,10 +770,25 @@ fn materials(p: &UpkPackage, base: usize) -> R<Script> {
         bind.append(&animation::bind(p, raw(&[0x17]), var(p, 0x2b, "CarMeshComponentBase_TA.SetMaterialColors.MatInst")?, text(key), cast(0x60, text(color)), Some(full))?);
         body.append(&guard(start, items::choose(flag(p, &format!("{key}.enabled"))?, pass, raw(&[0x28]))?, bind)?);
     }
+    // Lamp colours are plain parameters of the body's own materials. A body
+    // without them ignores the write. Brightness scales the colour, on top of
+    // the brightness the body has.
+    for (key, parameter) in LIGHTS {
+        let start = base + 3 + local.mem_size() + body.mem_size();
+        let enabled = flag(p, &format!("{key}.enabled"))?;
+        let car = native(0x81, &[native(0xcc, &[get(p, "HbxWheelColourPass")?, text("1")])]);
+        let instance = var(p, 0x2b, "CarMeshComponentBase_TA.SetMaterialColors.MatInst")?;
+        let mut apply = context(p, dynamic(p, "Engine.MaterialInstanceConstant", instance.clone())?,
+            call(p, "Engine.MaterialInstanceConstant.SetVectorParameterValue", &[cast(0x60, text(parameter)), light_rgb(p, key)?])?, None)?;
+        apply.append(&animation::bind(p, raw(&[0x17]), instance, text(key), cast(0x60, text(parameter)), None)?);
+        body.append(&guard(start, items::choose(enabled, car, raw(&[0x28]))?, apply)?);
+    }
     // The material callback binds colours; the scheduled change pass owns
     // item reconciliation and native paint replay.
     // Paint replay lives in ApplyColorsToCar, once per change rather than once
     // per material callback. This callback only binds existing MICs.
+    let start = base + 3 + local.mem_size() + body.mem_size();
+    body.append(&decals::speed(p, start, var(p, 0x2b, "CarMeshComponentBase_TA.SetMaterialColors.MatInst")?)?);
     guard(base, local, body)
 }
 fn rgb(p: &UpkPackage, key: &str) -> R<Script> {
@@ -663,11 +814,13 @@ fn sine_channel(time: Script, index: usize) -> Script {
     let phase = [0., -std::f32::consts::TAU / 3., std::f32::consts::TAU / 3.][index];
     native(0xae, &[float(0.5), native(0xab, &[float(0.5), native(0xbb, &[native(0xae, &[native(0xab, &[time, float(std::f32::consts::TAU / 6.)]), float(phase)])])])])
 }
-/// `HbxGradient.run` key for the Contains hook.
+/// `HbxGradient.run` key for the Clear hook.
 const GRADIENT_RUN: &str = "HbxGradient.run";
-/// Ask the Contains hook to write this frame's rainbow colours. Called after each
+/// Ask the Clear hook to write this frame's rainbow colours. Called after each
 /// HbxRainbowTime update, so every reader of `rainbow_channel` sees one time.
-fn run_gradients(p: &UpkPackage) -> R<Script> { run_contains(p, GRADIENT_RUN) }
+fn run_gradients(p: &UpkPackage) -> R<Script> {
+    context(p, saved(p)?, call(p, "UISavedValues_TA.Clear", &[cast(0x60, text(GRADIENT_RUN))])?, None)
+}
 /// Run a Contains-hook dispatch by key, discarding its result.
 fn run_contains(p: &UpkPackage, key: &str) -> R<Script> {
     let mut run = raw(&[0x0e]);
@@ -675,11 +828,11 @@ fn run_contains(p: &UpkPackage, key: &str) -> R<Script> {
         call(p, "UISavedValues_TA.Contains", &[cast(0x60, text(key))])?, Some("UISavedValues_TA.Contains.ReturnValue"))?);
     Ok(run)
 }
-/// Contains prefix: write `HbxGrad.<key>.<r|g|b>` for each rainbow paint. A custom
+/// Appended to UISavedValues_TA.Clear: write `HbxGrad.<key>.<r|g|b>` for each rainbow paint. A custom
 /// rainbow walks the sampled gradient over the same six second period as the
 /// stock sine rainbow, blending from its last sample back to its first.
 fn gradients(p: &UpkPackage, base: usize) -> R<Script> {
-    let key = cast(0x57, var(p, 0x2b, "UISavedValues_TA.Contains.Key")?);
+    let key = cast(0x57, var(p, 0x2b, "UISavedValues_TA.Clear.Key")?);
     let requested = native(0xcc, &[key, text(GRADIENT_RUN)]);
     let start = base + 3 + requested.mem_size();
     let saved_float = |name: &str| -> R<Script> { Ok(cast(STRING_TO_FLOAT, get_self(p, text(name))?)) };
@@ -702,6 +855,7 @@ fn gradients(p: &UpkPackage, base: usize) -> R<Script> {
             copy.append(&set_self(p, &format!("HbxGrad{to}.{paint}"), get_self(p, text(&format!("HbxLive.{paint}.{from}")))?)?);
         }
     }
+    for (key, _) in LIGHTS { copy.append(&set_self(p, &format!("HbxGradStrength.{key}"), get_self(p, text(&format!("HbxLive.{key}.strength")))?)?); }
     let mut body = guard(start, stale, copy)?;
     body.append(&set_self(p, "HbxRainbowPhase", cast(FLOAT_TO_STRING, native(0xab, &[saved_float("HbxRainbowTime")?,
         native(0xab, &[saved_float("HbxGradSpeed")?, float(1. / super::DEFAULT_RAINBOW_SPEED as f32)])])))?);
@@ -727,12 +881,21 @@ fn gradients(p: &UpkPackage, base: usize) -> R<Script> {
             let (a, b) = (sample("HbxGradientA")?, sample("HbxGradientB")?);
             let blended = native(0xae, &[a.clone(), native(0xab, &[native(0xaf, &[b, a]), saved_float("HbxGradientFrac")?])]);
             let value = items::choose(custom.clone(), native(0xab, &[blended, float(1. / 999.)]), sine_channel(saved_float("HbxRainbowPhase")?, index))?;
+            let value = if LIGHTS.iter().any(|(key, _)| *key == paint) { native(0xab, &[value, saved_float(&format!("HbxGradStrength.{paint}"))?]) } else { value };
             channels.append(&set_self(p, &format!("HbxGrad.{paint}.{channel}"), cast(FLOAT_TO_STRING, value))?);
         }
         body.append(&guard(start + body.mem_size(), rainbow, channels)?);
     }
-    body.append(&ret(raw(&[0x28])));
+    body.append(&ret(raw(&[0x0b])));
     guard(base, requested, body)
+}
+/// A lamp's colour times its brightness. An animated one is already scaled.
+fn light_rgb(p: &UpkPackage, key: &str) -> R<Script> {
+    let channel = |i| -> R<Script> {
+        let fixed = native(0xab, &[value(p, &format!("{key}.{}", ["r", "g", "b"][i]), 0., 1.)?, value(p, &format!("{key}.strength"), 0., 40.)?]);
+        items::choose(flag(p, &format!("{key}.rainbow"))?, rainbow_channel(p, key, i)?, fixed)
+    };
+    call(p, "Core.Object.MakeLinearColor", &[channel(0)?, channel(1)?, channel(2)?, float(1.)])
 }
 fn paint_rgb(p: &UpkPackage, key: &str) -> R<Script> {
     call(p, "Core.Object.MakeLinearColor", &[paint_channel(p, key, 0)?, paint_channel(p, key, 1)?, paint_channel(p, key, 2)?, float(1.)])
@@ -862,6 +1025,9 @@ fn shell_bridge(p: &UpkPackage, inventory_path: &std::path::Path) -> R<Vec<u8>> 
     inventory_body.append(&ret(text("")));
     script.append(&guard(0, inventory_action, inventory_body)?);
     script.append(&guard(script.mem_size(), native(0xcc, &[virtual_call(p, "Left", &[action.clone(), int(8)])?, text("HbxLive.")]), ret(get_dynamic(p, action.clone())?))?);
+    // The garage movie asks which item is picked for a slot.
+    let pick = native(0xcc, &[virtual_call(p, "Left", &[action.clone(), int(inventory::picks::HASH.len() as i32)])?, text(inventory::picks::HASH)]);
+    script.append(&guard(script.mem_size(), pick, ret(get_dynamic(p, action.clone())?))?);
     script.append(&boost_textures::load_bridge(p, script.mem_size(), action.clone())?);
     let instant = native(0xcc, &[action, text("GetSCT")]);
     let base = script.mem_size() + 3 + instant.mem_size();
@@ -969,7 +1135,7 @@ fn tick_ready(p: &UpkPackage, base: usize, menu: bool, _report: &std::path::Path
     let mut body = guard(base, native(0xb0, &[time.clone(), native(0xaf, &[next.clone(), float(1.)])]), reset)?;
     let section = (|| -> R<Script> {
     let condition = native(0xb1, &[time.clone(), next]);
-    let mut poll = context(p, saved(p)?, set_self(p, "HbxLiveNextRead", cast(FLOAT_TO_STRING, native(0xae, &[time, float(if menu { 0.25 } else { 0.5 })])))?, None)?;
+    let mut poll = context(p, saved(p)?, set_self(p, "HbxLiveNextRead", cast(FLOAT_TO_STRING, native(0xae, &[time, float(0.2)])))?, None)?;
     let mut refresh = raw(&[0x0e]); refresh.object(obj(p, "UISavedValues_TA.Get.ReturnValue")?).append(&get(p, "HbxLive.refresh")?);
     poll.append(&refresh);
     let quit = native(0xcc, &[get(p, "HbxControl.quit")?, text("1")]);
@@ -1035,8 +1201,7 @@ fn tick_ready(p: &UpkPackage, base: usize, menu: bool, _report: &std::path::Path
         poll.append(&guard(poll_base + poll.mem_size(), ready,
             context(p, ball, call(p, "Ball_God_TA.UpdateColor", &[])?, None)?)?);
     }
-    // Disabled: SetBind on PlayerInput crashes the game in the menu and in matches (RocketLeague.exe+0x368445).
-    let _ = super::game_mods::bindings;
+    if !menu { poll.append(&super::game_mods::store_keys(p, poll_base + poll.mem_size())?); }
     let maintenance_time = field(p, var(p, 0x01, "Engine.Actor.WorldInfo")?, "Engine.WorldInfo.RealTimeSeconds")?;
     poll.append(&set(p, "HbxRegistryTime", cast(FLOAT_TO_STRING, maintenance_time))?);
     let mut maintain = raw(&[0x0e]);
@@ -1046,6 +1211,10 @@ fn tick_ready(p: &UpkPackage, base: usize, menu: bool, _report: &std::path::Path
     guard(base + body.mem_size(), condition, poll)
     })();
     fits(&mut body, section, "settings poll")?;
+    if !menu {
+        let section = super::game_mods::key_presses(p, base + body.mem_size());
+        fits(&mut body, section, "Game Mod keys")?;
+    }
     // A shared file poll must not prevent other local controllers from updating
     // their own car. Each controller gets an independent cosmetic refresh clock.
     let render_key = native(0xf8, &[text("HbxRenderNext."), cast(0x56, raw(&[0x17]))]);
@@ -1068,58 +1237,11 @@ fn tick_ready(p: &UpkPackage, base: usize, menu: bool, _report: &std::path::Path
     // a different actor. Refresh both; neither actor is guaranteed to tick.
     render.append(&decals::dispatch(p, mesh.clone())?);
     let boost_base = base + body.mem_size() + 3 + render_condition.mem_size() + render.mem_size();
-    render.append(&boost::refresh(p, boost_base, mesh.clone(), menu)?);
-    let alignment_key = native(0xf8, &[text("HbxAlignmentRefresh."), cast(0x56, raw(&[0x17]))]);
-    // One key per controller; the mesh is part of the value, so a new car still updates.
-    let mut alignment_signature = native(0xf8, &[native(0xf8, &[items::control_session(p)?, cast(0x56, mesh.clone())]), get(p, "HbxLoadoutGeneration")?]);
-    for key in ["camber", "vertical", "lateral"] {
-        alignment_signature = native(0xf8, &[native(0xf8, &[alignment_signature, text("|")]), get(p, &format!("HbxLive.{key}"))?]);
-    }
-    let changed = native(0xc0, &[alignment_signature.clone(), get_dynamic(p, alignment_key.clone())?]);
-    let mut alignment = context(p, dynamic(p, "CarMeshComponent_TA", mesh.clone())?, call(p, "CarMeshComponent_TA.InitWheelControls", &[])?, None)?;
-    alignment.append(&set_dynamic(p, alignment_key, alignment_signature)?);
-    render.append(&guard(base + body.mem_size() + 3 + render_condition.mem_size() + render.mem_size(), changed, alignment)?);
-    // Static settings must stop the native material walk entirely. Include
-    // real native recaptures so delayed/recreated equipment still updates.
-    let material_key = native(0xf8, &[text("HbxCarColoursApplied."), cast(0x56, raw(&[0x17]))]);
-    let mut signature = native(0xf8, &[native(0xf8, &[cast(0x56, mesh.clone()), live_generation(p)?]), get(p, "HbxLoadoutGeneration")?]);
-    signature = native(0xf8, &[native(0xf8, &[signature, text("|")]), get(p, "HbxPaintCaptureGeneration")?]);
-    let changed = native(0xc0, &[signature.clone(), get_dynamic(p, material_key.clone())?]);
-    let mut apply = context(p, mesh.clone(), call(p, "CarMeshComponentBase_TA.SetMeshMaterialColors", &[mesh.clone()])?, None)?;
-    apply.append(&set_dynamic(p, material_key, signature.clone())?);
-    render.append(&guard(base + body.mem_size() + 3 + render_condition.mem_size() + render.mem_size(), changed, apply)?);
-    // Particle-only paints keep their bounded native update clock, independent
-    // of the material walk. Static paints still stop after the change pass.
-    let fx_key = native(0xf8, &[text("HbxParticleColoursApplied."), cast(0x56, raw(&[0x17]))]);
-    let signature = native(0xf8, &[native(0xf8, &[signature, text("|")]), get(p, "HbxInheritedGeneration")?]);
-    // Discover attachments which complete asynchronously, without replaying
-    // unchanged paints or walking the car's materials on this clock.
-    let discovery = cast(INT_TO_STRING, cast(0x44, native(0xab, &[cast(STRING_TO_FLOAT, get(p, "HbxRainbowTime")?), float(0.5)])));
-    let signature = native(0xf8, &[native(0xf8, &[signature, text("|")]), items::choose(flag(p, "items.enabled")?, discovery, text(""))?]);
-    let trail = items::choose(flag(p, "trail.enabled")?, flag(p, "trail.rainbow")?, raw(&[0x28]))?;
-    let boost = items::choose(flag(p, "boost.enabled")?, flag(p, "boost.rainbow")?, raw(&[0x28]))?;
-    let animated = items::choose(trail, raw(&[0x27]), boost)?;
-    let phase = cast(INT_TO_STRING, cast(0x44, native(0xab, &[cast(STRING_TO_FLOAT, get(p, "HbxRainbowTime")?), float(4.)])));
-    let signature = native(0xf8, &[native(0xf8, &[signature, text("|")]), items::choose(animated, phase, text(""))?]);
-    let changed = native(0xc0, &[signature.clone(), get_dynamic(p, fx_key.clone())?]);
-    let mut apply = set(p, "HbxPaintDispatch", text("1"))?;
-    // Supply the normal arguments even though our dispatch prefix returns
-    // before the original body. Native calls retain their stock behaviour.
-    // These arguments are unused by the dispatch prefix. Avoid querying PRI /
-    // team state while preview attachments are still being initialized.
-    let team = call(p, "Core.Object.MakeLinearColor", &[float(0.), float(0.), float(0.), float(1.)])?;
-    let accent = team.clone();
-    apply.append(&context(p, mesh.clone(), call(p, "CarMeshComponentBase_TA.ApplyColorsToCar", &[team, accent])?, None)?);
-    apply.append(&set(p, "HbxPaintDispatch", text("0"))?);
-    apply.append(&set_dynamic(p, fx_key, signature)?);
-    render.append(&guard(base + body.mem_size() + 3 + render_condition.mem_size() + render.mem_size(), changed, apply)?);
-    // Wheel meshes are separate components. Refresh each one's materials using
-    // the stock material iterator, then apply its independent paint override.
-    // The marker is scoped to synchronous calls and always cleared afterwards.
-    render.append(&set(p, "HbxWheelMesh", call(p, "Core.Object.PathName", &[local_mesh(p, menu)?])?)?);
-    let mut refresh_wheels = raw(&[0x0e]);
-    refresh_wheels.object(obj(p, "UISavedValues_TA.Get.ReturnValue")?).append(&get(p, "HbxWheel.refresh")?);
-    render.append(&refresh_wheels);
+    render.append(&boost::refresh(p, boost_base, mesh.clone(), if menu { None } else {
+        Some(field(p, var(p, 0x01, "PlayerController_TA.Car")?, "Vehicle_TA.BoostComponent")?)
+    })?);
+    let passes_base = base + body.mem_size() + 3 + render_condition.mem_size() + render.mem_size();
+    render.append(&car_passes(p, passes_base, mesh.clone(), cast(0x56, raw(&[0x17])))?);
     // Factory paint is applied after the parameter fallback. When disabled,
     // this final pass restores the real equipped variant rather than a cached
     // fallback value that may have been captured after another paint pass.
@@ -1141,7 +1263,82 @@ fn tick_ready(p: &UpkPackage, base: usize, menu: bool, _report: &std::path::Path
     let mesh = dynamic(p, "CarMeshComponentBase_TA", local_mesh(p, menu)?)?;
     let ready = items::choose(native(0xce, &[mesh.clone(), raw(&[0x2a])]), ready, raw(&[0x28]))?;
     let mut fast = set_dynamic(p, clock, cast(FLOAT_TO_STRING, native(0xae, &[time.clone(), float(1. / 30.)])))?;
-    fast.append(&set(p, "HbxRainbowTime", cast(FLOAT_TO_STRING, time))?);
+    fast.append(&animation_pass(p, mesh, time)?);
+    guard(base + body.mem_size(), ready, fast)
+    })();
+    fits(&mut body, section, "animation pass")?;
+    // After the alignment refresh above, which puts the wheels back to normal.
+    // Splitscreen ticks once per player: only the first one moves the clock.
+    {
+        let section = (|| -> R<Script> {
+            let engine = static_call(p, "Engine.Engine", call(p, "Engine.Engine.GetEngine", &[])?, Some("Engine.Engine.GetEngine.ReturnValue"))?;
+            let first = field(p, element(0, field(p, engine, "Engine.Engine.GamePlayers")?), "Engine.Player.Actor")?;
+            guard(base + body.mem_size(), object_eq(&[raw(&[0x17]), first]), run_contains(p, bagged::RUN)?)
+        })();
+        fits(&mut body, section, "bagged suspension")?;
+    }
+    Ok(body)
+}
+/// Wheel alignment, body, item and wheel colours of one car, each only when something
+/// changed. `owner` names whose car it is in the saved keys.
+fn car_passes(p: &UpkPackage, base: usize, mesh: Script, owner: Script) -> R<Script> {
+    let mut out = Script::new();
+    let alignment_key = native(0xf8, &[text("HbxAlignmentRefresh."), owner.clone()]);
+    // One key per controller; the mesh is part of the value, so a new car still updates.
+    let mut alignment_signature = native(0xf8, &[native(0xf8, &[items::control_session(p)?, cast(0x56, mesh.clone())]), get(p, "HbxLoadoutGeneration")?]);
+    for key in ["camber", "vertical", "lateral"] {
+        alignment_signature = native(0xf8, &[native(0xf8, &[alignment_signature, text("|")]), get(p, &format!("HbxLive.{key}"))?]);
+    }
+    let changed = native(0xc0, &[alignment_signature.clone(), get_dynamic(p, alignment_key.clone())?]);
+    let mut alignment = context(p, dynamic(p, "CarMeshComponent_TA", mesh.clone())?, call(p, "CarMeshComponent_TA.InitWheelControls", &[])?, None)?;
+    alignment.append(&set_dynamic(p, alignment_key, alignment_signature)?);
+    out.append(&guard(base + out.mem_size(), changed, alignment)?);
+    // Static settings must stop the native material walk entirely. Include
+    // real native recaptures so delayed/recreated equipment still updates.
+    let material_key = native(0xf8, &[text("HbxCarColoursApplied."), owner.clone()]);
+    let mut signature = native(0xf8, &[native(0xf8, &[cast(0x56, mesh.clone()), live_generation(p)?]), get(p, "HbxLoadoutGeneration")?]);
+    signature = native(0xf8, &[native(0xf8, &[signature, text("|")]), get(p, "HbxPaintCaptureGeneration")?]);
+    let changed = native(0xc0, &[signature.clone(), get_dynamic(p, material_key.clone())?]);
+    let mut apply = context(p, mesh.clone(), call(p, "CarMeshComponentBase_TA.SetMeshMaterialColors", &[mesh.clone()])?, None)?;
+    apply.append(&set_dynamic(p, material_key, signature.clone())?);
+    out.append(&guard(base + out.mem_size(), changed, apply)?);
+    // Particle-only paints keep their bounded native update clock, independent
+    // of the material walk. Static paints still stop after the change pass.
+    let fx_key = native(0xf8, &[text("HbxParticleColoursApplied."), owner.clone()]);
+    let signature = native(0xf8, &[native(0xf8, &[signature, text("|")]), get(p, "HbxInheritedGeneration")?]);
+    // Discover attachments which complete asynchronously, without replaying
+    // unchanged paints or walking the car's materials on this clock.
+    let discovery = cast(INT_TO_STRING, cast(0x44, native(0xab, &[cast(STRING_TO_FLOAT, get(p, "HbxRainbowTime")?), float(0.5)])));
+    let signature = native(0xf8, &[native(0xf8, &[signature, text("|")]), items::choose(flag(p, "items.enabled")?, discovery, text(""))?]);
+    let trail = items::choose(flag(p, "trail.enabled")?, flag(p, "trail.rainbow")?, raw(&[0x28]))?;
+    let boost = items::choose(flag(p, "boost.enabled")?, flag(p, "boost.rainbow")?, raw(&[0x28]))?;
+    let animated = items::choose(trail, raw(&[0x27]), boost)?;
+    let phase = cast(INT_TO_STRING, cast(0x44, native(0xab, &[cast(STRING_TO_FLOAT, get(p, "HbxRainbowTime")?), float(4.)])));
+    let signature = native(0xf8, &[native(0xf8, &[signature, text("|")]), items::choose(animated, phase, text(""))?]);
+    let changed = native(0xc0, &[signature.clone(), get_dynamic(p, fx_key.clone())?]);
+    let mut apply = set(p, "HbxPaintDispatch", text("1"))?;
+    // Supply the normal arguments even though our dispatch prefix returns
+    // before the original body. Native calls retain their stock behaviour.
+    // These arguments are unused by the dispatch prefix. Avoid querying PRI /
+    // team state while preview attachments are still being initialized.
+    let team = call(p, "Core.Object.MakeLinearColor", &[float(0.), float(0.), float(0.), float(1.)])?;
+    let accent = team.clone();
+    apply.append(&context(p, mesh.clone(), call(p, "CarMeshComponentBase_TA.ApplyColorsToCar", &[team, accent])?, None)?);
+    apply.append(&set(p, "HbxPaintDispatch", text("0"))?);
+    apply.append(&set_dynamic(p, fx_key, signature)?);
+    out.append(&guard(base + out.mem_size(), changed, apply)?);
+    // Wheel meshes are separate components. Refresh each one's materials using
+    // the stock material iterator, then apply its independent paint override.
+    // The marker is scoped to synchronous calls and always cleared afterwards.
+    out.append(&set(p, "HbxWheelMesh", call(p, "Core.Object.PathName", &[mesh])?)?);
+    let mut refresh_wheels = raw(&[0x0e]);
+    refresh_wheels.object(obj(p, "UISavedValues_TA.Get.ReturnValue")?).append(&get(p, "HbxWheel.refresh")?);
+    out.append(&refresh_wheels);
+    Ok(out)
+}
+/// Move the rainbow colours of `mesh` on to `time`.
+fn animation_pass(p: &UpkPackage, mesh: Script, time: Script) -> R<Script> {
+    let mut fast = set(p, "HbxRainbowTime", cast(FLOAT_TO_STRING, time))?;
     fast.append(&run_gradients(p)?);
     fast.append(&set(p, "HbxAnimationMesh", call(p, "Core.Object.PathName", &[mesh.clone()])?)?);
     fast.append(&set(p, "HbxAnimationPass", text("1"))?);
@@ -1150,10 +1347,7 @@ fn tick_ready(p: &UpkPackage, base: usize, menu: bool, _report: &std::path::Path
         call(p, "CarMeshComponentBase_TA.GetPhysicsAsset", &[])?, Some("CarMeshComponentBase_TA.GetPhysicsAsset.ReturnValue"))?);
     fast.append(&discard);
     fast.append(&set(p, "HbxAnimationPass", text("0"))?);
-    guard(base + body.mem_size(), ready, fast)
-    })();
-    fits(&mut body, section, "animation pass")?;
-    Ok(body)
+    Ok(fast)
 }
 // Keep wheel iteration in its own dispatch branch. Both controller tick
 // functions have native 16-bit branch addresses and must remain below 64K.
@@ -1232,6 +1426,12 @@ fn local_mesh(p: &UpkPackage, menu: bool) -> R<Script> {
 }
 
 pub fn generate_with_paths(p: &UpkPackage, settings: &std::path::Path, report: &std::path::Path) -> R<Vec<(String, Vec<u8>)>> {
+    USE_SAVED_HELPER.set(true);
+    let hooks = generate_hooks(p, settings, report);
+    USE_SAVED_HELPER.set(false);
+    hooks
+}
+fn generate_hooks(p: &UpkPackage, settings: &std::path::Path, report: &std::path::Path) -> R<Vec<(String, Vec<u8>)>> {
     LOOP_SLOTS.with(|slots| slots.borrow_mut().clear());
     OWNER.with(|owner| owner.set(p as *const UpkPackage as usize));
     OBJECTS.with(|c| {
@@ -1243,6 +1443,7 @@ pub fn generate_with_paths(p: &UpkPackage, settings: &std::path::Path, report: &
     });
     let control = report.parent().ok_or("Missing live-control directory")?.join("quit.request");
     let mut out = vec![(TARGETS[0].to_string(), getter(p, settings, &control)?)];
+    out.push((SAVED_HELPER.into(), saved_helper(p)?));
     // A PlayerTick too large for even the smallest hook keeps its stock code, so the
     // rest of Live Cosmetics still installs instead of failing on 16-bit branches.
     for (path, menu) in [(TARGETS[1], false), (TARGETS[2], true)] {
@@ -1264,6 +1465,9 @@ pub fn generate_with_paths(p: &UpkPackage, settings: &std::path::Path, report: &
     let inventory_directory = report.parent().ok_or("Missing inventory runtime directory")?.join("inventory");
     out.push(("SaveData_TA.ValidateLoadouts".into(), prefix_original(p, "SaveData_TA.ValidateLoadouts", inventory::loadout_prefix(p, &inventory_directory)?)?));
     out.push(("Loadout_TA.Validate".into(), prefix_original(p, "Loadout_TA.Validate", inventory::validate_prefix(p, &inventory_directory)?)?));
+    out.push(("PRI_TA.ValidateReplicatedLoadout".into(), prefix_original(p, "PRI_TA.ValidateReplicatedLoadout", inventory::replicated_prefix(p, &inventory_directory)?)?));
+    out.push(("PRI_TA.ReplicateLoadoutToServer".into(), prefix_original(p, "PRI_TA.ReplicateLoadoutToServer", inventory::picks::send_prefix(p, &inventory_directory)?)?));
+    out.push(("GFxData_Garage_TA.EquipProduct".into(), prefix_original(p, "GFxData_Garage_TA.EquipProduct", inventory::picks::equip_prefix(p, &inventory_directory)?)?));
     out.push((TARGETS[7].into(), heatseeker_getter(p, TARGETS[7], false)?));
     out.push((TARGETS[8].into(), heatseeker_getter(p, TARGETS[8], true)?));
     let retired = &p.exports[obj(p, TARGETS[9])? as usize - 1];
@@ -1297,6 +1501,7 @@ pub fn generate_with_paths(p: &UpkPackage, settings: &std::path::Path, report: &
     let mut fast = animation::update(p, dispatch.mem_size() + 3 + condition.mem_size())?;
     fast.append(&ret(raw(&[0x2a])));
     dispatch.append(&guard(dispatch.mem_size(), condition, fast)?);
+    dispatch.append(&replay::update(p, dispatch.mem_size())?);
     out.push((TARGETS[24].into(), prefix_original(p, TARGETS[24], dispatch)?));
     out.push((TARGETS[25].into(), append_original(p, TARGETS[25], |base| items::inherited_added(p, base))?));
     out.push((TARGETS[13].into(), items::paint_route(p)?));
@@ -1315,9 +1520,9 @@ pub fn generate_with_paths(p: &UpkPackage, settings: &std::path::Path, report: &
     out.push((balls::HOOK.into(), p.image[retired.serial_offset..retired.serial_offset + retired.serial_size].to_vec()));
     let mut contains = balls::dispatch(p)?;
     contains.append(&boost_textures::dispatch(p, contains.mem_size())?);
-    contains.append(&gradients(p, contains.mem_size())?);
     let loadout_directory = report.parent().ok_or("Missing loadout runtime directory")?.join("loadouts");
     contains.append(&loadouts::dispatch(p, contains.mem_size(), &loadout_directory)?);
+    contains.append(&bagged::dispatch(p, contains.mem_size())?);
     out.push(("UISavedValues_TA.Contains".into(), prefix_original(p, "UISavedValues_TA.Contains", contains)?));
     for path in ["Ball_TA.Reset", "Ball_TA.PostBeginPlay", "Ball_TA.SetBallMesh"] {
         out.push((path.into(), append_original(p, path, |base| balls::actor_ready(p, base))?));
@@ -1327,8 +1532,24 @@ pub fn generate_with_paths(p: &UpkPackage, settings: &std::path::Path, report: &
     // Include the stock export so upgrading an older installation retires its HUD tick hook.
     let hud = &p.exports[obj(p, "GFxHUD_TA.Tick")? as usize - 1];
     out.push(("GFxHUD_TA.Tick".into(), p.image[hud.serial_offset..hud.serial_offset + hud.serial_size].to_vec()));
+    for (path, build) in [("PlayerController_TA.GetOnlineStatus", menu_view::match_status as fn(&UpkPackage, usize) -> R<Script>),
+        ("PlayerController_Menu_TA.ClientSetOnlineStatus", menu_view::menu_status), ("UISavedValues_TA.Clear", frame_work), ("UISavedValues_TA.Set", saved_keys::listed)] {
+        out.push((path.into(), append_original(p, path, |base| build(p, base))?));
+    }
     report_hook_budget(&out);
     Ok(out)
+}
+
+/// Appended to UISavedValues_TA.Clear: the rainbow colours, and everything that runs from its per-frame key.
+fn frame_work(p: &UpkPackage, base: usize) -> R<Script> {
+    let mut work = gradients(p, base)?;
+    work.append(&menu_view::dispatch(p, base + work.mem_size())?);
+    work.append(&replay::dispatch(p, base + work.mem_size())?);
+    work.append(&titles::dispatch(p, base + work.mem_size())?);
+    work.append(&underglow::dispatch(p, base + work.mem_size())?);
+    // Last: it can return early.
+    work.append(&saved_keys::dispatch(p, base + work.mem_size())?);
+    Ok(work)
 }
 
 /// Bytecode branch addresses are 16 bits, so one function can hold 64 KiB. Say how
@@ -1363,9 +1584,12 @@ fn flip_reset(p: &UpkPackage) -> R<Script> {
     Ok(s)
 }
 
-fn size_donor(p: &UpkPackage, ledger: &Ledger, used: &[bool], skip: &[usize], delta: isize) -> Option<usize> {
-    p.names.iter().enumerate().find(|(i, s)| !skip.contains(i) && *i > 256 && !used[*i] && !ledger.claimed(*i)
-        && s.bytes().all(|b| b.is_ascii_alphanumeric()) && s.len() as isize - delta >= 24).map(|(i, _)| i)
+fn size_donor(p: &UpkPackage, ledger: &Ledger, uses: &[NameUse], skip: &[usize], delta: isize) -> Option<usize> {
+    let find = |kind: NameUse, min: &dyn Fn(usize) -> usize| p.names.iter().enumerate().find(|(i, s)| !skip.contains(i) && *i > 256 && uses[*i] == kind && !ledger.claimed(*i)
+        && s.bytes().all(|b| b.is_ascii_alphanumeric()) && s.len() as isize - delta >= min(*i) as isize).map(|(i, _)| i);
+    // Long names can run out; a shorter one works if its replacement fits.
+    let fits = |i: usize| format!("HbxLiveUnused{i}").len();
+    find(NameUse::Free, &|_| 24).or_else(|| find(NameUse::Free, &fits)).or_else(|| find(NameUse::Local, &fits))
 }
 
 /// Re-apply journaled renames when only some of them still need it. Their partners
@@ -1414,8 +1638,8 @@ pub(super) fn release_reserved_names(p: &mut UpkPackage, ledger: &Ledger, names:
 /// other patch's slot is taken. Returns (index, before, after) for the journal.
 /// Every name the live hooks call.
 pub fn wanted_names() -> Vec<&'static str> {
-    let wanted = ["GetVectorParameterValue", "SetVectorParameterValue", "VectorParameterValues", "ScalarParameterValues", "TextureParameterValues", "FontParameterValues", "GameEngine", "ObjectReferencers", "SaveStringToFile", "AttachmentActor", "ObjectReferencer", "ReferencedObjects", "IsPendingKill", "FindObject", "PathName", "ParticleSysParam", "ParamType", "InstanceParameters", "FXAttachment", "CreationTime", "ColorParams", "VectorParams", "ColorParamPair", "VectorParamPair", "Value", "Key", "Parameters", "SetLinearColorParameter", "SetVectorParameter", "Caps", "LoadFileToString", "InStr", "Left", "Mid", "FClamp", "SetBind", "GetBind", "GetPrimaryPlayer", "SetPlayerName", "bApplyRotation", "bAddRotation", "bApplyTranslation", "bAddTranslation", "BoneRotationSpace", "BoneTranslationSpace", "BoneRotation", "BoneTranslation"];
-    wanted.into_iter().chain(["DynamicLoadObject", "RawDistribution", "Right"]).chain(inventory::IMPORTS.iter().chain(balls::IMPORTS).map(|(_, _, name)| *name)).collect()
+    let wanted = ["GetVectorParameterValue", "SetVectorParameterValue", "VectorParameterValues", "ScalarParameterValues", "TextureParameterValues", "FontParameterValues", "GameEngine", "ObjectReferencers", "SaveStringToFile", "AttachmentActor", "ObjectReferencer", "ReferencedObjects", "IsPendingKill", "FindObject", "PathName", "ParticleSysParam", "ParamType", "InstanceParameters", "Template", "FXAttachment", "CreationTime", "ColorParams", "VectorParams", "ColorParamPair", "VectorParamPair", "Value", "Key", "Parameters", "SetLinearColorParameter", "SetVectorParameter", "Caps", "LoadFileToString", "InStr", "Left", "Mid", "FClamp", "SetBind", "GetBind", "GetPrimaryPlayer", "SetPlayerName", "bApplyRotation", "bAddRotation", "bApplyTranslation", "bAddTranslation", "BoneRotationSpace", "BoneTranslationSpace", "BoneRotation", "BoneTranslation"];
+    wanted.into_iter().chain(["DynamicLoadObject", "RawDistribution", "Right", crate::chat_test::PLAYER_FROM_TEXT]).chain(inventory::IMPORTS.iter().chain(balls::IMPORTS).chain(menu_view::IMPORTS).chain(titles::IMPORTS).chain(underglow::IMPORTS).map(|(_, _, name)| *name)).collect()
 }
 
 pub fn prepare_names(p: &mut UpkPackage, ledger: &mut Ledger) -> R<Vec<(usize, String, String)>> {
@@ -1436,7 +1660,25 @@ pub fn prepare_names(p: &mut UpkPackage, ledger: &mut Ledger) -> R<Vec<(usize, S
     p.rename_names_same_size(&renames)?;
     Ok(edits)
 }
-pub fn prepare_imports(p: &mut UpkPackage) -> R<Vec<(usize, Vec<u8>, Vec<u8>)>> {
+/// Blank import slots added to a package that runs out. The hooks bind about 50.
+const MORE_IMPORTS: usize = 64;
+
+/// Bind every native object the hooks need. Some game builds have too few blank import
+/// slots for that, so those get more. Returns (slot, before, after) for the journal.
+/// Call it after `prepare_names`, whose slots in `ledger` are left alone.
+pub fn prepare_imports(p: &mut UpkPackage, ledger: &Ledger) -> R<Vec<(usize, Vec<u8>, Vec<u8>)>> {
+    let blank = p.empty_import_slots().into_iter().map(|slot| Ok((slot, p.import_bytes(slot)?))).collect::<R<Vec<_>>>()?;
+    match bind_imports(p) {
+        Err(error) if p.empty_import_slots().is_empty() => {
+            for (slot, bytes) in &blank { p.restore_import_bytes(*slot, bytes)?; }
+            p.add_blank_imports(MORE_IMPORTS, &spare_locals(p, ledger)).map_err(|why| format!("{error} ({} blank). {why}", blank.len()))?;
+            tracing::info!("Live cosmetics: added {MORE_IMPORTS} import slots, the game had {} blank", blank.len());
+            bind_imports(p)
+        }
+        result => result,
+    }
+}
+fn bind_imports(p: &mut UpkPackage) -> R<Vec<(usize, Vec<u8>, Vec<u8>)>> {
     let outer = p.find_object("Engine.SkelControlSingleBone").ok_or("Missing native wheel controller class")?;
     let mut edits = Vec::new();
     for (name, kind) in [("bApplyRotation", "BoolProperty"), ("bAddRotation", "BoolProperty"), ("bApplyTranslation", "BoolProperty"), ("bAddTranslation", "BoolProperty"), ("BoneRotationSpace", "ByteProperty"), ("BoneTranslationSpace", "ByteProperty"), ("BoneRotation", "StructProperty"), ("BoneTranslation", "StructProperty")] {
@@ -1457,7 +1699,7 @@ pub fn prepare_imports(p: &mut UpkPackage) -> R<Vec<(usize, Vec<u8>, Vec<u8>)>> 
         let (before, after) = p.bind_native_field(slot, parent, kind, name)?;
         edits.push((slot, before, after));
     }
-    for &(outer, kind, name) in inventory::IMPORTS.iter().chain(balls::IMPORTS) {
+    for &(outer, kind, name) in inventory::IMPORTS.iter().chain(balls::IMPORTS).chain(menu_view::IMPORTS).chain(titles::IMPORTS).chain(underglow::IMPORTS) {
         if p.find_object(&format!("{outer}.{name}")).is_some() { continue; }
         let parent = p.find_object(outer).ok_or_else(|| format!("Missing inventory import owner {outer}"))?;
         let slot = p.empty_import_slots().into_iter().next().ok_or("No native inventory import slot")?;

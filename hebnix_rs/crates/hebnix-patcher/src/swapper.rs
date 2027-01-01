@@ -15,8 +15,10 @@ use std::time::{Duration, Instant};
 mod browser;
 mod engine_ownership;
 mod item_name;
+mod selection;
 mod thumbnail_patcher;
 mod web;
+pub use selection::Selection;
 pub use web::{WebSwap, web_category};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -340,7 +342,7 @@ fn patch_boost_bnk(source: &Path, target_backup: &Path, destination: &Path) -> R
     let temporary = destination.with_extension("bnk.swapping.tmp");
     fs::write(&temporary, donor)
         .map_err(|error| format!("Failed to write {}: {error}", temporary.display()))?;
-    fs::copy(&temporary, destination)
+    crate::upk_history::copy_over(&temporary, destination)
         .map_err(|error| format!("Failed to install {}: {error}", destination.display()))?;
     let _ = fs::remove_file(temporary);
     Ok(())
@@ -485,8 +487,8 @@ pub struct SwapperState {
     walkthrough_mode: bool,
     walkthrough_step: WalkthroughStep,
     walkthrough_category: Option<SwapCategory>,
-    walkthrough_source: Option<usize>,
-    spawn_request: Option<(SwapCategory, String)>,
+    walkthrough_source: Selection<usize>,
+    spawn_request: Option<(SwapCategory, Vec<String>)>,
     walkthrough_source_car: Option<String>,
     walkthrough_target: Option<usize>,
     walkthrough_search: HashMap<SwapCategory, String>,
@@ -606,7 +608,7 @@ impl SwapperState {
             walkthrough_mode: true,
             walkthrough_step: WalkthroughStep::SelectSource,
             walkthrough_category: None,
-            walkthrough_source: None,
+            walkthrough_source: Selection::default(),
             spawn_request: None,
             walkthrough_source_car: None,
             walkthrough_target: None,
@@ -981,6 +983,14 @@ impl SwapperState {
         backups_dir.join("swapper_swaps.json")
     }
 
+    /// Whether a swap is on this package now, for patches that would back it up.
+    pub(super) fn is_swapped(backups_dir: &Path, upk: &str) -> bool {
+        fs::read(Self::manifest_path(backups_dir))
+            .ok()
+            .and_then(|bytes| serde_json::from_slice::<Vec<ActiveSwap>>(&bytes).ok())
+            .is_some_and(|active| active.iter().any(|swap| swap.target_upk.eq_ignore_ascii_case(upk)))
+    }
+
     fn load_active(&mut self, backups_dir: &Path) {
         self.active = fs::read(Self::manifest_path(backups_dir))
             .ok()
@@ -1089,7 +1099,10 @@ impl SwapperState {
         }
         .map_err(|error| error.to_string())?;
         if !target_backup.exists() {
-            fs::copy(&target_live, &target_backup)
+            if super::car_patcher::is_active(&self.base_dir, &target.upk) {
+                return Err(format!("Restore the custom car on {} before swapping it", target.name));
+            }
+            crate::upk_history::copy_over(&target_live, &target_backup)
                 .map_err(|error| format!("Failed to back up {}: {error}", target.upk))?;
         }
         // If the source is itself an active target, copy its pristine backup.
@@ -1316,13 +1329,18 @@ impl SwapperState {
                 if let (Some(source_name), Some(target_name)) =
                     (source.audio_bnk.as_deref(), target.audio_bnk.as_deref())
                 {
-                    let source_live = crate::game_path::resolve(&cooked_pc, source_name);
+                    let source_original = backups_dir.join(format!("{source_name}.bak"));
+                    let source_live = if source_original.is_file() {
+                        source_original
+                    } else {
+                        crate::game_path::resolve(&cooked_pc, source_name)
+                    };
                     let target_live = crate::game_path::resolve(&cooked_pc, target_name);
                     let target_backup = backups_dir.join(format!("{target_name}.bak"));
                     if !source_live.is_file() || !target_live.is_file() {
-                        let _ = fs::copy(
-                            backups_dir.join(format!("{}.bak", target.upk)),
-                            crate::game_path::resolve(&cooked_pc, &target.upk),
+                        let _ = crate::upk_history::copy_over(
+                            &backups_dir.join(format!("{}.bak", target.upk)),
+                            &crate::game_path::resolve(&cooked_pc, &target.upk),
                         );
                         return Err(format!(
                             "Boost audio bank missing: {} or {}",
@@ -1331,14 +1349,14 @@ impl SwapperState {
                         ));
                     }
                     if !target_backup.is_file() {
-                        fs::copy(&target_live, &target_backup)
+                        crate::upk_history::copy_over(&target_live, &target_backup)
                             .map_err(|error| format!("Failed to back up {target_name}: {error}"))?;
                     }
                     if let Err(error) = patch_boost_bnk(&source_live, &target_backup, &target_live)
                     {
-                        let _ = fs::copy(
-                            backups_dir.join(format!("{}.bak", target.upk)),
-                            crate::game_path::resolve(&cooked_pc, &target.upk),
+                        let _ = crate::upk_history::copy_over(
+                            &backups_dir.join(format!("{}.bak", target.upk)),
+                            &crate::game_path::resolve(&cooked_pc, &target.upk),
                         );
                         return Err(error);
                     }
@@ -1358,7 +1376,7 @@ impl SwapperState {
                     let source_backup = backups_dir.join(format!("{source_name}.bak"));
                     let target_backup = backups_dir.join(format!("{target_name}.bak"));
                     if !target_backup.is_file() {
-                        fs::copy(&target_live, &target_backup).map_err(|error| {
+                        crate::upk_history::copy_over(&target_live, &target_backup).map_err(|error| {
                             format!("Failed to back up thumbnail {target_name}: {error}")
                         })?;
                     }
@@ -1388,17 +1406,17 @@ impl SwapperState {
                         )
                     })();
                     if let Err(error) = thumbnail_result {
-                        let _ = fs::copy(
-                            backups_dir.join(format!("{}.bak", target.upk)),
-                            crate::game_path::resolve(&cooked_pc, &target.upk),
+                        let _ = crate::upk_history::copy_over(
+                            &backups_dir.join(format!("{}.bak", target.upk)),
+                            &crate::game_path::resolve(&cooked_pc, &target.upk),
                         );
                         if let Some(target_bnk) = target_bnk.as_deref() {
-                            let _ = fs::copy(
-                                backups_dir.join(format!("{target_bnk}.bak")),
-                                crate::game_path::resolve(&cooked_pc, target_bnk),
+                            let _ = crate::upk_history::copy_over(
+                                &backups_dir.join(format!("{target_bnk}.bak")),
+                                &crate::game_path::resolve(&cooked_pc, target_bnk),
                             );
                         }
-                        let _ = fs::copy(&target_backup, &target_live);
+                        let _ = crate::upk_history::copy_over(&target_backup, &target_live);
                         return Err(format!("Thumbnail patch failed: {error}"));
                     }
                     target_thumbnail = Some(target_name);
@@ -1415,9 +1433,9 @@ impl SwapperState {
                         (&previous.target_thumbnail, &mut target_thumbnail),
                     ] {
                         if let Some(name) = name {
-                            fs::copy(
-                                backups_dir.join(format!("{name}.bak")),
-                                crate::game_path::resolve(&cooked_pc, name),
+                            crate::upk_history::copy_over(
+                                &backups_dir.join(format!("{name}.bak")),
+                                &crate::game_path::resolve(&cooked_pc, name),
                             )
                             .map_err(|error| format!("Failed to restore {name}: {error}"))?;
                             *tracked = Some(name.clone());
@@ -1604,7 +1622,7 @@ impl SwapperState {
                 let bnk_backup = backups_dir.join(format!("{target_bnk}.bak"));
                 let bnk_live = crate::game_path::resolve(&cooked_pc, target_bnk);
                 if bnk_backup.is_file() {
-                    fs::copy(&bnk_backup, &bnk_live)
+                    crate::upk_history::copy_over(&bnk_backup, &bnk_live)
                         .map_err(|error| format!("Failed to restore {target_bnk}: {error}"))?;
                     fs::remove_file(&bnk_backup).map_err(|error| {
                         format!("Failed to remove {}: {error}", bnk_backup.display())
@@ -2401,7 +2419,7 @@ impl SwapperState {
         tx: &Sender<AppMsg>,
         owned_ids: &HashSet<i64>,
     ) {
-        let Some(source_index) = self.walkthrough_source.filter(|index| *index < items.len())
+        let Some(source_index) = self.walkthrough_source.only().copied().filter(|index| *index < items.len())
         else {
             self.walkthrough_step = WalkthroughStep::SelectSource;
             self.walkthrough_target = None;
@@ -2574,7 +2592,7 @@ impl SwapperState {
                         self.page.insert(category, 0);
                     }
                     self.walkthrough_step = WalkthroughStep::SelectSource;
-                    self.walkthrough_source = None;
+                    self.walkthrough_source.clear();
                     self.walkthrough_source_car = None;
                     self.walkthrough_target = None;
                     self.walkthrough_search.entry(category).or_default().clear();
@@ -2636,7 +2654,7 @@ impl SwapperState {
         if self.walkthrough_mode && self.walkthrough_category != Some(category) {
             self.walkthrough_category = Some(category);
             self.walkthrough_step = WalkthroughStep::SelectSource;
-            self.walkthrough_source = None;
+            self.walkthrough_source.clear();
             self.walkthrough_source_car = None;
             self.walkthrough_target = None;
         }
@@ -2688,7 +2706,7 @@ impl SwapperState {
                     if self.walkthrough_mode != previous_mode {
                         self.walkthrough_category = Some(category);
                         self.walkthrough_step = WalkthroughStep::SelectSource;
-                        self.walkthrough_source = None;
+                        self.walkthrough_source.clear();
                         self.walkthrough_source_car = None;
                         self.walkthrough_target = None;
                     }
@@ -2921,12 +2939,8 @@ impl SwapperState {
             })
             .map(|(index, _)| index)
             .collect();
-        if self.walkthrough_mode
-            && self
-                .walkthrough_source
-                .is_some_and(|index| !filtered.contains(&index))
-        {
-            self.walkthrough_source = None;
+        if self.walkthrough_mode {
+            self.walkthrough_source.retain(|index| filtered.contains(index));
         }
         let column_count = browser::columns(ui, !self.walkthrough_mode);
         let page_size = column_count * browser::ROWS;
@@ -2951,19 +2965,26 @@ impl SwapperState {
             }
         }
         if self.walkthrough_mode {
-            if let Some(source_index) = self.walkthrough_source {
+            if !self.walkthrough_source.is_empty() {
+                let source = self.walkthrough_source.only().copied();
+                let label = source.map_or_else(|| format!("{} items", self.walkthrough_source.len()),
+                    |index| item_label(category, &items[index]).to_string());
+                let spawnable: Vec<_> = self.walkthrough_source.iter().map(|&index| &items[index])
+                    .filter(|item| item.product_id.is_some()).map(|item| item_identity(item)).collect();
                 ui.horizontal_wrapped(|ui| {
                     ui.strong(t_args(
                         "tab-walkthrough-selected",
-                        &[("item", item_label(category, &items[source_index]).into())],
+                        &[("item", label.into())],
                     ));
-                    if ui.add_enabled(items[source_index].product_id.is_some(), egui::Button::new("Spawn").fill(egui::Color32::from_rgb(30, 125, 70))).clicked() {
-                        self.spawn_request = Some((category, item_identity(&items[source_index])));
+                    if ui.add_enabled(!spawnable.is_empty(), egui::Button::new("Spawn").fill(egui::Color32::from_rgb(30, 125, 70))).clicked() {
+                        self.spawn_request = Some((category, spawnable));
                     }
+                    // Only a single item can be swapped in.
                     if ui
-                        .add_sized(
-                            [110.0, 28.0],
-                            egui::Button::new(t("ball-next")).fill(ui.visuals().selection.bg_fill),
+                        .add_enabled(
+                            source.is_some(),
+                            egui::Button::new(t("ball-next")).fill(ui.visuals().selection.bg_fill)
+                                .min_size(egui::vec2(110.0, 28.0)),
                         )
                         .clicked()
                     {
@@ -2996,7 +3017,7 @@ impl SwapperState {
                                     category,
                                     source,
                                     thumbnail,
-                                    self.walkthrough_source == Some(source_index),
+                                    self.walkthrough_source.contains(&source_index),
                                     self.active.iter().any(|swap| {
                                         swap.category == category.slug()
                                             && swap.source_matches(source)
@@ -3005,7 +3026,8 @@ impl SwapperState {
                                 )
                                 .clicked()
                                 {
-                                    self.walkthrough_source = Some(source_index);
+                                    let modifiers = columns[column].input(|input| input.modifiers);
+                                    self.walkthrough_source.click(source_index, &filtered, modifiers);
                                     self.walkthrough_source_car = self.selected_car.clone();
                                     self.walkthrough_target = None;
                                 }
@@ -3173,7 +3195,7 @@ impl SwapperState {
                                             ));
                                         });
                                         if ui.add_enabled(source.product_id.is_some(), egui::Button::new("Spawn").fill(egui::Color32::from_rgb(30, 125, 70))).clicked() {
-                                            self.spawn_request = Some((category, item_identity(source)));
+                                            self.spawn_request = Some((category, vec![item_identity(source)]));
                                         }
                                         if !has_target {
                                             ui.weak(t("tab-no-owned-replacement-is-available"));

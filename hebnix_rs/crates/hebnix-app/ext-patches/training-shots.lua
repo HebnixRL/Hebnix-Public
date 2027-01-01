@@ -1,12 +1,15 @@
 -- Freeplay training shots. Hebnix writes TAGame\HbxTraining.ini, and while it holds a shot
 -- the game puts the ball and your car there every frame. Stopping (writing "HbxShot0") lets
 -- them go, so the ball flies off with the shot's velocity. goal-block.lua draws that velocity
--- as a dotted line from the ball (only one patch may hook the HUD). Nothing is kept between frames but the file's text.
+-- as a dotted line from the ball (only one patch may hook the HUD), but not a shot being played.
+-- Kept between frames: the file's text, and how far the launch in it is.
 --
--- The text is "HbxShot1" and then 13 numbers, 6 digits each, every one with 100000 added:
+-- The text is "HbxShot1" and then 14 numbers, 6 digits each, every one with 100000 added:
 --   ball x y z, ball velocity x y z, car x y z, car yaw (rotator units),
 --   the team that last hit the ball (Heatseeker: it heads for the other one), ball speed,
---   car pitch (rotator units)
+--   car pitch, car roll (rotator units)
+-- That is a shot being made, held until the text goes. "HbxShot2" and one number more, another
+-- for every launch, is a shot being played: held until you drive, whatever is still in the file.
 --
 -- Offline only: a client never runs it, and Hebnix only writes a shot in freeplay.
 -- Hooks: freeplay's own Active.Tick (empty in the game) and Active.Tick of a soccar match
@@ -36,6 +39,7 @@ local function byte_const(n) return E("\x24", string.char(n)) end
 local NONE, ZERO, NOTHING = E("\x2a"), E("\x25"), E("\x48")
 local INT_NE, INT_GT, FLOAT_SUB, FLOAT_GT = 0x9b, 0x97, 0xaf, 0xb1
 local STR_EQ, OBJ_NE, VEC_ADD, VEC_TIMES_FLOAT = 0xcc, 0xce, 0xd7, 0xd4
+local STR_NE, STR_CONCAT, FLOAT_ABS = 0xc0, 0xf8, 0xba
 
 -- Where the file's text goes: the class default of a string only shown on server
 -- maintenance, so goal-block.lua's HUD code can read what the game event loaded.
@@ -44,6 +48,15 @@ do
   local prop = ref("HUDBase_TA.ServerMaintString")
   local member = E("\x02", prop)
   store = E("\x12\x00", E("\x20", ref("HUDBase_TA")), u16(mem(member)), prop, "\x00", member)
+end
+
+-- The launch that was let go, or "r" and the launch whose driver has let go of the controls.
+-- Also a class default nothing uses.
+local mark
+do
+  local prop = ref("SeqAct_CompleteFTECheckpoint_TA.CheckpointName")
+  local member = E("\x02", prop)
+  mark = E("\x12\x00", E("\x20", ref("SeqAct_CompleteFTECheckpoint_TA")), u16(mem(member)), prop, "\x00", member)
 end
 
 -- Only the renamed slot: under its old name the game has no such function to call.
@@ -57,6 +70,8 @@ end
 
 local function mid(at, length) return by_name("Mid", store, int_const(at), int_const(length)) end
 local holding = native(STR_EQ, mid(0, 8), text("HbxShot1"))
+local launching = native(STR_EQ, mid(0, 8), text("HbxShot2"))
+local ready = native(STR_CONCAT, text("r"), store)
 -- the i-th number (from 0); 38 4c is StringToFloat
 local function number(i)
   return native(FLOAT_SUB, E("\x38\x4c", mid(8 + 6 * i, 6)), float_const(100000))
@@ -92,6 +107,16 @@ local net_mode = ref("Engine.WorldInfo.NetMode")
 local not_client = native(INT_NE, E("\x38\x3a"),
   chain(ctx(var(ref("Engine.Actor.WorldInfo")), var(net_mode), net_mode)), E("\x38\x3a\x24\x03"))
 
+-- Whether the car's driver is on the gas (or reverse), the boost or the jump. Steering alone
+-- isn't driving, and a worn trigger isn't either.
+local function driving(car)
+  local inputs, input = ref("_Types_TA.VehicleInputs"), ref("Vehicle_TA.Input")
+  local function part(what) return field(ref("_Types_TA.VehicleInputs." .. what), inputs, ctx(car, var(input), input)) end
+  local function either(a, b) return E("\x84", a, "\x18", u16(mem(b) + 1), b, "\x16") end
+  local gas = native(FLOAT_GT, native(FLOAT_ABS, chain(part("Throttle"))), float_const(0.1))
+  return either(either(gas, chain(E("\x2d", part("bJump")))), chain(E("\x2d", part("bActivateBoost"))))
+end
+
 -- One frame of holding the shot, inside a game event.
 local function tick()
   local balls, cars = var(ref("GameEvent_Soccar_TA.GameBalls")), var(ref("GameEvent_TA.Cars"))
@@ -109,7 +134,25 @@ local function tick()
   return {
     { "jn", "done", not_client },
     { "stmt", load_file() },
-    { "jn", "done", holding },
+    { "jn", "launch", holding },
+    { "j", "hold" },
+    -- A shot being played goes once the controls were let go and then touched: whoever is
+    -- still on the gas from the last one hasn't started this one.
+    { "lbl", "launch" },
+    { "jn", "done", launching },
+    { "jn", "done", native(STR_NE, mark, store) },
+    { "jn", "hold", native(INT_GT, E("\x57\x01", cars), ZERO) },
+    { "jn", "hold", native(OBJ_NE, car, NONE) },
+    { "jn", "settle", native(STR_EQ, mark, ready) },
+    { "jn", "hold", driving(car) },
+    { "stmt", let(mark, store) },
+    { "j", "done" },
+    { "lbl", "settle" },
+    { "jn", "ready", driving(car) },
+    { "j", "hold" },
+    { "lbl", "ready" },
+    { "stmt", let(mark, ready) },
+    { "lbl", "hold" },
     { "jn", "car", native(INT_GT, E("\x57\x01", balls), ZERO) },
     { "jn", "car", native(OBJ_NE, ball, NONE) },
     -- a scored ball has no physics, and setting its rigid body then crashes the game
@@ -128,7 +171,7 @@ local function tick()
     { "jn", "done", has_physics(car) },
     set_rotation("Pitch", int_of(number(12))),
     set_rotation("Yaw", int_of(number(9))),
-    set_rotation("Roll", ZERO),
+    set_rotation("Roll", int_of(number(13))),
     set_vector(car, "Location", number(6), number(7), number(8)),
     set_vector(car, "LinearVelocity", zero, zero, zero),
     set_vector(car, "AngularVelocity", zero, zero, zero),

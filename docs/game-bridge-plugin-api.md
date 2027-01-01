@@ -13,8 +13,8 @@ programs connected to the Stats API see them too.
 
 These calls are part of the Extended Plugin API, which only the full Hebnix
 has: `hebnix.queue`, `hebnix.party`, `hebnix.settings`, `hebnix.game`,
-`hebnix.map`, `hebnix.workshop`, `hebnix.ball`,
-and `hebnix.chat.msg`, `say` and `history`. Hebnix Lite won't
+`hebnix.map`, `hebnix.workshop`, `hebnix.training`, `hebnix.ball`,
+`hebnix.tv`, and `hebnix.chat.msg`, `say` and `history`. Hebnix Lite won't
 turn on a plugin that uses them. It shows "Extended Plugin API is not available
 in Hebnix Lite" instead.
 
@@ -80,6 +80,75 @@ have seen `get` return.
 
 These need the Freeplay patch (Workshop Maps). Loading a map while connected to
 an online match leaves that match.
+
+## Training packs
+
+| Call | What it does |
+| --- | --- |
+| `hebnix.training.load(code)` | Open a custom training pack from its code, such as `"XXXX-XXXX-XXXX-XXXX"`. |
+
+It works from any menu, the way Play in the Training Browser does: the game
+downloads the pack, saves it and starts it. A code in the wrong format, a
+disconnected Stats API or a missing patch raises an error.
+
+The game answers with `"TrainingPackLaunch"`, `{Accepted}`, once it has taken
+the code. No answer within a second means the patch isn't in the game. A wrong
+code or an online error shows the game's own message after that answer.
+
+The patch goes in with Live Cosmetics, and this call doesn't need Chat functions.
+Loading a pack while in a match leaves that match, so check `hebnix.in_match()`
+first. `hebnix.stats_send("LoadReplay", { TrainingCode = code })` sends the same
+command without the checks, and isn't part of the Extended Plugin API.
+
+## Stadium TV
+
+Puts a picture on the three screens outside Champions Field, from an image or a
+[captured window](window-widget-api.md).
+
+| Call | What it does |
+| --- | --- |
+| `hebnix.tv.show(source, options?)` | Show `source`: an image in the plugin's `assets` folder, such as `"card.png"`, or a handle from `hebnix.capture.window_capture_start`. It stays up until you call this again or `off`. |
+| `hebnix.tv.off()` | Turn the screens black. The game's own picture is back on the next map load. |
+| `hebnix.tv.status()` | Returns `{showing, game, fps, page, page_found}`. `game` is true while the game is fetching pictures, `fps` is how many a second. |
+| `hebnix.tv.script(asset)` | Serve a browser user script from the `assets` folder. Returns the address to open, for `hebnix.open_url`. |
+| `hebnix.tv.send(text)` | Send a text to that script. Returns whether a page is listening. |
+
+The options:
+
+- `fit`: `"stretch"` (the default) fills the screen, `"half"` stretches to at most
+  twice the shape and `"whole"` not at all, both over blurred sides, and `"crop"`
+  fills the screen and cuts off the rest.
+- `areas`: up to 8 parts, each `{from = {left, top, width, height}, to = {...}, fit = ...}`.
+  Both boxes are shares from 0 to 1, of the source and of the screen.
+- `page`: a web page's `devicePixelRatio`. `from` is then in the page's own pixels,
+  as `getBoundingClientRect` gives them, and Hebnix finds the page inside the
+  browser window by the edges of the first area. The screens stay black until it
+  has, and `page_found` says whether it did.
+
+```lua
+hebnix.tv.show("card.png", { fit = "whole" })
+hebnix.tv.show(capture, { areas = { { from = { 0.25, 0, 0.5, 1 } } } })
+```
+
+`show` raises an error when the Stadium TV patch isn't installed. Hebnix installs
+it with Live Cosmetics. One plugin has the screens at a time: the last to call
+`show` or `script`. They turn off when that plugin unloads.
+
+The picture is 512x256 at up to 30 a second. The game slows down a lot in the
+background, so the screens nearly stop while you are tabbed out. Only you see them.
+
+### Talking to a web page
+
+The user script asks `http://127.0.0.1:17896` with `GM_xmlhttpRequest`, and every
+request needs the header `X-Hebnix-TV: 1`:
+
+- `GET /page/messages?since=N` answers `{"count": n, "latest": [texts]}` once more
+  than `N` texts have been sent, or after 20 seconds. Start with `since=-1`, which
+  answers right away with the count so far, and pass the last `count` from then on.
+- `POST /page/send` delivers its body, up to 4096 bytes, to the plugin's
+  `on_ws_message("tv", text)`.
+
+The `stadium_tv` example plugin shows Instagram reels this way.
 
 ## Ball
 

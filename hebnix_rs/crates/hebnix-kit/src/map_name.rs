@@ -1,3 +1,27 @@
+use std::path::{Path, PathBuf};
+
+/// plugin id the workshop map loader caches its files under
+pub const WORKSHOP_PLUGIN_ID: &str = "workshop_map_loader";
+
+/// where imported banners sit, relative to the map cache
+pub const LOCAL_BANNER_DIR: &str = "files/maps/local";
+
+/// the newest banner image stored for a map, `<id>_<tag>.<ext>` in the
+/// banner folder (a re-import with a new picture leaves the old one behind)
+pub fn local_banner_file(cache_dir: &Path, id: &str) -> Option<PathBuf> {
+    let prefix = format!("{id}_");
+    std::fs::read_dir(cache_dir.join(LOCAL_BANNER_DIR))
+        .ok()?
+        .flatten()
+        .filter(|entry| {
+            let name = entry.file_name().to_string_lossy().to_ascii_lowercase();
+            name.starts_with(&prefix.to_ascii_lowercase())
+                && [".png", ".jpg", ".webp", ".bmp"].iter().any(|ext| name.ends_with(ext))
+        })
+        .max_by_key(|entry| entry.metadata().and_then(|m| m.modified()).ok())
+        .map(|entry| entry.path())
+}
+
 /// Convert the cooked-package identifier emitted by StatsAPI into the arena
 /// name shown in Rocket League. The standard set comes from the supported arena
 /// catalog; special/Labs identifiers are supplemented by RLBot's map enum.

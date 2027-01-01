@@ -55,7 +55,12 @@ pub(super) fn paint_route(p: &UpkPackage) -> R<Vec<u8>> {
     // before applying the live paint doubles material/FX rebuilds per frame.
     let live_replay = choose(native(0xcc, &[get(p, "HbxNativePaintReplay")?, text("1")]),
         choose(not_null(args[0].clone()), enabled(p, asset_domain(p, args[3].clone())?)?, raw(&[0x28]))?, raw(&[0x28]))?;
-    let restore = choose(not_null(args[1].clone()), native(0x81, &[live_replay]), raw(&[0x28]))?;
+    // "Unpainted" skips the factory paint on the local car only.
+    let local = choose(settings_ready(p)?, raw(&[0x2d]).append(&var(p, 0x01, "CarMeshComponentBase_TA.bLocalPlayer")?).clone(), raw(&[0x28]))?;
+    let unpainted = native(0xcc, &[lookup(p, asset_domain(p, args[3].clone())?, ".unpainted")?, text("1")]);
+    let strip = choose(local, choose(not_null(args[3].clone()), unpainted, raw(&[0x28]))?, raw(&[0x28]))?;
+    let keep = choose(live_replay, raw(&[0x28]), native(0x81, &[strip]))?;
+    let restore = choose(not_null(args[1].clone()), keep, raw(&[0x28]))?;
     let mut script = guard(0, restore, original)?;
     script.append(&paint(p, script.mem_size())?).append(&ret(raw(&[0x0b]))).raw(&[0x4c]);
     validate(&script, 0)?;
@@ -432,7 +437,7 @@ fn bool_field(p: &UpkPackage, target: Script, property: &str) -> R<Script> {
     value.append(&var(p, 0x01, property)?);
     context(p, target, value, Some(property))
 }
-fn dead(p: &UpkPackage, value: Script) -> R<Script> {
+pub(super) fn dead(p: &UpkPackage, value: Script) -> R<Script> {
     choose(not_null(value.clone()), context(p, value, call(p, "Core.Object.IsPendingKill", &[])?, Some("Core.Object.IsPendingKill.ReturnValue"))?, raw(&[0x27]))
 }
 
@@ -495,6 +500,7 @@ fn capture_arguments(p: &UpkPackage, base: usize, asset: Script, target: Script,
     let product = context(p, asset.clone(), call(p, "ProductAsset_TA.GetProduct", &[])?, Some("ProductAsset_TA.GetProduct.ReturnValue"))?;
     let slot = field(p, product, "ProductTemplate_TA.Slot")?;
     let seen = join(join(join(text("HbxNativePaint.Index."), cast(0x56, target.clone())), text(".")), cast(0x56, slot.clone()));
+    let tracked = target.clone();
     let refs = references(p)?;
     let mut body = set(p, "HbxNativeRootSlot", get_dynamic(p, seen.clone())?)?;
     let current = element_at(native(0x93, &[number(p, "HbxNativeRootSlot")?, int(1)]), refs.clone());
@@ -568,6 +574,7 @@ fn capture_arguments(p: &UpkPackage, base: usize, asset: Script, target: Script,
         store.append(&assign(field(p, callback.clone(), &format!("{PAINT_CLOSURE}.{name}"))?, value));
     }
     store.append(&set_dynamic(p, seen, get(p, "HbxNativeRootSlot")?)?);
+    store.append(&super::saved_keys::track(p, tracked)?);
     body.append(&guard(start + body.mem_size(), valid, store)?);
     prefix.append(&guard(outer_start + prefix.mem_size(), ready, body)?);
     guard(base, usable, prefix)
@@ -865,19 +872,70 @@ pub(super) fn refresh_vanity(p: &UpkPackage, base: usize) -> R<Script> {
         let mut update = Script::new();
         let marker = join(vanity_prefix(p, target.clone())?, text(".saved"));
         let previous = native(0xcc, &[get_dynamic(p, marker)?, text("1")]);
-        let enabled = flag(p, &format!("{key}.enabled"))?;
+        let enabled = choose(flag(p, &format!("{key}.enabled"))?, raw(&[0x27]), has_texture(p, vanity_texture(p, key)?)?)?;
+        let replaced = native(0xcc, &[get_dynamic(p, join(vanity_prefix(p, target.clone())?, text(".texture")))?, text("1")]);
+        let previous = choose(previous, raw(&[0x27]), replaced)?;
         let stamp_key = join(vanity_prefix(p, target.clone())?, text(".lastApplied"));
-        let changed = native(0xc0, &[vanity_stamp(p, key)?, get_dynamic(p, stamp_key.clone())?]);
+        // The texture name notices the game reloading the item's own art.
+        let stamp = join(vanity_stamp(p, key)?, cast(0x56, field(p, target.clone(), "PlayerVanity_TA.ToPlayer")?));
+        let changed = native(0xc0, &[stamp, get_dynamic(p, stamp_key.clone())?]);
         let active = choose(enabled, changed, previous)?;
         let colour = field(p, target.clone(), "PlayerVanity_TA.ColorValue")?;
         let mut refresh = context(p, target.clone(), call(p, "PlayerVanity_TA.ApplyColor", &[colour])?, None)?;
         // Commit only after the scoped update; native changes outside this
         // pass invalidate it in the ApplyColor hook.
-        refresh.append(&set_dynamic(p, stamp_key, vanity_stamp(p, key)?)?);
+        let stamp = join(vanity_stamp(p, key)?, cast(0x56, field(p, target.clone(), "PlayerVanity_TA.ToPlayer")?));
+        refresh.append(&set_dynamic(p, stamp_key, stamp)?);
         update.append(&guard(start + update.mem_size(), active, refresh)?);
         out.append(&guard(base + out.mem_size(), exists, update)?);
     }
     out.append(&set(p, "HbxVanityLocalPass", text("0"))?);
+    Ok(out)
+}
+/// The custom image path for a banner or border; "0" when none is set.
+fn vanity_texture(p: &UpkPackage, key: &str) -> R<Script> { get(p, &format!("HbxLive.decal-asset.VANITY-{key}")) }
+fn has_texture(p: &UpkPackage, path: Script) -> R<Script> {
+    Ok(native(0x9b, &[virtual_call(p, "InStr", &[path, text(".")])?, int(-1)]))
+}
+/// Draw the custom image in place of the equipped item's art, or put the item's
+/// art back from its asset. Animated and layered art is switched off meanwhile.
+fn vanity_art(p: &UpkPackage, base: usize, class: &str, key: &str) -> R<Script> {
+    let mut out = set(p, "HbxVanityTexture", vanity_texture(p, key)?)?;
+    let marker = join(get(p, "HbxVanityOriginalKey")?, text(".texture"));
+    let movie = var(p, 0x01, "PlayerVanity_TA.MovieReference")?;
+    let art = var(p, 0x01, "PlayerVanity_TA.ToPlayer")?;
+    let paintable = var(p, 0x01, "PlayerVanity_TA.PaintableLayer")?;
+    let tintable = var(p, 0x01, "PlayerVanity_TA.TintableLayer")?;
+
+    let wanted = has_texture(p, get(p, "HbxVanityTexture")?)?;
+    let load = dynamic(p, "Engine.Texture2D", call(p, "Core.Object.DynamicLoadObject", &[
+        get(p, "HbxVanityTexture")?, var(p, 0x20, "Engine.Texture2D")?, raw(&[0x28])])?)?;
+    let loaded = native(0xce, &[load.clone(), raw(&[0x2a])]);
+    let mut apply = assign(art.clone(), load);
+    apply.append(&assign(movie.clone(), text("")));
+    apply.append(&assign(paintable.clone(), raw(&[0x2a])));
+    apply.append(&assign(tintable.clone(), raw(&[0x2a])));
+    apply.append(&set_dynamic(p, marker.clone(), text("1"))?);
+    apply.append(&set_bool(p, raw(&[0x17]), "PlayerVanity_TA.bIsDirty", true)?);
+    let at = base + out.mem_size();
+    out.append(&guard(at, wanted.clone(), guard(at + 3 + wanted.mem_size(), loaded, apply)?)?);
+
+    let none = native(0x81, &[wanted]);
+    let replaced = native(0xcc, &[get_dynamic(p, marker.clone())?, text("1")]);
+    let asset = var(p, 0x01, &format!("{class}.Asset"))?;
+    let present = native(0xce, &[asset.clone(), raw(&[0x2a])]);
+    let own = |name: &str| field(p, asset.clone(), &format!("ProductAsset_PlayerVanity_TA.{name}"));
+    let path = context(p, own("MovieReference")?, call(p, "Core.Object.GetPathName", &[])?, Some("Core.Object.GetPathName.ReturnValue"))?;
+    let mut restore = assign(movie, path);
+    restore.append(&assign(art, own("ToPlayer")?));
+    restore.append(&assign(paintable, own("PaintableLayer")?));
+    restore.append(&assign(tintable, own("TintableLayer")?));
+    restore.append(&set_dynamic(p, marker, text("0"))?);
+    restore.append(&set_bool(p, raw(&[0x17]), "PlayerVanity_TA.bIsDirty", true)?);
+    let at = base + out.mem_size();
+    let inner = at + 3 + none.mem_size();
+    let deepest = inner + 3 + replaced.mem_size();
+    out.append(&guard(at, none, guard(inner, replaced, guard(deepest, present, restore)?)?)?);
     Ok(out)
 }
 pub(super) fn vanity(p: &UpkPackage, base: usize) -> R<Script> {
@@ -901,6 +959,7 @@ pub(super) fn vanity(p: &UpkPackage, base: usize) -> R<Script> {
         }
         capture.append(&set_dynamic(p, join(prefix.clone(), text(".ColorID")), cast(INT_TO_STRING, var(p, 0x01, "PlayerVanity_TA.ColorID")?))?);
         capture.append(&set_dynamic(p, marker.clone(), text("1"))?);
+        capture.append(&super::saved_keys::track(p, raw(&[0x17]))?);
         let mut apply = guard(at + part.mem_size() + 3 + active.mem_size(), native(0x81, &[cached.clone()]), capture)?;
         let rgb = call(p, "Core.Object.LinearColorToColor", &[paint_rgb(p, key)?])?;
         apply.append(&assign(var(p, 0x01, "PlayerVanity_TA.ColorValue")?, rgb.clone()));
@@ -920,6 +979,7 @@ pub(super) fn vanity(p: &UpkPackage, base: usize) -> R<Script> {
         restore.append(&set_bool(p, raw(&[0x17]), "PlayerVanity_TA.bIsDirty", true)?);
         let cached_base = at + part.mem_size() + 3 + disabled.mem_size();
         part.append(&guard(at + part.mem_size(), disabled, guard(cached_base, cached, restore)?)?);
+        part.append(&vanity_art(p, at + part.mem_size(), class, key)?);
         body.append(&guard(start + body.mem_size(), matches, part)?);
     }
     let mut out = guard(base, local.clone(), body)?;
@@ -927,7 +987,9 @@ pub(super) fn vanity(p: &UpkPackage, base: usize) -> R<Script> {
     // Keep this here instead of serialising its colour in every controller tick.
     let external = native(0x81, &[local]);
     let key = join(vanity_prefix(p, raw(&[0x17]))?, text(".lastApplied"));
-    out.append(&guard(base + out.mem_size(), external, set_dynamic(p, key, text(""))?)?);
+    let mut forget = set_dynamic(p, key, text(""))?;
+    forget.append(&super::saved_keys::track(p, raw(&[0x17]))?);
+    out.append(&guard(base + out.mem_size(), external, forget)?);
     Ok(out)
 }
 
@@ -1026,8 +1088,7 @@ pub(super) fn goal(p: &UpkPackage, base: usize) -> R<Script> {
     let mesh = field(p, car, "Vehicle_TA.CarMesh")?;
     let valid = choose(not_null(fx.clone()), not_null(mesh.clone()), raw(&[0x28]))?;
     let start = base + 3 + local.mem_size() + 3 + valid.mem_size();
-    let mut save = set_dynamic(p, join(text("HbxGoalOwner."), cast(0x56, fx.clone())), cast(0x56, mesh.clone()))?;
-    save.append(&set(p, "HbxNativeForcedOwner", call(p, "Core.Object.PathName", &[mesh])?)?);
+    let mut save = set(p, "HbxNativeForcedOwner", call(p, "Core.Object.PathName", &[mesh])?)?;
     let data = var(p, 0x2b, "Ball_TA.InitExplosionFX.OnlineProduct")?;
     let attributes = member(p, "_Types_TA.ClientLoadoutOnlineProduct", "Attributes", data, false)?;
     let mut count = raw(&[0x57, 1]); count.append(&attributes);

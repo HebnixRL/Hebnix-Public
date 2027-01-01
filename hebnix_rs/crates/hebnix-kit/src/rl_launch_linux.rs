@@ -14,6 +14,7 @@
 use std::path::PathBuf;
 
 use crate::config::{RlLaunchCfg, RlLaunchMode};
+use crate::rl_launch_setup::NoEacSetup;
 
 /// a Steam non-Steam-shortcut found in shortcuts.vdf - offered to the user
 /// during setup so they don't have to dig the numeric ID out of a generated
@@ -393,6 +394,18 @@ pub fn missing_wrapper_launch_options(id: &str) -> Result<Option<String>, String
         }
     }
     Ok(Some(launch_options_with_wrapper(&current, &wrapper)))
+}
+
+/// None once the shortcut runs Hebnix's wrapper, otherwise the one-time
+/// setup the user has to put into the shortcut's Steam Properties.
+pub fn missing_no_eac_setup(cfg: &RlLaunchCfg) -> Result<Option<NoEacSetup>, String> {
+    if !cfg.without_eac || cfg.mode != RlLaunchMode::SteamShortcut {
+        return Ok(None);
+    }
+    Ok(missing_wrapper_launch_options(&cfg.steam_id)?.map(|options| NoEacSetup {
+        message: "One-time setup: in Steam, open the shortcut's Properties and replace its Launch Options with this. Your launcher must pass arguments on to the game (Slipstream does).",
+        fields: vec![("Launch Options".to_string(), options)],
+    }))
 }
 
 /// leaves (or clears) the one-time note the wrapper reads.

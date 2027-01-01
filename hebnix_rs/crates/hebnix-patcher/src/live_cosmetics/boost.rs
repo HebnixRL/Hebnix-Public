@@ -50,7 +50,8 @@ pub(super) fn repeat(p: &UpkPackage, base: usize, key: &str, length: Script,
     Ok(s)
 }
 
-pub(super) fn refresh(p: &UpkPackage, base: usize, mesh: Script, menu: bool) -> R<Script> {
+/// `component` is the boost of a car in a match, None for the menu's preview.
+pub(super) fn refresh(p: &UpkPackage, base: usize, mesh: Script, component: Option<Script>) -> R<Script> {
     let previous_key = join(text("HbxBoostMode."), cast(0x56, mesh.clone()));
     let active = super::items::choose(flag(p, "boost.enabled")?, raw(&[0x27]),
         native(0xcc, &[get_dynamic(p, previous_key)?, text("1")]))?;
@@ -61,24 +62,23 @@ pub(super) fn refresh(p: &UpkPackage, base: usize, mesh: Script, menu: bool) -> 
     let valid = super::items::choose(native(0xce, &[mesh.clone(), raw(&[0x2a])]), needed, raw(&[0x28]))?;
     // Native events invalidate this stamp below. Solid boost colours do not
     // need a continuous scan of actor/dispenser/particle parameter arrays.
-    let mut body = refresh_inner(p, base + 3 + valid.mem_size(), mesh, menu)?;
+    let mut body = refresh_inner(p, base + 3 + valid.mem_size(), mesh, component)?;
     body.append(&set_dynamic(p, key, stamp)?);
     guard(base, valid, body)
 }
-fn refresh_inner(p: &UpkPackage, base: usize, mesh: Script, menu: bool) -> R<Script> {
-    let mut s = transition(p, base, mesh.clone(), menu)?;
+fn refresh_inner(p: &UpkPackage, base: usize, mesh: Script, component: Option<Script>) -> R<Script> {
+    let mut s = transition(p, base, mesh.clone(), component.clone())?;
     s.append(&set(p, "HbxBoostLocalPass", text("1"))?);
     // Shift's live update path uses the preview actor's effect in the garage,
     // and the boost component's effect in a match. The preview mesh's effect is
     // a separate auxiliary target and is only a fallback.
-    let actor = if menu {
+    let actor = if let Some(component) = component {
+        field(p, component, "CarComponent_TA.FXActor")?
+    } else {
         let preview = preview_actor(p)?;
         let effect = field(p, preview, "CarPreviewActor_TA.BoostFX")?;
         let fallback = field(p, dynamic(p, "CarPreviewMeshComponent_TA", mesh.clone())?, "CarPreviewMeshComponent_TA.BoostFX")?;
         super::items::choose(native(0xce, &[effect.clone(), raw(&[0x2a])]), effect, fallback)?
-    } else {
-        let boost = field(p, var(p, 0x01, "PlayerController_TA.Car")?, "Vehicle_TA.BoostComponent")?;
-        field(p, boost, "CarComponent_TA.FXActor")?
     };
     s.append(&context(p, dynamic(p, "FXActor_Boost_TA", actor)?,
         call(p, "FXActor_Boost_TA.HandleUpdatedPaintSettings", &[mesh.clone()])?, None)?);
@@ -91,14 +91,16 @@ fn refresh_inner(p: &UpkPackage, base: usize, mesh: Script, menu: bool) -> R<Scr
     s.append(&set(p, "HbxBoostLocalPass", text("0"))?);
     Ok(s)
 }
-fn transition(p: &UpkPackage, base: usize, mesh: Script, menu: bool) -> R<Script> {
+fn transition(p: &UpkPackage, base: usize, mesh: Script, component: Option<Script>) -> R<Script> {
     let key = join(text("HbxBoostMode."), cast(0x56, mesh));
     let was_enabled = native(0xcc, &[get_dynamic(p, key.clone())?, text("1")]);
     let enabled = flag(p, "boost.enabled")?;
     let changed = super::items::choose(enabled.clone(), native(0x81, &[was_enabled.clone()]), was_enabled)?;
     let start = base + 3 + changed.mem_size();
     let mut reset = Script::new();
-    if menu {
+    if let Some(component) = component {
+        reset.append(&context(p, component, call(p, "CarComponent_TA.ReInitFX", &[])?, None)?);
+    } else {
         let preview = preview_actor(p)?;
         let effect = field(p, preview.clone(), "CarPreviewActor_TA.BoostFX")?;
         let present = native(0xce, &[effect, raw(&[0x2a])]);
@@ -106,9 +108,6 @@ fn transition(p: &UpkPackage, base: usize, mesh: Script, menu: bool) -> R<Script
         let mut rebuild = context(p, preview.clone(), call(p, "CarPreviewActor_TA.ClearBoostFX", &[])?, None)?;
         rebuild.append(&context(p, preview, call(p, "CarPreviewActor_TA.InitBoostFX", &[])?, None)?);
         reset.append(&guard(start, disabled.clone(), guard(start + 3 + disabled.mem_size(), present, rebuild)?)?);
-    } else {
-        let component = field(p, var(p, 0x01, "PlayerController_TA.Car")?, "Vehicle_TA.BoostComponent")?;
-        reset.append(&context(p, component, call(p, "CarComponent_TA.ReInitFX", &[])?, None)?);
     }
     reset.append(&set_dynamic(p, key, super::items::choose(enabled, text("1"), text("0"))?)?);
     guard(base, changed, reset)
@@ -134,6 +133,7 @@ fn parameter(p: &UpkPackage, base: usize, pair: Script, vector: bool, dispenser:
             cast(FLOAT_TO_STRING, member(p, ty, channel, value.clone(), false)?))?);
     }
     capture.append(&set_dynamic(p, marker.clone(), text("1"))?);
+    capture.append(&saved_keys::track(p, dispenser.clone())?);
     let enabled = flag(p, "boost.enabled")?;
     let mut apply = guard(base + 3 + enabled.mem_size(), native(0x81, &[cached.clone()]), capture)?;
     for (channel, rgb_channel) in channels[..3].iter().zip(["R", "G", "B"]) {
@@ -157,6 +157,29 @@ fn parameter(p: &UpkPackage, base: usize, pair: Script, vector: bool, dispenser:
     s.append(&guard(base + s.mem_size(), disabled, restore)?);
     leading.append(&s);
     Ok(leading)
+}
+
+/// Alpha Boost's particles take their colour from CoreColor, which only has a
+/// default inside the particle system: there is no paint setting, dispenser value
+/// or instance parameter for the scans in `actor` to find.
+const ALPHA_PARTICLES: &str = "Boost_AlphaReward.FX.";
+const ALPHA_CORE: [f32; 3] = [2.5, 1., 0.125];
+fn alpha_core(p: &UpkPackage, base: usize, psc: Script) -> R<Script> {
+    let present = native(0xce, &[psc.clone(), raw(&[0x2a])]);
+    let template = field(p, psc.clone(), "Engine.ParticleSystemComponent.Template")?;
+    let ours = native(0x9b, &[virtual_call(p, "InStr", &[call(p, "Core.Object.PathName", &[template])?, text(ALPHA_PARTICLES)])?, int(-1)]);
+    let enabled = flag(p, "boost.enabled")?;
+    // Same peak brightness as stock, keeping the chosen colour's own lightness.
+    let peak = ALPHA_CORE.into_iter().fold(0., f32::max);
+    let mut channels = Vec::new();
+    for (channel, stock) in ["R", "G", "B"].into_iter().zip(ALPHA_CORE) {
+        let live = native(0xab, &[cast(STRING_TO_FLOAT, get(p, &format!("HbxBoostLive.{channel}"))?), float(peak)]);
+        channels.push(super::items::choose(enabled.clone(), live, float(stock))?);
+    }
+    channels.push(float(1.));
+    let colour = call(p, "Core.Object.MakeLinearColor", &channels)?;
+    let apply = context(p, psc, virtual_call(p, "SetLinearColorParameter", &[cast(0x60, text("CoreColor")), colour])?, None)?;
+    guard(base, present.clone(), guard(base + 3 + present.mem_size(), ours, apply)?)
 }
 
 pub(super) fn actor(p: &UpkPackage, base: usize) -> R<Script> {
@@ -207,7 +230,7 @@ pub(super) fn actor(p: &UpkPackage, base: usize) -> R<Script> {
         let component = member(p, "ProjectX.FXActor_X.FXAttachment", "Component", attachment, false)?;
         let psc = dynamic(p, "Engine.ParticleSystemComponent", component)?;
         let array = field(p, psc.clone(), "Engine.ParticleSystemComponent.InstanceParameters")?;
-        each_owned(p, base, "HbxBoostParamIndex", psc.clone(), array, |base, pair| {
+        let mut out = each_owned(p, base, "HbxBoostParamIndex", psc.clone(), array, |base, pair| {
             let kind = member(p, "Engine.ParticleSystemComponent.ParticleSysParam", "ParamType", pair.clone(), false)?;
             // PSPT_Vector = 3. Scalar, random-vector, actor and material parameters stay intact.
             let vector = native(0x9a, &[cast(0x3a, kind), int(3)]);
@@ -224,12 +247,16 @@ pub(super) fn actor(p: &UpkPackage, base: usize) -> R<Script> {
             let named_base = base + 3 + vector.mem_size();
             let apply = parameter(p, named_base + 3 + named.mem_size(), pair, true, psc.clone(), true)?;
             guard(base, vector, guard(named_base, named, apply)?)
-        })
+        })?;
+        // Last, because the scan above treats an earlier CoreColor override as stock.
+        out.append(&alpha_core(p, base + out.mem_size(), psc)?);
+        Ok(out)
     })?);
     let mut remember = raw(&[0x45]);
     remember.append(&enabled).raw(&3u16.to_le_bytes()).append(&text("1"))
         .raw(&3u16.to_le_bytes()).append(&text("0"));
     body.append(&set_dynamic(p, active_key, remember)?);
+    body.append(&saved_keys::track(p, raw(&[0x17]))?);
     let mut out = guard(base, local.clone(), guard(active_base, active, body)?)?;
     let generation = cast(0x44, cast(STRING_TO_FLOAT, get(p, "HbxBoostNativeGeneration")?));
     out.append(&guard(base + out.mem_size(), native(0x81, &[local]), set(p, "HbxBoostNativeGeneration",
@@ -241,6 +268,7 @@ pub(super) fn prepare_imports(p: &mut UpkPackage) -> R<Vec<(usize, Vec<u8>, Vec<
     let mut edits = Vec::new();
     for (outer, name, kind) in [
         ("Engine.ParticleSystemComponent", "InstanceParameters", "ArrayProperty"),
+        ("Engine.ParticleSystemComponent", "Template", "ObjectProperty"),
         ("Engine.ParticleSystemComponent", "ParticleSysParam", "ScriptStruct"),
         ("Engine.ParticleSystemComponent.ParticleSysParam", "Name", "NameProperty"),
         ("Engine.ParticleSystemComponent.ParticleSysParam", "ParamType", "ByteProperty"),

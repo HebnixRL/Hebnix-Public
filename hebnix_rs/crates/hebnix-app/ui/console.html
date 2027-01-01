@@ -3,13 +3,16 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'self'; script-src 'self'">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'self'; script-src 'self'; img-src 'self'">
   <title>Console</title>
   <link rel="stylesheet" href="/bootstrap.min.css">
   <link rel="stylesheet" href="/styles.css">
 </head>
 <body>
   <main class="console-page p-4 d-flex flex-column">
+    <div class="d-flex justify-content-end mb-2">
+      <button id="copy-logs" class="btn btn-outline-secondary btn-sm" type="button"></button>
+    </div>
     <section class="card workspace-card flex-grow-1 overflow-hidden">
       <pre id="lines" class="font-monospace small p-3 mb-0 h-100 overflow-auto" aria-label="Console output" tabindex="0"></pre>
     </section>

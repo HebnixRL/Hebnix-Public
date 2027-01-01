@@ -628,13 +628,12 @@ fn install(cooked: &Path, live: &Path, upk: &UpkPackage, patched: bool) -> Resul
         let _ = std::fs::remove_file(&temp);
         return Err(format!("Staged {PACKAGE} failed validation: {check:?}"));
     }
-    let copied = std::fs::copy(&temp, live);
-    let _ = std::fs::remove_file(&temp);
-    copied.map(|_| ()).map_err(|e| format!("Could not write {PACKAGE}: {e}"))
+    super::upk_history::move_over(&temp, live)
 }
 
 /// Add the command to the live package; a game that is running keeps its old copy.
 pub fn enable(cooked: &Path) -> Result<(), String> {
+    let _turn = super::patch_queue::PATCHES.lock_as("Workshop host command");
     let live = game_path::resolve(cooked, PACKAGE);
     let mut upk = UpkPackage::load(&live)?;
     // a crashing legacy block comes off with the others and goes back as the current one
@@ -652,6 +651,7 @@ pub fn enable(cooked: &Path) -> Result<(), String> {
 
 /// Take the command out of the live package.
 pub fn restore(cooked: &Path) -> Result<(), String> {
+    let _turn = super::patch_queue::PATCHES.lock_as("Workshop host command");
     let live = game_path::resolve(cooked, PACKAGE);
     let mut upk = UpkPackage::load(&live)?;
     if !has(&upk) {
@@ -712,6 +712,18 @@ pub fn join_lan(cooked: &Path, host: std::net::Ipv4Addr, password: &str) -> Resu
 /// Workshop map. The Freeplay restart block runs the text of FREEPLAY_FILE, so the
 /// text is built here and only a checked target goes in. Returns the socket command.
 pub fn open_map(cooked: &Path, target: &str) -> Result<hebnix_sdk::stats::WsCommand, String> {
+    open_freeplay(cooked, target, "GameInfo_Soccar_TA", "Freeplay")
+}
+
+/// `open_map` with the game type of a mode, e.g. `GameInfo_Basketball_TA` for Hoops, and its
+/// comma-separated game tags, `Freeplay` among them.
+pub fn open_freeplay(cooked: &Path, target: &str, game: &str, tags: &str) -> Result<hebnix_sdk::stats::WsCommand, String> {
+    if !game.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_') {
+        return Err("the game type can only contain letters, digits and '_'".into());
+    }
+    if !tags.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b',')) {
+        return Err("game tags can only contain letters, digits, '_' and ','".into());
+    }
     // UE3's console chains commands with '|' and splits options on '?'
     if target.is_empty() || target.chars().any(|c| matches!(c, '?' | '|' | '"' | '\'' | ' ') || c.is_control()) {
         return Err("the map name can't contain spaces, quotes, '?' or '|'".into());
@@ -720,7 +732,7 @@ pub fn open_map(cooked: &Path, target: &str) -> Result<hebnix_sdk::stats::WsComm
         return Err("Install Workshop Maps or enable the Freeplay patch to load maps from plugins".into());
     }
     let file = cooked.parent().unwrap_or(cooked).join(FREEPLAY_FILE);
-    std::fs::write(&file, format!("Open {target}?Game=TAGame.GameInfo_Soccar_TA?GameTags=Freeplay"))
+    std::fs::write(&file, format!("Open {target}?Game=TAGame.{game}?GameTags={tags}"))
         .map_err(|e| format!("could not write {}: {e}", file.display()))?;
     Ok(hebnix_sdk::stats::WsCommand::new("HebnixRestartFreeplayV3"))
 }

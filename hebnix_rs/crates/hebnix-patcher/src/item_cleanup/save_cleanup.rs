@@ -302,6 +302,18 @@ pub fn apply_loadout_edit(path: &Path, edit: &loadout_edit::Edit) -> Result<(), 
         // The game owns the save while it runs; Live Cosmetics makes the change in game.
         return super::delivery::live_loadout::apply(path, edit);
     }
+    let path = account_save(path)?;
+    let before = super::reequip::presets(&path);
+    edit_closed(&path, edit)?;
+    // The edit is saved: a failure here only means a spawned item may come back at login.
+    if let Err(error) = before.and_then(|before| super::reequip::remember_edit(&path, &before, edit)) {
+        tracing::warn!("items: cannot remember the edited preset: {error}");
+    }
+    Ok(())
+}
+
+/// Edits the save file itself, with the game closed.
+pub(super) fn edit_closed(path: &Path, edit: &loadout_edit::Edit) -> Result<(), String> {
     execute(&[account_save(path)?], "loadout", require_closed, |raw| {
         loadout_edit::plan(raw, edit)
     })?;
@@ -384,11 +396,14 @@ pub fn restore_before_added_items(path: &Path) -> Result<String, String> {
     hebnix_sdk::save_file::load(&backup, false).map_err(|e| format!("The backup {} could not be read: {e}", backup.display()))?;
     regular(path)?;
     let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs());
-    std::fs::copy(path, path.with_file_name(format!("{name}.hebnix-prerestore-{stamp}.bak"))).map_err(|e| e.to_string())?;
     // The game rotates `_1`/`_2` copies of the account save; stale edited ones would be picked up again.
     let stem = path.file_stem().unwrap_or_default().to_string_lossy().into_owned();
     let mut targets = vec![path.to_owned()];
     targets.extend(["_1", "_2"].map(|n| path.with_file_name(format!("{stem}{n}.save"))).into_iter().filter(|p| p.is_file()));
+    for target in &targets {
+        let name = target.file_name().unwrap_or_default().to_string_lossy();
+        std::fs::copy(target, target.with_file_name(format!("{name}.hebnix-prerestore-{stamp}.bak"))).map_err(|e| e.to_string())?;
+    }
     for target in &targets {
         let temp = target.with_extension("save.hebnix-restore.tmp");
         std::fs::write(&temp, &good).map_err(|e| e.to_string())?;

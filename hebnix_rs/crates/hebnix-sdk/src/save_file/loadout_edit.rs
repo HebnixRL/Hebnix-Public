@@ -3,7 +3,7 @@
 //! like cleanup does for inventory, so object numbers stay valid.
 use super::binary_serializer::write_ue3;
 use super::item_cleanup::{
-    Document, Field, Object, field, fields, instance, int_array, replace_field, text,
+    Document, Field, Object, field, fields, instance, int_array, replace_field,
 };
 use super::loadout_code::{Item, Preset, SLOTS, Team};
 use std::collections::{HashMap, HashSet};
@@ -520,7 +520,7 @@ fn add_missing_items(doc: &mut Document, items: &[(i32, u8)]) -> Result<bool, St
     if doc.objects.len() + objects > MAX_OBJECTS {
         return Err(format!("Adding {} items would exceed the save's object limit. Add fewer items.", missing.len()));
     }
-    let product_template = template(doc, "TAGame.OnlineProduct_TA")?;
+    let product_template = product_template(doc)?;
     let added = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs());
     let mut refs = array_u32(&doc.root, "OnlineProducts")?;
     for (id, paint) in missing {
@@ -916,7 +916,8 @@ fn read_string(data: &[u8], name: &str) -> Result<String, String> {
     ) {
         return Err(format!("unsupported string {name}"));
     }
-    Ok(text(&data[r], 0)?.0)
+    // names the player typed are UTF-16 when they aren't plain English letters
+    Ok(super::binary_parser::read_ue3(&data[r], 0)?.0)
 }
 
 fn instance_array(data: &[u8]) -> Result<Vec<(u64, u64)>, String> {

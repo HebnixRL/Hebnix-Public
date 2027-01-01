@@ -74,6 +74,7 @@ pub fn spawn() -> bool {
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
         while std::time::Instant::now() < deadline {
             if let Ok((mut stream, _)) = ready.accept() {
+                let _ = stream.set_nonblocking(false); // taken over from the listener on Windows
                 let _ = stream.set_read_timeout(Some(std::time::Duration::from_millis(200)));
                 let mut received = vec![0; token.len()];
                 if stream.read_exact(&mut received).is_ok()
@@ -169,16 +170,36 @@ pub fn run(parent_pid: u32) {
             let _ = CloseHandle(parent);
         }
     }
+    let base_dir = crate::config::base_dir();
+    let closed = std::time::Instant::now();
+    tracing::info!(
+        parent_pid,
+        "Hebnix exited; Rocket League running: {}, {}",
+        hebnix_sdk::process::is_rocket_league_running(),
+        crate::spoofer::network_state(&base_dir)
+    );
     // Items the loadout editor showed in game but never saved go back as they were.
     let preview = std::thread::spawn(move || crate::item_cleanup::delivery::live_loadout::revert_preview_until_done(|owner| owner == parent_pid, || replacement_is_running(parent_pid)));
-    crate::spoofer::hold_proxy_until_game_exits(&crate::config::base_dir());
+    crate::spoofer::hold_proxy_until_game_exits(&base_dir);
+    tracing::info!(parent_pid, "proxy hold finished after {} ms", closed.elapsed().as_millis());
     let _ = preview.join();
+    tracing::info!(parent_pid, "loadout preview check finished after {} ms", closed.elapsed().as_millis());
     if replacement_is_running(parent_pid) {
+        tracing::info!(parent_pid, "a new Hebnix is running; leaving cleanup to it");
         return;
     }
-    crate::spoofer::restore_if_crashed(&crate::config::base_dir());
-    let _ = crate::multiplayer_lan::cleanup_system_state();
+    crate::spoofer::restore_if_crashed(&base_dir);
+    if let Err(error) = crate::multiplayer_lan::cleanup_system_state() {
+        tracing::warn!(parent_pid, "multiplayer firewall cleanup: {error}");
+    }
+    tracing::info!(parent_pid, "network cleanup finished after {} ms", closed.elapsed().as_millis());
     crate::patcher::live_cosmetics::cleanup_after_exit(parent_pid);
+    tracing::info!(
+        parent_pid,
+        "watchdog done after {} ms, {}",
+        closed.elapsed().as_millis(),
+        crate::spoofer::network_state(&base_dir)
+    );
     if watchdog_owner().is_some_and(|owner| owner == parent_pid) {
         let _ = std::fs::remove_file(watchdog_owner_path());
     }

@@ -745,7 +745,7 @@ fn colour_row(ui: &mut egui::Ui, label: &str, colour: &mut [u8; 3]) {
             [label_w, 20.0],
             egui::Label::new(label).halign(egui::Align::Min),
         );
-        ui.color_edit_button_srgb(colour);
+        crate::colour_picker::button(ui, colour);
         ui.monospace(format!(
             "#{:02X}{:02X}{:02X}",
             colour[0], colour[1], colour[2]
@@ -1205,7 +1205,7 @@ fn restore(cooked_pc: &Path, backups_dir: &Path) -> Result<(), String> {
 pub fn restore_for_uninstall(cooked: &Path, backups: &Path) -> Result<(), String> {
     if backups.join("colours-build.sha256").is_file() && backups.join(BACKUP_NAME).is_file() {
         let saved = fs::read_to_string(backups.join("colours-build.sha256")).map_err(|e| e.to_string())?;
-        if saved.trim() != super::backup_guard::build_id(cooked)? {
+        if !super::backup_guard::same_build(cooked, &saved) {
             return Err("Colour backups belong to an older game build. Verify game files before uninstalling.".into());
         }
         restore(cooked, backups)?;

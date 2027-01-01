@@ -23,6 +23,7 @@ depends=(
 	'xdotool'
 	'webkit2gtk-4.1'
 	'gtk-layer-shell'
+	'libpipewire'
 	# dlopen'd at runtime (wayland-client/xkbcommon-dl/tray-icon), not in
 	# the binary's ELF NEEDED list -- see hebnix-linux's PKGBUILD for the
 	# full explanation. Kept deliberately despite namcap's
@@ -32,6 +33,7 @@ depends=(
 	'libayatana-appindicator'
 )
 optdepends=(
+	'xdg-desktop-portal: letting plugins capture a window you pick (with your desktop'\''s own backend, such as xdg-desktop-portal-hyprland)'
 	'kdotool: window focus tracking on KDE/Plasma (AUR)'
 	'picom: compositing manager for the in-game overlay on i3 and other X11 window managers without one'
 	'kscreen: kscreen-doctor, used for monitor info on KDE/Plasma'

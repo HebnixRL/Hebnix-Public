@@ -4,7 +4,34 @@
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+/// A site replays are uploaded to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum UploadSite {
+    Ballchasing,
+    Fiftyfifty,
+}
+
+/// When a failed upload may be tried again.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UploadRetry {
+    /// A temporary problem: try this replay again after a while.
+    Later,
+    /// The site refuses this replay itself.
+    Never,
+    /// The site refuses every upload for this long, or until the user changes
+    /// the key or group when there is no duration.
+    Blocked(Option<std::time::Duration>),
+}
+
+#[derive(Debug, Clone)]
+pub struct UploadFailure {
+    pub site: UploadSite,
+    pub message: String,
+    pub retry: UploadRetry,
+}
+
+/// `replay_id`, `location` and `duplicate` belong to ballchasing.com.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct UploadHistoryEntry {
     pub match_guid: String,
     pub replay_id: String,
@@ -23,12 +50,20 @@ pub struct UploadHistoryEntry {
     pub player_id: String,
     #[serde(default)]
     pub source_hash: String,
+    #[serde(default)]
+    pub fiftyfifty_id: String,
+    #[serde(default)]
+    pub fiftyfifty_location: String,
+    #[serde(default)]
+    pub fiftyfifty_duplicate: bool,
 }
 
 #[derive(Debug)]
 pub struct UploadResult {
     pub match_guid: String,
     pub result: Result<Option<UploadHistoryEntry>, String>,
+    /// Sites that did not take the replay in `result`.
+    pub failures: Vec<UploadFailure>,
 }
 
 /// one page of workshop results as catalog entries

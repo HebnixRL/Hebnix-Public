@@ -56,6 +56,9 @@ impl Bits<'_> {
         let id_bits = if version >= 4 { 16 } else { 13 };
         for _ in 0..self.read(4)? {
             let slot = self.read(5)? as u8;
+            if usize::from(slot) >= loadout_code::SLOTS {
+                return Err(format!("item slot {slot} does not exist"));
+            }
             let product_id = self.read(id_bits)? as u16;
             let paint = if self.read(1)? == 1 { self.read(6)? as u8 } else { 0 };
             if product_id != 0 {
@@ -199,7 +202,7 @@ pub fn decode(code: &str) -> Result<Code, String> {
         return Err(format!("code version {version} is not supported, only 2 to 4"));
     }
     // BakkesMod pads codes with one extra zero byte when the bits end on a byte boundary
-    if size > data.len() || data.len() > size + 1 {
+    if size < 3 || size > data.len() || data.len() > size + 1 {
         return Err("code length does not match its header".into());
     }
     if data[3..size].iter().fold(0xFF, |c, b| c ^ b) != crc {

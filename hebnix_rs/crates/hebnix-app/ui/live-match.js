@@ -48,6 +48,13 @@ field("features-notice-close").onclick = () => {
 let dashboardRunning = false;
 field("dashboard-start").addEventListener("click", () => runDashboardAction(dashboardRunning ? "close_rocket_league" : "start_rocket_league"));
 field("dashboard-without-eac").addEventListener("change", event => window.ipc.postMessage(JSON.stringify({type:"header", action:{type:"launch_without_eac", enabled:event.target.checked}})));
+field("dashboard-no-eac-fields").addEventListener("click", async event => {
+  const button = event.target.closest("button[data-copy]");
+  if (!button) return;
+  try { await navigator.clipboard.writeText(button.dataset.copy); button.textContent = "Copied"; }
+  catch { button.textContent = "Select & copy"; }
+  setTimeout(() => { button.textContent = "Copy"; }, 1500);
+});
 window.showLiveMatch = (state) => {
   document.querySelector(".live-summary").hidden = !state.dashboard;
   document.querySelector(".live-columns").hidden = !!state.dashboard;
@@ -87,6 +94,24 @@ window.showLiveMatch = (state) => {
   }
   dashboardRunning = state.running;
   field("dashboard-without-eac").checked = !!state.without_eac;
+  const noEacSetup = state.no_eac_setup;
+  field("dashboard-no-eac-hint").hidden = !state.dashboard || !noEacSetup;
+  if (noEacSetup) {
+    field("dashboard-no-eac-message").textContent = noEacSetup.message;
+    const noEacFields = field("dashboard-no-eac-fields");
+    const setupSignature = JSON.stringify(noEacSetup.fields);
+    if (noEacFields.dataset.signature !== setupSignature) {
+      noEacFields.dataset.signature = setupSignature;
+      noEacFields.replaceChildren(...(noEacSetup.fields || []).map(([label, value]) => {
+        const row = node("div", "d-flex flex-wrap align-items-center gap-2");
+        const button = node("button", "btn btn-sm btn-outline-secondary", "Copy");
+        button.type = "button";
+        button.dataset.copy = value;
+        row.append(node("strong", "small", label), node("code", "text-break", value), button);
+        return row;
+      }));
+    }
+  }
   const launch = field("dashboard-start");
   launch.replaceChildren(document.createTextNode(state.running ? "Stop Rocket League" : "Start Rocket League"));
   const symbol = document.createElementNS("http://www.w3.org/2000/svg", "svg");

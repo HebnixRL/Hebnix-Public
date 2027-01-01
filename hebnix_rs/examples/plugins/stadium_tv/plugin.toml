@@ -1,0 +1,5 @@
+name = "Stadium TV"
+author = "Hebnix"
+version = "1.0.0"
+entry = "main.lua"
+extended = true

@@ -185,14 +185,14 @@ impl StagedMode {
     /// Save the original function bodies before the game package is written.
     pub(super) fn persist_originals(&self) -> Result<(), String> {
         fs::create_dir_all(self.path.parent().unwrap()).map_err(|e| e.to_string())?;
-        fs::write(&self.path, self.receipt.to_string()).map_err(|e| e.to_string())
+        super::upk_history::replace(&self.path, self.receipt.to_string().as_bytes())
     }
 
     /// Record the new mode once the package is in place.
     pub(super) fn commit(mut self) -> Result<(), String> {
         let old_mode = self.receipt["mode"].clone();
         self.receipt["mode"] = self.mode.into();
-        fs::write(&self.path, self.receipt.to_string()).map_err(|error| {
+        super::upk_history::replace(&self.path, self.receipt.to_string().as_bytes()).map_err(|error| {
             format!("package saved but trial mode could not be recorded (was {old_mode}): {error}")
         })
     }
@@ -437,15 +437,26 @@ fn stage_package(cooked: &Path, map: &Path, name: &str, marker: &Path) -> Result
         let same = |a: &Path, b: &Path| {
             matches!((fs::metadata(a), fs::metadata(b)), (Ok(a), Ok(b)) if a.len() == b.len())
         };
-        // only a package Hebnix placed, or an identical one, may be reused
-        if !marker.exists() && !same(&dest, map) {
-            return Ok(false);
+        // only a package Hebnix placed, or an identical one, may be reused. The marker gets a file
+        // deleted later, so one that was here already doesn't get it
+        if !marker.exists() {
+            return Ok(same(&dest, map));
         }
     } else if fs::hard_link(map, &dest).is_err() {
         fs::copy(map, &dest).map_err(|e| e.to_string())?;
     }
     fs::write(marker, b"").map_err(|e| e.to_string())?;
     Ok(true)
+}
+
+/// Whether `name` belongs to a package of the game itself, which a map called the same would hide
+/// from the game. Slots, packages Hebnix put there and `map` itself don't count.
+pub fn is_game_package(cooked: &Path, name: &str, map: &Path) -> bool {
+    let staged = cooked.parent().unwrap_or(cooked).join(BRIDGE).join(format!("{name}.staged"));
+    let Ok(taken) = fs::metadata(super::game_path::resolve(cooked, format!("{name}.upk"))) else { return false };
+    !super::workshop_slots::is_slot(name)
+        && !staged.exists()
+        && !fs::metadata(map).is_ok_and(|map| map.len() == taken.len())
 }
 
 /// one line per synced peer title, with whether its map is ready to join
@@ -561,7 +572,7 @@ pub fn sync_offers(cooked: &Path, offers: &[Offer]) -> Result<(), String> {
                     if super::workshop_slots::is_slot(&stem.to_string_lossy()) {
                         super::workshop_slots::release(cooked, &stem.to_string_lossy());
                     } else {
-                        let _ = fs::remove_file(cooked.join(stem).with_extension("upk"));
+                        let _ = fs::remove_file(cooked.join(format!("{}.upk", stem.to_string_lossy())));
                     }
                 }
             }

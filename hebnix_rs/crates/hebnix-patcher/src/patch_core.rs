@@ -3,6 +3,100 @@
 #![allow(unused_variables)]
 #![allow(unused_mut)]
 
+/// Removes one entry of an imported pack: its line in the JSON and the pictures no other
+/// entry uses. A pack can hold several entries, and its JSON can name any path, so
+/// everything is checked against `root` before anything is deleted.
+pub(crate) fn delete_pack_entry<'a>(
+    root: &std::path::Path,
+    json: &std::path::Path,
+    name: &str,
+    images: impl Iterator<Item = &'a std::path::PathBuf>,
+    kept: impl Iterator<Item = &'a std::path::PathBuf>,
+) -> Result<(), String> {
+    use std::fs;
+    let text = |error: std::io::Error| error.to_string();
+    let root = fs::canonicalize(root).map_err(text)?;
+    let manifest = fs::canonicalize(json).map_err(text)?;
+    if !manifest.starts_with(&root) || !manifest.is_file() {
+        return Err("Refusing to delete files outside Hebnix's own folder".into());
+    }
+    let mut pack: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(&manifest).map_err(text)?).map_err(|e| e.to_string())?;
+    let entries = pack.as_object_mut().ok_or("The pack's JSON is not valid")?;
+    if entries.remove(name).is_none() {
+        return Err("It is no longer in its pack; refresh and try again".into());
+    }
+    if entries.is_empty() {
+        fs::remove_file(&manifest).map_err(text)?;
+    } else {
+        crate::upk_history::replace(&manifest, &serde_json::to_vec_pretty(&pack).map_err(|e| e.to_string())?)?;
+    }
+    let kept: Vec<_> = kept.filter_map(|path| fs::canonicalize(path).ok()).collect();
+    for image in images.filter_map(|path| fs::canonicalize(path).ok()) {
+        if image.starts_with(&root) && image.is_file() && image != manifest && !kept.contains(&image) {
+            let _ = fs::remove_file(&image);
+        }
+    }
+    // empty import folders go too, never the root itself
+    let mut parent = manifest.parent();
+    while let Some(folder) = parent.filter(|folder| *folder != root && folder.starts_with(&root)) {
+        if fs::remove_dir(folder).is_err() {
+            break;
+        }
+        parent = folder.parent();
+    }
+    Ok(())
+}
+
+/// Moves an unpacked import into place and returns where it went. A newer copy of a pack
+/// that is already there replaces it; a different pack that shares the folder name gets a
+/// numbered folder of its own.
+pub(crate) fn install_pack_folder(source: &std::path::Path, dest: &std::path::Path) -> Result<std::path::PathBuf, String> {
+    use std::fs;
+    fn names(folder: &std::path::Path) -> std::collections::HashSet<String> {
+        let mut found = std::collections::HashSet::new();
+        let mut folders = vec![folder.to_path_buf()];
+        while let Some(folder) = folders.pop() {
+            for path in fs::read_dir(folder).into_iter().flatten().flatten().map(|entry| entry.path()) {
+                if path.is_dir() {
+                    folders.push(path);
+                } else if path.extension().is_some_and(|extension| extension == "json")
+                    && let Some(serde_json::Value::Object(pack)) =
+                        fs::read_to_string(&path).ok().and_then(|text| serde_json::from_str(&text).ok())
+                {
+                    found.extend(pack.into_iter().map(|(name, _)| name));
+                }
+            }
+        }
+        found
+    }
+    let move_in = |from: &std::path::Path, to: &std::path::Path| {
+        fs::rename(from, to).map_err(|error| format!("Could not install {}: {error}", to.display()))
+    };
+    let folder_name = dest.file_name().map(|name| name.to_string_lossy().into_owned()).unwrap_or_default();
+    if !dest.exists() {
+        move_in(source, dest)?;
+        return Ok(dest.to_path_buf());
+    }
+    if !names(dest).is_subset(&names(source)) {
+        let free = (2..)
+            .map(|number| dest.with_file_name(format!("{folder_name} {number}")))
+            .find(|path| !path.exists())
+            .ok_or("No free folder name")?;
+        move_in(source, &free)?;
+        return Ok(free);
+    }
+    let old = dest.with_file_name(format!("temp_old_{folder_name}"));
+    let _ = fs::remove_dir_all(&old);
+    move_in(dest, &old)?;
+    if let Err(error) = move_in(source, dest) {
+        let _ = fs::rename(&old, dest);
+        return Err(error);
+    }
+    let _ = fs::remove_dir_all(&old);
+    Ok(dest.to_path_buf())
+}
+
 pub mod dxt {
     use image::{Pixel, RgbaImage};
 
@@ -761,7 +855,7 @@ pub mod mutators {
         let bak_path = Path::new(backup_dir).join(bak_filename);
 
         if !bak_path.exists() {
-            fs::copy(game_path, &bak_path).map_err(|e| format!("Failed to copy backup: {}", e))?;
+            crate::upk_history::copy_over(Path::new(game_path), &bak_path).map_err(|e| format!("Failed to copy backup: {}", e))?;
         }
         let num_array1 =
             fs::read(&bak_path).map_err(|e| format!("Failed to read backup: {}", e))?;
@@ -1191,11 +1285,10 @@ pub mod standard_ball {
 
             if !backup_bin.exists() {
                 let mut old_data = vec![0u8; slot_size];
-                if tfc_file.seek(SeekFrom::Start(offset)).is_ok() {
-                    if tfc_file.read_exact(&mut old_data).is_ok() {
-                        let _ = fs::write(&backup_bin, &old_data);
-                    }
-                }
+                tfc_file.seek(SeekFrom::Start(offset))
+                    .and_then(|_| tfc_file.read_exact(&mut old_data))
+                    .map_err(|e| format!("Cannot back up {}: {e}", tfc_path.display()))?;
+                crate::upk_history::replace(&backup_bin, &old_data)?;
             }
 
             let resized = resized_cache
@@ -1579,7 +1672,7 @@ pub mod gameinfo {
         })
         .map_err(|e| e.to_string())?;
         let Some(result) = patch_ball_mips(&vanilla, textures)? else { return Ok(false); };
-        if !bak_path.is_file() { fs::copy(&target_path, &bak_path).map_err(|e| e.to_string())?; }
+        if !bak_path.is_file() { crate::upk_history::copy_over(&target_path, &bak_path).map_err(|e| e.to_string())?; }
         let cooked = target_path.parent().ok_or("Missing ball package directory")?;
         crate::upk_history::install_linked(cooked, &target_path, &result, "Ball textures")?;
         Ok(true)

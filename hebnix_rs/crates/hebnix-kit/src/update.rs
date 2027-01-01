@@ -303,6 +303,7 @@ pub fn download_update(
                 .map_err(|e| format!("Cannot stage the update in {}: {e}", directory.display()))?;
             let response = ureq::AgentBuilder::new()
                 .try_proxy_from_env(false)
+                .https_only(true)
                 .build()
                 .get(url.as_str())
                 .set("Accept-Encoding", "identity")
@@ -540,6 +541,7 @@ pub fn download_appimage(version: &str, progress: &SharedProgress) -> Result<(),
             .map_err(|e| format!("Cannot stage the update in {}: {e}", tmp.display()))?;
         let response = ureq::AgentBuilder::new()
             .try_proxy_from_env(false)
+            .https_only(true)
             .build()
             .get(&url)
             .set("Accept-Encoding", "identity")

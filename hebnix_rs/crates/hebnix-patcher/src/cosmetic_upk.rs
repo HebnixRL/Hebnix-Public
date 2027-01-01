@@ -1489,7 +1489,7 @@ pub fn patch_for_target(
             return Err(error);
         }
     }
-    let result = fs::copy(&temp_path, destination)
+    let result = crate::upk_history::copy_over(&temp_path, destination)
         .map_err(|error| format!("Failed to install {}: {error}", destination.display()));
     let _ = fs::remove_file(&temp_path);
     result.map(|_| ())

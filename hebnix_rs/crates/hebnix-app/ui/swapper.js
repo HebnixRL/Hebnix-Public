@@ -2,6 +2,8 @@ const field = (id) => document.getElementById(id);
 const send = (action) => window.ipc.postMessage(JSON.stringify({ type: "swapper", action }));
 let state = null;
 let currentCategory = null;
+const picked = window.hebnixSelection();
+// The item to swap in: the picked one, or none while several are picked.
 let sourceId = "";
 let targetId = "";
 let choosingReplacement = false;
@@ -10,19 +12,29 @@ let pickerSignature = "";
 let columns = 6;
 let mode = null;
 let spawnPaint = 0;
-let spawnSource = "";
+let spawnSources = [];
 let spawnScope = "";
 const grid = field("picker");
 
+const pickedItems = () => (state?.catalog?.items || []).filter(item => picked.ids.has(item.id));
+const spawnableItems = () => pickedItems().filter(item => item.product);
+const sameSpawn = () => JSON.stringify(spawnSources) === JSON.stringify(spawnableItems().map(item => item.id));
+
 function openSpawnPicker() {
-  const item = state?.catalog?.items?.find(row => row.id === sourceId);
-  if (!item || choosingReplacement || mode === "active") return;
-  spawnSource = item.id;
+  const items = spawnableItems();
+  if (!items.length || choosingReplacement || mode === "active") return;
+  const skipped = picked.ids.size - items.length;
+  const paintable = items.filter(item => item.spawn_paintable).length;
+  spawnSources = items.map(item => item.id);
   spawnScope = state.spawn_scope || "";
   spawnPaint = 0;
-  field("spawn-item-name").textContent = item.label;
+  field("spawn-title").textContent = items.length > 1 ? "Spawn items" : "Spawn item";
+  field("spawn-item-name").textContent = (items.length > 1 ? items.length + " items" : items[0].label)
+    + (skipped ? " (" + skipped + " selected can't be spawned)" : "")
+    + (paintable && paintable < items.length ? ". The colour applies to the " + paintable + " that can be painted." : "");
+  options(field("spawn-rarity"), state.spawn_rarities || [], "", "Default");
   field("spawn-colour-name").textContent = "None";
-  const paints = item.spawn_paintable ? (state.paint_swatches || []) : [];
+  const paints = paintable ? (state.paint_swatches || []) : [];
   const none = { index: 0, label: "None", rgb: null };
   field("spawn-palette").replaceChildren(...[none, ...paints.filter(paint => paint.index > 1)].map(paint => {
     const tile = document.createElement("button");
@@ -131,13 +143,15 @@ function itemCard(item, selected) {
     return tile;
   }
   tile.append(art, caption);
-  tile.addEventListener("click", () => {
+  tile.addEventListener("click", event => {
     if (choosingReplacement) targetId = item.id;
-    else { sourceId = item.id; targetId = ""; }
+    else { picked.click(item.id, sourceOrder, event); targetId = ""; }
     renderEditor();
   });
   return tile;
 }
+
+let sourceOrder = [];
 
 function renderEditor() {
   const items = state.catalog?.items || [];
@@ -148,9 +162,13 @@ function renderEditor() {
   const query = field("source-search").value.trim().toLowerCase();
   const sources = items.filter(item => matches(item, query)
     && (!state.decals || item.car === car?.id));
-  const source = (choosingReplacement ? items : sources).find(item => item.id === sourceId);
+  sourceOrder = sources.map(item => item.id);
+  const chosen = (choosingReplacement ? items : sources).filter(item => picked.ids.has(item.id));
+  picked.ids = new Set(chosen.map(item => item.id));
+  const source = picked.ids.size === 1 ? chosen[0] : null;
+  sourceId = source?.id || "";
   if (!source) {
-    sourceId = targetId = "";
+    targetId = "";
     if (choosingReplacement) { choosingReplacement = false; page = 0; }
   }
   const targetQuery = field("target-search").value.trim().toLowerCase();
@@ -163,12 +181,16 @@ function renderEditor() {
   field("car-fields").hidden = !state.decals || choosingReplacement;
   field("match-car-label").hidden = !state.decals;
   field("back").hidden = !choosingReplacement;
-  field("choose-replacement").hidden = choosingReplacement || !source;
+  field("choose-replacement").hidden = choosingReplacement || !chosen.length;
   field("choose-replacement").disabled = !source;
-  field("spawn").hidden = choosingReplacement || !source;
-  field("spawn").disabled = !source?.product || !state.spawn_ready;
+  field("choose-replacement").classList.toggle("btn-primary", !!source);
+  field("choose-replacement").classList.toggle("btn-secondary", !source);
+  field("choose-replacement").title = picked.ids.size > 1 ? "Select a single item to swap" : "";
+  field("spawn").hidden = choosingReplacement || !chosen.length;
+  field("spawn").disabled = !chosen.some(item => item.product) || !state.spawn_ready;
+  field("spawn").textContent = picked.ids.size > 1 ? "Spawn (" + picked.ids.size + ")" : "Spawn";
   if (field("spawn-dialog").open) {
-    if (spawnSource !== sourceId || spawnScope !== state.spawn_scope) field("spawn-dialog").close();
+    if (!sameSpawn() || spawnScope !== state.spawn_scope) field("spawn-dialog").close();
     field("spawn-confirm").disabled = !state.spawn_ready;
     field("spawn-availability").hidden = !!state.spawn_ready;
     field("spawn-availability").textContent = state.spawn_status || "Spawning is currently unavailable.";
@@ -179,7 +201,7 @@ function renderEditor() {
   field("picker-banner").textContent = choosingReplacement
     ? (field("owned").checked ? "Select an item you own to replace with " : "Select the item to replace with ") + source.label
     : "Select the item you want to use";
-  renderPicker(matchesForStep, choosingReplacement ? targetId : sourceId,
+  renderPicker(matchesForStep, choosingReplacement ? new Set([targetId]) : picked.ids,
     choosingReplacement ? "No compatible replacements match these filters." : "No items match these filters.");
   field("apply").disabled = !sourceId || !targetId || state.game_running;
 }
@@ -200,11 +222,11 @@ function renderPicker(items, selected, emptyText) {
   field("next-page").disabled = page + 1 >= pages;
   const visible = items.slice(page * pageSize, (page + 1) * pageSize);
   const ids = visible.map(item => item.id);
-  const signature = JSON.stringify([mode, visible, selected, state.game_running, ids.map(id => state.catalog?.previews?.[id])]);
+  const signature = JSON.stringify([mode, visible, ids.filter(id => selected.has(id)), state.game_running, ids.map(id => state.catalog?.previews?.[id])]);
   if (signature !== pickerSignature) {
     pickerSignature = signature;
     const focusedIndex = Array.from(grid.children).indexOf(document.activeElement);
-    grid.replaceChildren(...visible.map(item => itemCard(item, selected === item.id)));
+    grid.replaceChildren(...visible.map(item => itemCard(item, selected.has(item.id))));
     if (focusedIndex >= 0) grid.children[focusedIndex]?.focus({ preventScroll: true });
   }
   const category = mode === "active" ? null : currentCategory;
@@ -216,7 +238,7 @@ function renderActive() {
   const items = state.catalog?.items || [];
   field("picker-banner").textContent = "Active swaps";
   field("restore-all").disabled = !items.length || state.game_running;
-  renderPicker(items, "", "No item swaps are active.");
+  renderPicker(items, new Set(), "No item swaps are active.");
 }
 
 function renderCurrent() {
@@ -234,9 +256,9 @@ field("owned").addEventListener("change", () => window.ipc.postMessage(JSON.stri
 field("choose-replacement").addEventListener("click", () => { choosingReplacement = true; page = 0; renderEditor(); });
 field("spawn").addEventListener("click", openSpawnPicker);
 field("spawn-confirm").addEventListener("click", () => {
-  if (!state?.spawn_ready || field("spawn-confirm").disabled || spawnSource !== sourceId) return;
+  if (!state?.spawn_ready || field("spawn-confirm").disabled || !sameSpawn()) return;
   field("spawn-confirm").disabled = true;
-  send({ type: "spawn", source: spawnSource, paint: spawnPaint, scope: spawnScope });
+  send({ type: "spawn", sources: spawnSources, paint: spawnPaint, quality: field("spawn-rarity").value, scope: spawnScope });
   field("spawn-dialog").close();
 });
 field("back").addEventListener("click", () => { choosingReplacement = false; page = 0; renderEditor(); });
@@ -267,6 +289,7 @@ window.showSwapper = (snapshot) => {
     mode = nextMode;
     page = 0;
     choosingReplacement = false;
+    picked.clear();
     sourceId = targetId = "";
   }
   const status = field("status");
@@ -290,6 +313,7 @@ window.showSwapper = (snapshot) => {
   const category = state.categories.find(row => row[2])?.[0];
   if (currentCategory !== category) {
     currentCategory = category;
+    picked.clear();
     sourceId = targetId = "";
     choosingReplacement = false;
     page = 0;

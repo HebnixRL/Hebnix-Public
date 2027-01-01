@@ -47,18 +47,20 @@ pub(super) fn garage(p: &UpkPackage, base: usize) -> R<Script> {
 
 /// Replay cars are unpossessed copies, so PlayerController.Car does not reach
 /// them. Refresh only replay actors, matching the configured skin/product in
-/// the same callback used by the garage and live car.
+/// the same callback used by the garage and live car. Your own copy also gets
+/// the live colours, see replay.rs.
 pub(super) fn replay_poll(p: &UpkPackage, base: usize) -> R<Script> {
-    let enabled = flag(p, "decal-assets.enabled")?;
-    let body = balls::each_actor(p, base + 3 + enabled.mem_size(), "Car_TA", |base, car| {
-        let mut replay_flag = raw(&[0x2d]);
-        replay_flag.append(&var(p, 0x01, "RBActor_TA.bReplayActor")?);
-        let replay = context(p, car.clone(), replay_flag, Some("RBActor_TA.bReplayActor"))?;
-        let mesh = field(p, car, "Vehicle_TA.CarMesh")?;
+    let mut out = replay::forget(p)?;
+    out.append(&balls::each_actor(p, base + out.mem_size(), "Car_TA", |base, car| {
+        let replay = replay::is_copy(p, car.clone())?;
+        let mesh = field(p, car.clone(), "Vehicle_TA.CarMesh")?;
         let valid = items::choose(replay, not_null(mesh.clone()), raw(&[0x28]))?;
-        guard(base, valid, dispatch(p, mesh)?)
-    })?;
-    guard(base, enabled, body)
+        let start = base + 3 + valid.mem_size();
+        let mut body = replay::remember(p, start, car)?;
+        body.append(&guard(start + body.mem_size(), flag(p, "decal-assets.enabled")?, dispatch(p, mesh)?)?);
+        guard(base, valid, body)
+    })?);
+    Ok(out)
 }
 
 fn requested(p: &UpkPackage, skin: Script, origin: Script) -> R<Script> {
@@ -76,10 +78,11 @@ fn requested(p: &UpkPackage, skin: Script, origin: Script) -> R<Script> {
 pub(super) fn loadout_ready(p: &UpkPackage, base: usize) -> R<Script> {
     let ready = settings_ready(p)?;
     let owner = var(p, 0x01, "Engine.ActorComponent.Owner")?;
-    let world = field(p, owner, "Engine.Actor.WorldInfo")?;
+    let world = field(p, owner.clone(), "Engine.Actor.WorldInfo")?;
     let time = field(p, world, "Engine.WorldInfo.RealTimeSeconds")?;
     let mut body = set(p, "HbxDecalTime", cast(FLOAT_TO_STRING, time))?;
     body.append(&refresh(p, base + 3 + ready.mem_size() + body.mem_size(), raw(&[0x17]))?);
+    body.append(&replay::loaded(p, base + 3 + ready.mem_size() + body.mem_size(), dynamic(p, "Car_TA", owner)?)?);
     guard(base, ready, body)
 }
 
@@ -87,6 +90,8 @@ pub(super) fn loadout_ready(p: &UpkPackage, base: usize) -> R<Script> {
 /// GetPlayerCarPreviewActor. Refresh the actual locally controlled actor in
 /// place, preserving its loadout and its stock tick/turntable animations.
 pub(super) fn preview_tick(p: &UpkPackage, base: usize) -> R<Script> {
+    let mut script = party_owner(p, base)?;
+    let base = base + script.mem_size();
     let mesh = dynamic(p, "CarMeshComponentBase_TA", var(p, 0x01, "CarPreviewActor_TA.CarMesh")?)?;
     let controlled = native(0x81, &[native(0x96, &[var(p, 0x01, "CarPreviewActor_TA.ControllerId")?, int(0)])]);
     let linked = native(0x81, &[native(0x96, &[var(p, 0x01, "CarPreviewActor_TA.LinkedControllerId")?, int(0)])]);
@@ -94,7 +99,9 @@ pub(super) fn preview_tick(p: &UpkPackage, base: usize) -> R<Script> {
     let available = settings_ready(p)?;
     let inner_base = base + 3 + available.mem_size();
     let time = field(p, var(p, 0x01, "Engine.Actor.WorldInfo")?, "Engine.WorldInfo.RealTimeSeconds")?;
-    let mut prefix = set(p, "HbxDecalTime", cast(FLOAT_TO_STRING, time.clone()))?;
+    // A preview can tick before the controller does, so it starts the session too.
+    let mut prefix = saved_keys::start(p)?;
+    prefix.append(&set(p, "HbxDecalTime", cast(FLOAT_TO_STRING, time.clone()))?);
     let body_base = inner_base + prefix.mem_size();
     let ready = items::choose(flag(p, "decal-assets.enabled")?,
         items::choose(not_null(mesh.clone()), local, raw(&[0x28]))?, raw(&[0x28]))?;
@@ -104,9 +111,46 @@ pub(super) fn preview_tick(p: &UpkPackage, base: usize) -> R<Script> {
     let due = items::choose(native(0xb1, &[time.clone(), next.clone()]), raw(&[0x27]),
         native(0xb0, &[time.clone(), native(0xaf, &[next, float(1.)])]))?;
     let mut body = set_dynamic(p, key, cast(FLOAT_TO_STRING, native(0xae, &[time, float(0.1)])))?;
+    body.append(&saved_keys::track(p, raw(&[0x17]))?);
     body.append(&dispatch(p, mesh)?);
     prefix.append(&guard(body_base, ready, guard(start, due, body)?)?);
-    guard(base, available, prefix)
+    script.append(&guard(base, available, prefix)?);
+    Ok(script)
+}
+
+/// The game counts every menu car as the local player's, so party members would
+/// wear your live colours. Theirs are the preview set's cars with no local owner.
+fn party_owner(p: &UpkPackage, base: usize) -> R<Script> {
+    let present = |value: Script| native(0xce, &[value, raw(&[0x2a])]);
+    let world = field(p, var(p, 0x01, "Engine.Actor.WorldInfo")?, "Engine.WorldInfo.Game")?;
+    let game = dynamic(p, "GameInfo_GFxMenu_TA", world)?;
+    let set = field(p, game.clone(), "GameInfo_GFxMenu_TA.CarPreviewSet")?;
+    let cars = field(p, set.clone(), "CarPreviewSet_TA.CarPreviewActors")?;
+    let mesh = var(p, 0x01, "CarPreviewActor_TA.CarMesh")?;
+    let conditions = [present(game), present(set), present(mesh.clone())];
+    // Where each guard starts; the body sits after all of them.
+    let mut starts = Vec::new();
+    let mut at = base;
+    for condition in &conditions {
+        starts.push(at);
+        at += 3 + condition.mem_size();
+    }
+    let mut body = Script::new();
+    for index in 0..8 {
+        let mut count = raw(&[0x57, 1]); count.append(&cars);
+        let within = native(0x97, &[count, int(index)]);
+        let mine = present(var(p, 0x01, "Engine.Actor.Owner")?);
+        let mark = context(p, mesh.clone(), call(p, "CarMeshComponentBase_TA.SetIsLocalPlayer", &[mine])?, None)?;
+        let listed = object_eq(&[element(index, cars.clone()), raw(&[0x17])]);
+        let inner = at + 3 + within.mem_size();
+        let section = guard(at, within, guard(inner, listed, mark)?)?;
+        at += section.mem_size();
+        body.append(&section);
+    }
+    for (condition, start) in conditions.into_iter().zip(starts).rev() {
+        body = guard(start, condition, body)?;
+    }
+    Ok(body)
 }
 
 pub(super) fn refresh(p: &UpkPackage, base: usize, mesh: Script) -> R<Script> {
@@ -127,6 +171,7 @@ pub(super) fn refresh(p: &UpkPackage, base: usize, mesh: Script) -> R<Script> {
     let changed = native(0xc0, &[actual.clone(), get_dynamic(p, current_key.clone())?]);
     let mut capture = set_dynamic(p, origin_key.clone(), actual.clone())?;
     capture.append(&set_dynamic(p, current_key.clone(), actual.clone())?);
+    capture.append(&saved_keys::track(p, mesh.clone())?);
     let mut s = guard(start, changed, capture)?;
     s.append(&set_dynamic(p, request_key, query)?);
     let available = has_path(request.clone())?;
@@ -173,4 +218,60 @@ pub(super) fn refresh(p: &UpkPackage, base: usize, mesh: Script) -> R<Script> {
     load.append(&guard(at + 3 + condition.mem_size() + load.mem_size(), loaded_valid, apply)?);
     s.append(&guard(at, condition, load)?);
     guard(base, valid, s)
+}
+
+/// Scale the equipped decal's own motion on this car's material. Values come from
+/// the parent material, which nothing live writes to, so repeats never compound.
+/// The parameter rules match `speed_patch`, which bakes a speed into the package.
+/// shortcut: a few decals set these per car body and get the parent's value, read
+/// ProductAsset_Skin_TA.GetSkinBodySettings if one of them looks wrong.
+pub(super) fn speed(p: &UpkPackage, base: usize, material: Script) -> R<Script> {
+    const STRUCTS: &str = "Engine.MaterialInstance";
+    let slot = field(p, var(p, 0x01, "CarMeshComponentBase_TA.BodyAsset")?, "ProductAsset_Body_TA.SkinMaterialIndex")?;
+    let ours = object_eq(&[call(p, "Engine.MeshComponent.GetMaterial", &[slot])?, material.clone()]);
+    let active = items::choose(flag(p, "decal-speed.enabled")?, ours, raw(&[0x28]))?;
+    let stock = dynamic(p, "Engine.MaterialInstanceConstant", field(p, material.clone(), "Engine.MaterialInstance.Parent")?)?;
+    let start = base + 3 + active.mem_size();
+    let scale = value(p, "decal-speed", crate::speed_patch::MIN_MULTIPLIER, crate::speed_patch::MAX_MULTIPLIER)?;
+    let length = |array: &Script| { let mut s = raw(&[0x57, 1]); s.append(array); s };
+    let at = |index: Script, array: &Script| { let mut s = raw(&[0x57, 0, 0]); s.append(&index).append(array); s };
+    let ends = |name: &Script, tail: &str| -> R<Script> {
+        Ok(native(0xcc, &[virtual_call(p, "Right", &[cast(0x57, name.clone()), int(tail.len() as i32)])?, text(tail)]))
+    };
+
+    let vectors = field(p, stock.clone(), "Engine.MaterialInstanceConstant.VectorParameterValues")?;
+    let mut body = boost::repeat(p, start, "HbxDecalSpeedVector", length(&vectors), |base, index| {
+        let kind = format!("{STRUCTS}.VectorParameterValue");
+        let entry = at(index, &vectors);
+        let name = member(p, &kind, "ParameterName", entry.clone(), false)?;
+        let stock = member(p, &kind, "ParameterValue", entry, false)?;
+        let panner = ends(&name, "Panner")?;
+        // Leave a still Transform alone: car bodies set their own tiling through these.
+        let square = |channel: &str| -> R<Script> {
+            let value = member(p, "Core.Object.LinearColor", channel, stock.clone(), false)?;
+            Ok(native(0xab, &[value.clone(), value]))
+        };
+        let moving = native(0xb1, &[native(0xae, &[square("B")?, square("A")?]), float(1e-12)]);
+        let matches = items::choose(panner.clone(), raw(&[0x27]), items::choose(ends(&name, "Transform")?, moving, raw(&[0x28]))?)?;
+        let channel = |channel: &str, scale: Script| -> R<Script> {
+            Ok(native(0xab, &[member(p, "Core.Object.LinearColor", channel, stock.clone(), false)?, scale]))
+        };
+        // A Transform is tiling in R and G and speed in B and A. A Panner is all speed.
+        let tiling = items::choose(panner, scale.clone(), float(1.))?;
+        let scaled = call(p, "Core.Object.MakeLinearColor", &[channel("R", tiling.clone())?, channel("G", tiling)?,
+            channel("B", scale.clone())?, channel("A", scale.clone())?])?;
+        guard(base, matches, context(p, material.clone(),
+            call(p, "Engine.MaterialInstanceConstant.SetVectorParameterValue", &[name, scaled])?, None)?)
+    })?;
+    let scalars = field(p, stock, "Engine.MaterialInstanceConstant.ScalarParameterValues")?;
+    body.append(&boost::repeat(p, start + body.mem_size(), "HbxDecalSpeedScalar", length(&scalars), |base, index| {
+        let kind = format!("{STRUCTS}.ScalarParameterValue");
+        let entry = at(index, &scalars);
+        let name = member(p, &kind, "ParameterName", entry.clone(), false)?;
+        let scaled = native(0xab, &[member(p, &kind, "ParameterValue", entry, false)?, scale.clone()]);
+        let matches = items::choose(ends(&name, "Spinner")?, raw(&[0x27]), ends(&name, "Spin")?)?;
+        guard(base, matches, context(p, material.clone(),
+            call(p, "Engine.MaterialInstanceConstant.SetFloatParameter", &[name, scaled])?, None)?)
+    })?);
+    guard(base, active, body)
 }

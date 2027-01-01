@@ -24,8 +24,8 @@ const PACKAGE: &str = "GFX_WinnerMenu_SF.upk";
 const MOVIE: Movie = Movie {
     package: PACKAGE,
     export: "GFX_WinnerMenu.WinnerMenu",
-    patched: include_bytes!("../../hebnix-app/assets/instant-suite/winner_menu_ui.swf"),
-    vanilla: "28f28cd0d1f94f3d4926a381a903514b4b14d69b90ad73a1676cd1b19cf60069",
+    patched: &super::packed_movies::WINNER_MENU,
+    marker: "hbx",
 };
 
 pub const MODES: [&str; 4] = ["requeue", "freeplay", "menu", "workshop"];
@@ -255,8 +255,8 @@ fn restore_legacy(cooked: &Path, backups: &Path) -> Result<(), String> {
     };
     let live = game_path::resolve(cooked, PACKAGE);
     let mut upk = UpkPackage::load(&live)?;
-    if saved.build != backup_guard::build_id(cooked)? {
-        if MOVIE.movie(&upk).is_ok_and(|movie| super::workshop_menu_ui::digest(&movie) == MOVIE.vanilla) {
+    if !backup_guard::same_build(cooked, &saved.build) {
+        if MOVIE.movie(&upk).is_ok_and(|movie| MOVIE.original(&movie)) {
             return std::fs::remove_file(folder(backups).join("state.json")).map_err(|error| error.to_string());
         }
         return Err("The Instant Suite backup belongs to another game build. Verify the game files.".into());
@@ -320,11 +320,11 @@ pub fn enable(cooked: &Path, backups: &Path) -> Result<(), String> {
     let mut live = UpkPackage::load(&game_path::resolve(cooked, PACKAGE))?;
     let current = MOVIE.movie(&live)?;
     let (installed, upgrade) = edit_hook(&current, true)?;
-    let is_vanilla = super::workshop_menu_ui::digest(&current) == MOVIE.vanilla;
+    let is_vanilla = MOVIE.original(&current);
     let desired = if installed.is_none() && !is_vanilla {
         let original = MOVIE.recover_original(cooked, backups, &live)
             .ok_or("No matching original winner code is available to install the Instant Suite hook.")?;
-        let edited = super::title_patcher::movie::apply_template(&current, &original, MOVIE.patched)?
+        let edited = super::title_patcher::movie::apply_template(&current, &original, &MOVIE.patched.bytes())?
             .ok_or("The winner code block could not be located in the installed menu.")?;
         let (_, upgraded) = edit_hook(&edited, true)?;
         Some(upgraded.unwrap_or(edited))

@@ -150,9 +150,13 @@ pub struct SettingsCfg {
     pub fullscreen_override: bool,
     /// the game draws plugin overlays in every window mode and the overlay window stays off
     pub game_drawn_always: bool,
+    /// the shortest wait between game-drawn overlay lists, in ms
+    pub game_drawn_interval_ms: u32,
     pub suppress_statsapi_rate_warning: bool,
     pub allow_draw_on_hebnix_focus: bool,
     pub toast_position: crate::toast::ToastPos,
+    /// draw Replay Training's timeline over the game
+    pub replay_training_overlay: bool,
     pub restrict_hotkey_to_hebnix_or_rocket_league: bool,
     pub panel_enabled: bool,
     /// overlay font file stem from fonts/ (empty = bundled default)
@@ -186,6 +190,8 @@ pub struct SettingsCfg {
     /// how often the overlay and plugins update while a plugin is reading the
     /// screen (fps). lower saves CPU on slower PCs
     pub overlay_refresh_fps: u32,
+    /// Draw the Hebnix window with the graphics card. Off takes about 50 MB less memory.
+    pub gpu_acceleration: bool,
     /// prefix console lines with the local time they were written
     pub console_timestamps: bool,
     /// The first-start edition and layout pickers were answered. A config saved before
@@ -237,9 +243,11 @@ impl Default for SettingsCfg {
             suppress_left_alerts: false,
             fullscreen_override: false,
             game_drawn_always: false,
+            game_drawn_interval_ms: 66,
             suppress_statsapi_rate_warning: false,
             allow_draw_on_hebnix_focus: true,
             toast_position: Default::default(),
+            replay_training_overlay: true,
             restrict_hotkey_to_hebnix_or_rocket_league: true,
             overlay_font: String::new(),
             overlay_font_weight: 400,
@@ -260,6 +268,7 @@ impl Default for SettingsCfg {
             discord_custom_message: "Playing Rocket League".to_string(),
             p2p_file_sharing: true,
             overlay_refresh_fps: 30,
+            gpu_acceleration: false,
             console_timestamps: true,
             onboarded: true,
             edition: crate::edition::Edition::Full,
@@ -395,12 +404,18 @@ pub struct ReplayUploadCfg {
     pub save_locally: bool,
     /// Empty uses the Steam/Epic replay directory detected for this installation.
     pub save_directory: String,
-    pub provider: String,
+    /// ballchasing.com API key.
     pub api_key: String,
     #[serde(default = "default_replay_naming_template")]
     pub naming_template: String,
     pub visibility: String,
     pub group_id: String,
+    pub fiftyfifty_enabled: bool,
+    pub fiftyfifty_api_key: String,
+    pub fiftyfifty_group_id: String,
+    /// Address of the fiftyfifty site. Empty uses the built-in one; the site is
+    /// a beta and may move.
+    pub fiftyfifty_url: String,
     pub debug_logging: bool,
 }
 
@@ -415,7 +430,7 @@ fn default_replay_naming_template() -> String {
 
 impl ReplayUploadCfg {
     pub fn enabled(&self) -> bool {
-        self.upload_enabled || self.save_locally
+        self.upload_enabled || self.fiftyfifty_enabled || self.save_locally
     }
 }
 
@@ -425,11 +440,14 @@ impl Default for ReplayUploadCfg {
             upload_enabled: false,
             save_locally: false,
             save_directory: String::new(),
-            provider: "ballchasing.com".to_string(),
             api_key: String::new(),
             naming_template: default_replay_naming_template(),
             visibility: "private".to_string(),
             group_id: String::new(),
+            fiftyfifty_enabled: false,
+            fiftyfifty_api_key: String::new(),
+            fiftyfifty_group_id: String::new(),
+            fiftyfifty_url: String::new(),
             debug_logging: false,
         }
     }
@@ -672,6 +690,44 @@ pub struct Config {
 
 static SAVE_GENERATION: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
+/// Set once config.toml has been read or found missing.
+static LOADED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// Hebnix runs on the defaults while the real settings are still in a config.toml it can't read
+/// or move, so nothing may be saved over that.
+static KEEP_FILE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// The defaults, for a config.toml that has to stay as it is.
+fn unsaved_defaults() -> Config {
+    if !LOADED.load(std::sync::atomic::Ordering::Acquire) {
+        KEEP_FILE.store(true, std::sync::atomic::Ordering::Release);
+    }
+    Config::default()
+}
+
+/// The text of config.toml, None when there is none. A virus scanner or a backup can hold it for
+/// a moment.
+fn read_config(path: &Path) -> std::io::Result<Option<Vec<u8>>> {
+    let mut tries = 0;
+    loop {
+        match std::fs::read(path) {
+            Ok(bytes) => return Ok(Some(bytes)),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(error) if tries == 10 => return Err(error),
+            Err(_) => std::thread::sleep(std::time::Duration::from_millis(100)),
+        }
+        tries += 1;
+    }
+}
+
+/// Write `path` in one step, on the disk for real before the old file goes.
+fn write_whole(path: &Path, temporary: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    let mut file = std::fs::File::create(temporary)?;
+    std::io::Write::write_all(&mut file, bytes)?;
+    file.sync_all()?;
+    drop(file);
+    std::fs::rename(temporary, path)
+}
+
 impl Config {
     /// load config.toml, else import an old config.ini, else defaults
     pub fn load(base_dir: &Path) -> Self {
@@ -682,9 +738,25 @@ impl Config {
 
     fn load_inner(base_dir: &Path) -> Self {
         let toml_path = base_dir.join("config.toml");
-        if let Ok(text) = std::fs::read_to_string(&toml_path) {
-            match toml::from_str::<Config>(&text) {
+        let bytes = match read_config(&toml_path) {
+            Ok(bytes) => bytes,
+            Err(error) => {
+                tracing::warn!("config.toml could not be read ({error}); using defaults without saving");
+                return unsaved_defaults();
+            }
+        };
+        if let Some(bytes) = bytes {
+            let text = String::from_utf8_lossy(&bytes);
+            // a power cut can leave a file of the right size with nothing in it, which counts as
+            // valid settings when it is empty
+            let parsed = if text.trim().is_empty() {
+                Err("it is empty".to_string())
+            } else {
+                toml::from_str::<Config>(&text).map_err(|e| e.to_string())
+            };
+            match parsed {
                 Ok(mut cfg) => {
+                    LOADED.store(true, std::sync::atomic::Ordering::Release);
                     cfg.action_button.normalize();
                     // a config from the standalone Lite has no edition: keep it Lite
                     let has_edition = text
@@ -730,13 +802,14 @@ impl Config {
                             tracing::warn!(
                                 "config.toml is invalid ({e}) and could not be moved aside ({rename_err}); using defaults without saving"
                             );
-                            return Config::default();
+                            return unsaved_defaults();
                         }
                     }
                 }
             }
         }
 
+        LOADED.store(true, std::sync::atomic::Ordering::Release);
         let ini_path = base_dir.join("config.ini");
         if ini_path.exists() {
             if let Some(cfg) = Self::import_ini(&ini_path) {
@@ -801,12 +874,14 @@ impl Config {
     }
 
     pub fn save(&self, base_dir: &Path) -> std::io::Result<()> {
+        if KEEP_FILE.load(std::sync::atomic::Ordering::Acquire) {
+            return Err(std::io::Error::other("config.toml could not be read at the start, so it is left as it is. Restart Hebnix."));
+        }
         let text = toml::to_string_pretty(self)
             .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
         let path = base_dir.join("config.toml");
         let tmp = base_dir.join("config.toml.tmp");
-        std::fs::write(&tmp, text)?;
-        std::fs::rename(&tmp, &path)?;
+        write_whole(&path, &tmp, text.as_bytes())?;
         SAVE_GENERATION.fetch_add(1, std::sync::atomic::Ordering::Release);
 
         // keep active patch state with the game installation; Lite never touches the game folder
@@ -816,9 +891,10 @@ impl Config {
                 "game_path": game_root.to_string_lossy(),
                 "patcher": &self.patcher,
             });
-            let _ = std::fs::write(
-                game_root.join("patcher.json"),
-                serde_json::to_vec_pretty(&marker).unwrap_or_default(),
+            let _ = write_whole(
+                &game_root.join("patcher.json"),
+                &game_root.join("patcher.json.tmp"),
+                &serde_json::to_vec_pretty(&marker).unwrap_or_default(),
             );
         }
         Ok(())

@@ -319,6 +319,8 @@ fn reply(stream: &mut TcpStream, status: &str, content_type: &str, body: &[u8]) 
         .and_then(|_| stream.write_all(body));
 }
 fn handle(mut stream: TcpStream, resolver: &Resolver) {
+    // on Windows it takes this over from the listener, and the timeouts would do nothing
+    let _ = stream.set_nonblocking(false);
     let _ = stream.set_read_timeout(Some(Duration::from_secs(3)));
     let _ = stream.set_write_timeout(Some(Duration::from_secs(3)));
     let mut bytes = Vec::new();
@@ -436,12 +438,14 @@ fn upload_to(endpoint: &str, account: &str, jpeg: Vec<u8>) -> Result<String, Str
         Err(error) => return Err(format!("{error}. The server may have refused the upload because the upload limit was reached. Try again later.")),
     };
     let status = response.status();
-    let body: Value =
-        serde_json::from_slice(&limited(response, MAX_PROFILE)?).map_err(|e| e.to_string())?;
+    // before limited(), which turns away every answer that isn't a success
     if status == reqwest::StatusCode::TOO_MANY_REQUESTS {
+        let body: Value = response.json().unwrap_or_default();
         let reason = body.get("error").and_then(Value::as_str).unwrap_or("Too many uploads");
         return Err(format!("{reason}. Try again later."));
     }
+    let body: Value =
+        serde_json::from_slice(&limited(response, MAX_PROFILE)?).map_err(|e| e.to_string())?;
     body.get("image")
         .and_then(Value::as_str)
         .filter(|s| !s.is_empty())

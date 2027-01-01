@@ -17,6 +17,7 @@ x11rb::atom_manager! {
     Atoms: AtomsCookie {
         _NET_CLIENT_LIST,
         _NET_ACTIVE_WINDOW,
+        _NET_CURRENT_DESKTOP,
         _NET_WM_PID,
         _NET_WM_NAME,
         _NET_WM_DESKTOP,
@@ -134,7 +135,10 @@ impl Session {
     fn send(&self, window: Window, message: u32, data: [u32; 5]) -> bool {
         let event = ClientMessageEvent::new(32, window, message, data);
         let mask = EventMask::SUBSTRUCTURE_REDIRECT | EventMask::SUBSTRUCTURE_NOTIFY;
-        self.conn.send_event(false, self.root, mask, event).is_ok() && self.conn.flush().is_ok()
+        // wait for the server: a connection closed straight after sending can lose
+        // the message, or let one sent later on another connection overtake it
+        self.conn.send_event(false, self.root, mask, event).is_ok()
+            && self.conn.get_input_focus().is_ok_and(|cookie| cookie.reply().is_ok())
     }
 }
 
@@ -188,6 +192,17 @@ pub fn compositor_running() -> bool {
         .ok()
         .and_then(|cookie| cookie.reply().ok())
         .is_some_and(|reply| reply.owner != 0)
+}
+
+/// the current virtual desktop, when `window` is on a different one
+pub fn current_desktop_if_elsewhere(window: u32) -> Option<u32> {
+    // "every desktop" in _NET_WM_DESKTOP
+    const ALL: u32 = u32::MAX;
+    let session = Session::open()?;
+    let first = |from, atom| session.u32s(from, atom, AtomEnum::CARDINAL)?.first().copied();
+    let here = first(session.root, session.atoms._NET_CURRENT_DESKTOP)?;
+    let on = first(window, session.atoms._NET_WM_DESKTOP)?;
+    (on != here && on != ALL).then_some(here)
 }
 
 /// the window of this process: matched by pid, else by exact title

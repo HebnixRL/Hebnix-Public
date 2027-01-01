@@ -11,6 +11,25 @@ pub use hebnix_kit::{
 };
 
 pub mod item_cleanup;
+/// Reading a page must change nothing, but some pages update an old patch when they
+/// are drawn. They skip that while this says someone is only looking.
+pub mod looking {
+    use std::cell::Cell;
+
+    thread_local!(static ONLY: Cell<bool> = const { Cell::new(false) });
+
+    /// Runs `read` with updates held back, on this thread.
+    pub fn only<T>(read: impl FnOnce() -> T) -> T {
+        let before = ONLY.replace(true);
+        let out = read();
+        ONLY.set(before);
+        out
+    }
+
+    pub fn is_only() -> bool {
+        ONLY.get()
+    }
+}
 pub mod owned_inventory;
 pub mod replay_history_patch;
 pub mod arena_scenery;
@@ -30,6 +49,7 @@ pub mod ball_visual;
 pub mod boost_patcher;
 pub mod car_patcher;
 pub mod catalog;
+pub mod colour_picker;
 pub mod colours;
 pub mod cosmetic_thumbnail;
 pub mod cosmetic_upk;
@@ -42,6 +62,7 @@ pub mod item_name;
 pub mod menu_map;
 pub mod workshop_menu;
 pub mod workshop_menu_ui;
+mod packed_movies;
 pub mod painted_swap;
 pub mod patch_core;
 pub mod rl_font;
@@ -57,20 +78,26 @@ pub mod dispatcher;
 pub mod celebration;
 pub mod bots_freeplay;
 pub mod freeplay_checkpoint;
+pub mod queue_both;
 pub mod goal_block;
 pub mod direct_connect;
+pub mod load_training_pack;
+pub mod stadium_tv;
 pub mod training_patch;
+pub mod replay_training_patch;
+pub mod dolly_cam_patch;
 pub mod patch_queue;
 pub mod hebnix_settings;
+pub mod garage_menu;
 pub mod menu_access;
 pub mod startup_music;
+pub mod custom_radio;
 pub mod font_glyphs;
 pub mod forfeit_command;
 pub mod chat_test_cleanup;
 pub mod workshop_host;
 pub mod instant_suite;
 pub mod live_cosmetics;
-mod package_cache;
 pub mod title_icons;
 pub mod speed_patch;
 pub mod title_patcher;

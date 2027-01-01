@@ -40,6 +40,36 @@ impl WsCommand {
     }
 }
 
+/// The game's JSON parser counts brackets inside strings too, so a lone `]` in a song title
+/// cuts the message short and the parser reads past its end until it aborts the process
+/// ("Bad Json escaped char"). Escaped, they don't count and still arrive as brackets.
+struct EscapeBrackets;
+
+impl serde_json::ser::Formatter for EscapeBrackets {
+    fn write_string_fragment<W: ?Sized + std::io::Write>(
+        &mut self,
+        writer: &mut W,
+        fragment: &str,
+    ) -> std::io::Result<()> {
+        for part in fragment.split_inclusive(['[', ']', '{', '}']) {
+            match part.as_bytes().split_last() {
+                Some((&bracket @ (b'[' | b']' | b'{' | b'}'), text)) => {
+                    writer.write_all(text)?;
+                    write!(writer, "\\u{bracket:04x}")?;
+                }
+                _ => writer.write_all(part.as_bytes())?,
+            }
+        }
+        Ok(())
+    }
+}
+
+fn to_game_json(cmd: &WsCommand) -> Result<String, serde_json::Error> {
+    let mut out = Vec::new();
+    cmd.serialize(&mut serde_json::Serializer::with_formatter(&mut out, EscapeBrackets))?;
+    Ok(String::from_utf8(out).expect("serde_json writes UTF-8"))
+}
+
 pub struct WsStatsClient {
     host: String,
     port: Arc<AtomicU16>,
@@ -192,7 +222,7 @@ fn reader_writer_loop(
             }
 
             while let Ok(cmd) = cmd_rx.try_recv() {
-                if let Ok(json) = serde_json::to_string(&cmd) {
+                if let Ok(json) = to_game_json(&cmd) {
                     if socket.send(Message::Text(json.into())).is_err() {
                         break 'connection;
                     }
@@ -201,5 +231,20 @@ fn reader_writer_loop(
         }
 
         connected.store(false, Ordering::Relaxed);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn brackets_in_strings_are_escaped() {
+        let data = serde_json::json!({ "List": "é \"Bass\" | Monstercat]  {x[" });
+        let json = to_game_json(&WsCommand::with_data("HebnixDraw", &data).unwrap()).unwrap();
+        // the game's hooks compare this start byte for byte
+        assert!(json.starts_with(r#"{"Command":"HebnixDraw","Data":{"List":"#));
+        assert_eq!(json.matches(['[', ']', '{', '}']).collect::<String>(), "{{}}");
+        assert_eq!(serde_json::from_str::<WsCommand>(&json).unwrap().data, Some(data));
     }
 }

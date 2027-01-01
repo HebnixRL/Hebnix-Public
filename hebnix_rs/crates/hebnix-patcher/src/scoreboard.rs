@@ -21,6 +21,8 @@ pub struct Options {
 const NAME: &str = "GFxData_PRI_TA.UpdatePlayerName";
 const DATA: &str = "GFxData_PRI_TA.UpdatePRIData";
 const TITLE: &str = "GFxData_PRI_TA.SetPlayerTitle";
+/// Asked by the scoreboard, avatars, chat and nameplates before hiding a player.
+const REVEAL: &str = "PRI_TA.ShouldAnonymize";
 /// Path, ScriptMemorySize and ScriptSerialSize of each stock function.
 const SPECS: [(&str, usize, usize); 3] = [(TITLE, 569, 357), (NAME, 436, 296), (DATA, 947, 611)];
 
@@ -407,6 +409,22 @@ fn prepare(p: &mut UpkPackage, on: bool) -> Result<bool, String> {
     Ok(changed)
 }
 
+/// Add or remove the standalone hook in REVEAL. Returns whether that changed it.
+fn set_reveal(p: &mut UpkPackage, on: bool) -> Result<bool, String> {
+    if !on && object(p, REVEAL).is_err() {
+        return Ok(false);
+    }
+    let (index, actual) = bytes(p, REVEAL)?;
+    let actual = actual.to_vec();
+    let original = crate::live_cosmetics::strip_reveal(&p.inner, &actual).unwrap_or_else(|| actual.clone());
+    let desired = if on { crate::live_cosmetics::reveal_payload(&p.inner, &original, false)? } else { original };
+    if desired == actual {
+        return Ok(false);
+    }
+    p.replace_export_payload(index, &desired)?;
+    Ok(true)
+}
+
 pub fn set_options(game: &Path, options: Options) -> Result<(), String> {
     if crate::live_cosmetics::managed() {
         return crate::live_cosmetics::set_scoreboard(game, options.show_mmr, options.unanonymize);
@@ -429,14 +447,14 @@ pub fn set_options(game: &Path, options: Options) -> Result<(), String> {
     closed()?;
     let directory = cooked(game);
     let source = super::super::game_path::resolve(&directory, "TAGame.upk");
-    let digest = file_digest(&source)?;
+    let before = fs::read(&source).map_err(|e| e.to_string())?;
     let mut p = UpkPackage::load(&source)?;
     if !on && !p.names.iter().any(|s| PATCHED_SLOTS.contains(&s.as_str())) {
         return Ok(());
     }
     let (index, _) = checked_slot(&p)?;
     let previous = p.names[index].clone();
-    let changed = prepare(&mut p, on)?;
+    let changed = prepare(&mut p, on)? | set_reveal(&mut p, options.unanonymize)?;
     if on {
         p.rename_names_same_size(&[(index, desired.into())])?;
     }
@@ -454,7 +472,7 @@ pub fn set_options(game: &Path, options: Options) -> Result<(), String> {
             return Err("Scoreboard staging verification failed".into());
         }
         closed()?;
-        if file_digest(&source)? != digest {
+        if !still_holds(&source, &before)? {
             return Err("TAGame.upk changed during staging. Try again.".into());
         }
         fs::rename(tmp, source).map_err(|e| e.to_string())?;
@@ -463,20 +481,22 @@ pub fn set_options(game: &Path, options: Options) -> Result<(), String> {
 }
 
 pub fn installed(game: &Path) -> Result<Options, String> {
-    installed_with_version(game).map(|(options, _)| options)
+    installed_with_version(game).map(|(options, ..)| options)
 }
 
-pub fn installed_with_version(game: &Path) -> Result<(Options, bool), String> {
+/// The options in use, whether the scoreboard hook is an older version, and
+/// whether applying the options again would update the package.
+pub fn installed_with_version(game: &Path) -> Result<(Options, bool, bool), String> {
     if crate::live_cosmetics::managed() {
         let (show_mmr, unanonymize) = crate::live_cosmetics::scoreboard_options();
-        return Ok((Options { show_mmr, unanonymize }, false));
+        return Ok((Options { show_mmr, unanonymize }, false, false));
     }
     let mut p = UpkPackage::load(&super::super::game_path::resolve(
         &cooked(game),
         "TAGame.upk",
     ))?;
     let Some(slot) = p.names.iter().find(|s| PATCHED_SLOTS.contains(&s.as_str())) else {
-        return Ok((Options::default(), false));
+        return Ok((Options::default(), false, false));
     };
     let slot = slot.clone();
     let legacy = prepare(&mut p, true)?;
@@ -492,7 +512,8 @@ pub fn installed_with_version(game: &Path) -> Result<(Options, bool), String> {
             .filter(|&(mmr, names)| mmr || names)
             .unwrap_or((true, false)),
     };
-    Ok((Options { show_mmr: options.0, unanonymize: options.1 }, legacy))
+    let outdated = legacy | set_reveal(&mut p, options.1)?;
+    Ok((Options { show_mmr: options.0, unanonymize: options.1 }, legacy, outdated))
 }
 
 /// Build both dormant scoreboard features into the shared startup transaction.
@@ -505,17 +526,23 @@ pub fn prepare_live(raw: RawPackage) -> Result<(RawPackage, Vec<(String, Vec<u8>
         let (slot, _) = checked_slot(&p)?;
         p.rename_names_same_size(&[(slot, SLOT.into())])?;
     } else { prepare(&mut p, false)?; }
+    set_reveal(&mut p, false)?;
     let (slot, _) = checked_slot(&p)?;
     p.rename_names_same_size(&[(slot, LOAD.into())])?;
     let result = LIVE_BUILD.with(|live| {
         live.set(true);
-        let result = SPECS.iter().map(|(path, memory, storage)| {
+        let mut result = SPECS.iter().map(|(path, memory, storage)| {
             let before = bytes(&p, path)?.1.to_vec();
             let after = payload(&p, path, &before, *memory, *storage, 3)?;
             let after = if *path == TITLE { crate::live_cosmetics::local_title_payload(&p.inner, &after)? } else { after };
             Ok((path.to_string(), before, after))
         }).collect::<Result<Vec<_>, String>>();
         live.set(false);
+        if let Ok(hooks) = &mut result {
+            let before = bytes(&p, REVEAL)?.1.to_vec();
+            let after = crate::live_cosmetics::reveal_payload(&p.inner, &before, true)?;
+            hooks.push((REVEAL.to_string(), before, after));
+        }
         result
     })?;
     let edits = old_names.iter().zip(&p.names).enumerate().filter(|(_, (a, b))| a != b)
@@ -554,5 +581,35 @@ mod tests {
         assert_eq!(p.names, names);
         assert_eq!(hooks(&p), stock);
         prepare_live(UpkPackage::load(&path).unwrap().inner).unwrap();
+    }
+
+    /// Needs a real install, like the test above. Works in memory only.
+    #[test]
+    fn reveals_anonymous_players_only_while_asked_to() {
+        let Ok(cooked) = std::env::var("HEBNIX_TEST_COOKED") else { return };
+        let path = super::super::super::game_path::resolve(Path::new(&cooked), "TAGame.upk");
+        let load = || UpkPackage::load(&path).unwrap();
+        let read = |p: &UpkPackage| bytes(p, REVEAL).unwrap().1.to_vec();
+        let mut p = load();
+        set_reveal(&mut p, false).unwrap();
+        let stock = read(&p);
+        assert!(!set_reveal(&mut p, false).unwrap());
+
+        assert!(set_reveal(&mut p, true).unwrap());
+        let standalone = read(&p);
+        assert_eq!(standalone[48..50], [0x04, 0x28]); // return false
+        assert!(!set_reveal(&mut p, true).unwrap(), "applying twice stacked the hook");
+
+        let live = crate::live_cosmetics::reveal_payload(&p.inner, &stock, true).unwrap();
+        assert_ne!(live, stock);
+        assert_ne!(live, standalone);
+
+        let mut p = load();
+        let (index, _) = bytes(&p, REVEAL).unwrap();
+        for hooked in [live, standalone] {
+            p.replace_export_payload(index, &hooked).unwrap();
+            assert!(set_reveal(&mut p, false).unwrap());
+            assert_eq!(read(&p), stock);
+        }
     }
 }

@@ -17,7 +17,6 @@ use std::path::{Path, PathBuf};
 
 
 use serde::{Deserialize, Serialize};
-use sha2::{Digest, Sha256};
 
 use super::arena_scenery::{self as scenery, Group, Plan};
 use super::upk_package::{UpkPackage, strip};
@@ -185,9 +184,9 @@ pub struct HostChange {
     /// Files written for this host, without extension.
     #[serde(default)]
     generated: Vec<String>,
-    /// SHA-256 of the host file as Hebnix installed it.
+    /// The package ID of the host file as Hebnix installed it.
     #[serde(default)]
-    installed: String,
+    installed_id: Option<[u8; 16]>,
 }
 
 impl HostChange {
@@ -282,7 +281,7 @@ impl Session {
         let marker = backup_root.join("background-build.sha256");
         let current = super::backup_guard::build_id(&self.cooked)?;
         let recorded = std::fs::read_to_string(&marker).unwrap_or_default();
-        if recorded.trim() == current {
+        if super::backup_guard::same_build(&self.cooked, &recorded) {
             return Ok(false);
         }
         let first_run = recorded.trim().is_empty();
@@ -291,7 +290,10 @@ impl Session {
             let live = map_path(&self.cooked, host);
             let backup = backup_path(&live);
             if backup.is_file() {
-                let untouched = std::fs::read(&live).is_ok_and(|bytes| sha256(&bytes) == change.installed);
+                // The game ships a new package ID with a replaced arena.
+                let ours = change.installed_id.or_else(|| super::backup_guard::package_id(&backup).map(|id| id.1));
+                let untouched = ours.is_some()
+                    && super::backup_guard::package_id(&live).map(|id| id.1) == ours;
                 if untouched {
                     // written outside the UPK history, which starts over with the new build
                     let original = std::fs::read(&backup).map_err(|e| format!("Could not read {}: {e}", backup.display()))?;
@@ -301,7 +303,7 @@ impl Session {
             }
             remove_generated(&self.cooked, &change.generated)?;
             change.generated.clear();
-            change.installed.clear();
+            change.installed_id = None;
             change.stale = true;
             changed += 1;
         }
@@ -438,7 +440,7 @@ impl Session {
             .collect();
         remove_generated(&self.cooked, &leftover)?;
         change.generated = written;
-        change.installed = sha256(&built.host);
+        change.installed_id = super::backup_guard::package_id(&live).map(|id| id.1);
         change.offline_only = built.offline_only;
         change.stale = false;
         change.legacy = None;
@@ -1434,10 +1436,6 @@ fn remove_generated(cooked: &Path, names: &[String]) -> Result<(), String> {
         }
     }
     Ok(())
-}
-
-fn sha256(bytes: &[u8]) -> String {
-    Sha256::digest(bytes).iter().map(|b| format!("{b:02x}")).collect()
 }
 
 pub fn custom_backgrounds_dir() -> Result<PathBuf, String> {

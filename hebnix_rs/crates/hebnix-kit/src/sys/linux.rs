@@ -136,7 +136,7 @@ pub fn note_foreground() {
 
 /// hand focus back to RL when Hebnix was opened from the game. A Wayland
 /// client can't focus another app's window itself, so the compositor does it
-/// (Hyprland, KWin and niri; elsewhere this does nothing).
+/// (Hyprland, KWin, niri and COSMIC; elsewhere this does nothing).
 pub fn restore_foreground() -> bool {
     CAME_FROM_GAME.load(Ordering::Relaxed)
         && hebnix_sdk::process::rocket_league_hwnd().is_some()
@@ -193,6 +193,25 @@ pub fn unpark_main_window() {
     hebnix_sdk::process::unpark_own_window();
 }
 
+// "only from Hebnix or Rocket League", mirrored here for the hotkey thread
+static HOTKEY_RESTRICTED: AtomicBool = AtomicBool::new(false);
+
+pub fn set_hotkey_restricted(restricted: bool) {
+    HOTKEY_RESTRICTED.store(restricted, Ordering::Relaxed);
+}
+
+/// The show/hide key with the window open on some other workspace: bring it to
+/// this one. False when the key should hide or show as usual.
+pub fn bring_main_window_here() -> bool {
+    if main_window_hidden()
+        // Hebnix is out of view, so only Rocket League can satisfy the restriction
+        || (HOTKEY_RESTRICTED.load(Ordering::Relaxed) && !hebnix_sdk::process::is_rocket_league_focused())
+    {
+        return false;
+    }
+    hebnix_sdk::process::bring_own_window_here(std::process::id(), note_foreground)
+}
+
 // "Minimize to Tray" setting, mirrored here so the hotkey and tray threads
 // can read it without going through the app
 static MINIMIZE_TO_TRAY: AtomicBool = AtomicBool::new(false);
@@ -234,7 +253,11 @@ pub fn set_startup_enabled(enabled: bool) -> std::io::Result<()> {
         if let Some(parent) = path.parent() {
             std::fs::create_dir_all(parent)?;
         }
-        let exe = std::env::current_exe()?;
+        // inside an AppImage the running program is in a folder that goes away with it
+        let exe = match std::env::var_os("APPIMAGE") {
+            Some(image) => std::path::PathBuf::from(image),
+            None => std::env::current_exe()?,
+        };
         let contents = format!(
             "[Desktop Entry]\n\
              Type=Application\n\

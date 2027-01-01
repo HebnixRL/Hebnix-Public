@@ -92,7 +92,9 @@ impl Recovery {
 
     pub fn rebase_if_needed(&mut self, cooked: &Path, repatch: bool) -> Result<(), String> {
         let build = backup_guard::build_id(cooked)?;
-        if build == self.build && (!self.prepared || !backup_guard::update_required(cooked)?) {
+        if backup_guard::same_build(cooked, &self.build) && (!self.prepared || !backup_guard::update_required(cooked)?) {
+            // a record from an older release takes the name this one uses
+            self.build = build;
             return Ok(());
         }
         let backups = cooked.join("Backups");
@@ -113,7 +115,7 @@ impl Recovery {
     }
 
     pub fn prepare(&mut self, cooked: &Path, repatch: bool) -> Result<(), String> {
-        if backup_guard::build_id(cooked)? != self.build {
+        if !backup_guard::same_build(cooked, &self.build) {
             return Err("Rocket League changed again during recovery. Verify the game files and restart Hebnix.".into());
         }
         let backups = cooked.join("Backups");
@@ -163,7 +165,7 @@ impl Recovery {
             return Err("Close Rocket League before finishing recovery.".into());
         }
         if let Some(recovery) = Self::load(cooked)? {
-            if recovery.build != backup_guard::build_id(cooked)? {
+            if !backup_guard::same_build(cooked, &recovery.build) {
                 return Err("Rocket League changed again before recovery finished.".into());
             }
             let archive = recovery.archive(cooked);
@@ -313,7 +315,7 @@ fn retained_ui(
 ) -> Result<std::collections::HashSet<String>, String> {
     if repatch
         && let Some(recorded) = backup_guard::recorded_build(backups)?
-        && recorded == backup_guard::build_id(cooked)?
+        && backup_guard::same_build(cooked, &recorded)
     {
         return upk_history::unchanged_ui_packages(cooked, backups, &recorded);
     }

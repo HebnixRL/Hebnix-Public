@@ -20,6 +20,7 @@ use eframe::egui;
 use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 const MENU_FILE: &str = "HbxMenu.txt";
@@ -124,16 +125,23 @@ pub struct Menu {
     expanded: HashSet<String>,
 }
 
+/// The watcher saw a press the menu has not read yet.
+static SAVED: AtomicBool = AtomicBool::new(false);
+
 /// Wake the app when the game saves a press, so it's answered while Hebnix is hidden.
 pub fn watch(ctx: &egui::Context) {
     static STARTED: std::sync::Once = std::sync::Once::new();
     let ctx = ctx.clone();
     STARTED.call_once(move || {
         std::thread::spawn(move || {
-            let Some(file) = dir().map(|d| d.join(ACTION_FILE)) else { return };
+            let mut file = None;
             loop {
                 std::thread::sleep(Duration::from_millis(100));
-                if file.is_file() {
+                if file.is_none() {
+                    file = dir().map(|dir| dir.join(ACTION_FILE));
+                }
+                if file.as_ref().is_some_and(|file| file.is_file()) {
+                    SAVED.store(true, Ordering::Release);
                     ctx.request_repaint();
                 }
             }
@@ -143,6 +151,9 @@ pub fn watch(ctx: &egui::Context) {
 
 /// What the game saved, once: `<id>` or `<id>|<value>`. SaveStringToFile may write ANSI or UTF-16.
 fn take_action() -> Option<String> {
+    if !SAVED.swap(false, Ordering::AcqRel) {
+        return None;
+    }
     let file = dir()?.join(ACTION_FILE);
     let bytes = std::fs::read(&file).ok()?;
     let _ = std::fs::remove_file(&file);
